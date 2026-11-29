@@ -554,6 +554,13 @@ clean() {
     fence_mutation clean
     # First, so a refusal leaves the generated confs a restart needs.
     clean_wal_dirs "${WORK_DIR}/wal" "${force}" || exit 1
+
+    # Before the confs, the logs and the archive: a catalog that cannot be
+    # removed keeps all three, and a catalog without its archive would name
+    # files that are gone.
+    echo -e "${DEBUG}Removing visor catalog${NC}"
+    clean_visor_catalog "$(visor_catalog_path)"
+
     echo -e "${DEBUG}Removing config files${NC}"
     rm -f "${CONF_DIR}/chrono-grapher-conf"*.json
     rm -f "${CONF_DIR}/chrono-player-conf"*.json
@@ -563,11 +570,6 @@ clean() {
 
     echo -e "${DEBUG}Removing log files${NC}"
     rm -f "${MONITOR_DIR}"/*.log
-
-    # Before the archive: a catalog without its archive names files that are
-    # gone, the reverse only leaves archive files nothing names.
-    echo -e "${DEBUG}Removing visor catalog${NC}"
-    clean_visor_catalog "$(visor_catalog_path)"
 
     echo -e "${DEBUG}Removing output files${NC}"
     clean_output_dir "${OUTPUT_DIR}"

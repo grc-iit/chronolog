@@ -187,11 +187,15 @@ clean_visor_catalog() { echo catalog >> "$order_log"; }
 check "clean: the catalog is removed before the archive" test "$(tr '\n' ' ' < "$order_log")" = "catalog archive "
 clean_visor_catalog() { echo catalog >> "$order_log"; return 1; }
 : > "$order_log"
+touch "$CONF_DIR/chrono-visor-conf.json" "$CONF_DIR/chrono-keeper-conf-1.json" "$MONITOR_DIR/chrono-visor.log"
 set +e
 ( set -e; clean ) > /dev/null 2>&1
 rc=$?
 set -e
 check "clean: a failing catalog removal stops clean before the archive" test "$rc" -ne 0 -a "$(tr '\n' ' ' < "$order_log")" = "catalog "
+check "clean: a failing catalog removal keeps the generated confs" \
+    test -f "$CONF_DIR/chrono-visor-conf.json" -a -f "$CONF_DIR/chrono-keeper-conf-1.json"
+check "clean: a failing catalog removal keeps the logs" test -f "$MONITOR_DIR/chrono-visor.log"
 eval "$real_clean_visor_catalog"
 source <(sed -n "/^clean_wal_dirs() {/,/^}/p" "$script")
 
