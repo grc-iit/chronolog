@@ -169,7 +169,8 @@ int chronolog::GrapherDataStore::stopStoryRecording(chronolog::StoryId const& st
 
 int chronolog::GrapherDataStore::destroyStory(chronolog::StoryId const& story_id,
                                               chronolog::ChronicleName const& chronicle,
-                                              chronolog::StoryName const& story)
+                                              chronolog::StoryName const& story,
+                                              std::string const& destroyRequest)
 {
     LOG_INFO("[GrapherDataStore] Destroying story (async): Chronicle={}, Story={}, StoryId={}",
              chronicle,
@@ -178,6 +179,7 @@ int chronolog::GrapherDataStore::destroyStory(chronolog::StoryId const& story_id
 
     DestroyTask task;
     task.kind = DestroyTask::Kind::Story;
+    task.destroyRequest = destroyRequest;
     task.chronicleName = chronicle;
     task.storyName = story;
     task.storyIds.push_back(story_id);
@@ -466,7 +468,7 @@ void chronolog::GrapherDataStore::destroyWorkerTask()
         // forgotten).
         if(drained && delete_rc == chronolog::CL_SUCCESS)
         {
-            destroyFinished(task.storyIds);
+            destroyFinished(task.storyIds, task.destroyRequest);
         }
     }
     LOG_INFO("[GrapherDataStore] Destroy worker thread exiting");
@@ -474,10 +476,14 @@ void chronolog::GrapherDataStore::destroyWorkerTask()
 
 ////////////////////////
 
-void chronolog::GrapherDataStore::destroyFinished(std::vector<chronolog::StoryId> const& story_ids)
+void chronolog::GrapherDataStore::destroyFinished(std::vector<chronolog::StoryId> const& story_ids,
+                                                  std::string const& request)
 {
     std::lock_guard<std::mutex> lock(finishedDestroysMutex);
-    for(chl::StoryId const& story_id: story_ids) { finishedDestroyList[story_id] = ++finishedDestroySequence; }
+    for(chl::StoryId const& story_id: story_ids)
+    {
+        finishedDestroyList[{story_id, request}] = ++finishedDestroySequence;
+    }
 }
 
 chronolog::GrapherDataStore::FinishedDestroys chronolog::GrapherDataStore::finishedDestroys() const

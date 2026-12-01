@@ -113,7 +113,12 @@ protected:
     }
     int stats(RecordingGroupId group, std::vector<StoryId> finished)
     {
-        return registry->answerGrapherStats(GrapherStatsMsg(grapher(group), 0, std::move(finished)));
+        std::vector<FinishedDestroy> reports;
+        {
+            std::lock_guard<std::mutex> lock(rosterMutex);
+            for(auto id: finished) reports.emplace_back(id, destroyRequests[peerOf(group)][id]);
+        }
+        return registry->answerGrapherStats(GrapherStatsMsg(grapher(group), 0, std::move(reports)));
     }
     std::size_t pendingRows() { return store->rows().pending_destroys.size(); }
     // The grapher reports `finished` until the rows are gone.
@@ -297,6 +302,13 @@ TEST_P(PendingDestroys, LateReportCannotTouchARecreatedStory)
     makeStory("chronicle", "story");
     EXPECT_EQ(portal->DestroyStory(100, "chronicle", "story"), CL_SUCCESS);
     registerGrapher(2);
+    ASSERT_TRUE(waitFor([&] { return storyDestroys[peerOf(2)].load() == 1; }));
+    std::string original;
+    {
+        std::lock_guard<std::mutex> lock(rosterMutex);
+        original = destroyRequests[peerOf(2)].at(story);
+    }
+    ASSERT_FALSE(original.empty());
     ASSERT_TRUE(reportUntilCleared(2, {story}));
     makeStory("chronicle", "story");
     auto before = store->log().size();
@@ -304,6 +316,17 @@ TEST_P(PendingDestroys, LateReportCannotTouchARecreatedStory)
     EXPECT_EQ(store->log().size(), before);
     EXPECT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
     EXPECT_EQ(storiesOf("chronicle"), (std::vector<std::string>{"story"}));
+
+    unregisterGrapher(2);
+    ASSERT_EQ(portal->DestroyStory(100, "chronicle", "story"), CL_SUCCESS);
+    registerGrapher(2);
+    // A direct retry returns after the new destroy has been acknowledged.
+    ASSERT_EQ(portal->DestroyStory(100, "chronicle", "story"), CL_SUCCESS);
+    EXPECT_EQ(registry->answerGrapherStats(GrapherStatsMsg(grapher(2), 0, {{story, original}})), CL_SUCCESS);
+    EXPECT_EQ(pendingRows(), 1u);
+    EXPECT_EQ(portal->AcquireStory(100, "chronicle", "story").getErrorCode(), CL_ERR_DESTROY_PENDING);
+    ASSERT_TRUE(reportUntilCleared(2, {story}));
+    EXPECT_EQ(portal->AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
 }
 
 // With every grapher registered, #750's answers stand: a grapher that does

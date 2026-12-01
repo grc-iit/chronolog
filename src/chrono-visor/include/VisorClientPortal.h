@@ -1,5 +1,6 @@
 #ifndef CHRONO_VISOR_CLIENT_PORTAL_H
 #define CHRONO_VISOR_CLIENT_PORTAL_H
+#include <GrapherStatsMsg.h>
 #include <thallium.hpp>
 #include <VisorAdminRuntime.h>
 #include <ClientRegistryManager.h>
@@ -90,7 +91,7 @@ public:
         // delete has committed (a row already gone counts), else
         // CL_ERR_UNKNOWN or CL_ERR_DEADLINE_EXCEEDED; the rows that did go
         // are gone from the registry too.
-        int FinishReportedDestroys(RecordingGroupId, std::vector<StoryId> const&, rpc::RpcDeadline const&);
+        int FinishReportedDestroys(RecordingGroupId, std::vector<FinishedDestroy> const&, rpc::RpcDeadline const&);
         bool quiesce(rpc::RpcDeadline const&);
         void Dispatch(thallium::request const&,
                       VisorControlAction,

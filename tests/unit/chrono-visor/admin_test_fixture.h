@@ -71,6 +71,7 @@ protected:
     // by default) after destroyDelays[i] ms
     int destroyDelays[5]{};
     std::atomic<int> destroyReplies[5]{};
+    std::map<StoryId, std::string> destroyRequests[5]; // protected by rosterMutex
     std::atomic<int> storyDestroys[5]{}, chronicleDestroys[5]{};
     bool suppressShutdownReply[5]{};
     int shutdownAcks[5]{1, 1, 1, 1, 1};
@@ -220,12 +221,20 @@ protected:
                     static_cast<uint16_t>(i + 1)));
             procedures.push_back(peers->define(
                     "destroy_story",
-                    [this, i](tl::request const& req, std::string const&, std::string const&, StoryId)
+                    [this, i](tl::request const& req,
+                              std::string const&,
+                              std::string const&,
+                              StoryId id,
+                              std::string const& request)
                     {
                         if(i == 0)
                         {
                             std::lock_guard<std::mutex> lock(rosterMutex);
                             grapherAdminSources[2] = std::string(req.get_endpoint());
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(rosterMutex);
+                            destroyRequests[i][id] = request;
                         }
                         ++storyDestroys[i];
                         margo_thread_sleep(peers->get_margo_instance(), destroyDelays[i]);

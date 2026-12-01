@@ -92,7 +92,7 @@ bool manifestHoldsDeleteOfStory(fs::path const& dir)
 bool listed(chl::GrapherDataStore const& store, chl::StoryId story_id)
 {
     auto const stories = store.finishedDestroys().stories;
-    return std::find(stories.begin(), stories.end(), story_id) != stories.end();
+    return std::any_of(stories.begin(), stories.end(), [&](auto const& report) { return report.first == story_id; });
 }
 
 bool waitListed(chl::GrapherDataStore const& store, chl::StoryId story_id)
@@ -149,7 +149,7 @@ public:
 bool carries(chl::GrapherStatsMsg const& message, chl::StoryId story_id)
 {
     auto const& stories = message.getFinishedDestroys();
-    return std::find(stories.begin(), stories.end(), story_id) != stories.end();
+    return std::any_of(stories.begin(), stories.end(), [&](auto const& report) { return report.first == story_id; });
 }
 } // namespace
 
@@ -308,7 +308,7 @@ TEST(GrapherDestroyReport, ListKeptWhenStatsFails)
     chl::GrapherDataStore data_store(ingestion_queue, extraction_queue, 4096, 30, 60, 300);
     data_store.startDataCollection(1);
 
-    ASSERT_EQ(data_store.destroyStory(kStory, "C", "S"), chl::CL_SUCCESS);
+    ASSERT_EQ(data_store.destroyStory(kStory, "C", "S", "current-destroy"), chl::CL_SUCCESS);
     ASSERT_TRUE(waitListed(data_store, kStory));
 
     FakeRegistryClient client;
@@ -329,7 +329,7 @@ TEST(GrapherDestroyReport, ListKeptWhenStatsFails)
                              chl::rpc::RegistrySession::Reply{chl::CL_ERR_UNKNOWN, true}})
     {
         ASSERT_EQ(reporter.start_stats_msg(stats), chl::CL_SUCCESS);
-        ASSERT_TRUE(carries(client.sent.back(), kStory));
+        ASSERT_EQ(client.sent.back().getFinishedDestroys().at(0), chl::FinishedDestroy(kStory, "current-destroy"));
         EXPECT_EQ(client.sent.back().getActiveStoryCount(), 3u);
         client.reply = failed;
         ASSERT_TRUE(reporter.take_stats_reply());

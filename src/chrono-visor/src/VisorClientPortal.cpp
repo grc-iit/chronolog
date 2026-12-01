@@ -314,16 +314,17 @@ void VisorClientPortal::Core::bindRegistry(std::shared_ptr<KeeperRegistry> r)
         return;
     registry = std::move(r);
     std::weak_ptr<Core> weak = shared_from_this();
-    registry->attachCatalog(
-            catalog,
-            [weak](RecordingGroupId group, std::vector<StoryId> const& stories, rpc::RpcDeadline const& deadline)
-            {
-                auto core = weak.lock();
-                return core ? core->FinishReportedDestroys(group, stories, deadline) : CL_ERR_UNKNOWN;
-            });
+    registry->attachCatalog(catalog,
+                            [weak](RecordingGroupId group,
+                                   std::vector<FinishedDestroy> const& stories,
+                                   rpc::RpcDeadline const& deadline)
+                            {
+                                auto core = weak.lock();
+                                return core ? core->FinishReportedDestroys(group, stories, deadline) : CL_ERR_UNKNOWN;
+                            });
 }
 int VisorClientPortal::Core::FinishReportedDestroys(RecordingGroupId group,
-                                                    std::vector<StoryId> const& stories,
+                                                    std::vector<FinishedDestroy> const& stories,
                                                     rpc::RpcDeadline const& deadline)
 {
     std::unique_lock<std::mutex> lock(operationMutex, std::defer_lock);
@@ -333,8 +334,12 @@ int VisorClientPortal::Core::FinishReportedDestroys(RecordingGroupId group,
         return CL_ERR_DEADLINE_EXCEEDED;
     int status = CL_SUCCESS;
     std::vector<StoryId> gone;
-    for(auto story: stories)
+    for(auto const& report: stories)
     {
+        // Another stats worker may have cleared the old row before we took operationMutex.
+        if(!registry->matchesPendingDestroy(group, report))
+            continue;
+        auto const story = report.first;
         int deleted = directory.delete_pending_destroy(story, group);
         if(deleted == CL_SUCCESS || deleted == CL_ERR_NOT_EXIST)
         {
