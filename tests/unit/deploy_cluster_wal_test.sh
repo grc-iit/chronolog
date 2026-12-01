@@ -24,7 +24,7 @@ check() { # LABEL COMMAND...
 # Load the production functions without running the script.
 for fn in work_dir_hash list_keeper_wal_dirs keeper_wal_remote_cmd collect_keeper_wal_states \
     report_keeper_wal_exit_summaries clean_keeper_wal_dirs get_remote_hostname restart_keeper \
-    visor_catalog_path update_visor_catalog_path warn_catalog_on_nfs clean_visor_catalog \
+    first_visor_host visor_catalog_path update_visor_catalog_path warn_catalog_on_nfs clean_visor_catalog \
     stop clean check_op_validity parse_args; do
     source <(sed -n "/^${fn}() {/,/^}/p" "$script")
 done
@@ -467,6 +467,11 @@ catalog_setup
 FAKE_FSTYPE=nfs4 warn_catalog_on_nfs > "$fixture/nfs-out" 2>&1
 grep -q "WARNING: nodeV: the visor catalog $catalog_dir/catalog.sqlite is on nfs4" "$fixture/nfs-out" && grep -q -- --catalog-dir "$fixture/nfs-out" &&
     pass "catalog nfs: a catalog on NFS gets a warning naming --catalog-dir" || fail "catalog nfs: a catalog on NFS gets a warning naming --catalog-dir: $(cat "$fixture/nfs-out")"
+printf '\n# visor host\nnodeV\n' > "$VISOR_HOSTS"
+FAKE_FSTYPE=nfs4 warn_catalog_on_nfs > "$fixture/nfs-out" 2>&1
+grep -q "WARNING: nodeV:" "$fixture/nfs-out" && pass "catalog nfs: skips blank and comment lines" ||
+    fail "catalog nfs: skips blank and comment lines"
+printf 'nodeV\n' > "$VISOR_HOSTS"
 FAKE_FSTYPE=ext4 warn_catalog_on_nfs > "$fixture/nfs-out" 2>&1
 [[ ! -s "$fixture/nfs-out" ]] && pass "catalog nfs: a local file system gets no warning" || fail "catalog nfs: a local file system gets no warning"
 FAKE_FSTYPE=ext4 warn_catalog_on_nfs > /dev/null 2>&1

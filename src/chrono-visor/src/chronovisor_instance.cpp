@@ -28,9 +28,8 @@ std::string address(chl::RPCProviderConf const& conf)
 {
     return conf.PROTO_CONF + "://" + conf.IP + ":" + std::to_string(conf.BASE_PORT);
 }
-// Warns when the catalog database would be on NFS, where SQLite's locking and
-// fsync are unreliable. The visor starts either way. The directory may not
-// exist yet, so the nearest existing ancestor is inspected.
+// Warns about placing the SQLite catalog on a shared or network file system.
+// The directory may not exist yet, so inspect its nearest existing ancestor.
 void check_catalog_mount(std::string const& catalog_db_path)
 {
     std::string const dir = chl::nearestExistingDirectory(catalog_db_path);
@@ -43,11 +42,13 @@ void check_catalog_mount(std::string const& catalog_db_path)
                     std::strerror(err));
         return;
     }
-    if(info.fs_name == "nfs")
+    if(info.shared_or_network)
     {
-        LOG_WARNING("[ChronoVisor] Catalog database {} is on nfs: the catalog must be on a local disk, because "
-                    "SQLite's file locking and fsync are not reliable over NFS",
-                    catalog_db_path);
+        LOG_WARNING(
+                "[ChronoVisor] Catalog database {} is on {}: use a local disk for the catalog's SQLite file locking "
+                "and fsync",
+                catalog_db_path,
+                info.fs_name);
     }
 }
 struct VisorData

@@ -389,9 +389,18 @@ get_remote_hostname() {
   echo "${remote_hostname}"
 }
 
+first_visor_host() {
+  local host
+  while IFS= read -r host || [[ -n "${host}" ]]; do
+    [[ -z "${host}" || "${host}" == \#* ]] && continue
+    printf '%s\n' "${host}"
+    return 0
+  done <"${VISOR_HOSTS}"
+}
+
 update_visor_ip() {
-  visor_host=$(head -1 ${VISOR_HOSTS})
-  visor_ip=$(get_host_ip ${visor_host})
+  visor_host=$(first_visor_host)
+  visor_ip=$(get_host_ip "${visor_host}")
   if [[ -z "${visor_ip}" ]]; then
     echo -e "${ERR}Cannot get ChronoVisor IP from hostname ${visor_host}, exiting ...${NC}" >&2
     exit 1
@@ -412,7 +421,7 @@ update_visor_ip() {
 }
 
 update_visor_monitor_file_path() {
-  visor_host=$(head -1 ${VISOR_HOSTS})
+  visor_host=$(first_visor_host)
   jq ".chrono_visor.Monitoring.monitor.file = \"${MONITOR_DIR}/chrono-visor-${visor_host}.log\"" "${CONF_FILE}" >tmp.json && mv tmp.json "${CONF_FILE}"
 }
 
@@ -443,7 +452,7 @@ update_visor_catalog_path() {
 # A host that does not answer, or has neither findmnt nor stat, gets no warning.
 warn_catalog_on_nfs() {
   local visor_host catalog dir probe_cmd fstype reply
-  visor_host=$(head -1 "${VISOR_HOSTS}")
+  visor_host=$(first_visor_host)
   catalog=$(jq -r '.chrono_visor.catalog_db_path // ""' "${CONF_FILE}")
   [[ "${catalog}" == /* && -n "${visor_host}" ]] || return 0
   dir=$(dirname "${catalog}")
