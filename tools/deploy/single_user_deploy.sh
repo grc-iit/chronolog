@@ -138,7 +138,7 @@ usage() {
   echo "  -n|--client-conf-file <path>     Path to the client configuration file (default: work_dir/conf/chrono-client-conf.json) [Modes: Start]"
   echo ""
   echo "Visor Catalog Settings:"
-  echo "  --catalog-dir <path>             Directory of the visor's catalog.sqlite on the visor host; it should be on local storage"
+  echo "  --catalog-dir <absolute-path>             Directory of the visor's catalog.sqlite on the visor host; it should be on local storage"
   echo "                                   (default: an absolute catalog_db_path in the conf file, else work_dir/visor) [Modes: Start, Clean]"
   echo "                                   --clean removes the catalog files on the visor host. Start writes the path into the conf file;"
   echo "                                   later starts and --clean use it without the option. A reinstall resets it: give --catalog-dir to --clean again after one"
@@ -426,8 +426,8 @@ parse_args() {
       shift 2
       ;;
     --catalog-dir)
-      if [[ -z "$2" ]]; then
-        echo -e "${ERR}--catalog-dir needs a directory${NC}" >&2
+      if [[ "$2" != /* ]]; then
+        echo -e "${ERR}--catalog-dir needs an absolute directory path${NC}" >&2
         exit 1
       fi
       CATALOG_DIR="$2"

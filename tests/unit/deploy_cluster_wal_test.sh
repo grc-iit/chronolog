@@ -592,8 +592,11 @@ parse_args --start --catalog-dir /x/y > /dev/null
 [[ "$CATALOG_DIR" == /x/y ]] && pass "args: --catalog-dir sets the catalog directory" || fail "args: --catalog-dir sets the catalog directory"
 reset_args
 (parse_args --start --catalog-dir "") > "$fixture/args-out" 2>&1 && fail "args: an empty --catalog-dir is refused" ||
-    { grep -q -- "--catalog-dir needs a directory" "$fixture/args-out" && pass "args: an empty --catalog-dir is refused"; } ||
+    { grep -q -- "--catalog-dir needs an absolute directory path" "$fixture/args-out" && pass "args: an empty --catalog-dir is refused"; } ||
     fail "args: an empty --catalog-dir is refused: $(cat "$fixture/args-out")"
+reset_args
+(parse_args --clean --catalog-dir relative) > "$fixture/args-out" 2>&1 &&
+    fail "args: a relative --catalog-dir is refused" || pass "args: a relative --catalog-dir is refused"
 reset_args
 parse_args --stop --restart-keeper nodeB > /dev/null
 (check_op_validity) > /dev/null 2>&1 && fail "args: --restart-keeper with another mode refused" ||
@@ -643,6 +646,10 @@ delegated() { # MODE ARGS...: runs single_user_deploy.sh's parse_args and delega
     pass "single_user_deploy: --catalog-dir not passed on stop" || fail "single_user_deploy: --catalog-dir not passed on stop"
 (delegated --start --start --catalog-dir "") > /dev/null 2>&1 && fail "single_user_deploy: an empty --catalog-dir is refused" ||
     pass "single_user_deploy: an empty --catalog-dir is refused"
+
+(delegated --clean --clean --catalog-dir relative) > /dev/null 2>&1 &&
+    fail "single_user_deploy: a relative --catalog-dir is refused" ||
+    pass "single_user_deploy: a relative --catalog-dir is refused"
 
 echo "$failures deploy_cluster WAL checks failed"
 test "$failures" -eq 0

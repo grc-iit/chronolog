@@ -168,7 +168,7 @@ slower.
 
 ## Visor catalog
 
-ChronoVisor keeps its chronicles and stories in a SQLite catalog (`catalog_db_path`, see [Visor catalog](../configuration/server-configuration.md#visor-catalog)). `--start` writes its absolute path into the visor's conf: `--catalog-dir`, else an absolute `catalog_db_path` already in the conf, else `<work-dir>/visor/catalog.sqlite`. The last form is the conf's relative value under the work dir. The database must be on a local disk of the visor host. The work dir is often on NFS, and `--start` warns when it is; give `--catalog-dir` a local directory. With a local `--catalog-dir`, a Slurm job that places the visor on another node starts with an empty catalog there. The catalog survives `--stop` and a full restart; `--clean` removes it.
+ChronoVisor keeps its chronicles and stories in a SQLite catalog (`catalog_db_path`, see [Visor catalog](../configuration/server-configuration.md#visor-catalog)). `--start` writes its absolute path into the visor's conf: `--catalog-dir`, else an absolute `catalog_db_path` already in the conf, else `<work-dir>/visor/catalog.sqlite`. The last form is the conf's relative value under the work dir. The database must be on a local disk of the visor host. The work dir is often on NFS, and `--start` warns when it is; pass the absolute path to a local directory with `--catalog-dir`. With a local `--catalog-dir`, a Slurm job that places the visor on another node starts with an empty catalog there. The catalog survives `--stop` and a full restart; `--clean` removes it.
 
 ### Stopping, restarting and cleaning
 
@@ -248,7 +248,7 @@ Exactly one mode must be specified per invocation:
 | `-o, --keeper-hosts <path>` | `<work-dir>/conf/hosts_keeper` | Override path to keeper host file |
 | `--wal` | off | Turn the keeper WAL on (`WAL_ENABLED=1` in the environment does the same); each keeper host gets a WAL directory chosen as described in [Keeper WAL](#keeper-wal) |
 | `--wal-dir <A[:B:...]>` | _(none)_ | Turn the keeper WAL on and try these base directories in order instead of the discovery |
-| `--catalog-dir <dir>` | `<work-dir>/visor` | Directory of the visor's `catalog.sqlite`, on the visor host. A warning is printed when its file system is NFS, as the shared install tree of a cluster is: pass a local directory. An absolute `catalog_db_path` already in the `-f` conf is kept when the option is absent. `--start` writes the path into the conf; later starts and `--clean` read it from there. A reinstall resets the conf, so give the same `--catalog-dir` to `--clean` after one |
+| `--catalog-dir <dir>` | `<work-dir>/visor` | Absolute directory path for the visor's `catalog.sqlite` on the visor host. A warning is printed when its file system is NFS, as the shared install tree of a cluster is: pass a local directory. An absolute `catalog_db_path` already in the `-f` conf is kept when the option is absent. `--start` writes the path into the conf; later starts and `--clean` read it from there. A reinstall resets the conf, so give the same `--catalog-dir` to `--clean` after one |
 | `--force` | `false` | With `--clean`, also remove keeper WAL directories that hold unconfirmed events |
 | `-e, --verbose` | `false` | Enable verbose output |
 

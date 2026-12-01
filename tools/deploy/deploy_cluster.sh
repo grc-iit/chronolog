@@ -119,7 +119,7 @@ usage() {
   echo "  -n|--client-conf-file <path>     Client configuration file (default: work_dir/conf/default-chrono-client-conf.json)"
   echo ""
   echo "Visor Catalog Settings:"
-  echo "  --catalog-dir <path>             Directory of the visor's catalog.sqlite, on the visor host (default: an absolute"
+  echo "  --catalog-dir <absolute-path>             Directory of the visor's catalog.sqlite, on the visor host (default: an absolute"
   echo "                                   chrono_visor.catalog_db_path in the conf file, else work_dir/visor). It should be on"
   echo "                                   local storage: a warning is printed when that file system is NFS. --clean removes the"
   echo "                                   catalog files the conf names, on the visor host."
@@ -1161,8 +1161,8 @@ parse_args() {
       shift 2
       ;;
     --catalog-dir)
-      if [[ -z "$2" ]]; then
-        echo -e "${ERR}--catalog-dir needs a directory${NC}" >&2
+      if [[ "$2" != /* ]]; then
+        echo -e "${ERR}--catalog-dir needs an absolute directory path${NC}" >&2
         exit 1
       fi
       CATALOG_DIR="$2"
