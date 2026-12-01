@@ -1,6 +1,8 @@
 #include <signal.h>
 #include <cstdint>
+#include <cstdlib>
 #include <PlayerRegClient.h>
+#include <RegistrationBackoff.h>
 #include <PlayerStoreAdminService.h>
 #include <PlaybackService.h>
 #include <PlaybackRpcOwner.h>
@@ -44,7 +46,7 @@ struct PlayerData
     bool started = false, unregistered = false;
     std::atomic<bool> queryProved{false};
     std::shared_ptr<rpc::LifecycleStep> queryPoll, ingestionPermit;
-    std::shared_ptr<rpc::LifecycleStep> playback, recording, administration, stopStore, stopReader;
+    std::shared_ptr<rpc::LifecycleStep> playback, recording, administration, registrySender, stopStore, stopReader;
     explicit PlayerData(chl::PlayerConfiguration const& c)
         : conf(c)
         , id(c.RECORDING_GROUP, service(c.PLAYBACK_SERVICE_CONF.RPC_CONF))
@@ -60,6 +62,8 @@ struct PlayerData
 } // namespace
 int main(int argc, char** argv)
 {
+    setenv("NA_OFI_OP_RETRY_TIMEOUT", "10000", 0);
+    setenv("FI_TCP_MAX_SAVED", "1024", 0);
     auto entered = rpc::RpcDeadline::Clock::now();
     signal(SIGTERM, request_stop);
     auto config = parse_conf_path_arg(argc, argv);
@@ -81,7 +85,8 @@ int main(int argc, char** argv)
     rpc::LifecycleRecord lifecycle;
     auto deadline = rpc::RpcDeadline::fromStart(entered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
     auto data = std::make_shared<PlayerData>(conf);
-    auto generation = std::make_shared<rpc::NativeProcessGeneration>(3);
+    auto generation = std::make_shared<rpc::NativeProcessGeneration>(4);
+    auto sending = std::make_shared<rpc::NativeMidRuntime>(generation);
     auto playbackRuntime = std::make_shared<rpc::RpcRuntime>(6);
     auto recordingRuntime = std::make_shared<rpc::RpcRuntime>();
     auto adminRuntime = std::make_shared<rpc::RpcRuntime>();
@@ -165,12 +170,22 @@ int main(int argc, char** argv)
                 },
                 &stop_requests);
     if(startup == chl::CL_SUCCESS)
+        startup = rpc::initializeRegistrySender(administration,
+                                                *adminRuntime,
+                                                sending,
+                                                conf.DATA_STORE_ADMIN_SERVICE_CONF.PROTO_CONF + "://" +
+                                                        conf.DATA_STORE_ADMIN_SERVICE_CONF.IP,
+                                                deadline,
+                                                data->registrySender,
+                                                &stop_requests);
+    if(startup == chl::CL_SUCCESS)
     {
         data->registry.reset(
                 chl::PlayerRegistryClient::CreateRegistryClient(administration,
                                                                 address(conf.VISOR_REGISTRY_SERVICE_CONF),
                                                                 conf.VISOR_REGISTRY_SERVICE_CONF.SERVICE_PROVIDER_ID,
-                                                                deadline));
+                                                                deadline,
+                                                                sending->engine()));
         startup = data->registry ? chl::CL_ERR_UNKNOWN : chl::CL_ERR_SHUTDOWN_INCOMPLETE;
         while(data->registry && !deadline.expired() && !stop_requests)
         {
@@ -247,23 +262,25 @@ int main(int argc, char** argv)
                                                 generation->snapshot(),
                                                 data->store.nativeHandleCount() + data->reader.nativeHandleCount(),
                                                 startupProof));
-        auto nextStats = rpc::RpcDeadline::Clock::now();
+        // Stats every 10 s; registers again with a visor that no longer knows
+        // this player. Ends with the managed stop.
+        chl::RegistrationMonitor registration(chl::RegistrationMonitor::Clock::now());
         while(!stop_requests)
         {
             publisher->pump(*adminRuntime, deadline, data);
             pollQueries();
-            if(rpc::RpcDeadline::Clock::now() >= nextStats)
-            {
-                data->registry->send_stats_msg(chl::PlayerStatsMsg(data->id));
-                nextStats = rpc::RpcDeadline::Clock::now() + 10s;
-            }
+            chl::pumpRegistration(registration,
+                                  *data->registry,
+                                  chl::PlayerStatsMsg(data->id),
+                                  chl::PlayerRegistrationMsg(data->id, data->admin),
+                                  "ChronoPlayer");
             std::this_thread::sleep_for(100ms);
         }
     }
     auto stop = [&](rpc::RpcDeadline const& stopDeadline)
     {
         playback->quiesce();
-        for(auto const& init: {data->playback, data->recording, data->administration})
+        for(auto const& init: {data->playback, data->recording, data->administration, data->registrySender})
             if(init)
             {
                 rpc::waitLifecycleStep(init, stopDeadline);
@@ -347,9 +364,8 @@ int main(int argc, char** argv)
             if(stopDeadline.expired())
                 return false;
             data->unregistered = true;
-            // The registry client's procedures reference the admin MID, which
-            // is finalized only once nothing does. Main is its only user, and
-            // the stats loop ended with the stop request.
+            // The admin runtime drops the registry session before it
+            // retires the sending engine.
             data->registry.reset();
         }
         playback->retirementReady = true;

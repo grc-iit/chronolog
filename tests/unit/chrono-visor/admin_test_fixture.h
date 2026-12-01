@@ -34,6 +34,8 @@ struct KeeperRegistryTestAccess
     {
         return registry.keeperRegistryService->lifetimeToken_;
     }
+    // The address keepers, graphers and players send registrations and stats to.
+    static std::string address(KeeperRegistry& registry) { return registry.registryEngine->self(); }
     // The admin client the registry holds for a registered keeper, or none.
     static std::weak_ptr<DataStoreAdminClient> keeperAdminClient(KeeperRegistry& registry, KeeperIdCard const& keeper)
     {
@@ -76,6 +78,7 @@ protected:
     std::atomic<bool> holdShutdown[5]{};
     virtual std::shared_ptr<AdminLookup> lookupDependency() { return {}; }
     std::mutex rosterMutex;
+    std::array<std::string, 3> grapherAdminSources;
     int delays[5]{0, 300, 300, 0, 0};
     int replies[5]{0, 0, 0, 0, 0};
     std::vector<tl::remote_procedure> procedures;
@@ -108,6 +111,25 @@ protected:
                                                             : (name.find("Saturation") != std::string::npos ? 32u : 8u);
     }
     virtual bool useDefaultAdminCapacity() const { return false; }
+    // false leaves every registration to the test, which can then load a
+    // catalog first, as a restarted visor does.
+    virtual bool registerAtSetUp() const { return true; }
+    // The stories each peer was sent start_story_recording or
+    // start_story_recording_with_keepers for, in order (under rosterMutex).
+    std::vector<StoryId> startedStories[5];
+    std::vector<StoryId> started(int i)
+    {
+        std::lock_guard<std::mutex> lock(rosterMutex);
+        return startedStories[i];
+    }
+    // The starts and stops each peer received, in order: "start <id>" or
+    // "stop <id>" (under rosterMutex).
+    std::vector<std::string> calls[5];
+    std::vector<std::string> callsOf(int i)
+    {
+        std::lock_guard<std::mutex> lock(rosterMutex);
+        return calls[i];
+    }
     void SetUp() override
     {
         protocol = GetParam();
@@ -117,8 +139,15 @@ protected:
         port = static_cast<uint16_t>(std::stoi(address.substr(address.find_last_of(':') + 1)));
         for(int i = 0; i < 5; ++i)
         {
-            auto start = [this, i](tl::request const& req, std::string const&, std::string const&, StoryId, uint64_t)
+            auto start = [this, i](tl::request const& req, std::string const&, std::string const&, StoryId id, uint64_t)
             {
+                {
+                    std::lock_guard<std::mutex> lock(rosterMutex);
+                    startedStories[i].push_back(id);
+                    calls[i].push_back("start " + std::to_string(id));
+                    if(i == 0)
+                        grapherAdminSources[0] = std::string(req.get_endpoint());
+                }
                 ++starts[i];
                 margo_thread_sleep(peers->get_margo_instance(), delays[i]);
                 ++completions[i];
@@ -135,15 +164,17 @@ protected:
                     [this, i](tl::request const& req,
                               std::string const&,
                               std::string const&,
-                              StoryId,
+                              StoryId id,
                               uint64_t,
                               std::vector<ServiceId> const& roster)
                     {
-                        ++starts[i];
                         {
                             std::lock_guard<std::mutex> lock(rosterMutex);
                             playerRoster = roster;
+                            startedStories[i].push_back(id);
+                            calls[i].push_back("start " + std::to_string(id));
                         }
+                        ++starts[i];
                         margo_thread_sleep(peers->get_margo_instance(), delays[i]);
                         ++completions[i];
                         try
@@ -169,8 +200,14 @@ protected:
                     static_cast<uint16_t>(10 + i)));
             procedures.push_back(peers->define(
                     "stop_story_recording",
-                    [this, i](tl::request const& req, StoryId)
+                    [this, i](tl::request const& req, StoryId id)
                     {
+                        {
+                            std::lock_guard<std::mutex> lock(rosterMutex);
+                            calls[i].push_back("stop " + std::to_string(id));
+                            if(i == 0)
+                                grapherAdminSources[1] = std::string(req.get_endpoint());
+                        }
                         ++stops[i];
                         margo_thread_sleep(peers->get_margo_instance(), stopDelays[i]);
                         try
@@ -185,6 +222,11 @@ protected:
                     "destroy_story",
                     [this, i](tl::request const& req, std::string const&, std::string const&, StoryId)
                     {
+                        if(i == 0)
+                        {
+                            std::lock_guard<std::mutex> lock(rosterMutex);
+                            grapherAdminSources[2] = std::string(req.get_endpoint());
+                        }
                         ++storyDestroys[i];
                         margo_thread_sleep(peers->get_margo_instance(), destroyDelays[i]);
                         try
@@ -242,6 +284,8 @@ protected:
         conf.BASE_PORT = 0;
         conf.SERVICE_PROVIDER_ID = 30;
         ASSERT_EQ(registry->InitializeRegistryService(conf, 0), CL_SUCCESS);
+        if(!registerAtSetUp())
+            return;
         ASSERT_EQ(registry->registerGrapherProcess(GrapherRegistrationMsg(GrapherIdCard(1, service(1)), service(1))),
                   CL_SUCCESS);
         ASSERT_EQ(registry->registerPlayerProcess(PlayerRegistrationMsg(PlayerIdCard(1, service(5)), service(5))),

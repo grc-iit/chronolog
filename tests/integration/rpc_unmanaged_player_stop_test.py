@@ -98,7 +98,7 @@ def run(args):
         (logs/'unmanaged-player-after-term.json').write_text(json.dumps({'status':state,'exit_code':child.poll(),
             'observed_ms':int((time.monotonic()-entered)*1000)},indent=2))
         if (child.poll() is not None or state.get('state')!='Draining' or state.get('status')!=-27
-            or state.get('deployment_id')!='' or proof.get('initialized_mids')!=3 or proof.get('finalized_mids')!=0
+            or state.get('deployment_id')!='' or proof.get('initialized_mids')!=4 or proof.get('finalized_mids')!=0
             or state.get('native_proof',{}).get('application_handles',0)<=0):
             raise RuntimeError('unmanaged Player retired or closed required dependencies without proof')
         if args.stats_stop or args.stats_dead:
@@ -133,7 +133,7 @@ def run(args):
                 if (identity(child.pid)!=owned[child.pid] or child.poll() is not None
                     or retained.get('state')!='Draining' or retained.get('status')!=-27
                     or retained.get('drain_id')!=state.get('drain_id')
-                    or retained['native_proof']['initialized_mids']!=3
+                    or retained['native_proof']['initialized_mids']!=4
                     or retained['native_proof']['finalized_mids']!=0):
                     raise RuntimeError('stats attempt expiry lost original Player generation/dependencies')
             print(json.dumps({'case':'actual_player_stats_term_dead_visor' if args.stats_dead else 'actual_player_stats_term_paused_then_dead_visor','status':'PASS',
@@ -167,7 +167,7 @@ def run(args):
         (logs/'retained-after-dual-input.json').write_text(json.dumps(final,indent=2))
         if final['native_proof']['finalized_mids']!=0:raise RuntimeError('late input lost its original native generation')
         print(json.dumps({'case':'unmanaged_player_direct_term_dual','status':'PASS','protocol':args.protocol,
-            'trace':False,'player_pid':child.pid,'same_original_player':True,'retained_mids':3,
+            'trace':False,'player_pid':child.pid,'same_original_player':True,'retained_mids':4,
             'player_receipt':p_receipt,'grapher_receipt':g_receipt,'native_retirement_proved':False}),flush=True)
     finally:
         if probe and probe.poll() is None:

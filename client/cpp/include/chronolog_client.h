@@ -21,7 +21,9 @@ namespace chronolog
 // format between the client and any ChronoLog server component changes in
 // an incompatible way; the Visor returns CL_ERR_PROTOCOL_VERSION_MISMATCH
 // if a connecting client's version doesn't match the server's expectation.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 3;
+// Version 4: acquisitions and client records have leases the client renews
+// (RenewAcquisitions); a version 3 client never renews.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 4;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the
@@ -139,6 +141,12 @@ private:
 // may run concurrently. Callers must synchronize those calls against
 // ReleaseStory, Disconnect (which auto-releases), and destruction of the last
 // Client owner. The raw pointer is invalid after release; do not delete it.
+// A pointer stays valid until a ReleaseStory of its story returns CL_SUCCESS,
+// a Disconnect returns CL_SUCCESS, or the last Client owner is destroyed.
+// When a lease renewal finds that the Visor no longer holds the story for
+// this client, writes on the handle return CL_ERR_NOT_ACQUIRED. Acquiring the
+// story again returns a new handle; the old pointer stays valid, with its
+// writes still refused, until that same release, Disconnect or destruction.
 // Work retained internally after a public call returns owns its own leases.
 // Those leases do not extend the lifetime of the caller's borrowed raw pointer.
 enum class AppendOutcome

@@ -23,7 +23,7 @@ check() { # LABEL COMMAND...
 
 # Load the production functions without running the script.
 for fn in work_dir_hash list_keeper_wal_dirs keeper_wal_remote_cmd collect_keeper_wal_states \
-    report_keeper_wal_exit_summaries clean_keeper_wal_dirs get_remote_hostname restart_keeper \
+    report_keeper_wal_exit_summaries clean_keeper_wal_dirs get_remote_hostname restart_keeper restart_visor \
     first_visor_host visor_catalog_path update_visor_catalog_path warn_catalog_on_nfs clean_visor_catalog \
     stop clean check_op_validity parse_args; do
     source <(sed -n "/^${fn}() {/,/^}/p" "$script")
@@ -511,6 +511,25 @@ if (restart_keeper nodeB) > /dev/null 2>&1; then fail "restart: refuses an unrea
 [[ ! -e "$fixture/lifecycle-calls" ]] && pass "restart: nothing relaunched for a refused host" ||
     fail "restart: nothing relaunched for a refused host: $(cat "$fixture/lifecycle-calls")"
 
+# --restart-visor: the lifecycle relaunches the visor on the first host of the
+# visor hosts file, skipping blank and comment lines as launch_hosts does.
+printf '# visor\n\nnodeV\nnodeW\n' > "$VISOR_HOSTS"
+rm -f "$fixture/lifecycle-calls"
+if (restart_visor) > "$fixture/restart-out" 2>&1; then pass "restart-visor: exits 0"; else fail "restart-visor: exits 0: $(cat "$fixture/restart-out")"; fi
+[[ "$(cat "$fixture/lifecycle-calls" 2> /dev/null)" == "lifecycle --host nodeV restart-visor --executable $VISOR_BIN --config $CONF_FILE --output $MONITOR_DIR/chrono-visor-nodeV.launch.log" ]] &&
+    pass "restart-visor: the lifecycle relaunches the visor on the first real host with the generated conf" ||
+    fail "restart-visor: the lifecycle relaunches the visor on the first real host with the generated conf: $(cat "$fixture/lifecycle-calls" 2> /dev/null)"
+LIFECYCLE_STATUS=27
+if (restart_visor) > "$fixture/restart-out" 2>&1; then fail "restart-visor: a refused relaunch exits nonzero"; else
+    pass "restart-visor: a refused relaunch exits nonzero"
+fi
+LIFECYCLE_STATUS=0
+printf '# only a comment\n\n' > "$VISOR_HOSTS"
+rm -f "$fixture/lifecycle-calls"
+if (restart_visor) > /dev/null 2>&1; then fail "restart-visor: refuses a hosts file with no host"; else pass "restart-visor: refuses a hosts file with no host"; fi
+[[ ! -e "$fixture/lifecycle-calls" ]] && pass "restart-visor: nothing relaunched without a host" ||
+    fail "restart-visor: nothing relaunched without a host"
+
 # --start with --wal-dir: each keeper host runs the real wal_dir_probe.sh over
 # the fake ssh while its conf is generated, before anything is launched
 for fn in start generate_conf_for_each_recording_group generate_conf_for_each_keeper \
@@ -578,11 +597,23 @@ grep -q "launch chrono-keeper from $KEEPER_HOSTS.2" "$fixture/start-launches" &&
     fail "start: keepers launched: $(cat "$fixture/start-launches")"
 
 # Arguments, and their pass-through from single_user_deploy.sh
-reset_args() { start=false stop=false clean=false restart=false force=false RESTART_KEEPER_HOST=""; }
+reset_args() { start=false stop=false clean=false restart=false force=false RESTART_KEEPER_HOST="" RESTART_VISOR=false; }
 reset_args
 parse_args --restart-keeper nodeB > /dev/null
 [[ "$restart" == true && "$RESTART_KEEPER_HOST" == nodeB ]] && (check_op_validity) &&
     pass "args: --restart-keeper selects the restart mode with its host" || fail "args: --restart-keeper selects the restart mode with its host"
+reset_args
+parse_args --restart-visor > /dev/null
+[[ "$restart" == true && "$RESTART_VISOR" == true ]] && (check_op_validity) &&
+    pass "args: --restart-visor selects the restart mode" || fail "args: --restart-visor selects the restart mode"
+reset_args
+parse_args --restart-keeper nodeB --restart-visor > /dev/null
+(check_op_validity) > /dev/null 2>&1 && fail "args: --restart-keeper with --restart-visor refused" ||
+    pass "args: --restart-keeper with --restart-visor refused"
+reset_args
+parse_args --stop --restart-visor > /dev/null
+(check_op_validity) > /dev/null 2>&1 && fail "args: --restart-visor with another mode refused" ||
+    pass "args: --restart-visor with another mode refused"
 reset_args
 parse_args --clean --force > /dev/null
 [[ "$force" == true && "$clean" == true ]] && pass "args: --force with --clean" || fail "args: --force with --clean"
@@ -611,7 +642,7 @@ delegated() { # MODE ARGS...: runs single_user_deploy.sh's parse_args and delega
     local mode=$1
     shift
     build=false install=false start=false stop=false clean=false restart=false force=false
-    wal=false WAL_DIR_LIST="" CATALOG_DIR="" RESTART_KEEPER_HOST="" JOB_ID="" verbose=false NUM_RECORDING_GROUP=1
+    wal=false WAL_DIR_LIST="" CATALOG_DIR="" RESTART_KEEPER_HOST="" RESTART_VISOR=false JOB_ID="" verbose=false NUM_RECORDING_GROUP=1
     WORK_DIR="$fixture/work"
     MONITOR_DIR="$WORK_DIR/monitor" OUTPUT_DIR="$WORK_DIR/output"
     VISOR_BIN="$WORK_DIR/bin/chrono-visor" GRAPHER_BIN="$WORK_DIR/bin/chrono-grapher"
@@ -637,6 +668,11 @@ delegated() { # MODE ARGS...: runs single_user_deploy.sh's parse_args and delega
     fail "single_user_deploy: --restart-keeper passed with its host: $(delegated --restart-keeper --restart-keeper nodeB)"
 [[ "$(delegated --restart-keeper --restart-keeper nodeB --stop)" == invalid ]] &&
     pass "single_user_deploy: --restart-keeper with another mode refused" || fail "single_user_deploy: --restart-keeper with another mode refused"
+[[ "$(delegated --restart-visor --restart-visor)" == "--restart-visor "* ]] &&
+    pass "single_user_deploy: --restart-visor passed on" || fail "single_user_deploy: --restart-visor passed on: $(delegated --restart-visor --restart-visor)"
+[[ "$(delegated --restart-keeper --restart-keeper nodeB --restart-visor)" == invalid ]] &&
+    pass "single_user_deploy: --restart-keeper with --restart-visor refused" ||
+    fail "single_user_deploy: --restart-keeper with --restart-visor refused"
 
 [[ "$(delegated --start --start --catalog-dir /var/local/chronolog)" == *"--catalog-dir /var/local/chronolog "* ]] &&
     pass "single_user_deploy: --catalog-dir passed on start" || fail "single_user_deploy: --catalog-dir passed on start: $(delegated --start --start --catalog-dir /var/local/chronolog)"

@@ -50,6 +50,15 @@ struct PeerState
     std::atomic<int> durableStatus{0}, durableDelayMs{0};
     std::atomic<unsigned> durableCalls{0}, durableDropReplies{0};
     char durableChronicle[32]{}, durableStory[32]{};
+    // RenewAcquisitions: the lease Connect and AcquireStory answer, the status
+    // and delay of the renewal answer, whether it names every story sent as
+    // not held, and what the renewals carried (the first 8 arrival times, on
+    // the steady clock)
+    std::atomic<unsigned> leaseSecs{0}, renewals{0}, renewalReplies{0}, lastRenewalSize{0};
+    std::atomic<int> renewalStatus{0}, renewalDelayMs{0};
+    std::atomic<bool> renewNotHeld{false};
+    std::atomic<uint64_t> lastRenewalStory{0};
+    std::atomic<int64_t> renewalTimesNs[8]{};
     std::atomic_flag eventWriter = ATOMIC_FLAG_INIT;
     PeerEvent events[16];
 };

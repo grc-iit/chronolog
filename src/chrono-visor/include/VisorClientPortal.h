@@ -6,10 +6,15 @@
 #include <ChronicleMetaDirectory.h>
 #include <VisorCatalogStore.h>
 #include <AcquireStoryResponseMsg.h>
+#include <RenewAcquisitionsResponseMsg.h>
+#include <VisorLeaseTable.h>
 #include <ConfigurationBlocks.h>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 namespace chronolog
 {
@@ -25,7 +30,12 @@ enum class VisorControlAction
     Release,
     DestroyStory,
     ShowChronicles,
-    ShowStories
+    ShowStories,
+    // Run by the lease timer, not by a client: a hold, or a client record
+    // with no holds, whose lease ran out. Each goes through the release or
+    // the disconnect path once the lease table hands it over.
+    ExpireLease,
+    ExpireClient
 };
 struct VisorControlReply
 {
@@ -45,14 +55,42 @@ public:
         // loaded. One given a store opens its port only after LoadCatalog.
         Core();
         explicit Core(std::shared_ptr<VisorCatalogStore>);
+        ~Core();
         // Reads the store's rows into the empty directory and returns them
-        // in loaded, for the registry's destroy markers.
+        // in loaded, for the registry's destroy markers. Every loaded client
+        // and acquisition gets a full lease from now.
         int LoadCatalog(CatalogSnapshot& loaded);
+        // RenewAcquisitions: extends the client's lease and those of the
+        // listed stories it holds, in memory only. It takes neither
+        // operationMutex nor a slot, so it answers while a control action
+        // runs.
+        RenewAcquisitionsResponseMsg Renew(ClientId, std::vector<StoryId> const&);
+        // One pass of the lease timer: each expired hold is released, and
+        // each client record with no holds left whose lease ran out is
+        // removed, through Execute as a release or disconnect would be.
+        void ExpireLeases();
+        // The timer thread runs ExpireLeases at the earliest deadline, and
+        // at least every `tick`. Stopped by StopLeaseTimer, ShutdownServices
+        // or the destructor; it is not started again.
+        void StartLeaseTimer(std::chrono::milliseconds tick = std::chrono::seconds(1));
+        void StopLeaseTimer();
         int StartServices(RPCProviderConf const&, std::shared_ptr<KeeperRegistry>);
         int StartOwnedServices(RPCProviderConf const&,
                                std::shared_ptr<KeeperRegistry>,
                                std::shared_ptr<thallium::engine> const&);
         void releaseOwnedServices(); // Charged worker, after actual native handler fence.
+        // Sets the registry and gives it the catalog and the handler for the
+        // destroys graphers report finished. StartServices calls it; the
+        // visor calls it before the registry service starts, so a grapher
+        // that registers first has its group stored.
+        void bindRegistry(std::shared_ptr<KeeperRegistry>);
+        // The handler: deletes each reported pending_destroys row of the
+        // group under operationMutex, and the name with the last one when its
+        // destroy is Confirmed (plan Amendment P12). CL_SUCCESS once every
+        // delete has committed (a row already gone counts), else
+        // CL_ERR_UNKNOWN or CL_ERR_DEADLINE_EXCEEDED; the rows that did go
+        // are gone from the registry too.
+        int FinishReportedDestroys(RecordingGroupId, std::vector<StoryId> const&, rpc::RpcDeadline const&);
         bool quiesce(rpc::RpcDeadline const&);
         void Dispatch(thallium::request const&,
                       VisorControlAction,
@@ -106,10 +144,23 @@ public:
         std::shared_ptr<ClientPortalService> ownedProvider;
         std::shared_ptr<VisorCatalogStore> catalog;
         std::atomic<bool> catalogLoaded{false};
+        // The lease length stored with each acquisition (acquisition_lease_secs).
+        uint32_t leaseSecs = 300;
+        VisorLeaseTable leases;
+        // For tests: runs in ExpireLeases after the expired entries are
+        // listed and before the first of them is handled.
+        std::function<void()> afterLeaseScan;
         ClientRegistryManager clients;
         ChronicleMetaDirectory directory;
         std::mutex operationMutex;
+        // Client requests waiting in Execute for operationMutex; the lease
+        // timer runs no expiry while one waits.
+        std::atomic<int> requestsWaiting{0};
         std::timed_mutex admissionMutex;
+        std::mutex timerMutex;
+        std::condition_variable timerWake;
+        bool timerStopped = false;
+        std::thread leaseTimer;
     };
     VisorClientPortal();
     explicit VisorClientPortal(std::shared_ptr<VisorCatalogStore>);
@@ -124,6 +175,7 @@ public:
     int DestroyStory(ClientId const&, std::string const&, std::string const&);
     AcquireStoryResponseMsg AcquireStory(ClientId const&, std::string const&, std::string const&);
     int ReleaseStory(ClientId const&, std::string const&, std::string const&);
+    RenewAcquisitionsResponseMsg RenewAcquisitions(ClientId const&, std::vector<StoryId> const&);
     int ShowChronicles(ClientId const&, std::vector<std::string>&);
     int ShowStories(ClientId const&, std::string const&, std::vector<std::string>&);
     std::shared_ptr<Core> core() const { return core_; }

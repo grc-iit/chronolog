@@ -70,6 +70,7 @@ clean=false
 restart=false
 force=false
 RESTART_KEEPER_HOST=""
+RESTART_VISOR=false
 
 # The keeper WAL is on with --wal, --wal-dir or WAL_ENABLED=1 in the environment.
 # WAL_DIR_LIST, from --wal-dir, replaces the discovery in wal_dir_probe.sh.
@@ -95,6 +96,9 @@ usage() {
   echo "                           keepers on one host (two cannot run there today: every conf has the same ports)."
   echo "                           Like --stop and --clean, it needs the options start was given (--keeper-bin,"
   echo "                           --work-dir, --conf-file, ...): it finds a running keeper by its binary and conf"
+  echo "  --restart-visor          Kill the visor on the first host of the visor hosts file (SIGTERM, then SIGKILL after"
+  echo "                           3 s) and relaunch it with the configuration start generated for it; the other"
+  echo "                           daemons keep running and register with it again. Needs the same options as --restart-keeper"
   echo ""
   echo "Deployment Options:"
   echo "  -r|--record-groups <number>      Number of RecordingGroups/ChronoGraphers"
@@ -151,6 +155,9 @@ usage() {
   echo ""
   echo "  Relaunch the keeper on one host after it crashed, so it replays its WAL:"
   echo "    $0 --restart-keeper <host>"
+  echo ""
+  echo "  Kill and relaunch the visor, as a visor crash and restart would:"
+  echo "    $0 --restart-visor"
   echo ""
   exit 1
 }
@@ -300,8 +307,13 @@ check_op_validity() {
   [[ $clean == true ]] && count=$((count + 1))
   [[ $restart == true ]] && count=$((count + 1))
 
+  if [[ -n "${RESTART_KEEPER_HOST}" && "${RESTART_VISOR}" == true ]]; then
+    echo -e "${ERR}Error: --restart-keeper and --restart-visor cannot be used together.${NC}" >&2
+    usage
+  fi
+
   if [[ $count -ne 1 ]]; then
-    echo -e "${ERR}Error: Please select exactly one operation in start (-d), stop (-s), clean (-c) and restart-keeper.${NC}" >&2
+    echo -e "${ERR}Error: Please select exactly one operation in start (-d), stop (-s), clean (-c), restart-keeper and restart-visor.${NC}" >&2
     usage
   fi
 }
@@ -952,8 +964,50 @@ stop() {
   fi
 }
 
+# Kills the visor on the first host of the visor hosts file and relaunches it
+# with the conf start generated for it (CONF_FILE itself, as start launches it).
+restart_visor() {
+  local host remote_hostname status=0
+  local line
+  host=""
+  while IFS= read -r line; do
+    [[ -z "${line}" || "${line}" == \#* ]] && continue
+    host="${line}"
+    break
+  done < "${VISOR_HOSTS}"
+  if [[ -z "${host}" ]]; then
+    echo -e "${ERR}No visor host in ${VISOR_HOSTS}; start the deployment first.${NC}" >&2
+    return 1
+  fi
+  remote_hostname=$(get_remote_hostname "${host}" || true)
+  if [[ -z "${remote_hostname}" ]]; then
+    echo -e "${ERR}Cannot get hostname from ${host}, exiting ...${NC}" >&2
+    return 1
+  fi
+  LIFECYCLE_HOST_ARGS=(--host "${host}")
+  echo -e "${DEBUG}Relaunching ${VISOR_BIN} --config ${CONF_FILE} on ${host} ...${NC}"
+  lifecycle restart-visor --executable "${VISOR_BIN}" --config "${CONF_FILE}" \
+    --output "${MONITOR_DIR}/chrono-visor-${remote_hostname}.launch.log" || status=$?
+  if ((status == 3)); then
+    echo -e "${ERR}The visor on ${host} exited during startup; see its launch log.${NC}" >&2
+    return 3
+  elif ((status != 0)); then
+    echo -e "${ERR}Cannot relaunch the visor on ${host}, exiting ...${NC}" >&2
+    return 1
+  fi
+}
+
 restart() {
   check_work_dir
+
+  if ${RESTART_VISOR}; then
+    echo -e "${INFO}Restarting the visor ...${NC}"
+    local visor_status=0
+    restart_visor || visor_status=$?
+    ((visor_status == 0)) || exit $((visor_status == 3 ? 3 : 1))
+    echo -e "${INFO}Visor relaunched; its launch log is in ${MONITOR_DIR}${NC}"
+    return 0
+  fi
 
   echo -e "${INFO}Restarting the keeper on ${RESTART_KEEPER_HOST} ...${NC}"
   local status=0
@@ -1046,7 +1100,7 @@ clean_output_dir() {
 }
 
 parse_args() {
-  TEMP=$(getopt -o w:m:u:v:g:p:a:q:k:o:f:n:j:r:hdsce --long work-dir:,monitor-dir:,output-dir:,visor-bin:,grapher-bin:,keeper-bin:,player-bin:,visor-hosts:,grapher-hosts:,keeper-hosts:,conf-file:,client-conf-file:,job-id:,record-groups:,wal,wal-dir:,catalog-dir:,restart-keeper:,force,help,start,stop,clean,verbose -- "$@")
+  TEMP=$(getopt -o w:m:u:v:g:p:a:q:k:o:f:n:j:r:hdsce --long work-dir:,monitor-dir:,output-dir:,visor-bin:,grapher-bin:,keeper-bin:,player-bin:,visor-hosts:,grapher-hosts:,keeper-hosts:,conf-file:,client-conf-file:,job-id:,record-groups:,wal,wal-dir:,catalog-dir:,restart-keeper:,restart-visor,force,help,start,stop,clean,verbose -- "$@")
   if [ $? != 0 ]; then
     echo -e "${ERR}Terminating ...${NC}" >&2
     exit 1
@@ -1172,6 +1226,11 @@ parse_args() {
       restart=true
       RESTART_KEEPER_HOST="$2"
       shift 2
+      ;;
+    --restart-visor)
+      restart=true
+      RESTART_VISOR=true
+      shift
       ;;
     --force)
       force=true

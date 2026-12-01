@@ -29,6 +29,8 @@
 #   11c keeper WAL kill and restart (only with --wal-restart): durable writes
 #       from c2, the keeper holding them killed with SIGKILL and restarted,
 #       the archive and a replay checked
+#   11d visor kill and restart (only with --visor-restart): remote writers,
+#       daemon re-registration, lease expiry and replay
 #   12 stop, clean archive, tear down
 #
 # Usage:
@@ -72,6 +74,11 @@
 #                               --restart-keeper and check the archive
 #   --wal-restart-only          as --wal-restart, but skip stages 7-11
 #
+# Visor kill and restart, kept out of CI:
+#   --visor-restart             run stage 11d with two remote writers; requires
+#                               the default seven containers and ofi+tcp
+#   --visor-restart-only        as --visor-restart, but skip stages 7-11
+#
 # Requires: docker, docker compose. Everything else lives in the image.
 
 set -uo pipefail
@@ -101,6 +108,8 @@ NFS_SERVER_UP=0
 WAL_RESTART=0
 WAL_RESTART_ONLY=0
 WAL_CONF_PATCHED=0
+VISOR_RESTART=0
+VISOR_RESTART_ONLY=0
 CONTAINERS_CREATED=0
 
 # Paths inside the containers -- identical to the workflow's.
@@ -108,7 +117,7 @@ WORK_DIR="/home/grc-iit/chronolog-install/chronolog"
 INSTALL_DIR="/home/grc-iit/chronolog-install"
 REPO_DIR="/home/grc-iit/chronolog-repo"
 
-usage() { sed -n '3,73p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
+usage() { sed -n '3,/^set -uo pipefail/{ /^set -uo pipefail/d; p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -129,6 +138,8 @@ while [ $# -gt 0 ]; do
         --nfs-cache-secs) NFS_CACHE_SECS="$2"; shift 2 ;;
         --wal-restart) WAL_RESTART=1; shift ;;
         --wal-restart-only) WAL_RESTART=1; WAL_RESTART_ONLY=1; shift ;;
+        --visor-restart) VISOR_RESTART=1; shift ;;
+        --visor-restart-only) VISOR_RESTART=1; VISOR_RESTART_ONLY=1; shift ;;
         -h|--help) usage 0 ;;
         *) echo "unknown option: $1"; usage 1 ;;
     esac
@@ -144,6 +155,11 @@ case "${RPC_PROTOCOL}" in
 esac
 
 
+if [ "${VISOR_RESTART}" = 1 ] && { [ "${NUM_KEEPERS}" != 2 ] ||
+    [ "${NUM_GRAPHERS}" != 2 ] || [ "${NUM_PLAYERS}" != 2 ] || [ "${RPC_PROTOCOL}" != ofi+tcp ]; }; then
+    echo "--visor-restart requires two keepers, two graphers, two players and ofi+tcp" >&2
+    exit 2
+fi
 NUM_CONTAINERS=$(( NUM_KEEPERS + NUM_GRAPHERS + NUM_PLAYERS + 1 ))
 if [ "${NFS}" = 1 ]; then
     [ ${#NFS_PROFILES[@]} -gt 0 ] || NFS_PROFILES=("default=" "nocto=vers=3,nocto,acregmin=60,acregmax=60")
@@ -569,7 +585,7 @@ stage_ok
 
 # Stages 7-11 are skipped under --nfs-only and --wal-restart-only; the fi is
 # before stage 11b.
-if [ "${NFS_ONLY}" = 0 ] && [ "${WAL_RESTART_ONLY}" = 0 ]; then
+if [ "${NFS_ONLY}" = 0 ] && [ "${WAL_RESTART_ONLY}" = 0 ] && [ "${VISOR_RESTART_ONLY}" = 0 ]; then
 
 # --------------------------------------------------- 7. perf test -------------
 stage "7. Client performance test (write path)"
@@ -1077,6 +1093,20 @@ EOF
         stage_fail "keeper WAL kill and restart failed (logs in ${WAL_LOGS})"
     fi
     rm -rf "${WAL_LOGS}"
+    stage_ok
+fi
+
+if [ "${VISOR_RESTART}" = 1 ]; then
+    stage "11d. Visor kill and restart"
+    dex c1 bash -c "
+        set -e
+        cd ${REPO_DIR}
+        source /home/grc-iit/spack/share/spack/setup-env.sh
+        spack env activate -p .
+        python3 /workspace/tests/distributed/visor-restart/restart_test.py \
+            --work-dir ${WORK_DIR} --repo-dir ${REPO_DIR} --tcp-iface '${RPC_TCP_IFACE}' \
+            --probe /home/grc-iit/chronolog-build/Release/tests/integration/visor-restart/chronolog-test-visor-restart-probe
+    " || stage_fail "visor kill and restart failed"
     stage_ok
 fi
 

@@ -102,6 +102,23 @@ public:
     // chunks before deleting any HDF5 files.
     int destroyChronicle(ChronicleName const& chronicle);
 
+    // The stories whose destroy the worker has finished, for the visor: the
+    // manifest DELETE records are synced and the files removed. A destroy
+    // whose deletion failed is not listed. A chronicle destroy lists the
+    // stories it had a pipeline for. upTo marks what the list covers, for
+    // acknowledgeFinishedDestroys.
+    struct FinishedDestroys
+    {
+        std::vector<StoryId> stories;
+        uint64_t upTo = 0;
+    };
+    FinishedDestroys finishedDestroys() const;
+
+    // Forgets the destroys a finishedDestroys() call returned with upTo, once
+    // the visor took them. A story destroyed again and finished after that
+    // call stays listed.
+    void acknowledgeFinishedDestroys(uint64_t upTo);
+
     void collectIngestedEvents();
 
     void extractDecayedStoryChunks();
@@ -150,11 +167,16 @@ private:
         HDF5FileChunkExtractor::DestroyScope scope;
         std::vector<StoryPipeline*> pipelines;
         std::vector<StoryChunk*> remainingChunks;
+        // the stories reported to the visor once the destroy has finished
+        std::vector<StoryId> storyIds;
     };
 
     void destroyWorkerTask();
     void enqueueDestroyTask(DestroyTask&& task);
-    void drainExtractionQueueOrTimeout();
+    // true once the extraction queue is idle, false when the worker is told
+    // to exit first
+    bool drainExtractionQueueOrTimeout();
+    void destroyFinished(std::vector<StoryId> const& story_ids);
 
     std::atomic<std::size_t> nativeHandles_{0};
     std::atomic<DataStoreState> state;
@@ -195,6 +217,12 @@ private:
     std::condition_variable destroyCv;
     std::deque<DestroyTask> destroyQueue;
     std::atomic<bool> destroyWorkerShouldExit;
+
+    // Finished destroys not yet taken by the visor, each with the sequence
+    // number of its latest finish (see acknowledgeFinishedDestroys).
+    mutable std::mutex finishedDestroysMutex;
+    std::unordered_map<StoryId, uint64_t> finishedDestroyList;
+    uint64_t finishedDestroySequence = 0;
 };
 
 } // namespace chronolog

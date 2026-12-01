@@ -19,7 +19,7 @@ check() {
 }
 
 # Load the production functions without starting daemons.
-for fn in generate_config_files read_exit_summary report_wal_exit_summaries clean_wal_dirs restart_keeper parse_args clean_visor_catalog visor_catalog_path clean; do
+for fn in generate_config_files read_exit_summary report_wal_exit_summaries clean_wal_dirs restart_keeper restart_visor parse_args clean_visor_catalog visor_catalog_path clean; do
     source <(sed -n "/^${fn}() {/,/^}/p" "$script")
 done
 ERR='' INFO='' DEBUG='' NC=''
@@ -28,7 +28,7 @@ quiet() { "$@" > /dev/null; }
 
 reset_args() {
     start=false stop=false clean=false restart=false force=false
-    EXEC_MODE_COUNT=0 RESTART_KEEPER_INDEX="" WAL_ENABLED=0
+    EXEC_MODE_COUNT=0 RESTART_KEEPER_INDEX="" RESTART_VISOR=false WAL_ENABLED=0
 }
 
 # Conf patch -----------------------------------------------------------------------------------------
@@ -68,6 +68,10 @@ parse_args --restart-keeper 2
 check "--restart-keeper selects the restart mode" test "$restart" = true
 check "--restart-keeper keeps the keeper index" test "$RESTART_KEEPER_INDEX" = 2
 reset_args
+parse_args --restart-visor
+check "--restart-visor selects the restart mode" test "$restart" = true
+check "--restart-visor sets RESTART_VISOR" test "$RESTART_VISOR" = true
+reset_args
 parse_args --clean --force
 check "--force is accepted with --clean" test "$force" = true
 reset_args
@@ -76,6 +80,7 @@ refused() { ! ( usage() { exit 1; }; reset_args; parse_args "$@" ) > /dev/null 2
 check "--restart-keeper refuses a non-number" refused --restart-keeper x
 check "--restart-keeper refuses keeper 0" refused --restart-keeper 0
 check "--restart-keeper refuses another mode with it" refused --stop --restart-keeper 1
+check "--restart-visor refuses --stop with it" refused --stop --restart-visor
 
 # Stop summary ---------------------------------------------------------------------------------------
 stop_case() {
@@ -264,6 +269,17 @@ check "restart: nothing relaunched for a keeper without a conf" test ! -e "$fixt
 lifecycle() { return 27; }
 if restart_keeper 2 > /dev/null 2>&1; then rc=0; else rc=$?; fi
 check "restart: a refused relaunch fails" test "$rc" -ne 0
+rm -f "$fixture/restart/args"
+VISOR_BIN="$fixture/restart/chrono-visor"
+if restart_visor > /dev/null 2>&1; then rc=0; else rc=$?; fi
+check "restart-visor: a missing visor conf is refused" test "$rc" -ne 0
+check "restart-visor: nothing relaunched without a conf" test ! -e "$fixture/restart/args"
+lifecycle() { echo "$*" > "$fixture/restart/args"; }
+visor_conf="$restart_conf/chrono-visor-conf.json"
+test -f "$visor_conf" || echo '{}' > "$visor_conf"
+restart_visor > /dev/null
+check "restart-visor: the lifecycle relaunches the visor with its generated conf and launch log" \
+    test "$(cat "$fixture/restart/args" 2>/dev/null)" = "restart-visor --executable $VISOR_BIN --config $visor_conf --output $MONITOR_DIR/chrono-visor.launch.log"
 unset -f lifecycle
 
 # Given binaries -------------------------------------------------------------------------------------

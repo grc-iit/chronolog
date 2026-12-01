@@ -1,6 +1,8 @@
 #include <VisorAdminRuntime.h>
 #include <DataStoreAdminClient.h>
 #include <KeeperRegistry.h>
+#include <chrono_monitor.h>
+#include <private/OfiSavedReplies.h>
 #include <stdexcept>
 #include <thread>
 #include <algorithm>
@@ -37,6 +39,7 @@ VisorAdminRuntime::VisorAdminRuntime(RpcTimeoutPolicy const& p,
 }
 void VisorAdminRuntime::initializeRpcDefinitions()
 {
+    savedReplyLimit_ = rpc::ofiTcpSavedReplyLimit();
     // Define once on the initialization thread. Concurrent duplicate definitions
     // can replace Margo registration data and leak it on the pinned stack.
     for(std::size_t i = 0; i < procedures.size(); ++i) procedures[i] = engine->define(names[i]);
@@ -54,6 +57,25 @@ int VisorAdminRuntime::provision(AdminAction action, uint16_t provider, rpc::Rpc
     if(!registrations_ || index >= procedures.size())
         return CL_ERR_UNKNOWN;
     return registrations_->provision(names[index], provider, deadline);
+}
+void VisorAdminRuntime::noteTimeout(std::string const& address)
+{
+    if(address.rfind("ofi+tcp://", 0) != 0)
+        return;
+    unsigned count;
+    {
+        std::lock_guard<std::mutex> lock(timedOutPeersMutex_);
+        auto& total = timedOutPeers_[address];
+        if(total >= savedReplyLimit_)
+            return;
+        count = ++total;
+    }
+    if(rpc::ofiSavedReplyWarningDue(count, savedReplyLimit_))
+        LOG_WARNING("[ChronoVisor] {} timed-out control RPCs to {} since startup (saved-reply limit {}). "
+                    "If control RPCs to this peer stop working, restart the visor.",
+                    count,
+                    address,
+                    savedReplyLimit_);
 }
 int DataStoreAdminClient::shutdown_collection(std::shared_ptr<KeeperRegistry> registry,
                                               rpc::RpcDeadline const& deadline)
@@ -131,6 +153,7 @@ rpc::RpcResult<int> AdminWork::run(rpc::OperationContext& context)
     {
         exceptionKind = 1;
         nativeError = HG_TIMEOUT;
+        client_->owner_->noteTimeout(client_->address_);
     }
     catch(thallium::margo_exception const& error)
     {

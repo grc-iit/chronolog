@@ -81,6 +81,11 @@ add_library(rpc_player_init_hold SHARED rpc_player_init_hold.cpp)
 target_include_directories(rpc_player_init_hold PRIVATE $<TARGET_PROPERTY:thallium,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(rpc_player_init_hold PRIVATE ${CMAKE_DL_LIBS})
 
+# Injects a visor sending-engine bind or failure and records the OFI settings.
+add_library(rpc_visor_sending_init_probe SHARED rpc_visor_sending_init_probe.cpp)
+target_include_directories(rpc_visor_sending_init_probe PRIVATE $<TARGET_PROPERTY:thallium,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(rpc_visor_sending_init_probe PRIVATE ${CMAKE_DL_LIBS})
+
 # Default-budget lifecycle evidence against an actual separately launched Visor.
 add_executable(rpc_registry_budget_probe rpc_registry_budget_probe.cpp)
 target_include_directories(rpc_registry_budget_probe PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
