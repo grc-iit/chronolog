@@ -33,16 +33,18 @@ public:
 
     Statement& text(int index, std::string const& value)
     {
-        sqlite3_bind_text(stmt_, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+        if(rc_ == SQLITE_OK)
+            rc_ = sqlite3_bind_text64(stmt_, index, value.data(), value.size(), SQLITE_TRANSIENT, SQLITE_UTF8);
         return *this;
     }
     Statement& integer(int index, sqlite3_int64 value)
     {
-        sqlite3_bind_int64(stmt_, index, value);
+        if(rc_ == SQLITE_OK)
+            rc_ = sqlite3_bind_int64(stmt_, index, value);
         return *this;
     }
     // SQLITE_ROW, SQLITE_DONE or an extended error code.
-    int step() { return rc_ = sqlite3_step(stmt_); }
+    int step() { return rc_ == SQLITE_OK || rc_ == SQLITE_ROW ? (rc_ = sqlite3_step(stmt_)) : rc_; }
     int rc() const { return rc_; }
 
     sqlite3_int64 column(int index) const { return sqlite3_column_int64(stmt_, index); }
