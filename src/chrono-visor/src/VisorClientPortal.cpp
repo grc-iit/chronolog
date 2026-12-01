@@ -365,7 +365,7 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
     // here too, and the create or acquire goes on as for a new name.
     // The destroy gets half the time left, so the create or acquire still
     // answers within the client's budget when a grapher does not.
-    auto finishDestruction = [&](std::string const& c, std::string const& s) -> int
+    auto finishDestruction = [&](std::string const& c, std::string const& s, bool* removedChronicle = nullptr) -> int
     {
         bool chronicleDestroyed = false, storyDestroyed = false;
         auto half = std::chrono::duration_cast<std::chrono::milliseconds>(deadline.remaining() / 2);
@@ -374,7 +374,12 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
         if(status != CL_SUCCESS)
             return status;
         if(chronicleDestroyed)
-            return removeDestroyed(c, "");
+        {
+            int const removed = removeDestroyed(c, "");
+            if(removedChronicle != nullptr)
+                *removedChronicle = removed == CL_SUCCESS;
+            return removed;
+        }
         if(storyDestroyed)
             return removeDestroyed(c, s);
         return CL_SUCCESS;
@@ -491,6 +496,12 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             bool held = false;
             r->status = directory.evaluate_story_destroy(chronicle, story, client, id, held);
             if(r->status != CL_SUCCESS)
+                break;
+            // A pending parent destroy covers this story. Finish it before
+            // releasing a hold or writing a separate story destroy flag.
+            bool parentRemoved = false;
+            r->status = finishDestruction(chronicle, "", &parentRemoved);
+            if(r->status != CL_SUCCESS || parentRemoved)
                 break;
             if(held)
             {

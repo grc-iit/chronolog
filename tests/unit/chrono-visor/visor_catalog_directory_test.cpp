@@ -607,4 +607,27 @@ TEST(VisorCatalogDirectory, RejectsInvalidSnapshotWithoutKeepingPartialMetadata)
     EXPECT_EQ(names, std::vector<std::string>{"other"});
 }
 
+TEST_P(VisorCatalog, DestroyStoryFinishesItsRestoredChronicleDestroy)
+{
+    ASSERT_EQ(store->inner.insertChronicle(chronicleId("pending"), "pending"), CL_SUCCESS);
+    ASSERT_EQ(store->inner.insertStory(storyIdOf("pending", "s"), chronicleId("pending"), "pending", "s"), CL_SUCCESS);
+    ASSERT_EQ(store->inner.setChronicleDestroyPending(chronicleId("pending"), true), CL_SUCCESS);
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal);
+
+    destroyReplies[0] = CL_ERR_UNKNOWN;
+    EXPECT_EQ(portal.DestroyStory(100, "pending", "s"), CL_ERR_OUTCOME_UNCONFIRMED);
+    EXPECT_EQ(chronicleDestroys[0].load(), 1);
+    EXPECT_EQ(storyDestroys[0].load(), 0);
+    ASSERT_NE(findStory(store->rows(), "pending", "s"), nullptr);
+
+    destroyReplies[0] = CL_SUCCESS;
+    EXPECT_EQ(portal.DestroyStory(100, "pending", "s"), CL_SUCCESS);
+    EXPECT_EQ(chronicleDestroys[0].load(), 2);
+    EXPECT_EQ(storyDestroys[0].load(), 0);
+    EXPECT_EQ(findChronicle(store->rows(), "pending"), nullptr);
+    EXPECT_EQ(portal.DestroyStory(100, "missing", "s"), CL_ERR_NOT_EXIST);
+}
+
 INSTANTIATE_TEST_SUITE_P(Native, VisorCatalog, ::testing::Values("ofi+sockets", "ofi+tcp"));
