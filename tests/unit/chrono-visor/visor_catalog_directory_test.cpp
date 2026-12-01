@@ -592,4 +592,19 @@ TEST_P(VisorCatalog, FailedDeleteAfterAConfirmedDestroyIsFinishedLater)
     EXPECT_FALSE(findStory(store->rows(), "chronicle", "story")->destroyPending);
 }
 
+TEST(VisorCatalogDirectory, RejectsInvalidSnapshotWithoutKeepingPartialMetadata)
+{
+    InMemoryCatalogStore store;
+    ChronicleMetaDirectory directory(store);
+    CatalogChronicle const valid{chronicleId("valid"), "valid"};
+    CatalogChronicle const other{chronicleId("other"), "other"};
+    EXPECT_EQ(directory.load({{valid, valid}, {}}), CL_ERR_UNKNOWN);
+    EXPECT_EQ(directory.load({{valid, {other.id, "mismatched"}}, {}}), CL_ERR_UNKNOWN);
+    EXPECT_EQ(directory.load({{valid}, {{0, "valid", "story"}}}), CL_ERR_UNKNOWN);
+    ASSERT_EQ(directory.load({{other}, {}}), CL_SUCCESS);
+    std::vector<std::string> names;
+    EXPECT_EQ(directory.show_chronicles(names), CL_SUCCESS);
+    EXPECT_EQ(names, std::vector<std::string>{"other"});
+}
+
 INSTANTIATE_TEST_SUITE_P(Native, VisorCatalog, ::testing::Values("ofi+sockets", "ofi+tcp"));

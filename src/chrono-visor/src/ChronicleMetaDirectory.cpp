@@ -1,5 +1,6 @@
 #include <chrono>
 #include <unistd.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <map>
@@ -36,25 +37,43 @@ int ChronicleMetaDirectory::load(chl::CatalogSnapshot const& snapshot)
         LOG_ERROR("[ChronicleMetaDirectory] Refusing to load the catalog into a directory that is not empty");
         return chronolog::CL_ERR_UNKNOWN;
     }
+    auto rejectSnapshot = [&]
+    {
+        for(auto& entry: *chronicleMap_) delete entry.second;
+        chronicleMap_->clear();
+        return chronolog::CL_ERR_UNKNOWN;
+    };
     for(auto const& row: snapshot.chronicles)
     {
-        auto* pChronicle = new Chronicle();
-        pChronicle->setName(row.name);
-        pChronicle->setCid(row.id);
-        chronicleMap_->emplace(row.id, pChronicle);
+        if(!chl::catalogIdsMatch(row))
+        {
+            LOG_ERROR("[ChronicleMetaDirectory] ChronicleName={} has mismatched id {} in the catalog",
+                      row.name,
+                      row.id);
+            return rejectSnapshot();
+        }
+        auto chronicle = std::make_unique<Chronicle>();
+        chronicle->setName(row.name);
+        chronicle->setCid(row.id);
+        if(!chronicleMap_->emplace(row.id, chronicle.get()).second)
+        {
+            LOG_ERROR("[ChronicleMetaDirectory] Duplicate ChronicleName={} with id {} in the catalog",
+                      row.name,
+                      row.id);
+            return rejectSnapshot();
+        }
+        chronicle.release(); // The directory owns the inserted chronicle.
     }
     for(auto const& row: snapshot.stories)
     {
         auto chronicleRecord = chronicleMap_->find(chl::catalogChronicleIdOf(row.chronicle));
-        if(chronicleRecord == chronicleMap_->end() ||
+        if(!chl::catalogIdsMatch(row) || chronicleRecord == chronicleMap_->end() ||
            chronicleRecord->second->addStory(row.story).first != chronolog::CL_SUCCESS)
         {
             LOG_ERROR("[ChronicleMetaDirectory] Cannot load StoryName={} of ChronicleName={} from the catalog",
                       row.story,
                       row.chronicle);
-            for(auto& entry: *chronicleMap_) delete entry.second;
-            chronicleMap_->clear();
-            return chronolog::CL_ERR_UNKNOWN;
+            return rejectSnapshot();
         }
     }
     LOG_DEBUG("[ChronicleMetaDirectory] Loaded {} chronicles and {} stories from the catalog",

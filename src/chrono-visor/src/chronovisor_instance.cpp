@@ -107,6 +107,28 @@ int main(int argc, char** argv)
     auto startup = rpc::RpcDeadline::fromStart(startupEntered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
     auto actual = std::make_shared<rpc::RpcRuntime>(conf.RPC_SLOTS);
     auto data = std::make_shared<VisorData>(conf, actual, catalog);
+    chl::CatalogSnapshot loaded;
+    int startupStatus = data->portal.LoadCatalog(loaded);
+    // Checked after the load returns: a slow load is not interrupted.
+    if(startupStatus == chl::CL_SUCCESS && startup.expired())
+    {
+        LOG_ERROR("[ChronoVisor] Loading the catalog {} took longer than startup_ms ({} ms)",
+                  conf.CATALOG_DB_PATH,
+                  conf.RPC_POLICY.startup_ms);
+        startupStatus = chl::CL_ERR_DEADLINE_EXCEEDED;
+    }
+    if(startupStatus != chl::CL_SUCCESS)
+    {
+        LOG_ERROR("[ChronoVisor] Cannot load the catalog database {}: {}", conf.CATALOG_DB_PATH, startupStatus);
+        catalog->close();
+        actual->drain(rpc::RpcDeadline::after(std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms)));
+        return 1;
+    }
+    LOG_INFO("[ChronoVisor] Loaded {} chronicles and {} stories from the catalog {}",
+             loaded.chronicles.size(),
+             loaded.stories.size(),
+             conf.CATALOG_DB_PATH);
+    data->registry->restoreUnconfirmedDestructions(loaded);
     actual->retainOwner(data,
                         [data, publisher]
                         {
@@ -155,26 +177,6 @@ int main(int argc, char** argv)
         return result == chl::CL_SUCCESS ? rpc::waitLifecycleStep(data->initialized[index], startup, &stop_requests)
                                          : result;
     };
-    chl::CatalogSnapshot loaded;
-    int startupStatus = data->portal.LoadCatalog(loaded);
-    // Checked after the load returns: a slow load is not interrupted.
-    if(startupStatus == chl::CL_SUCCESS && startup.expired())
-    {
-        LOG_ERROR("[ChronoVisor] Loading the catalog {} took longer than startup_ms ({} ms)",
-                  conf.CATALOG_DB_PATH,
-                  conf.RPC_POLICY.startup_ms);
-        startupStatus = chl::CL_ERR_DEADLINE_EXCEEDED;
-    }
-    if(startupStatus == chl::CL_SUCCESS)
-    {
-        LOG_INFO("[ChronoVisor] Loaded {} chronicles and {} stories from the catalog {}",
-                 loaded.chronicles.size(),
-                 loaded.stories.size(),
-                 conf.CATALOG_DB_PATH);
-        data->registry->restoreUnconfirmedDestructions(loaded);
-    }
-    else
-        LOG_ERROR("[ChronoVisor] Cannot load the catalog database {}: {}", conf.CATALOG_DB_PATH, startupStatus);
     if(startupStatus == chl::CL_SUCCESS)
         startupStatus = initialize(0,
                                    conf.VISOR_KEEPER_REGISTRY_SERVICE_CONF,
