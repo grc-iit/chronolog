@@ -541,7 +541,11 @@ clean_visor_catalog() {
     local file
     for file in "${catalog}" "${catalog}-wal" "${catalog}-shm"; do
         if [[ -e "${file}" || -L "${file}" ]]; then
-            rm -f -- "${file}"
+            rm -f -- "${file}" || return 1
+            if [[ -e "${file}" || -L "${file}" ]]; then
+                echo -e "${ERR}Visor catalog file ${file} was not removed${NC}" >&2
+                return 1
+            fi
             echo -e "${DEBUG}Removed visor catalog file ${file}${NC}"
         fi
     done
@@ -559,7 +563,10 @@ clean() {
     # removed keeps all three, and a catalog without its archive would name
     # files that are gone.
     echo -e "${DEBUG}Removing visor catalog${NC}"
-    clean_visor_catalog "$(visor_catalog_path)"
+    clean_visor_catalog "$(visor_catalog_path)" || {
+        echo -e "${ERR}Visor catalog not removed; the archive in ${OUTPUT_DIR} is kept. Run --clean again${NC}" >&2
+        exit 1
+    }
 
     echo -e "${DEBUG}Removing config files${NC}"
     rm -f "${CONF_DIR}/chrono-grapher-conf"*.json

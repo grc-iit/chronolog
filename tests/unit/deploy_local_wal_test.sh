@@ -197,6 +197,15 @@ check "clean: a failing catalog removal keeps the generated confs" \
     test -f "$CONF_DIR/chrono-visor-conf.json" -a -f "$CONF_DIR/chrono-keeper-conf-1.json"
 check "clean: a failing catalog removal keeps the logs" test -f "$MONITOR_DIR/chrono-visor.log"
 eval "$real_clean_visor_catalog"
+mkdir -p "$(dirname "$(visor_catalog_path)")"
+touch "$(visor_catalog_path)"
+rm() { if [[ "$1" == -f && "${*: -1}" == "$(visor_catalog_path)" ]]; then return 1; fi; command rm "$@"; }
+: > "$order_log"
+if ( clean ) > /dev/null 2>&1; then rc=0; else rc=$?; fi
+unset -f rm
+check "clean: real catalog removal failure keeps the archive when errexit is ignored" \
+    test "$rc" -ne 0 -a ! -s "$order_log"
+
 source <(sed -n "/^clean_wal_dirs() {/,/^}/p" "$script")
 
 # Clean ----------------------------------------------------------------------------------------------
