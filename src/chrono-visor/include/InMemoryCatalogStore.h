@@ -263,37 +263,37 @@ public:
         return CL_SUCCESS;
     }
 
-    int setDestroyConfirmed(StoryId id) override
+    CatalogDestroyConfirmation setDestroyConfirmed(StoryId id) override
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = stories_.find(id);
         if(it == stories_.end() || it->second.destroyPending == DestroyPending::None)
-            return CL_ERR_NOT_EXIST;
+            return {CL_ERR_NOT_EXIST};
         if(!hasPendingRowLocked(id))
-            return CATALOG_NO_PENDING_ROWS;
+            return {CL_SUCCESS, false};
         it->second.destroyPending = DestroyPending::Confirmed;
-        return CL_SUCCESS;
+        return {CL_SUCCESS, true};
     }
 
-    int setChronicleDestroyConfirmed(ChronicleId id) override
+    CatalogDestroyConfirmation setChronicleDestroyConfirmed(ChronicleId id) override
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = chronicles_.find(id);
         if(it == chronicles_.end() || it->second.destroyPending == DestroyPending::None)
-            return CL_ERR_NOT_EXIST;
+            return {CL_ERR_NOT_EXIST};
         bool rows = false;
         for(auto const& [story_id, row]: stories_)
             if(row.chronicleId == id && hasPendingRowLocked(story_id))
                 rows = true;
         if(!rows)
-            return CATALOG_NO_PENDING_ROWS;
+            return {CL_SUCCESS, false};
         it->second.destroyPending = DestroyPending::Confirmed;
         // The confirmed chronicle destroy covers its stories' own unconfirmed
         // ones, as #750 erases the placeholders it covers.
         for(auto& entry: stories_)
             if(entry.second.chronicleId == id && entry.second.destroyPending == DestroyPending::Unconfirmed)
                 entry.second.destroyPending = DestroyPending::None;
-        return CL_SUCCESS;
+        return {CL_SUCCESS, true};
     }
 
     int deletePendingDestroy(StoryId id, RecordingGroupId group, PendingDestroyDeleted* deleted) override

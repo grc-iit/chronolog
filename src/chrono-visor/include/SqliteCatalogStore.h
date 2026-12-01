@@ -54,8 +54,8 @@ public:
                             std::string const& story,
                             std::vector<RecordingGroupId> const& unregisteredGroups) override;
     int destroyChroniclePending(ChronicleId, std::vector<RecordingGroupId> const& unregisteredGroups) override;
-    int setDestroyConfirmed(StoryId) override;
-    int setChronicleDestroyConfirmed(ChronicleId) override;
+    CatalogDestroyConfirmation setDestroyConfirmed(StoryId) override;
+    CatalogDestroyConfirmation setChronicleDestroyConfirmed(ChronicleId) override;
     int deletePendingDestroy(StoryId, RecordingGroupId, PendingDestroyDeleted* deleted) override;
     int forgetRecordingGroup(RecordingGroupId) override;
 
@@ -69,9 +69,10 @@ private:
     // Runs update_sql, which sets ?2 on row ?1 only when it is flagged and
     // pending rows remain, and then covered_sql, when not null, on ?1 in the
     // same transaction. When update_sql changed nothing, flagged_sql (one
-    // row, whether ?1 is flagged) tells CL_ERR_NOT_EXIST from
-    // CATALOG_NO_PENDING_ROWS.
-    int moveToConfirmed(char const* update_sql, char const* flagged_sql, char const* covered_sql, uint64_t id);
+    // row, whether ?1 is flagged) distinguishes a missing flag from a
+    // confirmed destroy with no pending rows.
+    CatalogDestroyConfirmation
+    moveToConfirmed(char const* update_sql, char const* flagged_sql, char const* covered_sql, uint64_t id);
     // After a pending row of the story went, inside the caller's transaction:
     // when none is left and the story's destroy is Confirmed, deletes the
     // story. When its chronicle is Confirmed and no other story of it has a

@@ -569,10 +569,10 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
     // CL_ERR_DESTROY_PENDING. A failed commit keeps the destroy unconfirmed.
     auto confirmDestroyed = [&](std::string const& c, std::string const& s) -> int
     {
-        int confirmed = s.empty() ? directory.confirm_chronicle_destroy(c) : directory.confirm_story_destroy(c, s);
-        if(confirmed == CL_SUCCESS)
+        auto confirmed = s.empty() ? directory.confirm_chronicle_destroy(c) : directory.confirm_story_destroy(c, s);
+        if(confirmed.status == CL_SUCCESS && confirmed.hasPendingRows)
             return CL_ERR_DESTROY_PENDING;
-        if(confirmed == CATALOG_NO_PENDING_ROWS || confirmed == CL_ERR_NOT_EXIST)
+        if(confirmed.status == CL_SUCCESS || confirmed.status == CL_ERR_NOT_EXIST)
             return removeDestroyed(c, s);
         if(s.empty())
             registry->restoreUnconfirmedChronicleDestruction(c);

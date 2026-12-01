@@ -126,11 +126,11 @@ public:
         return change("destroyChroniclePending " + std::to_string(id),
                       [&] { return inner.destroyChroniclePending(id, groups); });
     }
-    int setDestroyConfirmed(StoryId id) override
+    CatalogDestroyConfirmation setDestroyConfirmed(StoryId id) override
     {
         return change("setDestroyConfirmed " + std::to_string(id), [&] { return inner.setDestroyConfirmed(id); });
     }
-    int setChronicleDestroyConfirmed(ChronicleId id) override
+    CatalogDestroyConfirmation setChronicleDestroyConfirmed(ChronicleId id) override
     {
         return change("setChronicleDestroyConfirmed " + std::to_string(id),
                       [&] { return inner.setChronicleDestroyConfirmed(id); });
@@ -158,7 +158,8 @@ public:
     }
 
 private:
-    int change(std::string const& entry, std::function<int()> const& apply)
+    template <typename Apply>
+    auto change(std::string const& entry, Apply const& apply) -> decltype(apply())
     {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -167,7 +168,7 @@ private:
         if(onChange)
             onChange(entry);
         if(failNext.exchange(false))
-            return CL_ERR_UNKNOWN;
+            return decltype(apply()){CL_ERR_UNKNOWN};
         return apply();
     }
     std::mutex mutex_;

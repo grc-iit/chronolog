@@ -42,11 +42,12 @@ struct CatalogChronicle
     DestroyPending destroyPending = DestroyPending::None;
 };
 
-// setDestroyConfirmed and setChronicleDestroyConfirmed found the flag set but
-// no pending row left: the flag is unchanged and the caller deletes the name
-// itself (deleteStory, deleteChronicle). Positive, so it is neither CL_SUCCESS
-// nor an error code.
-constexpr int CATALOG_NO_PENDING_ROWS = 1;
+struct CatalogDestroyConfirmation
+{
+    int status;
+    // Meaningful on success. If no rows remain, the caller deletes the name.
+    bool hasPendingRows = false;
+};
 
 // What deletePendingDestroy deleted besides the row.
 enum class PendingDestroyDeleted
@@ -143,8 +144,6 @@ struct CatalogSnapshot
 //   forgetRecordingGroup: CL_ERR_NOT_EXIST when the group is not stored and
 //                    no row names it;
 //   upsertRecording: CL_ERR_NOT_ACQUIRED when the story has no acquisition;
-//   set*DestroyConfirmed: CATALOG_NO_PENDING_ROWS when no pending row is
-//                    left to finish the destroy;
 //   delete*, set*, upsertRecording: CL_ERR_NOT_EXIST when the row, or the
 //                    story it belongs to, is not stored;
 //   open, load:      CL_ERR_INVALID_CONF with the reason logged;
@@ -176,16 +175,16 @@ public:
     // rows remain (Amendment P12), the story's own rows, or for a chronicle
     // the rows of any of its stories. When none remains, for example because
     // a grapher's report deleted the last one while the flag was still
-    // Unconfirmed, the flag is left as it was and the call returns
-    // CATALOG_NO_PENDING_ROWS; the caller then deletes the name directly.
+    // Unconfirmed, the flag is left as it was and the call succeeds with
+    // hasPendingRows false. The caller then deletes the name directly.
     // Confirmed therefore always has rows left for the last of them to finish
     // the destroy. setChronicleDestroyConfirmed also sets the chronicle's
     // stories that are Unconfirmed to None in the same transaction: the
     // confirmed chronicle destroy covers them, as #750 erases the placeholders
     // of the stories a confirmed chronicle destroy covered. CL_ERR_NOT_EXIST
     // when the row is not stored or its flag is None.
-    virtual int setDestroyConfirmed(StoryId) = 0;
-    virtual int setChronicleDestroyConfirmed(ChronicleId) = 0;
+    virtual CatalogDestroyConfirmation setDestroyConfirmed(StoryId) = 0;
+    virtual CatalogDestroyConfirmation setChronicleDestroyConfirmed(ChronicleId) = 0;
 
     virtual int insertAcquisition(CatalogAcquisition const&) = 0;
     // The three calls below delete acquisitions. For each story whose last
