@@ -149,7 +149,7 @@ class Fixture:
         self.require(final.get('state') == 'Stopped' and final.get('status') == 0
                      and final.get('attempt') == attempt and final.get('pid') == self.child.pid,
                      'Stopped record does not name attempt %d' % attempt)
-        self.require(proof.get('initialized_mids') == 2 and proof.get('finalized_mids') == 2
+        self.require(proof.get('initialized_mids') == 3 and proof.get('finalized_mids') == 3
                      and proof.get('primary_releases') == 1 and proof.get('complete') is True
                      and proof.get('abt_uninitialized') is True, 'Stopped record lacks physical native retirement')
 

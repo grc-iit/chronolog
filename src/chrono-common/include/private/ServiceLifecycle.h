@@ -24,6 +24,29 @@ inline int initializeService(std::shared_ptr<RpcBulkOwner> const& owner,
                                     });
     return status == CL_SUCCESS ? waitLifecycleStep(step, deadline, interrupt) : status;
 }
+inline int initializeRegistrySender(std::shared_ptr<RpcBulkOwner> const& admin,
+                                    RpcRuntime& runtime,
+                                    std::shared_ptr<NativeMidRuntime> const& sender,
+                                    std::string address,
+                                    RpcDeadline const& deadline,
+                                    std::shared_ptr<LifecycleStep>& step,
+                                    volatile sig_atomic_t const* interrupt)
+{
+    // The admin runtime settles registry calls and drops its session first.
+    admin->afterCleanup = [sender]
+    {
+        sender->finalize();
+        sender->awaitApplicationReferences();
+        sender->cleanup();
+    };
+    int status = startLifecycleStep(runtime,
+                                    deadline,
+                                    step,
+                                    sender,
+                                    [sender, address = std::move(address)]() mutable
+                                    { return sender->initialize({std::move(address), MARGO_CLIENT_MODE, 1}); });
+    return status == CL_SUCCESS ? waitLifecycleStep(step, deadline, interrupt) : status;
+}
 inline bool allControlIdle(RpcRuntime& runtime, std::size_t capacity, RpcDeadline const& deadline)
 {
     while(!deadline.expired())

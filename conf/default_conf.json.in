@@ -48,7 +48,8 @@
     },
     "delayed_data_admin_exit_in_secs": 3,
     "rpc_slots": 32,
-    "catalog_db_path": "visor/catalog.sqlite"
+    "catalog_db_path": "visor/catalog.sqlite",
+    "acquisition_lease_secs": 300
   },
   "chrono_keeper": {
     "RpcPolicy": {

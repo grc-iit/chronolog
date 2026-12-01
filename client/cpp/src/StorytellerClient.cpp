@@ -109,7 +109,7 @@ chronolog::StoryHandleImpl<KeeperChoicePolicy>::appendFromEntry(std::string cons
                                                                 rpc::RpcDeadline::Clock::time_point started)
 {
     auto entry = tryEnter();
-    if(!entry)
+    if(!entry || notHeld())
         return {CL_ERR_NOT_ACQUIRED, AppendOutcome::NotSubmitted, 0, 0};
     auto owner = context_.lock();
     auto native = owner ? owner->acquireNative() : std::optional<ClientRpcContext::NativeLease>{};
@@ -259,7 +259,7 @@ int chronolog::StoryHandleImpl<KeeperChoicePolicy>::logDurable(std::string const
                                                                rpc::RpcDeadline::Clock::time_point started)
 {
     auto entry = tryEnter();
-    if(!entry)
+    if(!entry || notHeld())
         return CL_ERR_NOT_ACQUIRED;
     auto owner = context_.lock();
     auto native = owner ? owner->acquireNative() : std::optional<ClientRpcContext::NativeLease>{};
@@ -375,13 +375,27 @@ void chronolog::StorytellerClient::clearAcquiredStoryHandles()
     for(auto const& handle: acquiredStoryHandles)
         static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(handle.second)->invalidate();
     acquiredStoryHandles.clear();
+    // A confirmed Disconnect ends every handle, the parked ones too.
+    for(auto const& handle: ownedHandles_)
+        static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(handle.get())->unpark();
     reapRetiredHandles();
+}
+
+void chronolog::StorytellerClient::unparkStory(ChronicleName const& chronicle, StoryName const& story)
+{
+    for(auto const& owned: ownedHandles_)
+    {
+        auto* handle = static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(owned.get());
+        if(handle->chronicleName() == chronicle && handle->storyName() == story)
+            handle->unpark();
+    }
 }
 
 void chronolog::StorytellerClient::reapRetiredHandles()
 {
     for(auto position = ownedHandles_.begin(); position != ownedHandles_.end();)
-        if(static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(position->get())->retiredAndIdle())
+        if(auto* handle = static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(position->get());
+           handle->retiredAndIdle() && !handle->parked())
             position = ownedHandles_.erase(position);
         else
             ++position;
@@ -527,7 +541,11 @@ chronolog::StorytellerClient::initializeStoryHandle(ChronicleName const& chronic
     }
 
     // create new StoryHandleImpl & initialize its keeperClients vector
-    auto ownedHandle = std::make_unique<StoryHandleImpl<RoundRobinKeeperChoice>>(*this, chronicle, story, story_id);
+    auto ownedHandle = std::make_unique<StoryHandleImpl<RoundRobinKeeperChoice>>(*this,
+                                                                                 chronicle,
+                                                                                 story,
+                                                                                 story_id,
+                                                                                 ++nextGeneration_);
     auto* storyHandle = ownedHandle.get();
 
     for(ServiceId const& keeper_service_id: vectorOfKeepers)
@@ -594,7 +612,6 @@ void chronolog::StorytellerClient::removeAcquiredStoryHandle(ChronicleName const
         // pointer invocation must already satisfy the caller lifetime contract.
         // B05/B08 retain these leases in work that outlives its public call.
         acquiredStoryHandles.erase(story_record_iter);
-        reapRetiredHandles();
         LOG_INFO("[StorytellerClient] Successfully removed StoryHandle for Chronicle: '{}' and Story: '{}'.",
                  chronicle,
                  story);
@@ -605,6 +622,65 @@ void chronolog::StorytellerClient::removeAcquiredStoryHandle(ChronicleName const
                     chronicle,
                     story);
     }
+    // The release also ends the story's parked handles, which can be all it
+    // has: a lost story whose new acquire was left unconfirmed has no handle in
+    // the map when its retried release is confirmed.
+    unparkStory(chronicle, story);
+    reapRetiredHandles();
+}
+
+std::vector<chronolog::HeldStory> chronolog::StorytellerClient::heldStories()
+{
+    std::lock_guard<std::mutex> lock(acquiredStoryMapMutex);
+    std::vector<HeldStory> held;
+    for(auto const& entry: acquiredStoryHandles)
+    {
+        auto* handle = static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(entry.second);
+        if(!handle->notHeld())
+            held.push_back({handle->getStoryId(), handle->generation()});
+    }
+    return held;
+}
+
+void chronolog::StorytellerClient::markNotHeld(std::vector<HeldStory> const& stories)
+{
+    std::lock_guard<std::mutex> lock(acquiredStoryMapMutex);
+    for(auto const& entry: acquiredStoryHandles)
+    {
+        auto* handle = static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(entry.second);
+        for(auto const& story: stories)
+            if(handle->generation() == story.generation && !handle->notHeld())
+            {
+                handle->markNotHeld();
+                LOG_WARNING(
+                        "[StorytellerClient] The Visor no longer holds Chronicle: '{}', Story: '{}' for this client",
+                        entry.first.first,
+                        entry.first.second);
+            }
+    }
+}
+
+bool chronolog::StorytellerClient::removeNotHeldStoryHandle(ChronicleName const& chronicle,
+                                                            StoryName const& story,
+                                                            bool released)
+{
+    std::lock_guard<std::mutex> lock(acquiredStoryMapMutex);
+    auto position = acquiredStoryHandles.find({chronicle, story});
+    if(position == acquiredStoryHandles.end())
+        return false;
+    auto* handle = static_cast<StoryHandleImpl<RoundRobinKeeperChoice>*>(position->second);
+    if(!handle->notHeld())
+        return false;
+    handle->invalidate();
+    acquiredStoryHandles.erase(position);
+    if(released)
+    {
+        unparkStory(chronicle, story);
+        reapRetiredHandles();
+    }
+    else
+        handle->park();
+    return true;
 }
 
 /////////////////

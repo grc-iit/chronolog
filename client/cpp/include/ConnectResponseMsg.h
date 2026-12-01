@@ -13,16 +13,21 @@ class ConnectResponseMsg
 {
     int error_code;
     ClientId clientId;
+    // The visor's acquisition lease, in seconds, so the client can renew
+    // from Connect on; 0 when the Connect failed.
+    uint32_t lease_secs;
 
 public:
     ConnectResponseMsg()
         : error_code(chronolog::CL_SUCCESS)
         , clientId(0)
+        , lease_secs(0)
     {}
 
-    ConnectResponseMsg(int code, ClientId const& client_id)
+    ConnectResponseMsg(int code, ClientId const& client_id, uint32_t lease = 0)
         : error_code(code)
         , clientId(client_id)
+        , lease_secs(lease)
     {}
 
     ~ConnectResponseMsg() = default;
@@ -31,11 +36,14 @@ public:
 
     ClientId const& getClientId() const { return clientId; }
 
+    uint32_t getLeaseSecs() const { return lease_secs; }
+
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)
     {
         serT & error_code;
         serT & clientId;
+        serT & lease_secs;
     }
 };
 
@@ -44,7 +52,8 @@ public:
 
 inline std::ostream& operator<<(std::ostream& out, chronolog::ConnectResponseMsg const& msg)
 {
-    out << "ConnectResponseMsg{" << msg.getErrorCode() << "}{client_id:" << msg.getClientId() << "}";
+    out << "ConnectResponseMsg{" << msg.getErrorCode() << "}{client_id:" << msg.getClientId()
+        << "}{lease_secs:" << msg.getLeaseSecs() << "}";
     return out;
 }
 

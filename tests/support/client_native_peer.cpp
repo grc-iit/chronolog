@@ -2,6 +2,7 @@
 #include <chronolog_client.h>
 #include <ConnectResponseMsg.h>
 #include <AcquireStoryResponseMsg.h>
+#include <RenewAcquisitionsResponseMsg.h>
 #include <margo.h>
 #include <thallium.hpp>
 #include <thallium/serialization/stl/string.hpp>
@@ -48,7 +49,7 @@ int main(int argc, char** argv)
                     if(!state->registeredClient.compare_exchange_strong(absent, id))
                         status = CL_ERR_INVALID_ARG;
                 }
-                req.respond(ConnectResponseMsg(status, id));
+                req.respond(ConnectResponseMsg(status, id, state->leaseSecs.load()));
             },
             provider));
     calls.push_back(engine.define(
@@ -66,6 +67,24 @@ int main(int argc, char** argv)
                     state->registeredClient.compare_exchange_strong(id, 0);
                 }
                 req.respond(CL_SUCCESS);
+            },
+            provider));
+    calls.push_back(engine.define(
+            "RenewAcquisitions",
+            [state, mid](thallium::request const& req, ClientId, std::vector<StoryId> const& stories)
+            {
+                unsigned index = state->renewals.load();
+                if(index < 8)
+                    state->renewalTimesNs[index] = std::chrono::steady_clock::now().time_since_epoch().count();
+                state->lastRenewalSize = static_cast<unsigned>(stories.size());
+                state->lastRenewalStory = stories.empty() ? 0 : stories.front();
+                ++state->renewals;
+                if(auto delay = state->renewalDelayMs.load())
+                    margo_thread_sleep(mid, delay);
+                req.respond(
+                        RenewAcquisitionsResponseMsg(state->renewalStatus.load(),
+                                                     state->renewNotHeld.load() ? stories : std::vector<StoryId>{}));
+                ++state->renewalReplies;
             },
             provider));
     calls.push_back(engine.define(
@@ -247,10 +266,11 @@ int main(int argc, char** argv)
                 auto assigned = roster;
                 if(clock && state->keeperCount.load() < assigned.size())
                     assigned.resize(state->keeperCount.load());
-                req.respond(
-                        AcquireStoryResponseMsg(state->acquireStatus.load(),
-                                                clock && story != "a" ? 2 : 1,
-                                                clock || state->roster.load() ? assigned : std::vector<ServiceId>{}));
+                req.respond(AcquireStoryResponseMsg(state->acquireStatus.load(),
+                                                    clock && story != "a" ? 2 : 1,
+                                                    clock || state->roster.load() ? assigned : std::vector<ServiceId>{},
+                                                    ServiceId(),
+                                                    state->leaseSecs.load()));
             },
             provider));
     if(write(199, &port, sizeof(port)) != sizeof(port))

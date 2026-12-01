@@ -61,6 +61,17 @@ TEST(KeeperRestartStories, OnlyStoriesOfTheKeepersGroupAreListed)
     EXPECT_TRUE(storiesToStartOnRegistration(active, 3).empty());
 }
 
+// Held starts leave the K + 4 slots an acquire in the group needs, and still
+// get one slot on a runtime too small to leave them.
+TEST(KeeperRestartStories, HeldStartBudgetLeavesAnAcquiresSlots)
+{
+    EXPECT_EQ(chronolog::heldStartBudget(32, 3), 25u);
+    EXPECT_EQ(chronolog::heldStartBudget(12, 0), 8u);
+    EXPECT_EQ(chronolog::heldStartBudget(8, 3), 1u);
+    EXPECT_EQ(chronolog::heldStartBudget(7, 3), 1u);
+    EXPECT_EQ(chronolog::heldStartBudget(4, 3), 1u);
+}
+
 // On a fresh deployment no client holds a story yet, so a keeper registering
 // for the first time is sent nothing.
 TEST(KeeperRestartStories, NothingIsListedWhenNoStoryIsActive)

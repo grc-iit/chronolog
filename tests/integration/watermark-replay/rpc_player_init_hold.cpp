@@ -1,4 +1,4 @@
-// Test-only: retain the actual second Player constructor call until release.
+// Test-only: retain a selected Player constructor call until release.
 #include <margo.h>
 #include <dlfcn.h>
 #include <atomic>
@@ -29,8 +29,10 @@ extern "C" margo_instance_id margo_init_ext(char const* address, int mode, margo
     auto length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
     std::string path = length > 0 ? std::string(executable, static_cast<size_t>(length)) : std::string();
     auto gate = std::getenv("CHRONOLOG_TEST_PLAYER_INIT_HOLD");
+    auto selectedCall = std::getenv("CHRONOLOG_TEST_PLAYER_INIT_CALL");
+    auto const holdCall = selectedCall && std::string(selectedCall) == "3" ? 3u : 2u;
     bool const held = gate && *gate && path.size() >= 14 && path.compare(path.size() - 14, 14, "/chrono-player") == 0 &&
-                      ++calls == 2;
+                      ++calls == holdCall;
     if(held)
     {
         using Self = int (*)(ABT_thread*);

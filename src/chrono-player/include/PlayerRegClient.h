@@ -23,9 +23,10 @@ public:
     static PlayerRegistryClient* CreateRegistryClient(std::shared_ptr<rpc::RpcBulkOwner> const& owner,
                                                       std::string const& address,
                                                       uint16_t provider,
-                                                      rpc::RpcDeadline const& deadline)
+                                                      rpc::RpcDeadline const& deadline,
+                                                      std::shared_ptr<thallium::engine> const& sendingEngine = {})
     {
-        auto session = rpc::RegistrySession::Create(owner, "player", address, provider, deadline);
+        auto session = rpc::RegistrySession::Create(owner, "player", address, provider, deadline, sendingEngine);
         return session ? new PlayerRegistryClient(std::move(session), owner->policy) : nullptr;
     }
     int send_register_msg(PlayerRegistrationMsg const& message)
@@ -46,13 +47,31 @@ public:
     {
         return session_->send(rpc::RegistrySession::Unregister, id, deadline);
     }
-    void send_stats_msg(PlayerStatsMsg const& message)
+    // Starts a stats message without waiting; main never waits for a stats
+    // RPC before TERM. take_stats_reply() gives the visor's answer:
+    // CL_SUCCESS, or CL_ERR_NOT_REGISTERED from a visor that does not know
+    // this process.
+    int start_stats_msg(PlayerStatsMsg const& message)
     {
-        // Coalesce one active send; main never waits for a stats RPC before TERM.
-        session_->send(rpc::RegistrySession::Stats,
-                       message,
-                       rpc::RpcDeadline::after(std::chrono::milliseconds(policy_.attempt_ms)),
-                       false);
+        return session_->start(rpc::RegistrySession::Stats,
+                               message,
+                               rpc::RpcDeadline::after(std::chrono::milliseconds(policy_.attempt_ms)));
+    }
+    std::optional<rpc::RegistrySession::Reply> take_stats_reply()
+    {
+        return session_->take(rpc::RegistrySession::Stats);
+    }
+    // Registers again, without waiting, after the visor stopped knowing this
+    // process; take_register_reply() gives the outcome.
+    int start_register_again_msg(PlayerRegistrationMsg const& message)
+    {
+        return session_->start(rpc::RegistrySession::Register,
+                               message,
+                               rpc::RpcDeadline::after(std::chrono::milliseconds(policy_.attempt_ms)));
+    }
+    std::optional<rpc::RegistrySession::Reply> take_register_reply()
+    {
+        return session_->take(rpc::RegistrySession::Register);
     }
     ~PlayerRegistryClient() = default;
 

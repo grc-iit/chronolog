@@ -124,7 +124,7 @@ class ManagedStopBarrier
         IO::identity(record, status.get());
         auto native = IO::field(status.get(), "native_proof");
         IO::require(number(native, "generation") == number(value.get(), "native_generation") &&
-                            number(native, "initialized_mids") == 3 && number(native, "finalized_mids") == 0,
+                            number(native, "initialized_mids") == 4 && number(native, "finalized_mids") == 0,
                     "Player ingestion native dependencies changed");
         return value;
     }
@@ -269,7 +269,7 @@ class ManagedStopBarrier
         auto generation = number(native, "generation");
         IO::require(json_object_is_type(succeeded, json_type_boolean) && !json_object_get_boolean(succeeded) &&
                             json_object_is_type(interrupted, json_type_boolean) &&
-                            json_object_get_boolean(interrupted) && mids >= 1 && mids <= 2 && generation > 0,
+                            json_object_get_boolean(interrupted) && mids >= 1 && mids <= 3 && generation > 0,
                     "Partial Player lacks explicit interrupted-start proof");
         auto drain = playerDrain(record, generation);
         IO::require(IO::string(value, "drain_id") == drain, "Partial Player drain identity mismatch");
@@ -303,8 +303,8 @@ class ManagedStopBarrier
                             IO::string(value.get(), "state") == "Stopped" && number(value.get(), "status") == 0,
                     "Final dependency is not normally Stopped");
         auto native = IO::field(value.get(), "native_proof");
-        int64_t mids = role == "grapher" ? 2 : 3;
-        if(role == "player" && number(native, "initialized_mids") != 3)
+        int64_t mids = role == "grapher" ? 3 : 4;
+        if(role == "player" && number(native, "initialized_mids") != 4)
             mids = failedPlayer(record, value.get(), native, item);
         for(auto count: {"initialized_mids",
                          "finalized_mids",
@@ -556,7 +556,7 @@ public:
             proof.base(config, group, generation, "player");
             auto own = IO::parse(IO::bytes(proof.config_ + ".lifecycle.json"));
             auto native = IO::field(own.get(), "native_proof");
-            IO::require(number(native, "initialized_mids") == 3 && number(native, "finalized_mids") == 0,
+            IO::require(number(native, "initialized_mids") == 4 && number(native, "finalized_mids") == 0,
                         "All Player ingestion MIDs must remain alive");
             IO::require(endpoint == proof.playerTarget(own.get()), "Player query endpoint mismatch");
             Json output(json_object_new_object(), [](json_object* value) { json_object_put(value); });
@@ -679,8 +679,8 @@ public:
             auto path = proof.config_ + ".public-quiesced.json";
             if(std::filesystem::exists(path))
                 return IO::bytes(path) == encoded;
-            IO::require(number(IO::field(own.get(), "native_proof"), "initialized_mids") == 2,
-                        "Both actual Visor MIDs must exist before public proof");
+            IO::require(number(IO::field(own.get(), "native_proof"), "initialized_mids") == 3,
+                        "All three Visor MIDs must exist before public proof");
             IO::require(endpoint == proof.visorTarget(own.get()), "Visor registry endpoint mismatch");
             return atomic(path, record);
         }
