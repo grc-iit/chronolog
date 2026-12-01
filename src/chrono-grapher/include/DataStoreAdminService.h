@@ -94,7 +94,8 @@ public:
     void DestroyStory(tl::request const& request,
                       std::string const& chronicle_name,
                       std::string const& story_name,
-                      StoryId const& story_id)
+                      StoryId const& story_id,
+                      std::string const& destroyRequest)
     {
         auto owner = owner_.lock();
         auto entry = owner ? owner->enterPublic() : std::optional<rpc::RpcBulkOwner::Entry>{};
@@ -107,7 +108,7 @@ public:
                  chronicle_name,
                  story_name,
                  story_id);
-        int return_code = theDataStore.destroyStory(story_id, chronicle_name, story_name);
+        int return_code = theDataStore.destroyStory(story_id, chronicle_name, story_name, destroyRequest);
         rpc::respond(request, return_code);
     }
 

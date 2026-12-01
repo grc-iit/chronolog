@@ -1,6 +1,7 @@
 #ifndef GRAPHER_DATA_STORE_H
 #define GRAPHER_DATA_STORE_H
 
+#include <GrapherStatsMsg.h>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -95,7 +96,10 @@ public:
     // injected ChronoGrapherExtractionChain reference. The RPC returns as
     // soon as the task is enqueued; ordering between persistence and deletion
     // is enforced inside the Grapher.
-    int destroyStory(StoryId const&, ChronicleName const& chronicle, StoryName const& story);
+    int destroyStory(StoryId const&,
+                     ChronicleName const& chronicle,
+                     StoryName const& story,
+                     std::string const& destroyRequest = {});
 
     // Async destroy of every story in a chronicle. Same ordering contract as
     // destroyStory: the worker waits for extraction to drain all enqueued
@@ -109,7 +113,7 @@ public:
     // acknowledgeFinishedDestroys.
     struct FinishedDestroys
     {
-        std::vector<StoryId> stories;
+        std::vector<FinishedDestroy> stories;
         uint64_t upTo = 0;
     };
     FinishedDestroys finishedDestroys() const;
@@ -160,6 +164,7 @@ private:
         };
 
         Kind kind;
+        std::string destroyRequest;
         ChronicleName chronicleName;
         StoryName storyName; // only meaningful for Kind::Story
         // which files the deletion covers, fixed when the destroy arrives: the
@@ -176,7 +181,7 @@ private:
     // true once the extraction queue is idle, false when the worker is told
     // to exit first
     bool drainExtractionQueueOrTimeout();
-    void destroyFinished(std::vector<StoryId> const& story_ids);
+    void destroyFinished(std::vector<StoryId> const& story_ids, std::string const& request);
 
     std::atomic<std::size_t> nativeHandles_{0};
     std::atomic<DataStoreState> state;
@@ -221,7 +226,7 @@ private:
     // Finished destroys not yet taken by the visor, each with the sequence
     // number of its latest finish (see acknowledgeFinishedDestroys).
     mutable std::mutex finishedDestroysMutex;
-    std::unordered_map<StoryId, uint64_t> finishedDestroyList;
+    std::map<FinishedDestroy, uint64_t> finishedDestroyList;
     uint64_t finishedDestroySequence = 0;
 };
 

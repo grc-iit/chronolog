@@ -157,6 +157,7 @@ struct AdminArguments
     StoryId id = 0;
     uint64_t start = 0;
     std::vector<ServiceId> keepers;
+    std::string destroyRequest = {};
 };
 struct AdminCompletion
 {

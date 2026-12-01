@@ -350,10 +350,11 @@ public:
     // once every delete has committed (a row already gone counts). It runs on
     // an RpcRuntime worker, never on the stats handler's ULT.
     using FinishedDestroyHandler =
-            std::function<int(RecordingGroupId, std::vector<StoryId> const&, rpc::RpcDeadline const&)>;
+            std::function<int(RecordingGroupId, std::vector<FinishedDestroy> const&, rpc::RpcDeadline const&)>;
     void attachCatalog(std::shared_ptr<VisorCatalogStore> const&, FinishedDestroyHandler);
     // The story has a pending_destroys row left, for any group.
     bool hasPendingDestroys(StoryId);
+    bool matchesPendingDestroy(RecordingGroupId, FinishedDestroy const&);
     // Drops the rows the handler deleted.
     void forgetPendingDestroys(RecordingGroupId, std::vector<StoryId> const&);
 
@@ -448,6 +449,7 @@ private:
     struct PendingDestroy
     {
         std::string chronicle, story;
+        std::string request;
         std::shared_ptr<DestroySend> sent;
         // Queued waves that hold the row and have not reserved its send.
         int queuedWaves = 0;

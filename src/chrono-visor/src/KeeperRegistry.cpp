@@ -5,6 +5,7 @@
 #include <deque>
 #include <limits>
 #include <optional>
+#include <random>
 #include <ctime>
 #include <cstdlib>
 #include <unistd.h>
@@ -986,7 +987,8 @@ std::vector<KeeperRegistry::HeldDestroy> KeeperRegistry::reserveHeldDestroys(Hel
                                                    row->second.story,
                                                    row->first.first,
                                                    0,
-                                                   {}},
+                                                   {},
+                                                   row->second.request},
                                     wave.client,
                                     std::move(completion),
                                     std::move(token)});
@@ -2351,6 +2353,7 @@ int KeeperRegistry::notifyAllGraphersOfStoryDestruction(ChronicleName const& chr
     // takes this destroy as its latest send before it goes out: the grapher
     // can finish it and report it before every grapher has answered here.
     std::vector<std::shared_ptr<DestroySend>> sends(clients.size());
+    std::vector<std::string> requests(clients.size());
     {
         std::lock_guard<std::mutex> lock(registryLock);
         for(std::size_t i = 0; i < clients.size(); ++i)
@@ -2358,16 +2361,18 @@ int KeeperRegistry::notifyAllGraphersOfStoryDestruction(ChronicleName const& chr
             {
                 sends[i] = std::make_shared<DestroySend>(clients[i]);
                 row->second.sent = sends[i];
+                requests[i] = row->second.request;
             }
     }
     std::vector<rpc::RpcPending<int>> pending;
     for(std::size_t i = 0; i < clients.size(); ++i)
         pending.push_back(adminRuntime->runtime.submit<int>(
                 std::move(reservations[i]),
-                std::make_shared<AdminWork>(clients[i],
-                                            AdminArguments{AdminAction::DestroyStory, chronicle, story, id, 0, {}},
-                                            std::make_shared<AdminCompletion>(),
-                                            shared_from_this())));
+                std::make_shared<AdminWork>(
+                        clients[i],
+                        AdminArguments{AdminAction::DestroyStory, chronicle, story, id, 0, {}, requests[i]},
+                        std::make_shared<AdminCompletion>(),
+                        shared_from_this())));
     // Once sent, a destroy that any grapher did not confirm stays pending and
     // is sent again later, so the caller is never told it failed: a grapher
     // may have deleted its files, and the next create or acquire of the name
@@ -2496,6 +2501,16 @@ int KeeperRegistry::notifyAllGraphersOfChronicleDestruction(ChronicleName const&
     return status;
 }
 
+// Regenerate the request when restoring a row so a report held across a visor
+// restart cannot complete the new send. Retries of a live row keep its request.
+static std::string newDestroyRequest()
+{
+    std::random_device random;
+    std::string request = std::to_string(random());
+    for(unsigned i = 1; i < 4; ++i) request += "-" + std::to_string(random());
+    return request;
+}
+
 void KeeperRegistry::restoreUnconfirmedDestructions(CatalogSnapshot const& snapshot)
 {
     // Only Unconfirmed is #750's marker. A Confirmed destroy was confirmed by
@@ -2511,7 +2526,7 @@ void KeeperRegistry::restoreUnconfirmedDestructions(CatalogSnapshot const& snaps
     knownGroups.insert(snapshot.recording_groups.begin(), snapshot.recording_groups.end());
     for(auto const& row: snapshot.pending_destroys)
         pendingDestroys.emplace(std::make_pair(row.story, row.group),
-                                PendingDestroy{row.chronicle, row.story_name, {}});
+                                PendingDestroy{row.chronicle, row.story_name, newDestroyRequest(), {}});
     if(!snapshot.pending_destroys.empty())
         LOG_INFO("[ChronoProcessRegistry] {} destroys are pending for recording groups whose grapher was not "
                  "registered; each is sent when that grapher registers",
@@ -2545,7 +2560,9 @@ void KeeperRegistry::addPendingDestroys(std::vector<CatalogPendingDestroy> const
     for(auto const& row: rows)
     {
         auto key = std::make_pair(row.story, row.group);
-        auto entry = pendingDestroys.emplace(key, PendingDestroy{row.chronicle, row.story_name, {}}).first;
+        auto entry =
+                pendingDestroys.emplace(key, PendingDestroy{row.chronicle, row.story_name, newDestroyRequest(), {}})
+                        .first;
         // Registered after the destroy listed the groups: its registration
         // did not see this row, so it is sent now, as at a registration.
         auto group = recordingGroups.find(row.group);
@@ -2588,6 +2605,13 @@ bool KeeperRegistry::hasPendingDestroys(StoryId id)
     std::lock_guard<std::mutex> lock(registryLock);
     auto row = pendingDestroys.lower_bound(std::make_pair(id, RecordingGroupId(0)));
     return row != pendingDestroys.end() && row->first.first == id;
+}
+
+bool KeeperRegistry::matchesPendingDestroy(RecordingGroupId group, FinishedDestroy const& report)
+{
+    std::lock_guard<std::mutex> lock(registryLock);
+    auto row = pendingDestroys.find({report.first, group});
+    return row != pendingDestroys.end() && row->second.request == report.second;
 }
 
 void KeeperRegistry::forgetPendingDestroys(RecordingGroupId group, std::vector<StoryId> const& stories)
@@ -2946,11 +2970,11 @@ struct FinishedDestroysWork final: chl::rpc::OwnedRpcWork<int>
 {
     chl::KeeperRegistry::FinishedDestroyHandler handler;
     chl::RecordingGroupId group;
-    std::vector<chl::StoryId> stories;
+    std::vector<chl::FinishedDestroy> stories;
     std::function<void()> release;
     FinishedDestroysWork(chl::KeeperRegistry::FinishedDestroyHandler h,
                          chl::RecordingGroupId g,
-                         std::vector<chl::StoryId> s,
+                         std::vector<chl::FinishedDestroy> s,
                          std::function<void()> r)
         : handler(std::move(h))
         , group(g)
@@ -2973,7 +2997,7 @@ int chl::KeeperRegistry::answerGrapherStats(GrapherStatsMsg const& stats)
     if(is_shutting_down())
         return CL_ERR_UNKNOWN;
     RecordingGroupId const id = stats.getGrapherIdCard().getGroupId();
-    std::vector<StoryId> finished;
+    std::vector<FinishedDestroy> finished;
     FinishedDestroyHandler handler;
     {
         std::lock_guard<std::mutex> lock(registryLock);
@@ -2986,25 +3010,18 @@ int chl::KeeperRegistry::answerGrapherStats(GrapherStatsMsg const& stats)
         grapher->lastStatsTime = std::chrono::steady_clock::now().time_since_epoch().count();
         grapher->activeStoryCount = stats.getActiveStoryCount();
         queueStopResend(HeldRole::Grapher, id, {}, grapher->adminClient, "", "grapher " + grapher->idCardString);
-        // Only a row whose latest send this registration of the grapher
-        // answered CL_SUCCESS: an entry left from an older destroy of the
-        // same story must not clear a row whose destroy has not reached the
-        // grapher. Such an entry can still clear a row whose destroy is
-        // queued there and has not run yet; files a story created again
-        // writes after that are kept, since the grapher fixed the destroy's
-        // scope when it queued it. What is not covered is a grapher crash
-        // between queueing and running that destroy.
-        for(auto story: stats.getFinishedDestroys())
+        for(auto const& report: stats.getFinishedDestroys())
         {
-            auto row = pendingDestroys.find(std::make_pair(story, id));
-            if(row == pendingDestroys.end() || !row->second.sent || row->second.sent->client != grapher->adminClient)
+            auto row = pendingDestroys.find({report.first, id});
+            if(row == pendingDestroys.end() || row->second.request != report.second || !row->second.sent ||
+               row->second.sent->client != grapher->adminClient)
                 continue;
             auto& sent = *row->second.sent;
             // done first: the completion stores confirmed before done, so a
             // send answered between the two loads is seen as confirmed.
             bool const done = sent.done.load(std::memory_order_acquire);
             if(sent.confirmed.load(std::memory_order_acquire))
-                finished.push_back(story);
+                finished.push_back(report);
             else if(!done)
                 // The grapher may have finished this send and reported it
                 // before its answer was read here. The entry is taken all the
@@ -3017,7 +3034,9 @@ int chl::KeeperRegistry::answerGrapherStats(GrapherStatsMsg const& stats)
         std::vector<std::pair<StoryId, RecordingGroupId>> resend;
         for(auto& [key, row]: pendingDestroys)
             if(key.second == id && needsSend(row, grapher->adminClient) &&
-               std::find(finished.begin(), finished.end(), key.first) == finished.end())
+               std::none_of(finished.begin(),
+                            finished.end(),
+                            [&](auto const& report) { return report.first == key.first; }))
             {
                 resend.push_back(key);
                 ++row.queuedWaves;
