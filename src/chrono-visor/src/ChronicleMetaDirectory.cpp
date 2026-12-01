@@ -746,35 +746,34 @@ int ChronicleMetaDirectory::destroy_chronicle_pending(std::string const& chronic
     return chronolog::CL_SUCCESS;
 }
 
-int ChronicleMetaDirectory::confirm_story_destroy(std::string const& chronicle_name, std::string const& story_name)
+chl::CatalogDestroyConfirmation ChronicleMetaDirectory::confirm_story_destroy(std::string const& chronicle_name,
+                                                                              std::string const& story_name)
 {
     std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
-    int stored = store_.setDestroyConfirmed(Chronicle::storyIdOf(chronicle_name, story_name));
-    if(stored == chronolog::CL_SUCCESS || stored == chl::CATALOG_NO_PENDING_ROWS ||
-       stored == chronolog::CL_ERR_NOT_EXIST)
+    auto stored = store_.setDestroyConfirmed(Chronicle::storyIdOf(chronicle_name, story_name));
+    if(stored.status == chronolog::CL_SUCCESS || stored.status == chronolog::CL_ERR_NOT_EXIST)
         return stored;
     LOG_ERROR("[ChronicleMetaDirectory] Cannot confirm the destroy of StoryName={} in ChronicleName={} in the "
               "catalog: {}",
               story_name.c_str(),
               chronicle_name.c_str(),
-              stored);
-    return chronolog::CL_ERR_UNKNOWN;
+              stored.status);
+    return {chronolog::CL_ERR_UNKNOWN};
 }
 
-int ChronicleMetaDirectory::confirm_chronicle_destroy(std::string const& chronicle_name)
+chl::CatalogDestroyConfirmation ChronicleMetaDirectory::confirm_chronicle_destroy(std::string const& chronicle_name)
 {
     std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
     uint64_t cid = chl::catalogChronicleIdOf(chronicle_name);
-    int stored = store_.setChronicleDestroyConfirmed(cid);
-    if(stored == chronolog::CL_SUCCESS)
+    auto stored = store_.setChronicleDestroyConfirmed(cid);
+    if(stored.status == chronolog::CL_SUCCESS && stored.hasPendingRows)
         confirmedChronicles_.insert(cid);
-    if(stored == chronolog::CL_SUCCESS || stored == chl::CATALOG_NO_PENDING_ROWS ||
-       stored == chronolog::CL_ERR_NOT_EXIST)
+    if(stored.status == chronolog::CL_SUCCESS || stored.status == chronolog::CL_ERR_NOT_EXIST)
         return stored;
     LOG_ERROR("[ChronicleMetaDirectory] Cannot confirm the destroy of ChronicleName={} in the catalog: {}",
               chronicle_name.c_str(),
-              stored);
-    return chronolog::CL_ERR_UNKNOWN;
+              stored.status);
+    return {chronolog::CL_ERR_UNKNOWN};
 }
 
 bool ChronicleMetaDirectory::chronicle_destroy_confirmed(std::string const& chronicle_name)

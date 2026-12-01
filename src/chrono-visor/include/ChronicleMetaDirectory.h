@@ -127,14 +127,13 @@ public:
                                   std::vector<chronolog::RecordingGroupId> const& unregistered,
                                   std::vector<chronolog::CatalogPendingDestroy>& rows);
 
-    // Every registered grapher confirmed the destroy. CL_SUCCESS: pending rows
-    // remain and the flag is now Confirmed, so the name stays until the last
-    // row goes. chronolog::CATALOG_NO_PENDING_ROWS or CL_ERR_NOT_EXIST: no row
-    // remains, and the caller removes the name. CL_ERR_UNKNOWN when the store
-    // failed.
-    int confirm_story_destroy(std::string const& chronicle_name, std::string const& story_name);
-
-    int confirm_chronicle_destroy(std::string const& chronicle_name);
+    // Every registered grapher confirmed. If rows remain, the flag moves to
+    // Confirmed and the name stays until the last row goes. With no rows or
+    // CL_ERR_NOT_EXIST, the caller removes the name. Other failures leave
+    // the name in place.
+    chronolog::CatalogDestroyConfirmation confirm_story_destroy(std::string const& chronicle_name,
+                                                                std::string const& story_name);
+    chronolog::CatalogDestroyConfirmation confirm_chronicle_destroy(std::string const& chronicle_name);
 
     // The chronicle's destroy is Confirmed with pending rows left: no story of
     // it is created, acquired or destroyed on its own until they are gone.

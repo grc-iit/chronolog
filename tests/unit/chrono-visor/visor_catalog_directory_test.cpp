@@ -365,11 +365,11 @@ TEST_P(VisorCatalog, ConfirmedDestroyFlagDoesNotSeedTheMarker)
     ASSERT_EQ(store->inner.insertChronicle(chronicleId("gone"), "gone"), CL_SUCCESS);
     ASSERT_EQ(store->inner.insertStory(storyIdOf("gone", "s"), chronicleId("gone"), "gone", "s"), CL_SUCCESS);
     ASSERT_EQ(store->inner.destroyChroniclePending(chronicleId("gone"), {9}), CL_SUCCESS);
-    ASSERT_EQ(store->inner.setChronicleDestroyConfirmed(chronicleId("gone")), CL_SUCCESS);
+    ASSERT_EQ(store->inner.setChronicleDestroyConfirmed(chronicleId("gone")).status, CL_SUCCESS);
     ASSERT_EQ(store->inner.insertChronicle(chronicleId("kept"), "kept"), CL_SUCCESS);
     ASSERT_EQ(store->inner.insertStory(storyIdOf("kept", "s"), chronicleId("kept"), "kept", "s"), CL_SUCCESS);
     ASSERT_EQ(store->inner.destroyStoryPending(storyIdOf("kept", "s"), "kept", "s", {9}), CL_SUCCESS);
-    ASSERT_EQ(store->inner.setDestroyConfirmed(storyIdOf("kept", "s")), CL_SUCCESS);
+    ASSERT_EQ(store->inner.setDestroyConfirmed(storyIdOf("kept", "s")).status, CL_SUCCESS);
     VisorClientPortal portal(store);
     load(portal);
     attach(portal);

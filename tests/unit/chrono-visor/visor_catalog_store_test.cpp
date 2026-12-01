@@ -833,7 +833,7 @@ TYPED_TEST(CatalogStoreV2, PendingDestroyOfAHeldStoryIsRefused)
 {
     auto* store = this->store.get();
     ASSERT_EQ(store->destroyStoryPending(this->s, "c", "s", {1}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setDestroyConfirmed(this->s), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setDestroyConfirmed(this->s).status, chl::CL_SUCCESS);
     ASSERT_EQ(store->insertAcquisition({this->s, 7, 2, 300}), chl::CL_SUCCESS);
     chl::CatalogSnapshot const before = loadOrFail(*store);
     // The last row would delete a held story: refused, nothing changes.
@@ -923,14 +923,18 @@ TYPED_TEST(CatalogStoreV2, DestroyStoryPendingWithAnUnknownGroupChangesNothing)
 TYPED_TEST(CatalogStoreV2, SetDestroyConfirmedMovesOnlyAFlaggedRow)
 {
     auto* store = this->store.get();
-    EXPECT_EQ(store->setDestroyConfirmed(this->s), chl::CL_ERR_NOT_EXIST);
-    EXPECT_EQ(store->setChronicleDestroyConfirmed(this->c), chl::CL_ERR_NOT_EXIST);
-    EXPECT_EQ(store->setDestroyConfirmed(chl::storyIdOf("c", "missing")), chl::CL_ERR_NOT_EXIST);
-    EXPECT_EQ(store->setChronicleDestroyConfirmed(chl::catalogChronicleIdOf("missing")), chl::CL_ERR_NOT_EXIST);
+    EXPECT_EQ(store->setDestroyConfirmed(this->s).status, chl::CL_ERR_NOT_EXIST);
+    EXPECT_EQ(store->setChronicleDestroyConfirmed(this->c).status, chl::CL_ERR_NOT_EXIST);
+    EXPECT_EQ(store->setDestroyConfirmed(chl::storyIdOf("c", "missing")).status, chl::CL_ERR_NOT_EXIST);
+    EXPECT_EQ(store->setChronicleDestroyConfirmed(chl::catalogChronicleIdOf("missing")).status, chl::CL_ERR_NOT_EXIST);
     ASSERT_EQ(store->destroyStoryPending(this->s, "c", "s", {1}), chl::CL_SUCCESS);
     ASSERT_EQ(store->destroyChroniclePending(this->d, {2}), chl::CL_SUCCESS);
-    EXPECT_EQ(store->setDestroyConfirmed(this->s), chl::CL_SUCCESS);
-    EXPECT_EQ(store->setChronicleDestroyConfirmed(this->d), chl::CL_SUCCESS);
+    auto confirmedStory = store->setDestroyConfirmed(this->s);
+    EXPECT_EQ(confirmedStory.status, chl::CL_SUCCESS);
+    EXPECT_TRUE(confirmedStory.hasPendingRows);
+    auto confirmedChronicle = store->setChronicleDestroyConfirmed(this->d);
+    EXPECT_EQ(confirmedChronicle.status, chl::CL_SUCCESS);
+    EXPECT_TRUE(confirmedChronicle.hasPendingRows);
     this->reopen();
     store = this->store.get();
     // The state survives a reopen; a v1-style set back to unconfirmed works.
@@ -963,7 +967,7 @@ TYPED_TEST(CatalogStoreV2, LastPendingRowDeletesTheCatalogRowOnlyAtState2)
     // State 2: the last row deletes the story; the chronicle was not being
     // destroyed, so it stays.
     ASSERT_EQ(store->destroyStoryPending(this->t, "c", "t", {1, 2}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setDestroyConfirmed(this->t), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setDestroyConfirmed(this->t).status, chl::CL_SUCCESS);
     EXPECT_EQ(store->deletePendingDestroy(this->t, 1, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
     // One row left: the name is still held and cannot be created again.
@@ -992,7 +996,7 @@ TYPED_TEST(CatalogStoreV2, ConfirmedChronicleGoesWithItsLastStory)
     // and the chronicle with the last story. Until then the chronicle stays,
     // flagged, while another story keeps it.
     ASSERT_EQ(store->destroyChroniclePending(this->c, {1, 2}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c).status, chl::CL_SUCCESS);
     EXPECT_EQ(insertChronicle(*store, "c"), chl::CL_ERR_CHRONICLE_EXISTS);
     EXPECT_EQ(store->deletePendingDestroy(this->s, 1, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
@@ -1048,7 +1052,7 @@ TYPED_TEST(CatalogStoreV2, UnconfirmedStoryInAConfirmedChronicleKeepsItsRow)
     // The chronicle destroy of d: a row for u with group 2, then confirmed by
     // every registered grapher.
     ASSERT_EQ(store->destroyChroniclePending(this->d, {2}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d).status, chl::CL_SUCCESS);
     // A story v is created in d and destroyed with group 3 not registered;
     // its registered grapher has not confirmed.
     ASSERT_EQ(insertStory(*store, "d", "v"), chl::CL_SUCCESS);
@@ -1079,11 +1083,11 @@ TYPED_TEST(CatalogStoreV2, ForgetGroupDeletesConfirmedStoriesItLeavesWithoutRows
     // s at state 2 with rows for groups 1 and 2; t at state 2 with a row for
     // group 1 only; u's chronicle d at state 2 with a row for group 1 only.
     ASSERT_EQ(store->destroyStoryPending(this->s, "c", "s", {1, 2}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setDestroyConfirmed(this->s), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setDestroyConfirmed(this->s).status, chl::CL_SUCCESS);
     ASSERT_EQ(store->destroyStoryPending(this->t, "c", "t", {1}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setDestroyConfirmed(this->t), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setDestroyConfirmed(this->t).status, chl::CL_SUCCESS);
     ASSERT_EQ(store->destroyChroniclePending(this->d, {1}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d).status, chl::CL_SUCCESS);
 
     EXPECT_EQ(store->forgetRecordingGroup(1), chl::CL_SUCCESS);
     this->reopen();
@@ -1112,7 +1116,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleDestroyCoversAStoryLeftUnconfirmed)
 
     // Every registered grapher confirms the chronicle destroy; then group 3
     // reports u, which deletes u and the chronicle.
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d).status, chl::CL_SUCCESS);
     auto deleted = chl::PendingDestroyDeleted::Row;
     EXPECT_EQ(store->deletePendingDestroy(this->u, 3, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::StoryAndChronicle);
@@ -1129,7 +1133,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleDestroyKeepsAStoryConfirmed)
 {
     auto* store = this->store.get();
     ASSERT_EQ(store->destroyStoryPending(this->s, "c", "s", {1}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setDestroyConfirmed(this->s), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setDestroyConfirmed(this->s).status, chl::CL_SUCCESS);
     ASSERT_EQ(store->destroyStoryPending(this->t, "c", "t", {}), chl::CL_SUCCESS);
     ASSERT_EQ(store->destroyChroniclePending(this->c, {}), chl::CL_SUCCESS);
     this->reopen();
@@ -1138,7 +1142,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleDestroyKeepsAStoryConfirmed)
 
     // s's row keeps the chronicle; its report deletes s, and t, which has no
     // row and is covered by the chronicle's destroy, goes with the chronicle.
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c).status, chl::CL_SUCCESS);
     auto deleted = chl::PendingDestroyDeleted::Row;
     EXPECT_EQ(store->deletePendingDestroy(this->s, 1, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::StoryAndChronicle);
@@ -1157,16 +1161,20 @@ TYPED_TEST(CatalogStoreV2, ConfirmAfterTheLastRowWentLeavesTheFlag)
     auto deleted = chl::PendingDestroyDeleted::Story;
     EXPECT_EQ(store->deletePendingDestroy(this->s, 3, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
-    EXPECT_EQ(store->setDestroyConfirmed(this->s), chl::CATALOG_NO_PENDING_ROWS);
+    auto confirmedStory = store->setDestroyConfirmed(this->s);
+    EXPECT_EQ(confirmedStory.status, chl::CL_SUCCESS);
+    EXPECT_FALSE(confirmedStory.hasPendingRows);
 
     ASSERT_EQ(store->destroyChroniclePending(this->d, {3}), chl::CL_SUCCESS);
     EXPECT_EQ(store->deletePendingDestroy(this->u, 3, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
-    EXPECT_EQ(store->setChronicleDestroyConfirmed(this->d), chl::CATALOG_NO_PENDING_ROWS);
+    auto confirmedChronicle = store->setChronicleDestroyConfirmed(this->d);
+    EXPECT_EQ(confirmedChronicle.status, chl::CL_SUCCESS);
+    EXPECT_FALSE(confirmedChronicle.hasPendingRows);
 
     // A flag that is None is still CL_ERR_NOT_EXIST, rows or not.
-    EXPECT_EQ(store->setDestroyConfirmed(this->t), chl::CL_ERR_NOT_EXIST);
-    EXPECT_EQ(store->setDestroyConfirmed(this->u), chl::CL_ERR_NOT_EXIST);
+    EXPECT_EQ(store->setDestroyConfirmed(this->t).status, chl::CL_ERR_NOT_EXIST);
+    EXPECT_EQ(store->setDestroyConfirmed(this->u).status, chl::CL_ERR_NOT_EXIST);
     this->reopen();
     store = this->store.get();
     EXPECT_EQ(sorted(describe(loadOrFail(*store))), sorted({"c", "d*", "c/s*", "c/t", "d/u"}));
@@ -1190,7 +1198,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleGoesWithAStoryWhoseRowWentBeforeTheConfirm)
     auto deleted = chl::PendingDestroyDeleted::Story;
     EXPECT_EQ(store->deletePendingDestroy(this->s, 3, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c).status, chl::CL_SUCCESS);
     this->reopen();
     store = this->store.get();
     EXPECT_EQ(sorted(describe(loadOrFail(*store))), sorted({"c**", "d", "c/s", "c/t", "d/u"}));
@@ -1217,7 +1225,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleGoesWithAStoryWhoseRowWentBeforeTheConfirm)
     ASSERT_EQ(this->store->destroyChroniclePending(this->d, {3}), chl::CL_SUCCESS);
     EXPECT_EQ(this->store->deletePendingDestroy(chl::storyIdOf("d", "v"), 3, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
-    ASSERT_EQ(this->store->setChronicleDestroyConfirmed(this->d), chl::CL_SUCCESS);
+    ASSERT_EQ(this->store->setChronicleDestroyConfirmed(this->d).status, chl::CL_SUCCESS);
     EXPECT_EQ(this->store->forgetRecordingGroup(3), chl::CL_SUCCESS);
     this->reopen();
     chl::CatalogSnapshot const forgotten = loadOrFail(*this->store);
@@ -1242,7 +1250,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleConfirmCoversAStoryDestroyedAfterIt)
 
     // t's row remains, so the chronicle goes to 2, and s goes to 0 in the
     // same transaction.
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c).status, chl::CL_SUCCESS);
     this->reopen();
     store = this->store.get();
     EXPECT_EQ(sorted(describe(loadOrFail(*store))), sorted({"c**", "d", "c/s", "c/t", "d/u"}));
@@ -1264,7 +1272,7 @@ TYPED_TEST(CatalogStoreV2, ChronicleConfirmCoversAStoryWhoseRowIsTheLast)
     auto deleted = chl::PendingDestroyDeleted::Story;
     EXPECT_EQ(store->deletePendingDestroy(this->t, 3, &deleted), chl::CL_SUCCESS);
     EXPECT_EQ(deleted, chl::PendingDestroyDeleted::Row);
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->c).status, chl::CL_SUCCESS);
     this->reopen();
     store = this->store.get();
     EXPECT_EQ(sorted(describe(loadOrFail(*store))), sorted({"c**", "d", "c/s", "c/t", "d/u"}));
@@ -1286,7 +1294,7 @@ TYPED_TEST(CatalogStoreV2, ForgetGroupRefusesToDeleteAHeldStory)
     auto* store = this->store.get();
     // s at 2 with its only row for group 1, held by client 7.
     ASSERT_EQ(store->destroyStoryPending(this->s, "c", "s", {1}), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setDestroyConfirmed(this->s), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setDestroyConfirmed(this->s).status, chl::CL_SUCCESS);
     ASSERT_EQ(store->insertAcquisition({this->s, 7, 1, 300}), chl::CL_SUCCESS);
     chl::CatalogPendingStop const owed{this->t, 1, 1, "ofi+tcp://127.0.0.1:6666"};
     ASSERT_EQ(store->insertPendingStops({owed}), chl::CL_SUCCESS);
@@ -1315,7 +1323,7 @@ TYPED_TEST(CatalogStoreV2, ForgetGroupRefusesToDeleteAHeldStory)
     ASSERT_EQ(store->destroyChroniclePending(this->d, {2}), chl::CL_SUCCESS);
     auto deleted = chl::PendingDestroyDeleted::Story;
     ASSERT_EQ(store->deletePendingDestroy(v, 2, &deleted), chl::CL_SUCCESS);
-    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d), chl::CL_SUCCESS);
+    ASSERT_EQ(store->setChronicleDestroyConfirmed(this->d).status, chl::CL_SUCCESS);
     ASSERT_EQ(store->insertAcquisition({v, 7, 2, 300}), chl::CL_SUCCESS);
     chl::CatalogSnapshot const held = loadOrFail(*store);
     EXPECT_EQ(store->forgetRecordingGroup(2), chl::CL_ERR_ACQUIRED);

@@ -758,7 +758,7 @@ int SqliteCatalogStore::setChronicleDestroyPending(ChronicleId id, bool pending)
                              static_cast<int>(pending ? DestroyPending::Unconfirmed : DestroyPending::None));
 }
 
-int SqliteCatalogStore::setDestroyConfirmed(StoryId id)
+CatalogDestroyConfirmation SqliteCatalogStore::setDestroyConfirmed(StoryId id)
 {
     return moveToConfirmed("UPDATE stories SET destroy_pending = ?2 WHERE id = ?1 AND destroy_pending <> 0"
                            " AND EXISTS (SELECT 1 FROM pending_destroys WHERE story_id = ?1)",
@@ -767,7 +767,7 @@ int SqliteCatalogStore::setDestroyConfirmed(StoryId id)
                            id);
 }
 
-int SqliteCatalogStore::setChronicleDestroyConfirmed(ChronicleId id)
+CatalogDestroyConfirmation SqliteCatalogStore::setChronicleDestroyConfirmed(ChronicleId id)
 {
     return moveToConfirmed("UPDATE chronicles SET destroy_pending = ?2 WHERE id = ?1 AND destroy_pending <> 0"
                            " AND EXISTS (SELECT 1 FROM pending_destroys p JOIN stories s ON s.id = p.story_id"
@@ -779,18 +779,18 @@ int SqliteCatalogStore::setChronicleDestroyConfirmed(ChronicleId id)
                            id);
 }
 
-int SqliteCatalogStore::moveToConfirmed(char const* update_sql,
-                                        char const* flagged_sql,
-                                        char const* covered_sql,
-                                        uint64_t id)
+CatalogDestroyConfirmation SqliteCatalogStore::moveToConfirmed(char const* update_sql,
+                                                               char const* flagged_sql,
+                                                               char const* covered_sql,
+                                                               uint64_t id)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if(db_ == nullptr)
-        return CL_ERR_UNKNOWN;
+        return {CL_ERR_UNKNOWN};
     // The move and the stories it covers commit together.
     Transaction txn(db_);
     if(!txn.begun())
-        return CL_ERR_UNKNOWN;
+        return {CL_ERR_UNKNOWN};
     bool moved = false;
     {
         // One statement checks that rows remain and moves the flag, so a
@@ -799,7 +799,7 @@ int SqliteCatalogStore::moveToConfirmed(char const* update_sql,
         if(run(update.integer(1, toSql(id)).integer(2, static_cast<int>(DestroyPending::Confirmed))) != SQLITE_DONE)
         {
             LOG_ERROR("[SqliteCatalogStore] Cannot confirm the destroy of {}: {}", id, sqlite3_errmsg(db_));
-            return CL_ERR_UNKNOWN;
+            return {CL_ERR_UNKNOWN};
         }
         moved = sqlite3_changes(db_) != 0;
     }
@@ -813,10 +813,12 @@ int SqliteCatalogStore::moveToConfirmed(char const* update_sql,
                 LOG_ERROR("[SqliteCatalogStore] Cannot clear the destroy_pending of the stories of {}: {}",
                           id,
                           sqlite3_errmsg(db_));
-                return CL_ERR_UNKNOWN;
+                return {CL_ERR_UNKNOWN};
             }
         }
-        return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+        if(!txn.commit())
+            return {CL_ERR_UNKNOWN};
+        return {CL_SUCCESS, true};
     }
     // Nothing changed: either the row is not stored or not flagged, or no
     // pending row is left. The connection is this store's alone and the
@@ -824,13 +826,13 @@ int SqliteCatalogStore::moveToConfirmed(char const* update_sql,
     Statement flagged(db_, flagged_sql);
     int const rc = run(flagged.integer(1, toSql(id)));
     if(rc == SQLITE_DONE || (rc == SQLITE_ROW && flagged.column(0) == 0))
-        return CL_ERR_NOT_EXIST;
+        return {CL_ERR_NOT_EXIST};
     if(rc != SQLITE_ROW)
     {
         LOG_ERROR("[SqliteCatalogStore] Cannot read the destroy flag of {}: {}", id, sqlite3_errmsg(db_));
-        return CL_ERR_UNKNOWN;
+        return {CL_ERR_UNKNOWN};
     }
-    return CATALOG_NO_PENDING_ROWS;
+    return {CL_SUCCESS, false};
 }
 
 int SqliteCatalogStore::setDestroyPending(char const* sql, uint64_t id, int state)
