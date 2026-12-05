@@ -152,7 +152,7 @@ int insertStatus(int rc, int exists_status)
 // to the story, so it references nothing.
 char const* const SCHEMA_V2_TABLES[] = {
         "CREATE TABLE IF NOT EXISTS recording_groups(group_id INTEGER PRIMARY KEY)",
-        "CREATE TABLE IF NOT EXISTS clients(client_id INTEGER PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS clients(client_id INTEGER PRIMARY KEY, lease_secs INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS acquisitions("
         " story_id INTEGER NOT NULL REFERENCES stories(id),"
         " client_id INTEGER NOT NULL REFERENCES clients(client_id),"
@@ -350,6 +350,22 @@ int SqliteCatalogStore::openLocked()
     for(char const* sql: SCHEMA_V2_TABLES)
         if(!exec(db_, sql))
             return CL_ERR_INVALID_CONF;
+    // Version 2 files written before clients had lease_secs lack the column.
+    {
+        bool hasLease = false;
+        Statement columns(db_, "PRAGMA table_info(clients)");
+        int rc = columns.prepared() ? columns.step() : columns.rc();
+        for(; rc == SQLITE_ROW; rc = columns.step())
+            if(columns.columnText(1) == "lease_secs")
+                hasLease = true;
+        if(rc != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the columns of clients in {}: {}", path_, sqlite3_errmsg(db_));
+            return CL_ERR_INVALID_CONF;
+        }
+        if(!hasLease && !exec(db_, "ALTER TABLE clients ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT 0"))
+            return CL_ERR_INVALID_CONF;
+    }
     if(stored < SCHEMA_VERSION)
     {
         Statement update(db_, "UPDATE schema_version SET version = ?1");
@@ -472,11 +488,12 @@ int SqliteCatalogStore::load(CatalogSnapshot& out)
     if(status == CL_SUCCESS)
         status = readRows(db_,
                           path_,
-                          "SELECT client_id FROM clients",
+                          "SELECT client_id, lease_secs FROM clients",
                           "clients",
                           [&](Statement& row)
                           {
-                              snapshot.clients.push_back(CatalogClient{fromSql(row.column(0))});
+                              snapshot.clients.push_back(
+                                      CatalogClient{fromSql(row.column(0)), static_cast<uint32_t>(row.column(1))});
                               return true;
                           });
     if(status == CL_SUCCESS)
@@ -1087,13 +1104,13 @@ int SqliteCatalogStore::deleteRecording(StoryId id)
     return sqlite3_changes(db_) != 0 ? CL_SUCCESS : CL_ERR_NOT_EXIST;
 }
 
-int SqliteCatalogStore::insertClient(ClientId client)
+int SqliteCatalogStore::insertClient(ClientId client, uint32_t lease_secs)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if(db_ == nullptr)
         return CL_ERR_UNKNOWN;
-    Statement insert(db_, "INSERT INTO clients(client_id) VALUES (?1)");
-    int const rc = run(insert.integer(1, toSql(client)));
+    Statement insert(db_, "INSERT INTO clients(client_id, lease_secs) VALUES (?1, ?2)");
+    int const rc = run(insert.integer(1, toSql(client)).integer(2, lease_secs));
     if(rc == SQLITE_DONE)
         return CL_SUCCESS;
     LOG_ERROR("[SqliteCatalogStore] Cannot insert client {}: {}", client, sqlite3_errmsg(db_));

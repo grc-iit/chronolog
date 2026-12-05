@@ -121,12 +121,12 @@ int VisorClientPortal::Core::LoadCatalog(CatalogSnapshot& loaded)
     if(status != CL_SUCCESS)
         return status;
     // Time spent down is not charged: every loaded client and acquisition
-    // gets a full lease from now. An acquisition keeps the length it was
-    // stored with when that is longer, so a lease shortened in the config
-    // does not expire a hold whose client renews at the old interval.
+    // gets a full lease from now. Each keeps the length it was stored with
+    // when that is longer, so a lease shortened in the config does not expire
+    // a record or a hold whose client renews at the old interval.
     std::map<StoryId, CatalogStory const*> names;
     for(auto const& row: loaded.stories) names.emplace(row.id, &row);
-    for(auto const& row: loaded.clients) leases.addClient(row.client, leaseSecs);
+    for(auto const& row: loaded.clients) leases.addClient(row.client, std::max(row.lease_secs, leaseSecs));
     for(auto const& row: loaded.acquisitions)
     {
         auto story = names.find(row.story);
@@ -646,6 +646,8 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             return CL_ERR_DESTROY_PENDING;
         return CL_SUCCESS;
     };
+    // The lease of a client record ExpireClient claimed, for a retry.
+    std::optional<uint32_t> claimedLease;
     switch(action)
     {
         case VisorControlAction::Connect:
@@ -661,8 +663,9 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             r->status = clients.claim_loaded_client(client, info);
             if(r->status != CL_ERR_NOT_EXIST)
                 break;
-            // The row is committed before the client is known.
-            int stored = catalog->insertClient(client);
+            // The row, with the lease the client is answered with, is
+            // committed before the client is known.
+            int stored = catalog->insertClient(client, leaseSecs);
             if(stored != CL_SUCCESS)
             {
                 LOG_ERROR("[VisorClientPortal] Cannot store ClientID={} in the catalog: {}", client, stored);
@@ -926,7 +929,8 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
         case VisorControlAction::ExpireClient:
             // A renewal, or an acquire that left a hold, since the timer
             // listed the record keeps it.
-            if(!leases.claimClient(client))
+            claimedLease = leases.claimClient(client);
+            if(!claimedLease)
             {
                 r->status = CL_SUCCESS;
                 break;
@@ -953,7 +957,7 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 if(action == VisorControlAction::ExpireClient)
                 {
                     LOG_ERROR("[VisorClientPortal] Cannot remove the expired record of ClientID={}; retrying", client);
-                    leases.retryClient(client, leaseSecs, 1s);
+                    leases.retryClient(client, claimedLease.value_or(leaseSecs), 1s);
                 }
                 break;
             }

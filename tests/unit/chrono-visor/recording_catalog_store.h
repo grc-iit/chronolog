@@ -95,9 +95,9 @@ public:
     {
         return change("deleteRecording " + std::to_string(id), [&] { return inner.deleteRecording(id); });
     }
-    int insertClient(ClientId client) override
+    int insertClient(ClientId client, uint32_t lease_secs = 0) override
     {
-        return change("insertClient " + std::to_string(client), [&] { return inner.insertClient(client); });
+        return change("insertClient " + std::to_string(client), [&] { return inner.insertClient(client, lease_secs); });
     }
     int deleteClient(ClientId client, std::vector<CatalogPendingStop> const& stops = {}) override
     {
