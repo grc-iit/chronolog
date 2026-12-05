@@ -67,7 +67,10 @@ int KeeperRegistry::InitializeRegistryService(chl::RPCProviderConf const& VISOR_
             registryEngine.reset();
             return CL_ERR_UNKNOWN;
         }
-        adminRuntime->engine = std::make_shared<tl::engine>(sendingMid);
+        // The engine takes margo_init's reference, so the last engine or
+        // descriptor released after finalize() frees the instance. Without
+        // it nothing releases that reference and the instance is never freed.
+        adminRuntime->engine = std::make_shared<tl::engine>(sendingMid, true);
         adminRuntime->initializeRpcDefinitions();
 
         std::stringstream ss;
