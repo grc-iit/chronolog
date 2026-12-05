@@ -936,7 +936,7 @@ bool SqliteCatalogStore::releaseUnheldLocked(std::vector<StoryId> const& stories
 {
     Statement held(db_, "SELECT EXISTS(SELECT 1 FROM acquisitions WHERE story_id = ?1)");
     Statement recording(db_, "DELETE FROM recordings WHERE story_id = ?1");
-    std::vector<CatalogPendingStop> owed;
+    std::vector<StoryId> unheld;
     for(StoryId story: stories)
     {
         held.reset();
@@ -953,11 +953,9 @@ bool SqliteCatalogStore::releaseUnheldLocked(std::vector<StoryId> const& stories
             LOG_ERROR("[SqliteCatalogStore] Cannot delete the recording of story {}: {}", story, sqlite3_errmsg(db_));
             return false;
         }
-        for(auto const& stop: stops)
-            if(stop.story == story)
-                owed.push_back(stop);
+        unheld.push_back(story);
     }
-    return insertPendingStopsLocked(owed);
+    return insertPendingStopsLocked(stopsOfStories(unheld, stops));
 }
 
 bool SqliteCatalogStore::deleteAcquisitionsOfClientLocked(ClientId client, std::vector<CatalogPendingStop> const& stops)

@@ -1,5 +1,6 @@
 #include "LeaseRenewal.h"
 #include <algorithm>
+#include <unordered_set>
 #include <chrono_monitor.h>
 #include <client_errcode.h>
 namespace chronolog
@@ -108,11 +109,14 @@ void LeaseRenewal::loop(uint64_t epoch)
                         "Call Disconnect and then Connect to register the client again",
                         client);
         }
+        // One pass over each list: after CL_ERR_NO_CONNECTION every held
+        // story is listed.
+        auto const& listed = reply->getNotHeld();
+        std::unordered_set<StoryId> const notHeld(listed.begin(), listed.end());
         std::vector<HeldStory> lost;
-        for(auto story: reply->getNotHeld())
-            for(auto const& entry: held)
-                if(entry.story == story)
-                    lost.push_back(entry);
+        for(auto const& entry: held)
+            if(notHeld.count(entry.story) != 0)
+                lost.push_back(entry);
         if(lost.empty())
             continue;
         LOG_WARNING("[LeaseRenewal] ClientID={} no longer holds {} stories (status {})", client, lost.size(), status);

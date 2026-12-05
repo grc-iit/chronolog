@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -842,6 +843,41 @@ TYPED_TEST(CatalogStoreV2, StopsAreWrittenWithTheLastAcquisition)
     EXPECT_EQ(store->deleteAcquisitionsOfClient(highBitClient, {stopU}), chl::CL_SUCCESS);
     this->reopen();
     EXPECT_EQ(sorted(describeStops(loadOrFail(*this->store))), sorted({stop(stopS), stop(stopT), stop(stopU)}));
+}
+
+// A client that held many stories goes away while another client holds as
+// many others: deleteClient checks each released story for other holders and
+// picks its stops out of the list in time that grows with holds plus stops,
+// not with their product. With 20,000 holds each and 6 stops per story,
+// scanning every stop, or every acquisition, for each story takes several
+// seconds; the store does it in well under one. The SQLite store picks the
+// stops with the same chronolog::stopsOfStories.
+TEST(InMemoryCatalogStore, DeleteClientWithManyHoldsIsNotQuadratic)
+{
+    chl::InMemoryCatalogStore store;
+    ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+    ASSERT_EQ(insertChronicle(store, "c"), chl::CL_SUCCESS);
+    ASSERT_EQ(store.insertClient(7), chl::CL_SUCCESS);
+    ASSERT_EQ(store.insertClient(8), chl::CL_SUCCESS);
+    int const holds = 20000;
+    std::vector<chl::CatalogPendingStop> stops;
+    for(int i = 0; i < holds; ++i)
+    {
+        std::string const name = "s" + std::to_string(i);
+        ASSERT_EQ(insertStory(store, "c", name), chl::CL_SUCCESS);
+        chl::StoryId const id = chl::storyIdOf("c", name);
+        ASSERT_EQ(store.insertAcquisition({id, 7, 1, 300}), chl::CL_SUCCESS);
+        for(int k = 0; k < 6; ++k) stops.push_back({id, 1, k % 3, "ofi+tcp://127.0.0.1:" + std::to_string(7000 + k)});
+        std::string const other = "t" + std::to_string(i);
+        ASSERT_EQ(insertStory(store, "c", other), chl::CL_SUCCESS);
+        ASSERT_EQ(store.insertAcquisition({chl::storyIdOf("c", other), 8, 1, 300}), chl::CL_SUCCESS);
+    }
+    auto const start = std::chrono::steady_clock::now();
+    ASSERT_EQ(store.deleteClient(7, stops), chl::CL_SUCCESS);
+    auto const took = std::chrono::steady_clock::now() - start;
+    EXPECT_EQ(loadOrFail(store).pending_stops.size(), stops.size());
+    EXPECT_LT(took, std::chrono::seconds(2))
+            << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
 }
 
 TYPED_TEST(CatalogStoreV2, PendingDestroyOfAHeldStoryIsRefused)

@@ -2,6 +2,7 @@
 #define CHRONOLOG_VISOR_CATALOG_STORE_H
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <city.h>
@@ -103,6 +104,21 @@ struct CatalogPendingStop
     int role;
     std::string endpoint;
 };
+
+// The rows of `stops` whose story is one of `stories`, in the order of
+// `stops`. One pass over each list: a client that held many stories gives
+// many of both, and checking every stop for every story grew with their
+// product.
+inline std::vector<CatalogPendingStop> stopsOfStories(std::vector<StoryId> const& stories,
+                                                      std::vector<CatalogPendingStop> const& stops)
+{
+    std::unordered_set<StoryId> const wanted(stories.begin(), stories.end());
+    std::vector<CatalogPendingStop> rows;
+    for(auto const& stop: stops)
+        if(wanted.count(stop.story) != 0)
+            rows.push_back(stop);
+    return rows;
+}
 
 // Each vector is in unsigned key order: by id, by (story, client) for
 // acquisitions, by (story, group) for pending destroys and by (story, group,
