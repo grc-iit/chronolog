@@ -962,14 +962,8 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 break;
             }
             leases.removeClient(client);
-            {
-                std::vector<CatalogPendingStop> owed;
-                for(auto const& row: stops)
-                    if(std::find(released.begin(), released.end(), row.story) != released.end())
-                        owed.push_back(row);
-                if(registry)
-                    registry->keepStopRows(owed);
-            }
+            if(registry)
+                registry->keepStopRows(stopsOfStories(released, stops));
             for(auto sid: released)
             {
                 auto status = registry->notifyRecordingGroupOfStoryRecordingStop(sid, &deadline);

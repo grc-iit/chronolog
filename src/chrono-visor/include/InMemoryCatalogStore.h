@@ -491,22 +491,28 @@ private:
 
     bool heldLocked(StoryId id) const
     {
-        for(auto const& entry: acquisitions_)
-            if(entry.first.first == id)
-                return true;
-        return false;
+        auto it = acquisitions_.lower_bound({id, ClientId{}});
+        return it != acquisitions_.end() && it->first.first == id;
     }
 
     // When the story has no acquisition left: deletes its recording and
     // inserts its rows of `stops`.
     void releaseUnheldLocked(StoryId id, std::vector<CatalogPendingStop> const& stops)
     {
-        if(heldLocked(id))
-            return;
-        recordings_.erase(id);
-        for(auto const& stop: stops)
-            if(stop.story == id)
-                pendingStops_.emplace(stopKey(stop.story, stop.group, stop.role, stop.endpoint), stop);
+        releaseUnheldLocked(std::vector<StoryId>{id}, stops);
+    }
+
+    void releaseUnheldLocked(std::vector<StoryId> const& ids, std::vector<CatalogPendingStop> const& stops)
+    {
+        std::vector<StoryId> unheld;
+        for(StoryId id: ids)
+            if(!heldLocked(id))
+            {
+                recordings_.erase(id);
+                unheld.push_back(id);
+            }
+        for(auto const& stop: stopsOfStories(unheld, stops))
+            pendingStops_.emplace(stopKey(stop.story, stop.group, stop.role, stop.endpoint), stop);
     }
 
     void eraseAcquisitionsOfLocked(ClientId client, std::vector<CatalogPendingStop> const& stops)
@@ -522,7 +528,7 @@ private:
             else
                 ++it;
         }
-        for(StoryId id: held) releaseUnheldLocked(id, stops);
+        releaseUnheldLocked(held, stops);
     }
 
     std::mutex mutex_;
