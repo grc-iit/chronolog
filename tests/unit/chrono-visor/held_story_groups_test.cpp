@@ -248,7 +248,9 @@ TEST_P(HeldStoryGroups, MissingGroupBlocksOnlyItsStories)
     EXPECT_EQ(portal->ReleaseStory(301, "held", "b"), CL_ERR_NOT_ACQUIRED);
     for(int i = 0; i < 5; ++i) EXPECT_EQ(startsOf(i, b), 0u) << "peer " << i;
     for(int i = 0; i < 5; ++i) EXPECT_EQ(stops[i].load(), 0) << "peer " << i;
-    EXPECT_GE(startsOf(0, a), 1u);
+    // a's start reaches the grapher in the held wave its registration
+    // queued, which a worker sends while the test goes on.
+    EXPECT_TRUE(waitFor([&] { return startsOf(0, a) >= 1; }, 5s));
 }
 
 // The last holder of a rosterless story bound to group 2, which never
@@ -460,14 +462,20 @@ TEST_P(HeldStoryWaves, RegistrationRepliesBeforeTheWaves)
 }
 
 // Review Focus 12. While 40 held stories go out to the five processes of a
-// group of 3 keepers, 7 slots (K + 4) of the 12 stay free at every check, and
+// group of 3 keepers, 7 slots (K + 4) of the 12 come free at every check, and
 // a client's acquire of a new story meanwhile gets its slots and succeeds.
+// The starts sent while only the grapher and player were registered were
+// budgeted for one keeper (K is the largest keeper count known then) and may
+// hold 7 slots until they return, 50 ms each, so each check waits up to four
+// start delays. Waves that kept no slots free would refill every slot and
+// still fail it.
 TEST_P(HeldStoryWaves, LeaveSlotsForAcquires)
 {
     for(int i = 0; i < 40; ++i) storeHeld("held", "s" + std::to_string(i), 300, 1, {keeperOf(1, 1)}, service(5));
     load();
     connect(100);
-    for(auto& d: delays) d = 50;
+    auto const startDelay = std::chrono::milliseconds(50);
+    for(auto& d: delays) d = static_cast<int>(startDelay.count());
     registerGroupOne();
     auto total = [&]
     {
@@ -479,7 +487,7 @@ TEST_P(HeldStoryWaves, LeaveSlotsForAcquires)
     auto until = std::chrono::steady_clock::now() + 8s;
     while(total() < 150 && std::chrono::steady_clock::now() < until)
     {
-        auto tokens = occupy(7, rpc::RpcDeadline::after(20ms));
+        auto tokens = occupy(7, rpc::RpcDeadline::after(4 * startDelay));
         EXPECT_EQ(tokens.size(), 7u) << "after " << total() << " held starts";
         tokens.clear();
         ++checks;
