@@ -179,6 +179,23 @@ deploy() {
     "$DEPLOY" "$@" -w "$WORK_DIR" > "$RUN_DIR/deploy_$label.out" 2>&1
 }
 
+# --restart-visor, run once more when the new visor refused its sending port
+# because it is in <catalog>.sender-ports: the documented response to that
+# exit, and a chance collision with a port an earlier visor of this run used.
+restart_visor() {
+    local label=$1 log="$MONITOR_DIR/chrono-visor-1.log" before rc
+    before=$(grep -c 'Refusing startup on recent sending port' "$log" 2> /dev/null)
+    deploy "$label" --restart-visor
+    rc=$?
+    if [ $rc -ne 0 ] &&
+       [ "$(grep -c 'Refusing startup on recent sending port' "$log" 2> /dev/null)" -gt "${before:-0}" ]; then
+        say "$label: the visor refused a recent sending port; running --restart-visor again"
+        deploy "${label}_retry" --restart-visor
+        rc=$?
+    fi
+    return $rc
+}
+
 DAEMON_CONFS="chrono-visor-conf.json chrono-grapher-conf-1.json chrono-grapher-conf-2.json chrono-player-conf-1.json chrono-player-conf-2.json chrono-keeper-conf-1.json chrono-keeper-conf-2.json"
 
 # the confs in DAEMON_CONFS whose daemon is not Running in its lifecycle file
@@ -449,7 +466,7 @@ run_scenario() {
 
     # ------------------------------------------------- 5. the relaunch ----
     R1_START_MS=$(now_ms)
-    deploy restart1 --restart-visor
+    restart_visor restart1
     local r1_rc=$?
     R1_END_MS=$(now_ms)
     say "--restart-visor exit $r1_rc after $((R1_END_MS - R1_START_MS)) ms"
@@ -644,7 +661,7 @@ run_scenario() {
     k_pid=$(daemon_pid keeper "$K")
     kill -9 "$visor_pid" "$k_pid"
     sleep 2
-    deploy restart2 --restart-visor
+    restart_visor restart2
     local r2_rc=$?
     say "second --restart-visor exit $r2_rc"
     sleep "$REGISTER_WAIT_SECS"
@@ -674,7 +691,7 @@ run_scenario() {
     visor_pid=$(daemon_pid visor)
     local r3_start r3_rc
     r3_start=$(now_ms)
-    deploy restart3 --restart-visor
+    restart_visor restart3
     r3_rc=$?
     R3_MS=$(($(now_ms) - r3_start))
     after_pids=""
