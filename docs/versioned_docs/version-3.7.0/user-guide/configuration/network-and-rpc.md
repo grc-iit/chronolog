@@ -74,9 +74,10 @@ restart the process that sent the requests.
 The visor records its sending ports in `<catalog_db_path>.sender-ports`. If the
 new sending port matches a retained port, the visor logs the collision and
 exits before opening its service listeners. Start it again so it can get
-another port. If you raise a daemon's Mercury retry timeout above 120 seconds,
-set the visor's retry timeout at least as high to retain port history long
-enough for the daemon's late replies.
+another port. `--clean` removes the catalog but keeps this file, so a visor
+directory that holds it is not removed. If you raise a daemon's Mercury retry
+timeout above 120 seconds, set the visor's retry timeout at least as high to
+retain port history long enough for the daemon's late replies.
 
 ## RPC Deadlines
 
