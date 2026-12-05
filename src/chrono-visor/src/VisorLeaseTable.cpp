@@ -146,14 +146,15 @@ std::optional<uint32_t> VisorLeaseTable::claimHold(StoryId story, ClientId clien
     return lease;
 }
 
-bool VisorLeaseTable::claimClient(ClientId client)
+std::optional<uint32_t> VisorLeaseTable::claimClient(ClientId client)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto record = clients_.find(client);
     if(record == clients_.end() || record->second.holds != 0 || record->second.deadline > now_())
-        return false;
+        return std::nullopt;
+    auto const lease = record->second.secs;
     clients_.erase(record);
-    return true;
+    return lease;
 }
 
 void VisorLeaseTable::retryHold(ExpiredHold const& hold, uint32_t secs, Clock::duration delay)

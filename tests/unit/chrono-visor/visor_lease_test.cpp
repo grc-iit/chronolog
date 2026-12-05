@@ -510,6 +510,81 @@ TEST_P(VisorLeases, LoadedAcquisitionKeepsItsLongerStoredLease)
     EXPECT_FALSE(held(loaded, 300));
 }
 
+// A client connected with a longer lease than the restarted visor is
+// configured with renews at a third of that longer lease. Its record, with no
+// holds, keeps the stored length at startup and after a renewal; it would
+// otherwise expire between two renewals and the client could not acquire.
+TEST_P(VisorLeases, LoadedClientKeepsItsLongerStoredLease)
+{
+    ASSERT_EQ(store->inner.insertClient(300, 2 * lease), CL_SUCCESS);
+    VisorClientPortal portal(store);
+    prepare(portal);
+    attach(portal);
+    advance(secs(lease) + 10ms);
+    portal.core()->ExpireLeases();
+    EXPECT_TRUE(portal.core()->leases.knows(300));
+    EXPECT_TRUE(hasClient(store->rows(), 300));
+
+    keepRecord(portal, 300);
+    advance(secs(2 * lease) - 20ms);
+    portal.core()->ExpireLeases();
+    EXPECT_TRUE(portal.core()->leases.knows(300));
+    advance(30ms);
+    portal.core()->ExpireLeases();
+    EXPECT_FALSE(portal.core()->leases.knows(300));
+    EXPECT_FALSE(hasClient(store->rows(), 300));
+}
+
+// The same for a client record with no hold: the expiry's deleteClient
+// fails once, and a renewal during the retry delay extends the record by
+// the stored lease, not the shorter configured one.
+TEST_P(VisorLeases, RecordRenewedAfterFailedExpiryKeepsTheLongerStoredLease)
+{
+    ASSERT_EQ(store->inner.insertClient(300, 2 * lease), CL_SUCCESS);
+    VisorClientPortal portal(store);
+    prepare(portal);
+    attach(portal);
+    advance(secs(2 * lease) + 10ms);
+    bool failed = false;
+    store->onChange = [&](std::string const& entry)
+    {
+        if(entry == "deleteClient 300" && !failed)
+        {
+            failed = true;
+            store->failNext = true;
+        }
+    };
+    portal.core()->ExpireLeases();
+    ASSERT_TRUE(failed);
+    ASSERT_TRUE(portal.core()->leases.knows(300));
+
+    advance(500ms);
+    keepRecord(portal, 300);
+    advance(secs(2 * lease) - 20ms);
+    portal.core()->ExpireLeases();
+    EXPECT_TRUE(portal.core()->leases.knows(300));
+    EXPECT_TRUE(hasClient(store->rows(), 300));
+    advance(30ms);
+    portal.core()->ExpireLeases();
+    EXPECT_FALSE(portal.core()->leases.knows(300));
+    EXPECT_FALSE(hasClient(store->rows(), 300));
+}
+
+// Connect stores the lease the client is answered with.
+TEST_P(VisorLeases, ConnectStoresTheClientLease)
+{
+    VisorClientPortal portal(store);
+    prepare(portal);
+    attach(portal);
+    connect(portal, 300);
+    auto const rows = store->rows();
+    auto client = std::find_if(rows.clients.begin(),
+                               rows.clients.end(),
+                               [](CatalogClient const& c) { return c.client == 300; });
+    ASSERT_NE(client, rows.clients.end());
+    EXPECT_EQ(client->lease_secs, lease);
+}
+
 TEST_P(VisorLeases, RenewalAfterFailedExpiryKeepsTheLongerStoredLease)
 {
     ASSERT_EQ(store->inner.insertChronicle(chronicleId("old"), "old"), CL_SUCCESS);

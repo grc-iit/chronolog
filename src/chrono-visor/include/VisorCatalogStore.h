@@ -80,6 +80,8 @@ struct CatalogRecording
 struct CatalogClient
 {
     ClientId client;
+    // The lease the client's Connect was answered with; 0 when not stored.
+    uint32_t lease_secs = 0;
 };
 
 // A destroy that the grapher of `group` has not reported finished. Written
@@ -201,8 +203,8 @@ public:
     // has one: CL_ERR_NOT_ACQUIRED when the story has no acquisition.
     virtual int upsertRecording(CatalogRecording const&) = 0;
     virtual int deleteRecording(StoryId) = 0;
-    // At Connect.
-    virtual int insertClient(ClientId) = 0;
+    // At Connect, with the lease the client is answered with.
+    virtual int insertClient(ClientId, uint32_t lease_secs = 0) = 0;
     // At Disconnect: the client and its acquisitions, in one transaction.
     virtual int deleteClient(ClientId, std::vector<CatalogPendingStop> const& stops = {}) = 0;
     // In one transaction. A stop already stored is kept as it is.

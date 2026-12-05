@@ -45,7 +45,7 @@ public:
     int insertRecordingGroup(RecordingGroupId) override;
     int upsertRecording(CatalogRecording const&) override;
     int deleteRecording(StoryId) override;
-    int insertClient(ClientId) override;
+    int insertClient(ClientId, uint32_t lease_secs = 0) override;
     int deleteClient(ClientId, std::vector<CatalogPendingStop> const& stops = {}) override;
     int insertPendingStops(std::vector<CatalogPendingStop> const&) override;
     int deletePendingStop(StoryId, RecordingGroupId, int role, std::string const& endpoint) override;

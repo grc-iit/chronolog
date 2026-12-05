@@ -53,7 +53,7 @@ public:
                 return CL_ERR_INVALID_CONF;
             snapshot.recordings.push_back(entry.second);
         }
-        for(ClientId client: clients_) snapshot.clients.push_back(CatalogClient{client});
+        for(auto const& [client, lease]: clients_) snapshot.clients.push_back(CatalogClient{client, lease});
         snapshot.recording_groups.assign(groups_.begin(), groups_.end());
         for(auto const& entry: pendingDestroys_) snapshot.pending_destroys.push_back(entry.second);
         for(auto const& entry: pendingStops_) snapshot.pending_stops.push_back(entry.second);
@@ -192,10 +192,10 @@ public:
         return recordings_.erase(id) != 0 ? CL_SUCCESS : CL_ERR_NOT_EXIST;
     }
 
-    int insertClient(ClientId client) override
+    int insertClient(ClientId client, uint32_t lease_secs = 0) override
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return clients_.insert(client).second ? CL_SUCCESS : CL_ERR_INVALID_ARG;
+        return clients_.emplace(client, lease_secs).second ? CL_SUCCESS : CL_ERR_INVALID_ARG;
     }
 
     int deleteClient(ClientId client, std::vector<CatalogPendingStop> const& stops = {}) override
@@ -530,7 +530,7 @@ private:
     std::map<StoryId, StoryRow> stories_;
     std::map<std::pair<StoryId, ClientId>, CatalogAcquisition> acquisitions_;
     std::map<StoryId, CatalogRecording> recordings_;
-    std::set<ClientId> clients_;
+    std::map<ClientId, uint32_t> clients_; // client -> lease_secs
     std::set<RecordingGroupId> groups_;
     std::map<std::pair<StoryId, RecordingGroupId>, CatalogPendingDestroy> pendingDestroys_;
     std::map<StopKey, CatalogPendingStop> pendingStops_;

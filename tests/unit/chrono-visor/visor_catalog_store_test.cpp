@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -697,6 +698,20 @@ TYPED_TEST(CatalogStoreV2, RecordingGroupsAndClientsInsertRules)
     chl::CatalogSnapshot const snapshot = loadOrFail(*this->store);
     EXPECT_EQ(snapshot.recording_groups, (std::vector<chl::RecordingGroupId>{1, 2, 3, 0xFFFFFFFFu}));
     EXPECT_EQ(clientIds(snapshot), (std::vector<chl::ClientId>{7, highBitClient}));
+}
+
+// A client row keeps the lease its Connect was answered with, so a visor
+// restarted with a shorter configured lease can still give the client the
+// length it renews at. A row stored without one loads with 0.
+TYPED_TEST(CatalogStoreV2, ClientLeaseSurvivesReopen)
+{
+    auto& store = *this->store;
+    ASSERT_EQ(store.insertClient(8, 300), chl::CL_SUCCESS);
+    this->reopen();
+    chl::CatalogSnapshot const snapshot = loadOrFail(*this->store);
+    std::map<chl::ClientId, uint32_t> leases;
+    for(auto const& row: snapshot.clients) leases[row.client] = row.lease_secs;
+    EXPECT_EQ(leases, (std::map<chl::ClientId, uint32_t>{{7, 0}, {8, 300}, {highBitClient, 0}}));
 }
 
 TYPED_TEST(CatalogStoreV2, DeleteClientTakesItsAcquisitions)
@@ -1396,6 +1411,37 @@ TEST(SqliteCatalogStore, VersionOneMigratesToTwo)
     EXPECT_EQ(sorted(describe(snapshot)), sorted({"c*", "c/s*", "c/t"}));
     EXPECT_EQ(describeAcquisitions(snapshot), std::vector<std::string>{acquisition("c", "t", 7, 1, 300)});
     EXPECT_EQ(describeDestroys(snapshot), std::vector<std::string>{"c/s@1"});
+}
+
+// A version 2 file written before the clients table had lease_secs: open
+// adds the column, the stored client loads with lease 0, and a new client's
+// lease is stored and loads again.
+TEST(SqliteCatalogStore, VersionTwoClientsTableGainsLeaseSecs)
+{
+    TempDir dir;
+    fs::path const file = dir.path() / "catalog.sqlite";
+    {
+        chl::SqliteCatalogStore store(file.string());
+        ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+    }
+    rawExec(file,
+            "DROP TABLE clients;"
+            "CREATE TABLE clients(client_id INTEGER PRIMARY KEY);"
+            "INSERT INTO clients(client_id) VALUES (7);");
+    {
+        chl::SqliteCatalogStore store(file.string());
+        ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+        chl::CatalogSnapshot const snapshot = loadOrFail(store);
+        ASSERT_EQ(snapshot.clients.size(), 1u);
+        EXPECT_EQ(snapshot.clients[0].client, 7u);
+        EXPECT_EQ(snapshot.clients[0].lease_secs, 0u);
+        ASSERT_EQ(store.insertClient(8, 300), chl::CL_SUCCESS);
+    }
+    chl::SqliteCatalogStore store(file.string());
+    ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+    std::map<chl::ClientId, uint32_t> leases;
+    for(auto const& row: loadOrFail(store).clients) leases[row.client] = row.lease_secs;
+    EXPECT_EQ(leases, (std::map<chl::ClientId, uint32_t>{{7, 0}, {8, 300}}));
 }
 
 TEST(SqliteCatalogStore, DestroyStoryPendingIsOneTransaction)

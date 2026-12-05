@@ -73,7 +73,7 @@ public:
     // A renewal, repeated acquire or release can make the claim empty.
     std::optional<uint32_t> claimHold(StoryId, ClientId);
     // The same for a client record with no hold left.
-    bool claimClient(ClientId);
+    std::optional<uint32_t> claimClient(ClientId);
 
     // A claimed expiry that could not be carried out, such as a failed
     // commit: the entry comes back, due again after `delay`.
