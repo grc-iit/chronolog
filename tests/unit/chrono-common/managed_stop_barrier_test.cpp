@@ -224,13 +224,18 @@ TEST_F(ManagedBarrier, VisorPublicProofIsEarlyStableAndDoesNotGrantFinalRetireme
     auto visor = (work / "conf/visor.json").string();
     std::ofstream(visor)
             << R"({"chrono_visor":{"VisorKeeperRegistryService":{"rpc":{"protocol_conf":"ofi+sockets","service_ip":"127.0.0.1","service_base_port":8888,"service_provider_id":88}}}})";
-    native.initializedMids = 2;
+    native.initializedMids = 3;
     auto visorRecord = record(visor, "visor");
     json_object_array_add(get(manifest.get(), "records"), json_object_get(visorRecord.get()));
     write((work / "monitor/lifecycle/deployment.json").string(), manifest.get());
     auto endpoint = "ofi+sockets://127.0.0.1:8888@88";
     EXPECT_FALSE(rpc::ManagedStopBarrier::PublishPublicQuiesced(visor, 7, endpoint, {true, false, true}));
     EXPECT_FALSE(std::filesystem::exists(visor + ".public-quiesced.json"));
+    native.initializedMids = 2;
+    record(visor, "visor");
+    EXPECT_FALSE(rpc::ManagedStopBarrier::PublishPublicQuiesced(visor, 7, endpoint, {true, true, true}));
+    native.initializedMids = 3;
+    record(visor, "visor");
     ASSERT_TRUE(rpc::ManagedStopBarrier::PublishPublicQuiesced(visor, 7, endpoint, {true, true, true}));
     // Both peers are still Quiescing and no terminal permit exists. This early
     // proof must never wait for them or stand in for physical retirement.
@@ -247,7 +252,7 @@ TEST_F(ManagedBarrier, KeeperPermitRequiresEveryManagedVisorToCloseFutureDispatc
     auto visor = (work / "conf/visor.json").string();
     std::ofstream(visor)
             << R"({"chrono_visor":{"VisorKeeperRegistryService":{"rpc":{"protocol_conf":"ofi+sockets","service_ip":"127.0.0.1","service_base_port":8888,"service_provider_id":88}}}})";
-    native.initializedMids = 2;
+    native.initializedMids = 3;
     auto visorRecord = record(visor, "visor");
     json_object_array_add(get(manifest.get(), "records"), json_object_get(visorRecord.get()));
     write((work / "monitor/lifecycle/deployment.json").string(), manifest.get());
@@ -305,12 +310,12 @@ TEST_F(ManagedBarrier, ExplicitDeploymentRootBindsConfiguredPathsOutsideTheDefau
     EXPECT_FALSE(rpc::ManagedStopBarrier::Permit(keeper, 1, 7));
 }
 
-TEST_F(ManagedBarrier, EveryPlayerQueryProofRetainsThreeMidsAndBindsTheSameKeeperDrain)
+TEST_F(ManagedBarrier, EveryPlayerQueryProofRetainsFourMidsAndBindsTheSameKeeperDrain)
 {
     auto player = (work / "conf/player.json").string();
     std::ofstream(player)
             << R"({"chrono_player":{"RecordingGroup":1,"PlaybackQueryService":{"rpc":{"protocol_conf":"ofi+sockets","service_ip":"127.0.0.1","service_base_port":7003,"service_provider_id":3}}}})";
-    native.initializedMids = 3;
+    native.initializedMids = 4;
     auto playerRecord = record(player, "player");
     json_object_array_add(get(manifest.get(), "records"), json_object_get(playerRecord.get()));
     write((work / "monitor/lifecycle/deployment.json").string(), manifest.get());
@@ -444,7 +449,7 @@ protected:
         ASSERT_EQ(std::string(json_object_get_string(get(terminalValue.get(), "drain_id"))), drain);
         native = {};
         native.generation = 7;
-        native.initializedMids = 2;
+        native.initializedMids = 3;
         visorRecord = record(visor, "visor");
         auto roster = json_object_new_array();
         json_object_array_add(roster, json_object_get(playerRecord.get()));

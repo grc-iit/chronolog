@@ -242,7 +242,7 @@ def send_pidfd(fd, sig):
         raise OSError(error, os.strerror(error))
 
 
-def signal_process(record):
+def signal_process(record, sig=signal.SIGTERM):
     current = process_identity(record['pid'])
     if current is None:
         return status(record)
@@ -254,7 +254,7 @@ def signal_process(record):
     try:
         if not matching(process_identity(record['pid']), record):
             return 'unknown'
-        send_pidfd(descriptor, signal.SIGTERM)
+        send_pidfd(descriptor, sig)
         return 'alive'
     finally:
         os.close(descriptor)
@@ -457,7 +457,7 @@ def quiesce_visors(work, records, manifest, deadline, worker, now, sleep):
             observed = worker(record['_route'], work, 'inspect', deadline, record)
             record['state'] = observed['state']
             if observed['state'] != 'alive':
-                raise RuntimeError('Visor did not retain both MIDs for dependency drain')
+                raise RuntimeError('Visor did not retain its MIDs for dependency drain')
             encoded = observed.get('public_quiesced_bytes')
             if not encoded:
                 remaining.append(record)
@@ -574,7 +574,7 @@ def failed_player_terminal(work, record, value, manifest):
     mids=native.get('initialized_mids')
     generation=native.get('generation')
     if (record['component']!='player' or value.get('startup_succeeded') is not False
-        or value.get('startup_interrupted') is not True or type(mids) is not int or not 1<=mids<=2
+        or value.get('startup_interrupted') is not True or type(mids) is not int or not 1<=mids<=3
         or type(generation) is not int or generation<=0
         or value.get('drain_id')!=player_drain_id(record,generation)):
         raise RuntimeError('partial Player lacks explicit interrupted-start/drain proof')
@@ -609,9 +609,9 @@ def retain_terminal(work, record, observation, manifest):
         or record['config_bytes'] != Path(record['config']).read_text()):
         raise RuntimeError('dependency terminal/config identity mismatch')
     native = value.get('native_proof', {})
-    mids = 2 if record['component'] == 'grapher' else 3
+    mids = 3 if record['component'] == 'grapher' else 4
     failed_start = None
-    if record['component']=='player' and native.get('initialized_mids')!=3:
+    if record['component']=='player' and native.get('initialized_mids')!=4:
         mids,failed_start=failed_player_terminal(work,record,value,manifest)
     if (not all(native.get(flag) is True for flag in ('complete','abt_uninitialized','same_primary'))
         or native.get('application_handles') != 0 or native.get('primary_releases') != 1
@@ -1069,6 +1069,101 @@ def restart_keeper(work, host, budget_ms, executable, config, output, worker=cal
             lock.close()
 
 
+def restart_visor(work, host, budget_ms, executable, config, output, grace_ms=3000, worker=call_worker,
+                  now=time.monotonic, sleep=time.sleep):
+    """Kill the recorded visor and relaunch it with the same configuration.
+
+    The visor's managed stop waits until every keeper, grapher and player has
+    unregistered, so a stop of the visor alone never completes. This sends
+    SIGTERM, then SIGKILL once grace_ms has passed, waits until the process is
+    gone, and replaces its record the way restart_keeper does. Every other
+    component keeps running and is not touched.
+    """
+    started = now()
+    deadline = started+budget_ms/1000.0
+    lock = None
+    try:
+        root = Path(work)/'monitor/lifecycle'
+        root.mkdir(parents=True, exist_ok=True)
+        lock = (root/'control.lock').open('a+')
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = manifest_path(work)
+        manifest = json.loads(path.read_text())
+        if manifest.get('state') != 'running' or 'pending_launch' in manifest:
+            raise RuntimeError('a visor restart needs a running deployment with no launch pending')
+        config = str(Path(config).resolve())
+        old = [record for record in manifest['records']
+               if record.get('component') == 'visor' and record.get('config') == config]
+        if len(old) != 1:
+            raise RuntimeError('no single recorded visor uses '+config)
+        old = old[0]
+
+        def current_state():
+            found = worker(host, work, 'inventory', deadline)
+            current = [record for record in found['records'] if same_identity(record, old)]
+            if len(current) != 1:
+                raise RuntimeError('the recorded visor was not found on '+host)
+            return current[0]
+
+        current = current_state()
+        if current['state'] != 'alive' and not current.get('gone'):
+            raise RuntimeError('the recorded visor is neither running nor proved gone')
+        if current['state'] == 'alive':
+            worker(host, work, 'term', deadline, old)
+            sigterm_deadline = min(deadline, now()+grace_ms/1000.0)
+            killed = False
+            while True:
+                current = current_state()
+                if current['state'] != 'alive':
+                    break
+                if not killed and now() >= sigterm_deadline:
+                    worker(host, work, 'kill', deadline, old)
+                    killed = True
+                if now() >= deadline:
+                    raise TimeoutError('the recorded visor is still running after SIGKILL')
+                sleep(.05)
+            if not current.get('gone'):
+                raise RuntimeError('the recorded visor exited but its exit is not proved')
+        # The SIGTERMed visor left these for its own stop; the relaunched visor
+        # would compare them with its identity and fail the managed stop.
+        for suffix in ('.public-quiesced.json', '.retirement-permit.json'):
+            Path(config+suffix).unlink(missing_ok=True)
+        specification = dict(executable=executable, config=config, component='visor', output=output,
+                             budget_ms=max(1, int((deadline-now())*1000)),
+                             deployment_id=manifest['id'], launch_id=str(uuid.uuid4()), append_output=True)
+        manifest = json.loads(path.read_text())
+        manifest['records'] = [record for record in manifest['records'] if not same_identity(record, old)]
+        manifest['state'] = 'starting'
+        manifest['pending_launch'] = {'route':host, 'specification':specification}
+        atomic_json(path, manifest)
+        launched = worker(host, work, 'launch', deadline, specification)
+        manifest = json.loads(path.read_text())
+        manifest['state'] = 'running'
+        atomic_json(path, manifest)
+        emit({key:launched.get(key) for key in ('host','component','pid','start_ticks','config','deployment_id')}
+             | {'operation':'restart-visor', 'status':0, 'state':'Running',
+                'elapsed_ms':int((now()-started)*1000)})
+        return 0
+    except StartupExited as error:
+        try:
+            manifest = json.loads(manifest_path(work).read_text())
+            if manifest.get('state') == 'starting' and 'pending_launch' not in manifest:
+                manifest['state'] = 'running'
+                atomic_json(manifest_path(work), manifest)
+        except (OSError, ValueError):
+            pass
+        emit({'operation':'restart-visor', 'status':INCOMPLETE, 'exited':True,
+              'elapsed_ms':int((now()-started)*1000), 'reason':str(error)})
+        return STARTUP_EXITED
+    except (OSError, ValueError, KeyError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as error:
+        emit({'operation':'restart-visor', 'status':INCOMPLETE,
+              'elapsed_ms':int((now()-started)*1000), 'reason':str(error)})
+        return 27
+    finally:
+        if lock is not None:
+            lock.close()
+
+
 def bounded_stop(work, hosts, budget_ms):
     # Bound even shared-filesystem observations in the controller child. The
     # exact overrun controller may be killed; recorded services never are.
@@ -1111,6 +1206,11 @@ def main():
     restarting.add_argument('--executable', required=True)
     restarting.add_argument('--config', required=True)
     restarting.add_argument('--output', required=True)
+    restarting_visor = sub.add_parser('restart-visor')
+    restarting_visor.add_argument('--executable', required=True)
+    restarting_visor.add_argument('--config', required=True)
+    restarting_visor.add_argument('--output', required=True)
+    restarting_visor.add_argument('--grace-ms', type=int, default=3000)
     sub.add_parser('verify-empty')
     record = sub.add_parser('record')
     record.add_argument('--pid', type=int, required=True)
@@ -1118,7 +1218,7 @@ def main():
     record.add_argument('--config', required=True)
     record.add_argument('--component', choices=COMPONENTS, required=True)
     worker = sub.add_parser('worker')
-    worker.add_argument('action', choices=('inventory','term','inspect','launch'))
+    worker.add_argument('action', choices=('inventory','term','kill','inspect','launch'))
     worker.add_argument('--record')
     args = parser.parse_args()
     if args.budget_ms <= 0:
@@ -1136,7 +1236,10 @@ def main():
                 os.environ['CHRONOLOG_DEPLOYMENT_ID'] = record['deployment_id']
                 emit(launch(work, record))
             else:
-                emit({'state':signal_process(record)} if args.action == 'term' else inspect_process(record))
+                if args.action in ('term','kill'):
+                    emit({'state':signal_process(record, signal.SIGKILL if args.action == 'kill' else signal.SIGTERM)})
+                else:
+                    emit(inspect_process(record))
     elif args.command == 'stop':
         return bounded_stop(work, args.host or ['local'], args.budget_ms)
     elif args.command == 'internal-stop':
@@ -1152,6 +1255,9 @@ def main():
     elif args.command == 'restart-keeper':
         return restart_keeper(work, (args.host or ['local'])[0], args.budget_ms, args.executable,
                               args.config, args.output)
+    elif args.command == 'restart-visor':
+        return restart_visor(work, (args.host or ['local'])[0], args.budget_ms, args.executable,
+                             args.config, args.output, args.grace_ms)
     elif args.command == 'launch':
         if 'CHRONOLOG_START_DEADLINE_NS' in os.environ:
             args.budget_ms = min(args.budget_ms, max(0, (int(os.environ['CHRONOLOG_START_DEADLINE_NS'])-time.monotonic_ns())//1000000))

@@ -40,7 +40,18 @@ public:
 
     int add_client_record(chronolog::ClientId const& client_id, const ClientInfo& record);
 
+    // A record rebuilt from the catalog at startup, with the client id only.
+    int add_loaded_client(chronolog::ClientId const& client_id);
+
+    // A Connect from a client whose record was loaded fills the record in
+    // once: CL_SUCCESS. CL_ERR_INVALID_ARG for a record a Connect already
+    // made, CL_ERR_NOT_EXIST when there is none.
+    int claim_loaded_client(chronolog::ClientId const& client_id, const ClientInfo& record);
+
     int remove_client_record(chronolog::ClientId const& client_id);
+
+    // Drops every record, after a failed load.
+    void clear();
 
 private:
     std::unordered_map<chronolog::ClientId, ClientInfo>* clientRegistry_;

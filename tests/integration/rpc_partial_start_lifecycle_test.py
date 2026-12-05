@@ -41,7 +41,8 @@ def run(args):
     if fixture_processes(work):
         raise RuntimeError('installed executables occupied before partial fixture')
     env=dict(os.environ,LD_PRELOAD=str(build/'tests/integration/watermark-replay/librpc_player_init_hold.so'),
-             CHRONOLOG_TEST_PLAYER_INIT_HOLD=str(logs/'constructor'))
+             CHRONOLOG_TEST_PLAYER_INIT_HOLD=str(logs/'constructor'),
+             CHRONOLOG_TEST_PLAYER_INIT_CALL=str(args.player_mid))
     if args.protocol=='ofi+tcp':
         env['FI_TCP_IFACE']='lo'
     owned={}
@@ -54,7 +55,7 @@ def run(args):
             starter=subprocess.Popen([str(work/'tools/deploy/deploy_local.sh'),'-d','-w',str(work)],
                 stdout=output,stderr=subprocess.STDOUT,env=env)
             marker=logs/'constructor.entered'
-            wait(marker.exists,20,'actual second Player constructor did not enter hold')
+            wait(marker.exists,20,'selected Player constructor did not enter hold')
             fields=marker.read_text().split()
             if fields[2:]!=['1','2097152','8']:
                 raise RuntimeError('held constructor lacks actual native2MiB/cache8 context: '+repr(fields))
@@ -76,10 +77,10 @@ def run(args):
                  'known partial Player did not retain dependencies')
             before=json.loads(status.read_text())
             (logs/'known-partial-before-stop.json').write_text(json.dumps(before,indent=2))
-            if (before.get('native_proof',{}).get('initialized_mids')!=2 or before['native_proof']['finalized_mids']!=0
+            if (before.get('native_proof',{}).get('initialized_mids')!=args.player_mid or before['native_proof']['finalized_mids']!=0
                 or before.get('startup_succeeded') is not False or before.get('startup_interrupted') is not True
                 or not before.get('drain_id')):
-                raise RuntimeError('partial fixture lacks explicit interrupted-start/original two-MID proof')
+                raise RuntimeError('partial fixture lacks explicit interrupted-start/original native proof')
             starter.wait(timeout=35)
         (logs/'start-return.json').write_text(json.dumps({'returncode':starter.returncode}))
         if starter.returncode!=27:
@@ -126,20 +127,21 @@ def run(args):
         (logs/'partial-final-status.json').write_text(json.dumps(result,indent=2))
         native=result.get('native_proof',{})
         if not (result.get('state')=='Stopped' and result.get('status')==0 and exits.get(player)==256
-            and all(native.get(key)==2 for key in ('initialized_mids','finalized_mids','finalize_calls','finalize_returns',
+            and all(native.get(key)==args.player_mid for key in ('initialized_mids','finalized_mids','finalize_calls','finalize_returns',
                 'constructor_units_created','constructor_units_retired','pools_created','pools_retired'))
             and native.get('complete') is True and native.get('abt_uninitialized') is True
             and native.get('same_primary') is True and native.get('primary_releases')==1
             and native.get('streams_before_release')==1 and native.get('application_handles')==0):
-            raise RuntimeError('known partial Player lacks actual original two-MID physical cleanup/raw failed-start exit')
+            raise RuntimeError('known partial Player lacks actual original physical cleanup/raw failed-start exit')
         results=[]
         for record in manifest['records']:
             state=json.loads(Path(record['status_file']).read_text())
             (logs/('final-'+record['component']+'-status.json')).write_text(json.dumps(state,indent=2))
             proof=state.get('native_proof',{})
             expected_wait=256 if record['component']=='player' else 0
+            expected_mids=args.player_mid if record['component']=='player' else 3
             if (exits.get(record['pid'])!=expected_wait or state.get('state')!='Stopped' or state.get('status')!=0
-                or not all(proof.get(key)==2 for key in ('initialized_mids','finalized_mids','finalize_calls',
+                or not all(proof.get(key)==expected_mids for key in ('initialized_mids','finalized_mids','finalize_calls',
                     'finalize_returns','constructor_units_created','constructor_units_retired','pools_created','pools_retired'))
                 or not all(proof.get(key) is True for key in ('complete','abt_uninitialized','same_primary'))
                 or proof.get('application_handles')!=0 or proof.get('primary_releases')!=1
@@ -198,4 +200,5 @@ if __name__=='__main__':
     parser.add_argument('--protocol',choices=('ofi+sockets','ofi+tcp'),required=True)
     parser.add_argument('--logs',required=True)
     parser.add_argument('--trace',action='store_true')
+    parser.add_argument('--player-mid',type=int,choices=(2,3),default=2)
     run(parser.parse_args())

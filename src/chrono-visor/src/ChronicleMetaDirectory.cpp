@@ -37,10 +37,14 @@ int ChronicleMetaDirectory::load(chl::CatalogSnapshot const& snapshot)
         LOG_ERROR("[ChronicleMetaDirectory] Refusing to load the catalog into a directory that is not empty");
         return chronolog::CL_ERR_UNKNOWN;
     }
-    auto rejectSnapshot = [&]
+    auto fail = [&]
     {
         for(auto& entry: *chronicleMap_) delete entry.second;
         chronicleMap_->clear();
+        storedRecordings_.clear();
+        confirmedChronicles_.clear();
+        if(clientRegistryManager_ != nullptr)
+            clientRegistryManager_->clear();
         return chronolog::CL_ERR_UNKNOWN;
     };
     for(auto const& row: snapshot.chronicles)
@@ -50,7 +54,7 @@ int ChronicleMetaDirectory::load(chl::CatalogSnapshot const& snapshot)
             LOG_ERROR("[ChronicleMetaDirectory] ChronicleName={} has mismatched id {} in the catalog",
                       row.name,
                       row.id);
-            return rejectSnapshot();
+            return fail();
         }
         auto chronicle = std::make_unique<Chronicle>();
         chronicle->setName(row.name);
@@ -60,25 +64,65 @@ int ChronicleMetaDirectory::load(chl::CatalogSnapshot const& snapshot)
             LOG_ERROR("[ChronicleMetaDirectory] Duplicate ChronicleName={} with id {} in the catalog",
                       row.name,
                       row.id);
-            return rejectSnapshot();
+            return fail();
         }
         chronicle.release(); // The directory owns the inserted chronicle.
+        if(row.destroyPending == chl::DestroyPending::Confirmed)
+            confirmedChronicles_.insert(row.id);
     }
+    std::unordered_map<StoryId, Story*> loadedStories;
     for(auto const& row: snapshot.stories)
     {
         auto chronicleRecord = chronicleMap_->find(chl::catalogChronicleIdOf(row.chronicle));
-        if(!chl::catalogIdsMatch(row) || chronicleRecord == chronicleMap_->end() ||
-           chronicleRecord->second->addStory(row.story).first != chronolog::CL_SUCCESS)
+        auto added = !chl::catalogIdsMatch(row) || chronicleRecord == chronicleMap_->end()
+                             ? std::pair<int, Story*>(chronolog::CL_ERR_NOT_EXIST, nullptr)
+                             : chronicleRecord->second->addStory(row.story);
+        if(added.first != chronolog::CL_SUCCESS || added.second == nullptr)
         {
             LOG_ERROR("[ChronicleMetaDirectory] Cannot load StoryName={} of ChronicleName={} from the catalog",
                       row.story,
                       row.chronicle);
-            return rejectSnapshot();
+            return fail();
         }
+        loadedStories.emplace(row.id, added.second);
     }
-    LOG_DEBUG("[ChronicleMetaDirectory] Loaded {} chronicles and {} stories from the catalog",
+    // The client registry is rebuilt after the stories: a client's record
+    // points at the Story objects the directory owns.
+    if((!snapshot.clients.empty() || !snapshot.acquisitions.empty()) && clientRegistryManager_ == nullptr)
+    {
+        LOG_ERROR("[ChronicleMetaDirectory] Cannot load clients from the catalog without a client registry");
+        return fail();
+    }
+    for(auto const& row: snapshot.clients)
+        if(clientRegistryManager_->add_loaded_client(row.client) != chronolog::CL_SUCCESS)
+        {
+            LOG_ERROR("[ChronicleMetaDirectory] Cannot load ClientID={} from the catalog", row.client);
+            return fail();
+        }
+    for(auto const& row: snapshot.acquisitions)
+    {
+        auto story = loadedStories.find(row.story);
+        ClientInfo* info = clientRegistryManager_->get_client_info(row.client);
+        StoryId sid = row.story;
+        if(story == loadedStories.end() || info == nullptr ||
+           clientRegistryManager_->add_story_acquisition(row.client, sid, story->second) != chronolog::CL_SUCCESS)
+        {
+            LOG_ERROR("[ChronicleMetaDirectory] Cannot load the acquisition of StoryID={} by ClientID={} from the "
+                      "catalog",
+                      row.story,
+                      row.client);
+            return fail();
+        }
+        story->second->incrementAcquisitionCount();
+        story->second->addAcquirerClient(row.client, info);
+    }
+    for(auto const& row: snapshot.recordings) storedRecordings_[row.story] = row;
+    LOG_DEBUG("[ChronicleMetaDirectory] Loaded {} chronicles, {} stories, {} clients and {} acquisitions from the "
+              "catalog",
               snapshot.chronicles.size(),
-              snapshot.stories.size());
+              snapshot.stories.size(),
+              snapshot.clients.size(),
+              snapshot.acquisitions.size());
     return chronolog::CL_SUCCESS;
 }
 
@@ -185,6 +229,7 @@ int ChronicleMetaDirectory::destroy_chronicle(const std::string& name)
             return chronolog::CL_ERR_UNKNOWN;
         }
         delete pChronicle;
+        confirmedChronicles_.erase(cid);
         auto nErased = chronicleMap_->erase(cid);
         if(nErased == 1)
         {
@@ -277,19 +322,20 @@ int ChronicleMetaDirectory::destroy_story(std::string const& chronicle_name, con
 }
 
 /**
- * Acquire a Story
+ * Prepare the acquisition of a Story: store a new Story, add no hold
  * @param client_id: ClientID to acquire the Story
  * @param chronicle_name: name of the Chronicle that the Story belongs to
  * @param story_name: name of the Story
  * @param story_id to populate with the story_id assigned to the story
- * @return chronolog::CL_SUCCESS if succeed to destroy the Story \n
+ * @return chronolog::CL_SUCCESS if the client may acquire the Story \n
+ *         chronolog::CL_ERR_ACQUIRED if the client holds the Story already \n
  *         chronolog::CL_ERR_NOT_EXIST if the Chronicle does not exist \n
  *         chronolog::CL_ERR_UNKNOWN otherwise
  */
-int ChronicleMetaDirectory::acquire_story(chl::ClientId const& client_id,
-                                          const std::string& chronicle_name,
-                                          const std::string& story_name,
-                                          StoryId& story_id)
+int ChronicleMetaDirectory::prepare_acquisition(chl::ClientId const& client_id,
+                                                const std::string& chronicle_name,
+                                                const std::string& story_name,
+                                                StoryId& story_id)
 {
     LOG_DEBUG("[ChronicleMetaDirectory] ClientID={} acquiring StoryName={} in ChronicleName={}",
               client_id,
@@ -340,16 +386,95 @@ int ChronicleMetaDirectory::acquire_story(chl::ClientId const& client_id,
         return chronolog::CL_ERR_ACQUIRED;
     }
 
-    /* All checks passed, manipulate metadata */
     story_id = pStory->getSid();
-
-    /* Increment AcquisitionCount */
-    pStory->incrementAcquisitionCount();
-    /* Add this client to acquirerClientList of the Story */
-    pStory->addAcquirerClient(client_id, clientRegistryManager_->get_client_info(client_id));
-    /* Add this Story to acquiredStoryMap for this client */
-    clientRegistryManager_->add_story_acquisition(client_id, story_id, pStory);
     return chronolog::CL_SUCCESS;
+}
+
+int ChronicleMetaDirectory::add_acquisition(chl::ClientId const& client_id,
+                                            const std::string& chronicle_name,
+                                            const std::string& story_name,
+                                            chl::RecordingGroupId group,
+                                            uint32_t lease_secs)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    auto chronicleRecord = chronicleMap_->find(chl::catalogChronicleIdOf(chronicle_name));
+    if(chronicleRecord == chronicleMap_->end())
+        return chronolog::CL_ERR_NOT_EXIST;
+    Chronicle* pChronicle = chronicleRecord->second;
+    uint64_t sid = pChronicle->getStoryId(story_name);
+    if(sid == 0)
+        return chronolog::CL_ERR_NOT_EXIST;
+    Story* pStory = pChronicle->getStoryMap().at(sid);
+    if(pStory->isAcquiredByClient(client_id))
+        return chronolog::CL_ERR_ACQUIRED;
+    ClientInfo* clientInfo = clientRegistryManager_->get_client_info(client_id);
+    if(clientInfo == nullptr)
+        return chronolog::CL_ERR_NO_CONNECTION;
+    int stored = store_.insertAcquisition(chl::CatalogAcquisition{sid, client_id, group, lease_secs});
+    if(stored != chronolog::CL_SUCCESS)
+    {
+        LOG_ERROR("[ChronicleMetaDirectory] Cannot store the acquisition of StoryName={} in ChronicleName={} by "
+                  "ClientID={} in the catalog: {}",
+                  story_name.c_str(),
+                  chronicle_name.c_str(),
+                  client_id,
+                  stored);
+        return chronolog::CL_ERR_UNKNOWN;
+    }
+    pStory->incrementAcquisitionCount();
+    pStory->addAcquirerClient(client_id, clientInfo);
+    clientRegistryManager_->add_story_acquisition(client_id, sid, pStory);
+    return chronolog::CL_SUCCESS;
+}
+
+namespace
+{
+// KeeperIdCard's operator== is in the global namespace, which std::vector's
+// comparison does not find.
+bool sameRecording(chl::CatalogRecording const& a, chl::CatalogRecording const& b)
+{
+    if(a.story != b.story || a.group != b.group || !(a.player == b.player) || a.keepers.size() != b.keepers.size())
+        return false;
+    for(std::size_t i = 0; i < a.keepers.size(); ++i)
+        if(!::operator==(a.keepers[i], b.keepers[i]))
+            return false;
+    return true;
+}
+} // namespace
+
+int ChronicleMetaDirectory::store_recording(chl::CatalogRecording const& recording)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    auto stored = storedRecordings_.find(recording.story);
+    if(stored != storedRecordings_.end() && sameRecording(stored->second, recording))
+        return chronolog::CL_SUCCESS;
+    int status = store_.upsertRecording(recording);
+    if(status != chronolog::CL_SUCCESS)
+    {
+        LOG_ERROR("[ChronicleMetaDirectory] Cannot store the roster of StoryID={} in the catalog: {}",
+                  recording.story,
+                  status);
+        return chronolog::CL_ERR_UNKNOWN;
+    }
+    storedRecordings_[recording.story] = recording;
+    return chronolog::CL_SUCCESS;
+}
+
+int ChronicleMetaDirectory::release_hold_locked(Story* pStory, chl::ClientId const& client_id, bool& was_last_acquirer)
+{
+    /* Decrement AcquisitionCount; the post-decrement value tells the caller
+     * whether other clients still hold the story. The recording group must
+     * only be told to stop when the last acquirer releases. */
+    uint64_t sid = pStory->getSid();
+    uint64_t remaining_acquirers = pStory->decrementAcquisitionCount();
+    was_last_acquirer = (remaining_acquirers == 0);
+    /* The store deleted the roster with the last acquisition */
+    if(was_last_acquirer)
+        storedRecordings_.erase(sid);
+    /* Remove this client from acquirerClientList of the Story */
+    pStory->removeAcquirerClient(client_id);
+    /* Remove this Story from acquiredStoryMap for this client */
+    return clientRegistryManager_->remove_story_acquisition(client_id, sid);
 }
 
 /**
@@ -367,7 +492,8 @@ int ChronicleMetaDirectory::release_story(chl::ClientId const& client_id,
                                           const std::string& story_name,
                                           StoryId& story_id,
                                           bool& was_last_acquirer,
-                                          StoryId expected_story_id)
+                                          StoryId expected_story_id,
+                                          std::vector<chl::CatalogPendingStop> const& stops)
 {
     was_last_acquirer = false;
     LOG_DEBUG("[ChronicleMetaDirectory] ClientID={} releasing StoryName={} in ChronicleName={}",
@@ -397,17 +523,21 @@ int ChronicleMetaDirectory::release_story(chl::ClientId const& client_id,
         auto acquirerMapRecord = acquirerMap.find(client_id);
         if(acquirerMapRecord != acquirerMap.end())
         {
-            /* All checks passed and entry found, manipulate metadata */
-            /* Decrement AcquisitionCount; the post-decrement value tells the caller
-             * whether other clients still hold the story. The recording group must
-             * only be told to stop when the last acquirer releases. */
-            uint64_t remaining_acquirers = pStory->decrementAcquisitionCount();
-            was_last_acquirer = (remaining_acquirers == 0);
+            /* All checks passed and entry found: the row goes first. A row
+             * already gone from the catalog counts as deleted. */
+            int stored = store_.deleteAcquisition(sid, client_id, stops);
+            if(stored != chronolog::CL_SUCCESS && stored != chronolog::CL_ERR_NOT_EXIST)
+            {
+                LOG_ERROR("[ChronicleMetaDirectory] Cannot delete the acquisition of StoryName={} in ChronicleName={} "
+                          "by ClientID={} from the catalog: {}",
+                          story_name.c_str(),
+                          chronicle_name.c_str(),
+                          client_id,
+                          stored);
+                return chronolog::CL_ERR_UNKNOWN;
+            }
             story_id = pStory->getSid();
-            /* Remove this client from acquirerClientList of the Story */
-            pStory->removeAcquirerClient(client_id);
-            /* Remove this Story from acquiredStoryMap for this client */
-            ret = clientRegistryManager_->remove_story_acquisition(client_id, sid);
+            ret = release_hold_locked(pStory, client_id, was_last_acquirer);
             if(ret != chronolog::CL_SUCCESS)
             {
                 return ret;
@@ -502,8 +632,9 @@ int ChronicleMetaDirectory::evaluate_chronicle_destroy(
     return chronolog::CL_SUCCESS;
 }
 
-int ChronicleMetaDirectory::release_all_acquired_stories(chl::ClientId const& client_id,
-                                                         std::vector<StoryId>& released_with_no_acquirers_left)
+int ChronicleMetaDirectory::disconnect_client(chl::ClientId const& client_id,
+                                              std::vector<StoryId>& released_with_no_acquirers_left,
+                                              std::vector<chl::CatalogPendingStop> const& stops)
 {
     released_with_no_acquirers_left.clear();
     if(clientRegistryManager_ == nullptr)
@@ -511,9 +642,20 @@ int ChronicleMetaDirectory::release_all_acquired_stories(chl::ClientId const& cl
         return chronolog::CL_ERR_UNKNOWN;
     }
 
-    // Snapshot under the ClientRegistryManager's mutex; release_story below
-    // mutates acquiredStoryList_ via the manager and an unsynchronized walk
-    // here would race with concurrent Acquire/Release on this client.
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    // The client's row and its acquisitions go in one transaction, before
+    // any hold is released. A client the catalog does not know has no rows.
+    int stored = store_.deleteClient(client_id, stops);
+    if(stored != chronolog::CL_SUCCESS && stored != chronolog::CL_ERR_NOT_EXIST)
+    {
+        LOG_ERROR("[ChronicleMetaDirectory] Cannot delete ClientID={} and its acquisitions from the catalog: {}",
+                  client_id,
+                  stored);
+        return chronolog::CL_ERR_UNKNOWN;
+    }
+
+    // Snapshot under the ClientRegistryManager's mutex; the releases below
+    // change acquiredStoryList_ through the manager.
     std::vector<std::pair<uint64_t, Story*>> snapshot;
     int snapshot_ret = clientRegistryManager_->get_acquired_stories_snapshot(client_id, snapshot);
     if(snapshot_ret == chronolog::CL_ERR_NOT_EXIST)
@@ -527,43 +669,28 @@ int ChronicleMetaDirectory::release_all_acquired_stories(chl::ClientId const& cl
     }
     released_with_no_acquirers_left.reserve(snapshot.size());
 
+    // A held story cannot be destroyed, so each Story is still in the directory.
     for(auto& [sid, pStory]: snapshot)
     {
-        if(pStory == nullptr)
+        if(pStory == nullptr || !pStory->isAcquiredByClient(client_id))
         {
             continue;
         }
-
-        uint64_t cid = pStory->getCid();
-        std::string const story_name = pStory->getName();
-
-        std::string chronicle_name;
-        {
-            std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
-            auto chronicleRecord = chronicleMap_->find(cid);
-            if(chronicleRecord == chronicleMap_->end())
-            {
-                continue;
-            }
-            chronicle_name = chronicleRecord->second->getName();
-        }
-
-        StoryId released_id{0};
         bool was_last_acquirer = false;
-        int ret = release_story(client_id, chronicle_name, story_name, released_id, was_last_acquirer);
+        int ret = release_hold_locked(pStory, client_id, was_last_acquirer);
         if(ret == chronolog::CL_SUCCESS)
         {
             // Only report ids whose last acquirer was this client. If other
             // clients still hold the story, the recording group must keep going.
             if(was_last_acquirer)
             {
-                released_with_no_acquirers_left.push_back(released_id);
+                released_with_no_acquirers_left.push_back(sid);
             }
         }
         else
         {
-            LOG_WARNING("[ChronicleMetaDirectory] Failed to auto-release StoryName={} for ClientID={}: rc={}",
-                        story_name.c_str(),
+            LOG_WARNING("[ChronicleMetaDirectory] Failed to auto-release StoryID={} for ClientID={}: rc={}",
+                        sid,
                         client_id,
                         ret);
         }
@@ -572,36 +699,122 @@ int ChronicleMetaDirectory::release_all_acquired_stories(chl::ClientId const& cl
     return chronolog::CL_SUCCESS;
 }
 
-int ChronicleMetaDirectory::set_chronicle_destroy_pending(std::string const& chronicle_name, bool pending)
+int ChronicleMetaDirectory::destroy_story_pending(std::string const& chronicle_name,
+                                                  std::string const& story_name,
+                                                  std::vector<chl::RecordingGroupId> const& unregistered,
+                                                  std::vector<chl::CatalogPendingDestroy>& rows)
 {
+    rows.clear();
     std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
-    int stored = store_.setChronicleDestroyPending(chl::catalogChronicleIdOf(chronicle_name), pending);
+    StoryId sid = Chronicle::storyIdOf(chronicle_name, story_name);
+    int stored = store_.destroyStoryPending(sid, chronicle_name, story_name, unregistered);
     if(stored != chronolog::CL_SUCCESS)
     {
-        LOG_ERROR("[ChronicleMetaDirectory] Cannot set destroy_pending={} on ChronicleName={} in the catalog: {}",
-                  pending,
-                  chronicle_name.c_str(),
-                  stored);
-        return chronolog::CL_ERR_UNKNOWN;
-    }
-    return chronolog::CL_SUCCESS;
-}
-
-int ChronicleMetaDirectory::set_story_destroy_pending(std::string const& chronicle_name,
-                                                      std::string const& story_name,
-                                                      bool pending)
-{
-    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
-    int stored = store_.setStoryDestroyPending(Chronicle::storyIdOf(chronicle_name, story_name), pending);
-    if(stored != chronolog::CL_SUCCESS)
-    {
-        LOG_ERROR("[ChronicleMetaDirectory] Cannot set destroy_pending={} on StoryName={} in ChronicleName={} in the "
+        LOG_ERROR("[ChronicleMetaDirectory] Cannot set destroy_pending on StoryName={} in ChronicleName={} in the "
                   "catalog: {}",
-                  pending,
                   story_name.c_str(),
                   chronicle_name.c_str(),
                   stored);
         return chronolog::CL_ERR_UNKNOWN;
+    }
+    for(auto group: unregistered) rows.push_back(chl::CatalogPendingDestroy{sid, chronicle_name, story_name, group});
+    return chronolog::CL_SUCCESS;
+}
+
+int ChronicleMetaDirectory::destroy_chronicle_pending(std::string const& chronicle_name,
+                                                      std::vector<chl::RecordingGroupId> const& unregistered,
+                                                      std::vector<chl::CatalogPendingDestroy>& rows)
+{
+    rows.clear();
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    uint64_t cid = chl::catalogChronicleIdOf(chronicle_name);
+    int stored = store_.destroyChroniclePending(cid, unregistered);
+    if(stored != chronolog::CL_SUCCESS)
+    {
+        LOG_ERROR("[ChronicleMetaDirectory] Cannot set destroy_pending on ChronicleName={} in the catalog: {}",
+                  chronicle_name.c_str(),
+                  stored);
+        return chronolog::CL_ERR_UNKNOWN;
+    }
+    // The store set the flag back to Unconfirmed.
+    confirmedChronicles_.erase(cid);
+    auto chronicleRecord = chronicleMap_->find(cid);
+    if(chronicleRecord != chronicleMap_->end())
+        for(auto const& [sid, pStory]: chronicleRecord->second->getStoryMap())
+            for(auto group: unregistered)
+                rows.push_back(chl::CatalogPendingDestroy{sid, chronicle_name, pStory->getName(), group});
+    return chronolog::CL_SUCCESS;
+}
+
+chl::CatalogDestroyConfirmation ChronicleMetaDirectory::confirm_story_destroy(std::string const& chronicle_name,
+                                                                              std::string const& story_name)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    auto stored = store_.setDestroyConfirmed(Chronicle::storyIdOf(chronicle_name, story_name));
+    if(stored.status == chronolog::CL_SUCCESS || stored.status == chronolog::CL_ERR_NOT_EXIST)
+        return stored;
+    LOG_ERROR("[ChronicleMetaDirectory] Cannot confirm the destroy of StoryName={} in ChronicleName={} in the "
+              "catalog: {}",
+              story_name.c_str(),
+              chronicle_name.c_str(),
+              stored.status);
+    return {chronolog::CL_ERR_UNKNOWN};
+}
+
+chl::CatalogDestroyConfirmation ChronicleMetaDirectory::confirm_chronicle_destroy(std::string const& chronicle_name)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    uint64_t cid = chl::catalogChronicleIdOf(chronicle_name);
+    auto stored = store_.setChronicleDestroyConfirmed(cid);
+    if(stored.status == chronolog::CL_SUCCESS && stored.hasPendingRows)
+        confirmedChronicles_.insert(cid);
+    if(stored.status == chronolog::CL_SUCCESS || stored.status == chronolog::CL_ERR_NOT_EXIST)
+        return stored;
+    LOG_ERROR("[ChronicleMetaDirectory] Cannot confirm the destroy of ChronicleName={} in the catalog: {}",
+              chronicle_name.c_str(),
+              stored.status);
+    return {chronolog::CL_ERR_UNKNOWN};
+}
+
+bool ChronicleMetaDirectory::chronicle_destroy_confirmed(std::string const& chronicle_name)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    return confirmedChronicles_.count(chl::catalogChronicleIdOf(chronicle_name)) != 0;
+}
+
+int ChronicleMetaDirectory::delete_pending_destroy(StoryId story_id, chl::RecordingGroupId group)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    auto deleted = chl::PendingDestroyDeleted::Row;
+    int stored = store_.deletePendingDestroy(story_id, group, &deleted);
+    if(stored != chronolog::CL_SUCCESS)
+        return stored;
+    if(deleted == chl::PendingDestroyDeleted::Row)
+        return chronolog::CL_SUCCESS;
+    for(auto it = chronicleMap_->begin(); it != chronicleMap_->end(); ++it)
+    {
+        Chronicle* pChronicle = it->second;
+        auto story = pChronicle->getStoryMap().find(story_id);
+        if(story == pChronicle->getStoryMap().end())
+            continue;
+        if(deleted == chl::PendingDestroyDeleted::StoryAndChronicle)
+        {
+            LOG_INFO("[ChronicleMetaDirectory] ChronicleName={} is destroyed: the last grapher reported it",
+                     pChronicle->getName());
+            confirmedChronicles_.erase(it->first);
+            delete pChronicle;
+            chronicleMap_->erase(it);
+        }
+        else
+        {
+            LOG_INFO("[ChronicleMetaDirectory] StoryName={} in ChronicleName={} is destroyed: the last grapher "
+                     "reported it",
+                     story->second->getName(),
+                     pChronicle->getName());
+            std::string name = story->second->getName();
+            pChronicle->removeStory(pChronicle->getName(), name);
+        }
+        break;
     }
     return chronolog::CL_SUCCESS;
 }

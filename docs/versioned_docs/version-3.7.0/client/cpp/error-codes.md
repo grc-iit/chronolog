@@ -40,6 +40,7 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_TIMESTAMP_EXHAUSTED` | -26 | No timestamp larger than the client's last one can be assigned. Nothing was sent |
 | `CL_ERR_SHUTDOWN_INCOMPLETE` | -27 | A stop ran out of its budget while work it owns was still running |
 | `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` | -28 | `Connect`: Argobots or Margo was already initialized in this process, for example by an MPICH built with `+argobots`. Permanent for the process; nothing was sent |
+| `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 
 :::note Reserved range
 Codes `-14` through `-17` are intentionally unassigned. They are reserved for the ingest acceptance-window and collision-policy work developing in parallel, so that branch and this one never assign the same number to different meanings.
@@ -128,6 +129,10 @@ After a metadata change returns -23, the client refuses, also with -23, every la
 ChronoVisor itself settles a story whose start or stop it could not confirm on the next acquire or release of that story, by any client.
 
 `log_event(record)` returns the event's timestamp, or 0 for any failure, so it cannot tell these cases apart. `append_event(record)` returns an `AppendResult` with the code (`status`), the `outcome` (`Acknowledged`, `NotSubmitted`, `Rejected` or `Unconfirmed`), and the `timestamp` and `event_index` it gave the event. With `Unconfirmed` the timestamp is kept, so the event can be looked up; never send an `Unconfirmed` event again as if the keeper had refused it. A keeper's own refusal comes back with `Rejected` and the keeper's code.
+
+### Service registration
+
+`CL_ERR_NOT_REGISTERED` (-113) is a reply to a daemon's stats request. The visor has no registration for that process, so the daemon registers again.
 
 ## Error Handling
 

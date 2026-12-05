@@ -70,7 +70,8 @@ struct PortalWork final: rpc::OwnedRpcWork<std::shared_ptr<VisorControlReply>>
             {
                 case VisorControlAction::Connect:
                     rpc::respond(*request,
-                                 ConnectResponseMsg(reply->status, reply->status == CL_SUCCESS ? client : ClientId{0}));
+                                 reply->status == CL_SUCCESS ? ConnectResponseMsg(CL_SUCCESS, client, core->leaseSecs)
+                                                             : ConnectResponseMsg(reply->status, ClientId{0}));
                     break;
                 case VisorControlAction::Acquire:
                     rpc::respond(*request, reply->acquisition);
@@ -107,6 +108,7 @@ VisorClientPortal::Core::Core(std::shared_ptr<VisorCatalogStore> store)
     clients.setChronicleMetaDirectory(&directory);
     directory.set_client_registry_manager(&clients);
 }
+VisorClientPortal::Core::~Core() { StopLeaseTimer(); }
 int VisorClientPortal::Core::LoadCatalog(CatalogSnapshot& loaded)
 {
     int status = catalog->load(loaded);
@@ -116,9 +118,141 @@ int VisorClientPortal::Core::LoadCatalog(CatalogSnapshot& loaded)
         return status;
     }
     status = directory.load(loaded);
-    if(status == CL_SUCCESS)
-        catalogLoaded.store(true, std::memory_order_release);
-    return status;
+    if(status != CL_SUCCESS)
+        return status;
+    // Time spent down is not charged: every loaded client and acquisition
+    // gets a full lease from now. Each keeps the length it was stored with
+    // when that is longer, so a lease shortened in the config does not expire
+    // a record or a hold whose client renews at the old interval.
+    std::map<StoryId, CatalogStory const*> names;
+    for(auto const& row: loaded.stories) names.emplace(row.id, &row);
+    for(auto const& row: loaded.clients) leases.addClient(row.client, std::max(row.lease_secs, leaseSecs));
+    for(auto const& row: loaded.acquisitions)
+    {
+        auto story = names.find(row.story);
+        // The store refuses a catalog with such a row, so this is not reached.
+        if(story == names.end())
+            LOG_ERROR("[VisorClientPortal] The loaded acquisition of StoryID={} by ClientID={} names no loaded story; "
+                      "it gets no lease",
+                      row.story,
+                      row.client);
+        else
+            leases.grant(row.story,
+                         row.client,
+                         story->second->chronicle,
+                         story->second->story,
+                         std::max(row.lease_secs, leaseSecs));
+    }
+    catalogLoaded.store(true, std::memory_order_release);
+    return CL_SUCCESS;
+}
+RenewAcquisitionsResponseMsg VisorClientPortal::Core::Renew(ClientId client, std::vector<StoryId> const& stories)
+{
+    if(shuttingDown.load(std::memory_order_acquire))
+        return RenewAcquisitionsResponseMsg(CL_ERR_SHUTDOWN_INCOMPLETE, {});
+    std::vector<StoryId> notHeld;
+    int status = leases.renew(client, stories, notHeld);
+    if(status != CL_SUCCESS)
+        LOG_DEBUG("[VisorClientPortal] Renewal from ClientID={}, which has no record: {}", client, status);
+    else if(!notHeld.empty())
+        LOG_DEBUG("[VisorClientPortal] Renewal from ClientID={} names {} stories it does not hold",
+                  client,
+                  notHeld.size());
+    return RenewAcquisitionsResponseMsg(status, std::move(notHeld));
+}
+void VisorClientPortal::Core::ExpireLeases()
+{
+    if(!registry || shuttingDown.load(std::memory_order_acquire))
+        return;
+    std::vector<VisorLeaseTable::ExpiredHold> holds;
+    std::vector<ClientId> expiredClients;
+    leases.expired(holds, expiredClients);
+    if(holds.empty() && expiredClients.empty())
+        return;
+    if(afterLeaseScan)
+        afterLeaseScan();
+    auto budget = std::chrono::milliseconds(registry->adminOwner()->policy.control_ms);
+    // Each expiry runs as a control action of its own, under operationMutex,
+    // and claims its entry there: a release, renewal or repeated acquire that
+    // ran since the scan keeps it from running. One that cannot get the
+    // mutex in time is listed again on the next pass.
+    // After a full restart every loaded hold expires at once, and each expiry
+    // commits and may send a stop. Before each one the timer waits while a
+    // client request waits for operationMutex, up to one control_ms, so a
+    // pass of many expiries cannot hold client requests past their budget.
+    auto yieldToRequests = [&]
+    {
+        auto until = rpc::RpcDeadline::after(budget);
+        while(requestsWaiting.load(std::memory_order_acquire) != 0 && !until.expired() &&
+              !shuttingDown.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(1ms);
+        return !shuttingDown.load(std::memory_order_acquire);
+    };
+    for(auto const& hold: holds)
+    {
+        if(!yieldToRequests())
+            return;
+        Execute(VisorControlAction::ExpireLease,
+                hold.client,
+                hold.chronicle,
+                hold.storyName,
+                0,
+                CLIENT_PROTOCOL_VERSION,
+                rpc::RpcDeadline::after(budget));
+    }
+    for(auto client: expiredClients)
+    {
+        if(!yieldToRequests())
+            return;
+        Execute(VisorControlAction::ExpireClient,
+                client,
+                "",
+                "",
+                0,
+                CLIENT_PROTOCOL_VERSION,
+                rpc::RpcDeadline::after(budget));
+    }
+}
+void VisorClientPortal::Core::StartLeaseTimer(std::chrono::milliseconds tick)
+{
+    std::lock_guard<std::mutex> lock(timerMutex);
+    if(leaseTimer.joinable() || timerStopped)
+        return;
+    leaseTimer = std::thread(
+            [this, tick]
+            {
+                std::unique_lock<std::mutex> lock(timerMutex);
+                while(!timerStopped)
+                {
+                    // The deadline is read on the table's clock; the wait is
+                    // real time, never longer than one tick.
+                    auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(tick);
+                    auto next = leases.nextDeadline();
+                    if(next != VisorLeaseTable::Clock::time_point::max())
+                    {
+                        auto due = next - leases.now();
+                        if(due < wait)
+                            wait = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(due),
+                                            std::chrono::milliseconds(10));
+                    }
+                    timerWake.wait_for(lock, wait, [this] { return timerStopped; });
+                    if(timerStopped)
+                        break;
+                    lock.unlock();
+                    ExpireLeases();
+                    lock.lock();
+                }
+            });
+}
+void VisorClientPortal::Core::StopLeaseTimer()
+{
+    {
+        std::lock_guard<std::mutex> lock(timerMutex);
+        timerStopped = true;
+    }
+    timerWake.notify_all();
+    if(leaseTimer.joinable() && leaseTimer.get_id() != std::this_thread::get_id())
+        leaseTimer.join();
 }
 VisorClientPortal::VisorClientPortal()
     : core_(std::make_shared<Core>())
@@ -128,7 +262,12 @@ VisorClientPortal::VisorClientPortal(std::shared_ptr<VisorCatalogStore> store)
 {}
 int VisorClientPortal::LoadCatalog(CatalogSnapshot& loaded) { return core_->LoadCatalog(loaded); }
 VisorClientPortal::~VisorClientPortal() { ShutdownServices(); }
-void VisorClientPortal::ShutdownServices() { core_->shuttingDown.store(true, std::memory_order_release); }
+void VisorClientPortal::ShutdownServices()
+{
+    core_->shuttingDown.store(true, std::memory_order_release);
+    // An expiry under way finishes its stop first, within control_ms.
+    core_->StopLeaseTimer();
+}
 int VisorClientPortal::StartServices(RPCProviderConf const& conf, std::shared_ptr<KeeperRegistry> registry)
 {
     return core_->StartServices(conf, std::move(registry));
@@ -142,7 +281,7 @@ int VisorClientPortal::Core::StartServices(RPCProviderConf const& conf, std::sha
         LOG_ERROR("[VisorClientPortal] Refusing to open the client portal before the catalog is loaded");
         return CL_ERR_UNKNOWN;
     }
-    registry = std::move(r);
+    bindRegistry(std::move(r));
     auto address = conf.PROTO_CONF + "://" + conf.IP + ":" + std::to_string(conf.BASE_PORT);
     auto mid = margo_init(address.c_str(), MARGO_SERVER_MODE, 1, 2);
     if(mid == MARGO_INSTANCE_NULL)
@@ -164,10 +303,63 @@ int VisorClientPortal::Core::StartOwnedServices(RPCProviderConf const& conf,
         LOG_ERROR("[VisorClientPortal] Refusing to open the client portal before the catalog is loaded");
         return CL_ERR_UNKNOWN;
     }
-    registry = std::move(r);
+    bindRegistry(std::move(r));
     engine = native;
     provider = ClientPortalService::CreateOwned(*native, conf.SERVICE_PROVIDER_ID, shared_from_this(), ownedProvider);
     return CL_SUCCESS;
+}
+void VisorClientPortal::Core::bindRegistry(std::shared_ptr<KeeperRegistry> r)
+{
+    if(!r || r == registry)
+        return;
+    registry = std::move(r);
+    std::weak_ptr<Core> weak = shared_from_this();
+    registry->attachCatalog(catalog,
+                            [weak](RecordingGroupId group,
+                                   std::vector<FinishedDestroy> const& stories,
+                                   rpc::RpcDeadline const& deadline)
+                            {
+                                auto core = weak.lock();
+                                return core ? core->FinishReportedDestroys(group, stories, deadline) : CL_ERR_UNKNOWN;
+                            });
+}
+int VisorClientPortal::Core::FinishReportedDestroys(RecordingGroupId group,
+                                                    std::vector<FinishedDestroy> const& stories,
+                                                    rpc::RpcDeadline const& deadline)
+{
+    std::unique_lock<std::mutex> lock(operationMutex, std::defer_lock);
+    while(!deadline.expired() && !shuttingDown.load(std::memory_order_acquire) && !lock.try_lock())
+        std::this_thread::sleep_for(std::min(deadline.remaining(), rpc::RpcDeadline::Clock::duration(1ms)));
+    if(!lock.owns_lock())
+        return CL_ERR_DEADLINE_EXCEEDED;
+    int status = CL_SUCCESS;
+    std::vector<StoryId> gone;
+    for(auto const& report: stories)
+    {
+        // Another stats worker may have cleared the old row before we took operationMutex.
+        if(!registry->matchesPendingDestroy(group, report))
+            continue;
+        auto const story = report.first;
+        int deleted = directory.delete_pending_destroy(story, group);
+        if(deleted == CL_SUCCESS || deleted == CL_ERR_NOT_EXIST)
+        {
+            LOG_INFO("[VisorClientPortal] The grapher of RecordingGroup {} finished the destroy of StoryID={}",
+                     group,
+                     story);
+            gone.push_back(story);
+        }
+        else
+        {
+            LOG_ERROR("[VisorClientPortal] Cannot delete the pending destroy of StoryID={} for RecordingGroup {}: {}",
+                      story,
+                      group,
+                      deleted);
+            status = CL_ERR_UNKNOWN;
+        }
+    }
+    if(registry)
+        registry->forgetPendingDestroys(group, gone);
+    return status;
 }
 void VisorClientPortal::Core::releaseOwnedServices()
 {
@@ -315,9 +507,20 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                                                                     rpc::RpcDeadline const& deadline,
                                                                     uint64_t arrival)
 {
+    bool const expiry = action == VisorControlAction::ExpireLease || action == VisorControlAction::ExpireClient;
     std::unique_lock<std::mutex> lock(operationMutex, std::defer_lock);
-    while(!deadline.expired() && !lock.try_lock())
-        std::this_thread::sleep_for(std::min(deadline.remaining(), rpc::RpcDeadline::Clock::duration(1ms)));
+    {
+        // A client request counts itself while it waits, so the lease timer
+        // lets it in between two expiries.
+        if(!expiry)
+            ++requestsWaiting;
+        while(!deadline.expired() && !shuttingDown.load(std::memory_order_acquire) && !lock.try_lock())
+            std::this_thread::sleep_for(std::min(deadline.remaining(), rpc::RpcDeadline::Clock::duration(1ms)));
+        if(!expiry)
+            --requestsWaiting;
+    }
+    if(!lock.owns_lock() && shuttingDown.load(std::memory_order_acquire))
+        return failure(CL_ERR_SHUTDOWN_INCOMPLETE);
     if(!lock.owns_lock() || deadline.expired())
         return failure(CL_ERR_DEADLINE_EXCEEDED);
     if(shuttingDown.load(std::memory_order_acquire))
@@ -343,6 +546,10 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
     auto r = failure(CL_ERR_UNKNOWN);
     StoryId id = 0;
     bool last = false;
+    // The pending_stops rows a release of each story's last hold commits
+    // with its delete.
+    auto stopRowsFor = [this](std::vector<StoryId> const& stories)
+    { return registry ? registry->stopRowsFor(stories) : std::vector<CatalogPendingStop>{}; };
     // Every grapher confirmed the destroy of the chronicle (story empty) or
     // the story: its rows are deleted, which also clears their flag. If the
     // delete fails, the name stays, still flagged, and the registry keeps the
@@ -359,31 +566,88 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             registry->restoreUnconfirmedStoryDestruction(c, s, Chronicle::storyIdOf(c, s));
         return CL_ERR_OUTCOME_UNCONFIRMED;
     };
+    // Every registered grapher confirmed the destroy of the chronicle (story
+    // empty) or the story. With no pending_destroys row left the name is
+    // removed as above. With rows left for groups whose grapher was not
+    // registered, the flag moves to Confirmed and the name stays, blocked,
+    // until the last of those graphers reports the destroy finished:
+    // CL_ERR_DESTROY_PENDING. A failed commit keeps the destroy unconfirmed.
+    auto confirmDestroyed = [&](std::string const& c, std::string const& s) -> int
+    {
+        auto confirmed = s.empty() ? directory.confirm_chronicle_destroy(c) : directory.confirm_story_destroy(c, s);
+        if(confirmed.status == CL_SUCCESS && confirmed.hasPendingRows)
+            return CL_ERR_DESTROY_PENDING;
+        if(confirmed.status == CL_SUCCESS || confirmed.status == CL_ERR_NOT_EXIST)
+            return removeDestroyed(c, s);
+        if(s.empty())
+            registry->restoreUnconfirmedChronicleDestruction(c);
+        else
+            registry->restoreUnconfirmedStoryDestruction(c, s, Chronicle::storyIdOf(c, s));
+        return CL_ERR_OUTCOME_UNCONFIRMED;
+    };
+    // Runs before a destroy is sent: stores the groups the catalog does not
+    // know yet, then commits the flag and a pending row for each group with
+    // no registered grapher.
+    auto commitDestroy = [&](std::string const& c, std::string const& s) -> KeeperRegistry::DestroyCommit
+    {
+        return [this, c, s](KeeperRegistry::DestroyGroups const& groups,
+                            std::vector<CatalogPendingDestroy>& rows) -> int
+        {
+            for(auto group: groups.unstored)
+                if(int stored = catalog->insertRecordingGroup(group); stored != CL_SUCCESS)
+                {
+                    LOG_ERROR("[VisorClientPortal] Cannot store RecordingGroup {} in the catalog: {}", group, stored);
+                    return CL_ERR_UNKNOWN;
+                }
+            if(!groups.unregistered.empty())
+                LOG_INFO("[VisorClientPortal] The destroy of {} stays pending for {} recording groups with no "
+                         "registered grapher",
+                         s.empty() ? c : c + "/" + s,
+                         groups.unregistered.size());
+            return s.empty() ? directory.destroy_chronicle_pending(c, groups.unregistered, rows)
+                             : directory.destroy_story_pending(c, s, groups.unregistered, rows);
+        };
+    };
     // A destroy of the chronicle, or of the story, that a grapher did not
     // confirm is sent again before a create or acquire of the name, as an
     // unconfirmed stop is; once every grapher confirms it, the name is removed
     // here too, and the create or acquire goes on as for a new name.
     // The destroy gets half the time left, so the create or acquire still
     // answers within the client's budget when a grapher does not.
+    // A name that still has pending rows of groups that were not registered
+    // (its chronicle Confirmed, or the story itself) gets
+    // CL_ERR_DESTROY_PENDING.
     auto finishDestruction = [&](std::string const& c, std::string const& s, bool* removedChronicle = nullptr) -> int
     {
         bool chronicleDestroyed = false, storyDestroyed = false;
         auto half = std::chrono::duration_cast<std::chrono::milliseconds>(deadline.remaining() / 2);
         auto resend = half > std::chrono::milliseconds::zero() ? rpc::RpcDeadline::after(half) : deadline;
-        int status = registry->finishUnconfirmedDestruction(c, s, resend, chronicleDestroyed, storyDestroyed);
+        int status = registry->finishUnconfirmedDestruction(c,
+                                                            s,
+                                                            resend,
+                                                            chronicleDestroyed,
+                                                            storyDestroyed,
+                                                            commitDestroy(c, ""),
+                                                            commitDestroy(c, s));
         if(status != CL_SUCCESS)
             return status;
         if(chronicleDestroyed)
         {
-            int const removed = removeDestroyed(c, "");
+            status = confirmDestroyed(c, "");
             if(removedChronicle != nullptr)
-                *removedChronicle = removed == CL_SUCCESS;
-            return removed;
+                *removedChronicle = status == CL_SUCCESS;
         }
-        if(storyDestroyed)
-            return removeDestroyed(c, s);
+        else if(storyDestroyed)
+            status = confirmDestroyed(c, s);
+        if(status != CL_SUCCESS)
+            return status;
+        if(directory.chronicle_destroy_confirmed(c) ||
+           (!s.empty() && registry->hasPendingDestroys(Chronicle::storyIdOf(c, s))))
+            return CL_ERR_DESTROY_PENDING;
         return CL_SUCCESS;
     };
+    // The lease of a client record ExpireClient claimed, for a retry.
+    std::optional<uint32_t> claimedLease;
     switch(action)
     {
         case VisorControlAction::Connect:
@@ -394,6 +658,20 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 break;
             }
             ClientInfo info;
+            // A client loaded from the catalog is known already: its Connect
+            // fills the record in and writes nothing.
+            r->status = clients.claim_loaded_client(client, info);
+            if(r->status != CL_ERR_NOT_EXIST)
+                break;
+            // The row, with the lease the client is answered with, is
+            // committed before the client is known.
+            int stored = catalog->insertClient(client, leaseSecs);
+            if(stored != CL_SUCCESS)
+            {
+                LOG_ERROR("[VisorClientPortal] Cannot store ClientID={} in the catalog: {}", client, stored);
+                r->status = stored == CL_ERR_INVALID_ARG ? CL_ERR_INVALID_ARG : CL_ERR_UNKNOWN;
+                break;
+            }
             r->status = clients.add_client_record(client, info);
             break;
         }
@@ -438,7 +716,7 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             r->status = finishDestruction(chronicle, story);
             if(r->status != CL_SUCCESS)
                 break;
-            r->status = directory.acquire_story(client, chronicle, story, id);
+            r->status = directory.prepare_acquisition(client, chronicle, story, id);
             // The client already holds the story: an earlier acquire whose reply
             // it did not get. Answer with the story's current recording, as a
             // second client would get, so the client can settle that outcome.
@@ -450,24 +728,49 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             std::vector<KeeperIdCard> keepers;
             ServiceId player;
             bool locallyRejectedBeforeSetup = false;
+            // The acquisition row is committed, and the hold taken, once the
+            // registry knows the story's group and before any start is sent
+            // (plan Amendment P8). A failed commit is refused with nothing
+            // sent.
+            bool held = false;
+            RecordingGroupId group = 0;
+            auto takeHold = [&](RecordingGroupId g) -> int
+            {
+                group = g;
+                if(repeated)
+                    return CL_SUCCESS;
+                int status = directory.add_acquisition(client, chronicle, story, g, leaseSecs);
+                held = status == CL_SUCCESS;
+                return status;
+            };
             r->status = registry->notifyRecordingGroupOfStoryRecordingStart(chronicle,
                                                                             story,
                                                                             id,
                                                                             keepers,
                                                                             player,
                                                                             &deadline,
-                                                                            &locallyRejectedBeforeSetup);
+                                                                            &locallyRejectedBeforeSetup,
+                                                                            takeHold);
             // This local proof is set only before roster admission/insertion and
             // child submission, never from a remote error code. Core exclusion
             // preserves this operation's acquisition until the checked rollback.
-            if(r->status != CL_SUCCESS && locallyRejectedBeforeSetup && !repeated)
+            // A refusal before the hold was taken leaves nothing to roll back
+            // and its answer stands.
+            bool rejectedBeforeSetup = r->status != CL_SUCCESS && locallyRejectedBeforeSetup && !repeated;
+            // The registry runs takeHold last before it sends or answers, so
+            // no local rejection follows a hold today. The rollback stays so
+            // that a check added after takeHold cannot leave a hold, and its
+            // row, behind for an acquire that sent nothing.
+            if(rejectedBeforeSetup && held)
             {
                 StoryId released = 0;
                 bool wasLast = false;
-                if(directory.release_story(client, chronicle, story, released, wasLast, id) != CL_SUCCESS)
+                if(directory.release_story(client, chronicle, story, released, wasLast, id) == CL_SUCCESS)
+                    held = false;
+                else
                     r->status = CL_ERR_OUTCOME_UNCONFIRMED;
             }
-            else if(r->status != CL_SUCCESS && r->status != CL_ERR_DEADLINE_EXCEEDED &&
+            else if(!rejectedBeforeSetup && r->status != CL_SUCCESS && r->status != CL_ERR_DEADLINE_EXCEEDED &&
                     r->status != CL_ERR_RPC_CAPACITY)
                 // The client holds the story and some start may have run, so no
                 // answer may read as a definite failure: the client would forget
@@ -475,22 +778,73 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 // of the story settles it. The client reads -22 and -24 as
                 // unknown already.
                 r->status = CL_ERR_OUTCOME_UNCONFIRMED;
+            // A hold this call took, or the holder's repeated acquire, gets a
+            // full lease from now, whatever the answer: a hold that stays
+            // must also expire. The repeated acquire renews it, so an expiry
+            // that has not yet run when it is answered no longer applies.
+            if(held || repeated)
+                leases.grant(id, client, chronicle, story, leaseSecs);
             // Dispatched/possibly dispatched setup retains acquisition. After a
             // lost reply or a remote -22/-24, a repeated acquire by the same
             // client settles the recording and answers with it.
+            // The roster the acquire answers with is committed before the
+            // answer; one already stored writes nothing. If the write fails
+            // the client still holds the story and a start may have run, so
+            // the answer is unconfirmed and its next acquire writes it.
+            if(r->status == CL_SUCCESS &&
+               directory.store_recording(CatalogRecording{id, group, keepers, player}) != CL_SUCCESS)
+                r->status = CL_ERR_OUTCOME_UNCONFIRMED;
             if(r->status == CL_SUCCESS)
             {
                 std::vector<ServiceId> services;
                 for(auto const& k: keepers) services.push_back(k.getRecordingServiceId());
-                r->acquisition = AcquireStoryResponseMsg(CL_SUCCESS, id, services, player);
+                r->acquisition = AcquireStoryResponseMsg(CL_SUCCESS, id, services, player, leaseSecs);
             }
             break;
         }
+        case VisorControlAction::ExpireLease:
         case VisorControlAction::Release:
-            r->status = directory.release_story(client, chronicle, story, id, last);
+        {
+            auto const storyId = Chronicle::storyIdOf(chronicle, story);
+            std::optional<uint32_t> expiredLease;
+            if(action == VisorControlAction::ExpireLease)
+            {
+                expiredLease = leases.claimHold(storyId, client);
+                if(!expiredLease)
+                {
+                    r->status = CL_SUCCESS;
+                    break;
+                }
+                LOG_INFO("[VisorClientPortal] The lease of ClientID={} on StoryName={} in ChronicleName={} expired; "
+                         "releasing it",
+                         client,
+                         story,
+                         chronicle);
+            }
+            // The stops a release of the last hold owes are committed with
+            // its delete (plan Amendment P10); they are kept only then.
+            auto stops = stopRowsFor({storyId});
+            r->status = directory.release_story(client, chronicle, story, id, last, 0, stops);
+            if(r->status == CL_SUCCESS)
+                leases.remove(id, client);
+            else if(expiredLease && r->status == CL_ERR_UNKNOWN)
+            {
+                // The row's delete failed and the hold stays: try again in a
+                // second.
+                LOG_ERROR("[VisorClientPortal] Cannot release the expired hold of ClientID={} on StoryName={} in "
+                          "ChronicleName={}; retrying",
+                          client,
+                          story,
+                          chronicle);
+                leases.retryHold({storyId, client, chronicle, story}, *expiredLease, 1s);
+            }
             if(r->status == CL_SUCCESS && last)
+            {
+                registry->keepStopRows(stops);
                 r->status = registry->notifyRecordingGroupOfStoryRecordingStop(id, &deadline);
+            }
             break;
+        }
         case VisorControlAction::DestroyStory:
         {
             bool held = false;
@@ -505,11 +859,14 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 break;
             if(held)
             {
-                r->status = directory.release_story(client, chronicle, story, id, last);
+                auto stops = stopRowsFor({id});
+                r->status = directory.release_story(client, chronicle, story, id, last, 0, stops);
                 if(r->status != CL_SUCCESS)
                     break;
+                leases.remove(id, client);
                 if(last)
                 {
+                    registry->keepStopRows(stops);
                     r->status = registry->notifyRecordingGroupOfStoryRecordingStop(id, &deadline);
                     if(r->status != CL_SUCCESS)
                         break;
@@ -520,15 +877,18 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             // If that write fails the answer is CL_ERR_UNKNOWN and nothing
             // goes to the graphers, but a hold the caller had is already
             // released and its stop sent, as when the destroy below answers
-            // -22 or -24.
-            r->status = registry->notifyAllGraphersOfStoryDestruction(
-                    chronicle,
-                    story,
-                    id,
-                    &deadline,
-                    [&] { return directory.set_story_destroy_pending(chronicle, story, true); });
+            // -22 or -24. The pending rows of groups with no registered
+            // grapher are the visor's to finish: once every registered
+            // grapher confirmed, the answer is CL_SUCCESS.
+            r->status = registry->notifyAllGraphersOfStoryDestruction(chronicle,
+                                                                      story,
+                                                                      id,
+                                                                      &deadline,
+                                                                      commitDestroy(chronicle, story));
             if(r->status == CL_SUCCESS)
-                r->status = removeDestroyed(chronicle, story);
+                r->status = confirmDestroyed(chronicle, story);
+            if(r->status == CL_ERR_DESTROY_PENDING)
+                r->status = CL_SUCCESS;
             break;
         }
         case VisorControlAction::DestroyChronicle:
@@ -539,11 +899,14 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 break;
             for(auto const& item: held)
             {
-                r->status = directory.release_story(client, chronicle, item.second, id, last);
+                auto stops = stopRowsFor({item.first});
+                r->status = directory.release_story(client, chronicle, item.second, id, last, 0, stops);
                 if(r->status != CL_SUCCESS)
                     break;
+                leases.remove(id, client);
                 if(last)
                 {
+                    registry->keepStopRows(stops);
                     r->status = registry->notifyRecordingGroupOfStoryRecordingStop(id, &deadline);
                     if(r->status != CL_SUCCESS)
                         break;
@@ -554,27 +917,63 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             // As for a story: a failed flag write answers CL_ERR_UNKNOWN with
             // nothing sent to the graphers, after the caller's holds above
             // were released and their stops sent.
-            r->status = registry->notifyAllGraphersOfChronicleDestruction(
-                    chronicle,
-                    &deadline,
-                    [&] { return directory.set_chronicle_destroy_pending(chronicle, true); });
+            r->status = registry->notifyAllGraphersOfChronicleDestruction(chronicle,
+                                                                          &deadline,
+                                                                          commitDestroy(chronicle, ""));
             if(r->status == CL_SUCCESS)
-                r->status = removeDestroyed(chronicle, "");
+                r->status = confirmDestroyed(chronicle, "");
+            if(r->status == CL_ERR_DESTROY_PENDING)
+                r->status = CL_SUCCESS;
             break;
         }
+        case VisorControlAction::ExpireClient:
+            // A renewal, or an acquire that left a hold, since the timer
+            // listed the record keeps it.
+            claimedLease = leases.claimClient(client);
+            if(!claimedLease)
+            {
+                r->status = CL_SUCCESS;
+                break;
+            }
+            LOG_INFO("[VisorClientPortal] The lease of ClientID={}, which holds no story, expired; removing its "
+                     "record",
+                     client);
+            [[fallthrough]];
         case VisorControlAction::Disconnect:
         {
             std::vector<StoryId> released;
-            r->status = directory.release_all_acquired_stories(client, released);
+            // The stops owed for each story the client is the last holder of
+            // are committed with the client's delete.
+            std::vector<StoryId> holding;
+            {
+                std::vector<std::pair<uint64_t, Story*>> snapshot;
+                if(clients.get_acquired_stories_snapshot(client, snapshot) == CL_SUCCESS)
+                    for(auto const& item: snapshot) holding.push_back(item.first);
+            }
+            auto stops = stopRowsFor(holding);
+            r->status = directory.disconnect_client(client, released, stops);
             if(r->status != CL_SUCCESS)
+            {
+                if(action == VisorControlAction::ExpireClient)
+                {
+                    LOG_ERROR("[VisorClientPortal] Cannot remove the expired record of ClientID={}; retrying", client);
+                    leases.retryClient(client, claimedLease.value_or(leaseSecs), 1s);
+                }
                 break;
+            }
+            leases.removeClient(client);
+            if(registry)
+                registry->keepStopRows(stopsOfStories(released, stops));
             for(auto sid: released)
             {
                 auto status = registry->notifyRecordingGroupOfStoryRecordingStop(sid, &deadline);
                 if(status != CL_SUCCESS)
                     r->status = status;
             }
-            auto status = clients.remove_client_record(client);
+            // A client with no record, as after its record expired, is already
+            // disconnected. A failure would leave its library connected, so it
+            // could never Connect again.
+            auto status = clients.get_client_info(client) ? clients.remove_client_record(client) : CL_SUCCESS;
             if(r->status == CL_SUCCESS)
                 r->status = status;
             break;
@@ -586,6 +985,8 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             r->status = directory.show_stories(chronicle, r->names);
             break;
     }
+    if(action == VisorControlAction::Connect && r->status == CL_SUCCESS)
+        leases.addClient(client, leaseSecs);
     if(action == VisorControlAction::Acquire && r->status != CL_SUCCESS)
         r->acquisition = AcquireStoryResponseMsg(r->status, id, {});
     return r;
@@ -618,6 +1019,10 @@ AcquireStoryResponseMsg VisorClientPortal::AcquireStory(ClientId const& c, std::
 int VisorClientPortal::ReleaseStory(ClientId const& c, std::string const& n, std::string const& s)
 {
     return core_->Invoke(VisorControlAction::Release, c, n, s)->status;
+}
+RenewAcquisitionsResponseMsg VisorClientPortal::RenewAcquisitions(ClientId const& c, std::vector<StoryId> const& s)
+{
+    return core_->Renew(c, s);
 }
 int VisorClientPortal::ShowChronicles(ClientId const& c, std::vector<std::string>& n)
 {

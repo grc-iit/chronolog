@@ -54,6 +54,7 @@ restart=false
 force=false
 EXEC_MODE_COUNT=0
 RESTART_KEEPER_INDEX=""
+RESTART_VISOR=false
 # The keeper WAL is on with --wal or WAL_ENABLED=1 in the environment, so the
 # integration scripts can run with it without passing a new flag.
 WAL_ENABLED="${WAL_ENABLED:-0}"
@@ -463,6 +464,22 @@ restart_keeper() {
         --output "${MONITOR_DIR}/chrono-keeper-${n}.launch.log"
 }
 
+# Kills the visor of the running deployment (SIGTERM, then SIGKILL after a short
+# grace) and relaunches it with the conf start generated for it. The other
+# daemons keep running. The visor's managed stop waits for every daemon to
+# unregister, so a stop of the visor alone cannot do this. lifecycle exports
+# FI_TCP_IFACE through select_tcp_iface, as for every other call.
+restart_visor() {
+    local conf="${CONF_DIR}/chrono-visor-conf.json"
+    if [[ ! -f "${conf}" ]]; then
+        echo -e "${ERR}No generated configuration ${conf}; start the deployment first.${NC}" >&2
+        return 1
+    fi
+    echo -e "${DEBUG}Relaunching ${VISOR_BIN} --config ${conf} ...${NC}"
+    lifecycle restart-visor --executable "${VISOR_BIN}" --config "${conf}" \
+        --output "${MONITOR_DIR}/chrono-visor.launch.log"
+}
+
 # Main functions ------------------------------------------------------------------------------------
 start() {
     echo -e "${INFO}Preparing to start ChronoLog...${NC}"
@@ -513,8 +530,22 @@ stop() {
 }
 
 restart() {
-    echo -e "${INFO}Restarting keeper ${RESTART_KEEPER_INDEX}...${NC}"
     check_work_dir
+    if ${RESTART_VISOR}; then
+        echo -e "${INFO}Restarting the visor...${NC}"
+        # 3: the visor exited during startup; any other failure leaves the
+        # outcome unknown.
+        local visor_status=0
+        restart_visor || visor_status=$?
+        if [[ ${visor_status} -eq 3 ]]; then
+            echo -e "${ERR}The visor exited during startup; see its launch log.${NC}" >&2
+            exit 3
+        fi
+        [[ ${visor_status} -eq 0 ]] || exit 1
+        echo -e "${INFO}Visor relaunched.${NC}"
+        return 0
+    fi
+    echo -e "${INFO}Restarting keeper ${RESTART_KEEPER_INDEX}...${NC}"
     # 3: the keeper exited during startup (a WAL it cannot recover, for one);
     # any other failure leaves the outcome unknown.
     local status=0
@@ -602,6 +633,8 @@ usage() {
     echo "  -s|--stop           Stop ChronoLog Deployment"
     echo "  -c|--clean          Clean ChronoLog logging artifacts"
     echo "  --restart-keeper <n>  Relaunch keeper n with its generated configuration"
+    echo "  --restart-visor     Kill the visor (SIGTERM, then SIGKILL after 3 s) and relaunch it with its generated"
+    echo "                      configuration; the other daemons keep running and register with it again"
     echo ""
     echo "Deployment Options:"
     echo "  -k|--keepers <number>            Total number of keeper processes (default: 1)"
@@ -662,6 +695,11 @@ parse_args() {
                 RESTART_KEEPER_INDEX="$2"
                 ((++EXEC_MODE_COUNT))
                 shift 2 ;;
+            --restart-visor)
+                restart=true
+                RESTART_VISOR=true
+                ((++EXEC_MODE_COUNT))
+                shift ;;
             --wal)
                 WAL_ENABLED=1
                 shift ;;
@@ -724,7 +762,7 @@ parse_args() {
         echo -e "${ERR}Error: Only one execution mode can be selected at a time.${NC}"
         usage
     elif [[ $EXEC_MODE_COUNT -eq 0 ]]; then
-        echo -e "${ERR}Error: Please specify an execution mode (start, stop, clean or restart-keeper).${NC}"
+        echo -e "${ERR}Error: Please specify an execution mode (start, stop, clean, restart-keeper or restart-visor).${NC}"
         usage
     fi
 }

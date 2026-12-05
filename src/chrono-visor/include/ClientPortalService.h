@@ -1,6 +1,8 @@
 #ifndef CLIENT_PORTAL_SERVICE_H
 #define CLIENT_PORTAL_SERVICE_H
 #include <VisorClientPortal.h>
+#include <chrono_monitor.h>
+#include <private/RpcReply.h>
 #include <thallium/serialization/stl/string.hpp>
 #include <thallium/serialization/stl/vector.hpp>
 namespace chronolog
@@ -33,6 +35,17 @@ public:
     {
         if(legacy_)
             get_engine().pop_finalize_callback(this);
+        // The provider goes after the engine's finalize, so no renewal is
+        // dispatched any more; one under way finishes before the join returns.
+        if(!renewalStream_->is_null())
+        {
+            try
+            {
+                renewalStream_->join();
+            }
+            catch(std::exception const&)
+            {}
+        }
     }
 
 private:
@@ -42,6 +55,25 @@ private:
     {}
     void registerProcedures()
     {
+        // Renewals run on a stream of their own. The two handler streams of
+        // the portal's engine each hold a control request until its work ends,
+        // up to control_ms behind operationMutex; a renewal queued behind them
+        // would time out on the client. A renewal takes no slot and no lock
+        // but the lease table's.
+        try
+        {
+            renewalPool_ = thallium::pool::create(thallium::pool::access::mpmc, thallium::pool::kind::fifo_wait);
+            renewalStream_ = thallium::xstream::create(thallium::scheduler::predef::basic_wait, *renewalPool_);
+            define("RenewAcquisitions", &ClientPortalService::RenewAcquisitions, *renewalPool_);
+        }
+        catch(std::exception const& e)
+        {
+            LOG_ERROR("[ClientPortalService] Cannot start the renewal stream ({}); renewals share the handler streams",
+                      e.what());
+            renewalStream_ = thallium::managed<thallium::xstream>();
+            renewalPool_ = thallium::managed<thallium::pool>();
+            define("RenewAcquisitions", &ClientPortalService::RenewAcquisitions);
+        }
         define("Connect", &ClientPortalService::Connect);
         define("Disconnect", &ClientPortalService::Disconnect);
         define("CreateChronicle", &ClientPortalService::CreateChronicle);
@@ -97,7 +129,14 @@ private:
         if(auto core = core_.lock())
             core->Dispatch(r, VisorControlAction::ShowStories, id, name);
     }
+    void RenewAcquisitions(thallium::request const& r, ClientId id, std::vector<StoryId> const& stories)
+    {
+        auto core = core_.lock();
+        rpc::respond(r, core ? core->Renew(id, stories) : RenewAcquisitionsResponseMsg(CL_ERR_SHUTDOWN_INCOMPLETE, {}));
+    }
     std::weak_ptr<VisorClientPortal::Core> core_;
+    thallium::managed<thallium::pool> renewalPool_;
+    thallium::managed<thallium::xstream> renewalStream_;
     std::shared_ptr<VisorClientPortal::Core> legacyCore_;
     bool legacy_ = false;
 };

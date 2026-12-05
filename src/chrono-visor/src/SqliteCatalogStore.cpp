@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 #include <sqlite3.h>
@@ -21,15 +23,24 @@ sqlite3_int64 toSql(uint64_t id) { return static_cast<sqlite3_int64>(id); }
 
 uint64_t fromSql(sqlite3_int64 value) { return static_cast<uint64_t>(value); }
 
+// The stored destroy_pending column; false for a value no visor writes.
+bool destroyPendingOf(sqlite3_int64 value, DestroyPending& out)
+{
+    if(value < static_cast<int>(DestroyPending::None) || value > static_cast<int>(DestroyPending::Confirmed))
+        return false;
+    out = static_cast<DestroyPending>(value);
+    return true;
+}
+
 class Statement
 {
 public:
-    Statement(sqlite3* db, char const* sql) { rc_ = sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr); }
+    Statement(sqlite3* db, char const* sql) { prepareRc_ = rc_ = sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr); }
     ~Statement() { sqlite3_finalize(stmt_); }
     Statement(Statement const&) = delete;
     Statement& operator=(Statement const&) = delete;
 
-    bool prepared() const { return rc_ == SQLITE_OK; }
+    bool prepared() const { return prepareRc_ == SQLITE_OK; }
 
     Statement& text(int index, std::string const& value)
     {
@@ -45,6 +56,17 @@ public:
     }
     // SQLITE_ROW, SQLITE_DONE or an extended error code.
     int step() { return rc_ == SQLITE_OK || rc_ == SQLITE_ROW ? (rc_ = sqlite3_step(stmt_)) : rc_; }
+    // Makes the statement ready to bind and step again. A statement that
+    // failed to prepare keeps the prepare error as its rc().
+    void reset()
+    {
+        if(stmt_ != nullptr)
+        {
+            sqlite3_reset(stmt_);
+            sqlite3_clear_bindings(stmt_);
+        }
+        rc_ = prepareRc_;
+    }
     int rc() const { return rc_; }
 
     sqlite3_int64 column(int index) const { return sqlite3_column_int64(stmt_, index); }
@@ -58,8 +80,13 @@ public:
 
 private:
     sqlite3_stmt* stmt_ = nullptr;
+    int prepareRc_ = SQLITE_OK;
     int rc_ = SQLITE_OK;
 };
+
+// Steps a statement once: SQLITE_ROW, SQLITE_DONE, or the error that
+// prepared or stepped it.
+int run(Statement& statement) { return statement.prepared() ? statement.step() : statement.rc(); }
 
 bool exec(sqlite3* db, char const* sql)
 {
@@ -116,6 +143,70 @@ int insertStatus(int rc, int exists_status)
         default:
             return CL_ERR_UNKNOWN;
     }
+}
+
+// Schema version 2 adds these to version 1's chronicles and stories. An
+// acquisition keeps its story and its client from being deleted; a recording
+// and its keepers go with the story; a pending destroy keeps its story and
+// names a stored group. A pending stop is owed to a process whatever happens
+// to the story, so it references nothing.
+char const* const SCHEMA_V2_TABLES[] = {
+        "CREATE TABLE IF NOT EXISTS recording_groups(group_id INTEGER PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS clients(client_id INTEGER PRIMARY KEY, lease_secs INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS acquisitions("
+        " story_id INTEGER NOT NULL REFERENCES stories(id),"
+        " client_id INTEGER NOT NULL REFERENCES clients(client_id),"
+        " recording_group INTEGER NOT NULL,"
+        " lease_secs INTEGER NOT NULL,"
+        " PRIMARY KEY(story_id, client_id))",
+        "CREATE INDEX IF NOT EXISTS acquisitions_by_client ON acquisitions(client_id)",
+        "CREATE TABLE IF NOT EXISTS recordings("
+        " story_id INTEGER PRIMARY KEY REFERENCES stories(id) ON DELETE CASCADE,"
+        " group_id INTEGER NOT NULL,"
+        " player_protocol TEXT NOT NULL,"
+        " player_ip INTEGER NOT NULL,"
+        " player_port INTEGER NOT NULL,"
+        " player_provider INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS recording_keepers("
+        " story_id INTEGER NOT NULL REFERENCES recordings(story_id) ON DELETE CASCADE,"
+        " position INTEGER NOT NULL,"
+        " group_id INTEGER NOT NULL,"
+        " protocol TEXT NOT NULL,"
+        " ip INTEGER NOT NULL,"
+        " port INTEGER NOT NULL,"
+        " provider INTEGER NOT NULL,"
+        " PRIMARY KEY(story_id, position))",
+        "CREATE TABLE IF NOT EXISTS pending_destroys("
+        " story_id INTEGER NOT NULL REFERENCES stories(id),"
+        " group_id INTEGER NOT NULL REFERENCES recording_groups(group_id),"
+        " chronicle TEXT NOT NULL,"
+        " story TEXT NOT NULL,"
+        " PRIMARY KEY(story_id, group_id))",
+        "CREATE INDEX IF NOT EXISTS pending_destroys_by_group ON pending_destroys(group_id)",
+        "CREATE TABLE IF NOT EXISTS pending_stops("
+        " story_id INTEGER NOT NULL,"
+        " group_id INTEGER NOT NULL,"
+        " role INTEGER NOT NULL,"
+        " endpoint TEXT NOT NULL,"
+        " PRIMARY KEY(story_id, group_id, role, endpoint))",
+};
+
+// Steps a select over its rows and calls row(select) for each. row returns
+// false, having logged why, to refuse the catalog.
+template <typename RowFn>
+int readRows(sqlite3* db, std::string const& path, char const* sql, char const* what, RowFn&& row)
+{
+    Statement select(db, sql);
+    int rc = run(select);
+    for(; rc == SQLITE_ROW; rc = select.step())
+        if(!row(select))
+            return CL_ERR_INVALID_CONF;
+    if(rc != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot read the {} of {}: {}", what, path, sqlite3_errmsg(db));
+        return CL_ERR_INVALID_CONF;
+    }
+    return CL_SUCCESS;
 }
 
 } // namespace
@@ -199,15 +290,18 @@ int SqliteCatalogStore::openLocked()
         }
     }
 
+    // One transaction creates a new file's tables, or migrates an older
+    // version's file to this one, ending with the version it now has.
     Transaction txn(db_);
     if(!txn.begun() || !exec(db_, "CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL)"))
         return CL_ERR_INVALID_CONF;
+    sqlite3_int64 stored = SCHEMA_VERSION;
     {
         Statement version(db_, "SELECT version FROM schema_version LIMIT 1");
         int const rc = version.prepared() ? version.step() : version.rc();
         if(rc == SQLITE_ROW)
         {
-            sqlite3_int64 const stored = version.column(0);
+            stored = version.column(0);
             if(stored > SCHEMA_VERSION)
             {
                 LOG_ERROR("[SqliteCatalogStore] The catalog database {} has schema version {}, newer than this "
@@ -251,10 +345,44 @@ int SqliteCatalogStore::openLocked()
              " chronicle_id INTEGER NOT NULL REFERENCES chronicles(id),"
              " name TEXT NOT NULL,"
              " destroy_pending INTEGER NOT NULL DEFAULT 0,"
-             " UNIQUE(chronicle_id, name))") ||
-       !txn.commit())
+             " UNIQUE(chronicle_id, name))"))
+        return CL_ERR_INVALID_CONF;
+    for(char const* sql: SCHEMA_V2_TABLES)
+        if(!exec(db_, sql))
+            return CL_ERR_INVALID_CONF;
+    // Version 2 files written before clients had lease_secs lack the column.
+    {
+        bool hasLease = false;
+        Statement columns(db_, "PRAGMA table_info(clients)");
+        int rc = columns.prepared() ? columns.step() : columns.rc();
+        for(; rc == SQLITE_ROW; rc = columns.step())
+            if(columns.columnText(1) == "lease_secs")
+                hasLease = true;
+        if(rc != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the columns of clients in {}: {}", path_, sqlite3_errmsg(db_));
+            return CL_ERR_INVALID_CONF;
+        }
+        if(!hasLease && !exec(db_, "ALTER TABLE clients ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT 0"))
+            return CL_ERR_INVALID_CONF;
+    }
+    if(stored < SCHEMA_VERSION)
+    {
+        Statement update(db_, "UPDATE schema_version SET version = ?1");
+        if(run(update.integer(1, SCHEMA_VERSION)) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot write the schema version to {}: {}", path_, sqlite3_errmsg(db_));
+            return CL_ERR_INVALID_CONF;
+        }
+    }
+    if(!txn.commit())
         return CL_ERR_INVALID_CONF;
 
+    if(stored < SCHEMA_VERSION)
+        LOG_INFO("[SqliteCatalogStore] Migrated the catalog database {} from schema version {} to {}",
+                 path_,
+                 stored,
+                 SCHEMA_VERSION);
     LOG_INFO("[SqliteCatalogStore] Opened the catalog database {} (schema version {})", path_, SCHEMA_VERSION);
     return CL_SUCCESS;
 }
@@ -272,7 +400,16 @@ int SqliteCatalogStore::load(CatalogSnapshot& out)
         int rc = select.prepared() ? select.step() : select.rc();
         for(; rc == SQLITE_ROW; rc = select.step())
         {
-            CatalogChronicle chronicle{fromSql(select.column(0)), select.columnText(1), select.column(2) != 0};
+            CatalogChronicle chronicle{fromSql(select.column(0)), select.columnText(1)};
+            if(!destroyPendingOf(select.column(2), chronicle.destroyPending))
+            {
+                LOG_ERROR("[SqliteCatalogStore] Chronicle '{}' has an unknown destroy_pending {}. Refusing to load "
+                          "the catalog {}.",
+                          chronicle.name,
+                          select.column(2),
+                          path_);
+                return CL_ERR_INVALID_CONF;
+            }
             if(!catalogIdsMatch(chronicle))
             {
                 LOG_ERROR("[SqliteCatalogStore] Chronicle '{}' is stored with id {}, but its name hashes to {}. "
@@ -308,10 +445,17 @@ int SqliteCatalogStore::load(CatalogSnapshot& out)
                           path_);
                 return CL_ERR_INVALID_CONF;
             }
-            CatalogStory story{fromSql(select.column(0)),
-                               select.columnText(1),
-                               select.columnText(2),
-                               select.column(3) != 0};
+            CatalogStory story{fromSql(select.column(0)), select.columnText(1), select.columnText(2)};
+            if(!destroyPendingOf(select.column(3), story.destroyPending))
+            {
+                LOG_ERROR("[SqliteCatalogStore] Story '{}' of chronicle '{}' has an unknown destroy_pending {}. "
+                          "Refusing to load the catalog {}.",
+                          story.story,
+                          story.chronicle,
+                          select.column(3),
+                          path_);
+                return CL_ERR_INVALID_CONF;
+            }
             if(!catalogIdsMatch(story))
             {
                 LOG_ERROR("[SqliteCatalogStore] Story '{}' of chronicle '{}' is stored with id {}, but its names "
@@ -332,13 +476,179 @@ int SqliteCatalogStore::load(CatalogSnapshot& out)
         }
     }
 
-    // In unsigned id order, as the in-memory store returns them.
+    int status = readRows(db_,
+                          path_,
+                          "SELECT group_id FROM recording_groups",
+                          "recording groups",
+                          [&](Statement& row)
+                          {
+                              snapshot.recording_groups.push_back(static_cast<RecordingGroupId>(row.column(0)));
+                              return true;
+                          });
+    if(status == CL_SUCCESS)
+        status = readRows(db_,
+                          path_,
+                          "SELECT client_id, lease_secs FROM clients",
+                          "clients",
+                          [&](Statement& row)
+                          {
+                              snapshot.clients.push_back(
+                                      CatalogClient{fromSql(row.column(0)), static_cast<uint32_t>(row.column(1))});
+                              return true;
+                          });
+    if(status == CL_SUCCESS)
+        status = readRows(
+                db_,
+                path_,
+                "SELECT a.story_id, a.client_id, a.recording_group, a.lease_secs, s.id IS NULL, c.client_id IS NULL"
+                " FROM acquisitions a LEFT JOIN stories s ON s.id = a.story_id"
+                " LEFT JOIN clients c ON c.client_id = a.client_id",
+                "acquisitions",
+                [&](Statement& row)
+                {
+                    CatalogAcquisition acquisition{fromSql(row.column(0)),
+                                                   fromSql(row.column(1)),
+                                                   static_cast<RecordingGroupId>(row.column(2)),
+                                                   static_cast<uint32_t>(row.column(3))};
+                    if(row.column(4) != 0 || row.column(5) != 0)
+                    {
+                        LOG_ERROR("[SqliteCatalogStore] An acquisition of story {} by client {} names a {} that is "
+                                  "not stored. Refusing to load the catalog {}.",
+                                  acquisition.story,
+                                  acquisition.client,
+                                  row.column(4) != 0 ? "story" : "client",
+                                  path_);
+                        return false;
+                    }
+                    snapshot.acquisitions.push_back(acquisition);
+                    return true;
+                });
+
+    std::map<StoryId, CatalogRecording> recordings;
+    if(status == CL_SUCCESS)
+        status = readRows(db_,
+                          path_,
+                          "SELECT r.story_id, r.group_id, r.player_protocol, r.player_ip, r.player_port,"
+                          " r.player_provider, s.id IS NULL,"
+                          " NOT EXISTS (SELECT 1 FROM acquisitions a WHERE a.story_id = r.story_id)"
+                          " FROM recordings r LEFT JOIN stories s ON s.id = r.story_id",
+                          "recordings",
+                          [&](Statement& row)
+                          {
+                              StoryId const story = fromSql(row.column(0));
+                              if(row.column(6) != 0 || row.column(7) != 0)
+                              {
+                                  LOG_ERROR("[SqliteCatalogStore] The recording of story {} names a story that is "
+                                            "{}. Refusing to load the catalog {}.",
+                                            story,
+                                            row.column(6) != 0 ? "not stored" : "not held",
+                                            path_);
+                                  return false;
+                              }
+                              recordings[story] = CatalogRecording{story,
+                                                                   static_cast<RecordingGroupId>(row.column(1)),
+                                                                   {},
+                                                                   ServiceId(row.columnText(2),
+                                                                             static_cast<uint32_t>(row.column(3)),
+                                                                             static_cast<uint16_t>(row.column(4)),
+                                                                             static_cast<uint16_t>(row.column(5)))};
+                              return true;
+                          });
+    if(status == CL_SUCCESS)
+        status = readRows(db_,
+                          path_,
+                          "SELECT story_id, group_id, protocol, ip, port, provider FROM recording_keepers"
+                          " ORDER BY story_id, position",
+                          "recording keepers",
+                          [&](Statement& row)
+                          {
+                              auto recording = recordings.find(fromSql(row.column(0)));
+                              if(recording == recordings.end())
+                              {
+                                  LOG_ERROR("[SqliteCatalogStore] A keeper of story {}'s recording has no recording. "
+                                            "Refusing to load the catalog {}.",
+                                            fromSql(row.column(0)),
+                                            path_);
+                                  return false;
+                              }
+                              recording->second.keepers.emplace_back(static_cast<RecordingGroupId>(row.column(1)),
+                                                                     ServiceId(row.columnText(2),
+                                                                               static_cast<uint32_t>(row.column(3)),
+                                                                               static_cast<uint16_t>(row.column(4)),
+                                                                               static_cast<uint16_t>(row.column(5))));
+                              return true;
+                          });
+    if(status == CL_SUCCESS)
+        status = readRows(db_,
+                          path_,
+                          "SELECT p.story_id, p.chronicle, p.story, p.group_id, s.id IS NULL"
+                          " FROM pending_destroys p LEFT JOIN stories s ON s.id = p.story_id",
+                          "pending destroys",
+                          [&](Statement& row)
+                          {
+                              CatalogPendingDestroy destroy{fromSql(row.column(0)),
+                                                            row.columnText(1),
+                                                            row.columnText(2),
+                                                            static_cast<RecordingGroupId>(row.column(3))};
+                              if(row.column(4) != 0 ||
+                                 !catalogIdsMatch(CatalogStory{destroy.story, destroy.chronicle, destroy.story_name}))
+                              {
+                                  LOG_ERROR("[SqliteCatalogStore] The pending destroy of story '{}' of chronicle '{}' "
+                                            "(id {}) for group {} names a story that is not stored or does not match "
+                                            "its id. Refusing to load the catalog {}.",
+                                            destroy.story_name,
+                                            destroy.chronicle,
+                                            destroy.story,
+                                            destroy.group,
+                                            path_);
+                                  return false;
+                              }
+                              snapshot.pending_destroys.push_back(std::move(destroy));
+                              return true;
+                          });
+    if(status == CL_SUCCESS)
+        status = readRows(db_,
+                          path_,
+                          "SELECT story_id, group_id, role, endpoint FROM pending_stops",
+                          "pending stops",
+                          [&](Statement& row)
+                          {
+                              snapshot.pending_stops.push_back(
+                                      CatalogPendingStop{fromSql(row.column(0)),
+                                                         static_cast<RecordingGroupId>(row.column(1)),
+                                                         static_cast<int>(row.column(2)),
+                                                         row.columnText(3)});
+                              return true;
+                          });
+    if(status != CL_SUCCESS)
+        return status;
+    for(auto& entry: recordings) snapshot.recordings.push_back(std::move(entry.second));
+
+    // In unsigned key order, as the in-memory store returns them.
     std::sort(snapshot.chronicles.begin(),
               snapshot.chronicles.end(),
               [](CatalogChronicle const& a, CatalogChronicle const& b) { return a.id < b.id; });
     std::sort(snapshot.stories.begin(),
               snapshot.stories.end(),
               [](CatalogStory const& a, CatalogStory const& b) { return a.id < b.id; });
+    std::sort(snapshot.acquisitions.begin(),
+              snapshot.acquisitions.end(),
+              [](CatalogAcquisition const& a, CatalogAcquisition const& b)
+              { return std::tie(a.story, a.client) < std::tie(b.story, b.client); });
+    std::sort(snapshot.clients.begin(),
+              snapshot.clients.end(),
+              [](CatalogClient const& a, CatalogClient const& b) { return a.client < b.client; });
+    std::sort(snapshot.recording_groups.begin(), snapshot.recording_groups.end());
+    std::sort(snapshot.pending_destroys.begin(),
+              snapshot.pending_destroys.end(),
+              [](CatalogPendingDestroy const& a, CatalogPendingDestroy const& b)
+              { return std::tie(a.story, a.group) < std::tie(b.story, b.group); });
+    std::sort(snapshot.pending_stops.begin(),
+              snapshot.pending_stops.end(),
+              [](CatalogPendingStop const& a, CatalogPendingStop const& b) {
+                  return std::tie(a.story, a.group, a.role, a.endpoint) <
+                         std::tie(b.story, b.group, b.role, b.endpoint);
+              });
     out = std::move(snapshot);
     return CL_SUCCESS;
 }
@@ -405,6 +715,10 @@ int SqliteCatalogStore::deleteStory(StoryId id)
     std::lock_guard<std::mutex> lock(mutex_);
     if(db_ == nullptr)
         return CL_ERR_UNKNOWN;
+    int const blocked = deleteBlockedLocked("?1", id);
+    if(blocked != CL_SUCCESS)
+        return blocked;
+    // Its recording goes with it (ON DELETE CASCADE).
     Statement remove(db_, "DELETE FROM stories WHERE id = ?1");
     int const rc = remove.prepared() ? remove.integer(1, toSql(id)).step() : remove.rc();
     if(rc != SQLITE_DONE)
@@ -423,6 +737,9 @@ int SqliteCatalogStore::deleteChronicle(ChronicleId id)
     Transaction txn(db_);
     if(!txn.begun())
         return CL_ERR_UNKNOWN;
+    int const blocked = deleteBlockedLocked("SELECT id FROM stories WHERE chronicle_id = ?1", id);
+    if(blocked != CL_SUCCESS)
+        return blocked;
     {
         Statement stories(db_, "DELETE FROM stories WHERE chronicle_id = ?1");
         if((stories.prepared() ? stories.integer(1, toSql(id)).step() : stories.rc()) != SQLITE_DONE)
@@ -446,27 +763,708 @@ int SqliteCatalogStore::deleteChronicle(ChronicleId id)
 
 int SqliteCatalogStore::setStoryDestroyPending(StoryId id, bool pending)
 {
-    return setDestroyPending("UPDATE stories SET destroy_pending = ?2 WHERE id = ?1", id, pending);
+    return setDestroyPending("UPDATE stories SET destroy_pending = ?2 WHERE id = ?1",
+                             id,
+                             static_cast<int>(pending ? DestroyPending::Unconfirmed : DestroyPending::None));
 }
 
 int SqliteCatalogStore::setChronicleDestroyPending(ChronicleId id, bool pending)
 {
-    return setDestroyPending("UPDATE chronicles SET destroy_pending = ?2 WHERE id = ?1", id, pending);
+    return setDestroyPending("UPDATE chronicles SET destroy_pending = ?2 WHERE id = ?1",
+                             id,
+                             static_cast<int>(pending ? DestroyPending::Unconfirmed : DestroyPending::None));
 }
 
-int SqliteCatalogStore::setDestroyPending(char const* sql, uint64_t id, bool pending)
+CatalogDestroyConfirmation SqliteCatalogStore::setDestroyConfirmed(StoryId id)
+{
+    return moveToConfirmed("UPDATE stories SET destroy_pending = ?2 WHERE id = ?1 AND destroy_pending <> 0"
+                           " AND EXISTS (SELECT 1 FROM pending_destroys WHERE story_id = ?1)",
+                           "SELECT destroy_pending <> 0 FROM stories WHERE id = ?1",
+                           nullptr,
+                           id);
+}
+
+CatalogDestroyConfirmation SqliteCatalogStore::setChronicleDestroyConfirmed(ChronicleId id)
+{
+    return moveToConfirmed("UPDATE chronicles SET destroy_pending = ?2 WHERE id = ?1 AND destroy_pending <> 0"
+                           " AND EXISTS (SELECT 1 FROM pending_destroys p JOIN stories s ON s.id = p.story_id"
+                           " WHERE s.chronicle_id = ?1)",
+                           "SELECT destroy_pending <> 0 FROM chronicles WHERE id = ?1",
+                           // The confirmed chronicle destroy covers its stories' own
+                           // unconfirmed ones, as #750 erases the placeholders it covers.
+                           "UPDATE stories SET destroy_pending = 0 WHERE chronicle_id = ?1 AND destroy_pending = 1",
+                           id);
+}
+
+CatalogDestroyConfirmation SqliteCatalogStore::moveToConfirmed(char const* update_sql,
+                                                               char const* flagged_sql,
+                                                               char const* covered_sql,
+                                                               uint64_t id)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return {CL_ERR_UNKNOWN};
+    // The move and the stories it covers commit together.
+    Transaction txn(db_);
+    if(!txn.begun())
+        return {CL_ERR_UNKNOWN};
+    bool moved = false;
+    {
+        // One statement checks that rows remain and moves the flag, so a
+        // pending row deleted just before cannot leave Confirmed without rows.
+        Statement update(db_, update_sql);
+        if(run(update.integer(1, toSql(id)).integer(2, static_cast<int>(DestroyPending::Confirmed))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot confirm the destroy of {}: {}", id, sqlite3_errmsg(db_));
+            return {CL_ERR_UNKNOWN};
+        }
+        moved = sqlite3_changes(db_) != 0;
+    }
+    if(moved)
+    {
+        if(covered_sql != nullptr)
+        {
+            Statement covered(db_, covered_sql);
+            if(run(covered.integer(1, toSql(id))) != SQLITE_DONE)
+            {
+                LOG_ERROR("[SqliteCatalogStore] Cannot clear the destroy_pending of the stories of {}: {}",
+                          id,
+                          sqlite3_errmsg(db_));
+                return {CL_ERR_UNKNOWN};
+            }
+        }
+        if(!txn.commit())
+            return {CL_ERR_UNKNOWN};
+        return {CL_SUCCESS, true};
+    }
+    // Nothing changed: either the row is not stored or not flagged, or no
+    // pending row is left. The connection is this store's alone and the
+    // mutex is held, so nothing changed in between.
+    Statement flagged(db_, flagged_sql);
+    int const rc = run(flagged.integer(1, toSql(id)));
+    if(rc == SQLITE_DONE || (rc == SQLITE_ROW && flagged.column(0) == 0))
+        return {CL_ERR_NOT_EXIST};
+    if(rc != SQLITE_ROW)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot read the destroy flag of {}: {}", id, sqlite3_errmsg(db_));
+        return {CL_ERR_UNKNOWN};
+    }
+    return {CL_SUCCESS, false};
+}
+
+int SqliteCatalogStore::setDestroyPending(char const* sql, uint64_t id, int state)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if(db_ == nullptr)
         return CL_ERR_UNKNOWN;
     Statement update(db_, sql);
-    int const rc = update.prepared() ? update.integer(1, toSql(id)).integer(2, pending ? 1 : 0).step() : update.rc();
-    if(rc != SQLITE_DONE)
+    if(run(update.integer(1, toSql(id)).integer(2, state)) != SQLITE_DONE)
     {
-        LOG_ERROR("[SqliteCatalogStore] Cannot set destroy_pending={} on {}: {}", pending, id, sqlite3_errmsg(db_));
+        LOG_ERROR("[SqliteCatalogStore] Cannot set destroy_pending={} on {}: {}", state, id, sqlite3_errmsg(db_));
         return CL_ERR_UNKNOWN;
     }
     return sqlite3_changes(db_) != 0 ? CL_SUCCESS : CL_ERR_NOT_EXIST;
+}
+
+int SqliteCatalogStore::deleteBlockedLocked(char const* story_ids, uint64_t id)
+{
+    std::string const in = std::string(" WHERE story_id IN (") + story_ids + "))";
+    std::string const sql =
+            "SELECT EXISTS(SELECT 1 FROM acquisitions" + in + ", EXISTS(SELECT 1 FROM pending_destroys" + in;
+    Statement check(db_, sql.c_str());
+    if(run(check.integer(1, toSql(id))) != SQLITE_ROW)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot check what still holds {}: {}", id, sqlite3_errmsg(db_));
+        return CL_ERR_UNKNOWN;
+    }
+    if(check.column(0) != 0)
+        return CL_ERR_ACQUIRED;
+    if(check.column(1) != 0)
+        return CL_ERR_DESTROY_PENDING;
+    return CL_SUCCESS;
+}
+
+int SqliteCatalogStore::insertAcquisition(CatalogAcquisition const& row)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Statement insert(db_,
+                     "INSERT INTO acquisitions(story_id, client_id, recording_group, lease_secs)"
+                     " VALUES (?1, ?2, ?3, ?4)");
+    int const rc = run(insert.integer(1, toSql(row.story))
+                               .integer(2, toSql(row.client))
+                               .integer(3, row.group)
+                               .integer(4, row.lease_secs));
+    if(rc == SQLITE_DONE)
+        return CL_SUCCESS;
+    LOG_ERROR("[SqliteCatalogStore] Cannot insert the acquisition of story {} by client {}: {}",
+              row.story,
+              row.client,
+              sqlite3_errmsg(db_));
+    return insertStatus(rc, CL_ERR_ACQUIRED);
+}
+
+int SqliteCatalogStore::deleteAcquisition(StoryId id, ClientId client, std::vector<CatalogPendingStop> const& stops)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return CL_ERR_UNKNOWN;
+    {
+        Statement remove(db_, "DELETE FROM acquisitions WHERE story_id = ?1 AND client_id = ?2");
+        if(run(remove.integer(1, toSql(id)).integer(2, toSql(client))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot delete the acquisition of story {} by client {}: {}",
+                      id,
+                      client,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        if(sqlite3_changes(db_) == 0)
+            return CL_ERR_NOT_EXIST;
+    }
+    if(!releaseUnheldLocked({id}, stops))
+        return CL_ERR_UNKNOWN;
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+bool SqliteCatalogStore::releaseUnheldLocked(std::vector<StoryId> const& stories,
+                                             std::vector<CatalogPendingStop> const& stops)
+{
+    Statement held(db_, "SELECT EXISTS(SELECT 1 FROM acquisitions WHERE story_id = ?1)");
+    Statement recording(db_, "DELETE FROM recordings WHERE story_id = ?1");
+    std::vector<StoryId> unheld;
+    for(StoryId story: stories)
+    {
+        held.reset();
+        if(run(held.integer(1, toSql(story))) != SQLITE_ROW)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the acquisitions of story {}: {}", story, sqlite3_errmsg(db_));
+            return false;
+        }
+        if(held.column(0) != 0)
+            continue;
+        recording.reset();
+        if(run(recording.integer(1, toSql(story))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot delete the recording of story {}: {}", story, sqlite3_errmsg(db_));
+            return false;
+        }
+        unheld.push_back(story);
+    }
+    return insertPendingStopsLocked(stopsOfStories(unheld, stops));
+}
+
+bool SqliteCatalogStore::deleteAcquisitionsOfClientLocked(ClientId client, std::vector<CatalogPendingStop> const& stops)
+{
+    std::vector<StoryId> stories;
+    {
+        Statement select(db_, "SELECT story_id FROM acquisitions WHERE client_id = ?1");
+        int rc = run(select.integer(1, toSql(client)));
+        for(; rc == SQLITE_ROW; rc = select.step()) stories.push_back(fromSql(select.column(0)));
+        if(rc != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the acquisitions of client {}: {}",
+                      client,
+                      sqlite3_errmsg(db_));
+            return false;
+        }
+    }
+    Statement acquisitions(db_, "DELETE FROM acquisitions WHERE client_id = ?1");
+    if(run(acquisitions.integer(1, toSql(client))) != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot delete the acquisitions of client {}: {}", client, sqlite3_errmsg(db_));
+        return false;
+    }
+    return releaseUnheldLocked(stories, stops);
+}
+
+int SqliteCatalogStore::deleteAcquisitionsOfClient(ClientId client, std::vector<CatalogPendingStop> const& stops)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun() || !deleteAcquisitionsOfClientLocked(client, stops))
+        return CL_ERR_UNKNOWN;
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+int SqliteCatalogStore::insertRecordingGroup(RecordingGroupId group)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Statement insert(db_, "INSERT OR IGNORE INTO recording_groups(group_id) VALUES (?1)");
+    if(run(insert.integer(1, group)) != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot insert recording group {}: {}", group, sqlite3_errmsg(db_));
+        return CL_ERR_UNKNOWN;
+    }
+    return CL_SUCCESS;
+}
+
+int SqliteCatalogStore::upsertRecording(CatalogRecording const& row)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return CL_ERR_UNKNOWN;
+    {
+        // Only a held story has a roster: one written after its last release
+        // would be rebuilt as a held story with no holder.
+        Statement held(db_,
+                       "SELECT EXISTS(SELECT 1 FROM stories WHERE id = ?1),"
+                       " EXISTS(SELECT 1 FROM acquisitions WHERE story_id = ?1)");
+        if(run(held.integer(1, toSql(row.story))) != SQLITE_ROW)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the acquisitions of story {}: {}",
+                      row.story,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        if(held.column(0) == 0)
+            return CL_ERR_NOT_EXIST;
+        if(held.column(1) == 0)
+            return CL_ERR_NOT_ACQUIRED;
+    }
+    {
+        Statement upsert(db_,
+                         "INSERT INTO recordings(story_id, group_id, player_protocol, player_ip, player_port,"
+                         " player_provider) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                         " ON CONFLICT(story_id) DO UPDATE SET group_id = excluded.group_id,"
+                         " player_protocol = excluded.player_protocol, player_ip = excluded.player_ip,"
+                         " player_port = excluded.player_port, player_provider = excluded.player_provider");
+        int const rc = run(upsert.integer(1, toSql(row.story))
+                                   .integer(2, row.group)
+                                   .text(3, row.player.getProtocol())
+                                   .integer(4, row.player.getIPaddr())
+                                   .integer(5, row.player.getPort())
+                                   .integer(6, row.player.getProviderId()));
+        if(rc != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot write the recording of story {}: {}",
+                      row.story,
+                      sqlite3_errmsg(db_));
+            return rc == SQLITE_CONSTRAINT_FOREIGNKEY ? CL_ERR_NOT_EXIST : CL_ERR_UNKNOWN;
+        }
+    }
+    {
+        Statement clear(db_, "DELETE FROM recording_keepers WHERE story_id = ?1");
+        if(run(clear.integer(1, toSql(row.story))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot replace the keepers of story {}: {}",
+                      row.story,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+    }
+    Statement keeper(db_,
+                     "INSERT INTO recording_keepers(story_id, position, group_id, protocol, ip, port, provider)"
+                     " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+    for(size_t i = 0; i < row.keepers.size(); ++i)
+    {
+        ServiceId const& service = row.keepers[i].getRecordingServiceId();
+        keeper.reset();
+        int const rc = run(keeper.integer(1, toSql(row.story))
+                                   .integer(2, static_cast<sqlite3_int64>(i))
+                                   .integer(3, row.keepers[i].getGroupId())
+                                   .text(4, service.getProtocol())
+                                   .integer(5, service.getIPaddr())
+                                   .integer(6, service.getPort())
+                                   .integer(7, service.getProviderId()));
+        if(rc != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot write a keeper of story {}: {}", row.story, sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+    }
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+int SqliteCatalogStore::deleteRecording(StoryId id)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    // Its keepers go with it (ON DELETE CASCADE).
+    Statement remove(db_, "DELETE FROM recordings WHERE story_id = ?1");
+    if(run(remove.integer(1, toSql(id))) != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot delete the recording of story {}: {}", id, sqlite3_errmsg(db_));
+        return CL_ERR_UNKNOWN;
+    }
+    return sqlite3_changes(db_) != 0 ? CL_SUCCESS : CL_ERR_NOT_EXIST;
+}
+
+int SqliteCatalogStore::insertClient(ClientId client, uint32_t lease_secs)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Statement insert(db_, "INSERT INTO clients(client_id, lease_secs) VALUES (?1, ?2)");
+    int const rc = run(insert.integer(1, toSql(client)).integer(2, lease_secs));
+    if(rc == SQLITE_DONE)
+        return CL_SUCCESS;
+    LOG_ERROR("[SqliteCatalogStore] Cannot insert client {}: {}", client, sqlite3_errmsg(db_));
+    return insertStatus(rc, CL_ERR_INVALID_ARG);
+}
+
+int SqliteCatalogStore::deleteClient(ClientId client, std::vector<CatalogPendingStop> const& stops)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun() || !deleteAcquisitionsOfClientLocked(client, stops))
+        return CL_ERR_UNKNOWN;
+    Statement remove(db_, "DELETE FROM clients WHERE client_id = ?1");
+    if(run(remove.integer(1, toSql(client))) != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot delete client {}: {}", client, sqlite3_errmsg(db_));
+        return CL_ERR_UNKNOWN;
+    }
+    // A client that is not stored has no acquisitions either, so the rollback
+    // leaves the file as it was.
+    if(sqlite3_changes(db_) == 0)
+        return CL_ERR_NOT_EXIST;
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+int SqliteCatalogStore::insertPendingStops(std::vector<CatalogPendingStop> const& rows)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun() || !insertPendingStopsLocked(rows))
+        return CL_ERR_UNKNOWN;
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+bool SqliteCatalogStore::insertPendingStopsLocked(std::vector<CatalogPendingStop> const& rows)
+{
+    if(rows.empty())
+        return true;
+    Statement insert(db_,
+                     "INSERT OR IGNORE INTO pending_stops(story_id, group_id, role, endpoint) VALUES (?1, ?2, ?3, ?4)");
+    for(auto const& row: rows)
+    {
+        insert.reset();
+        if(run(insert.integer(1, toSql(row.story)).integer(2, row.group).integer(3, row.role).text(4, row.endpoint)) !=
+           SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot insert the pending stop of story {} for {} (group {}, role {}): {}",
+                      row.story,
+                      row.endpoint,
+                      row.group,
+                      row.role,
+                      sqlite3_errmsg(db_));
+            return false;
+        }
+    }
+    return true;
+}
+
+int SqliteCatalogStore::deletePendingStop(StoryId id, RecordingGroupId group, int role, std::string const& endpoint)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Statement remove(db_,
+                     "DELETE FROM pending_stops WHERE story_id = ?1 AND group_id = ?2 AND role = ?3 AND endpoint = ?4");
+    if(run(remove.integer(1, toSql(id)).integer(2, group).integer(3, role).text(4, endpoint)) != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot delete the pending stop of story {} for {}: {}",
+                  id,
+                  endpoint,
+                  sqlite3_errmsg(db_));
+        return CL_ERR_UNKNOWN;
+    }
+    return sqlite3_changes(db_) != 0 ? CL_SUCCESS : CL_ERR_NOT_EXIST;
+}
+
+int SqliteCatalogStore::insertPendingDestroysLocked(char const* select,
+                                                    uint64_t id,
+                                                    std::vector<RecordingGroupId> const& groups)
+{
+    std::string const sql = std::string("INSERT OR IGNORE INTO pending_destroys(story_id, chronicle, story, group_id) "
+                                        "SELECT *, ?2 FROM (") +
+                            select + ")";
+    Statement insert(db_, sql.c_str());
+    for(RecordingGroupId group: groups)
+    {
+        insert.reset();
+        int const rc = run(insert.integer(1, toSql(id)).integer(2, group));
+        if(rc == SQLITE_DONE)
+            continue;
+        LOG_ERROR("[SqliteCatalogStore] Cannot insert the pending destroys of {} for group {}: {}",
+                  id,
+                  group,
+                  sqlite3_errmsg(db_));
+        // The story or chronicle was found, so the reference that failed is
+        // the group's.
+        return rc == SQLITE_CONSTRAINT_FOREIGNKEY ? CL_ERR_INVALID_ARG : CL_ERR_UNKNOWN;
+    }
+    return CL_SUCCESS;
+}
+
+int SqliteCatalogStore::destroyStoryPending(StoryId id,
+                                            std::string const& chronicle,
+                                            std::string const& story,
+                                            std::vector<RecordingGroupId> const& unregisteredGroups)
+{
+    if(!catalogIdsMatch(CatalogStory{id, chronicle, story}))
+    {
+        LOG_ERROR("[SqliteCatalogStore] Refusing the pending destroy of story '{}' of chronicle '{}' with id {}: the "
+                  "names hash to {}",
+                  story,
+                  chronicle,
+                  id,
+                  storyIdOf(chronicle, story));
+        return CL_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return CL_ERR_UNKNOWN;
+    {
+        Statement flag(db_, "UPDATE stories SET destroy_pending = 1 WHERE id = ?1");
+        if(run(flag.integer(1, toSql(id))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot set destroy_pending on story {}: {}", id, sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        if(sqlite3_changes(db_) == 0)
+            return CL_ERR_NOT_EXIST;
+    }
+    int const status = insertPendingDestroysLocked("SELECT s.id, c.name, s.name FROM stories s"
+                                                   " JOIN chronicles c ON c.id = s.chronicle_id WHERE s.id = ?1",
+                                                   id,
+                                                   unregisteredGroups);
+    if(status != CL_SUCCESS)
+        return status;
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+int SqliteCatalogStore::destroyChroniclePending(ChronicleId id, std::vector<RecordingGroupId> const& unregisteredGroups)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return CL_ERR_UNKNOWN;
+    {
+        Statement flag(db_, "UPDATE chronicles SET destroy_pending = 1 WHERE id = ?1");
+        if(run(flag.integer(1, toSql(id))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot set destroy_pending on chronicle {}: {}", id, sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        if(sqlite3_changes(db_) == 0)
+            return CL_ERR_NOT_EXIST;
+    }
+    {
+        // The chronicle's destroy covers its stories' own unconfirmed ones.
+        Statement stories(db_,
+                          "UPDATE stories SET destroy_pending = 0 WHERE chronicle_id = ?1 AND destroy_pending = 1");
+        if(run(stories.integer(1, toSql(id))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot clear the destroy_pending of the stories of chronicle {}: {}",
+                      id,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+    }
+    int const status = insertPendingDestroysLocked("SELECT s.id, c.name, s.name FROM stories s"
+                                                   " JOIN chronicles c ON c.id = s.chronicle_id"
+                                                   " WHERE s.chronicle_id = ?1",
+                                                   id,
+                                                   unregisteredGroups);
+    if(status != CL_SUCCESS)
+        return status;
+    return txn.commit() ? CL_SUCCESS : CL_ERR_UNKNOWN;
+}
+
+int SqliteCatalogStore::deletePendingDestroy(StoryId id, RecordingGroupId group, PendingDestroyDeleted* deleted)
+{
+    if(deleted != nullptr)
+        *deleted = PendingDestroyDeleted::Row;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return CL_ERR_UNKNOWN;
+    {
+        Statement remove(db_, "DELETE FROM pending_destroys WHERE story_id = ?1 AND group_id = ?2");
+        if(run(remove.integer(1, toSql(id)).integer(2, group)) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot delete the pending destroy of story {} for group {}: {}",
+                      id,
+                      group,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        if(sqlite3_changes(db_) == 0)
+            return CL_ERR_NOT_EXIST;
+    }
+    PendingDestroyDeleted what = PendingDestroyDeleted::Row;
+    int const status = finishDestroyLocked(id, what);
+    if(status != CL_SUCCESS)
+        return status;
+    if(!txn.commit())
+        return CL_ERR_UNKNOWN;
+    if(deleted != nullptr)
+        *deleted = what;
+    return CL_SUCCESS;
+}
+
+int SqliteCatalogStore::finishDestroyLocked(StoryId id, PendingDestroyDeleted& deleted)
+{
+    deleted = PendingDestroyDeleted::Row;
+    sqlite3_int64 chronicle_id = 0;
+    bool whole = false;
+    {
+        // The last column: the chronicle is Confirmed and none of its other
+        // stories has a pending row or an Unconfirmed flag, so the chronicle
+        // goes with this story and takes its remaining stories.
+        Statement state(db_,
+                        "SELECT EXISTS(SELECT 1 FROM pending_destroys WHERE story_id = ?1),"
+                        " s.destroy_pending, c.destroy_pending, s.chronicle_id,"
+                        " c.destroy_pending = ?2 AND NOT EXISTS (SELECT 1 FROM stories o WHERE"
+                        " o.chronicle_id = s.chronicle_id AND o.id <> ?1 AND (o.destroy_pending = ?3"
+                        " OR EXISTS (SELECT 1 FROM pending_destroys p WHERE p.story_id = o.id)))"
+                        " FROM stories s JOIN chronicles c ON c.id = s.chronicle_id WHERE s.id = ?1");
+        state.integer(2, static_cast<int>(DestroyPending::Confirmed))
+                .integer(3, static_cast<int>(DestroyPending::Unconfirmed));
+        int const rc = run(state.integer(1, toSql(id)));
+        if(rc == SQLITE_DONE)
+            return CL_SUCCESS;
+        if(rc != SQLITE_ROW)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the destroy of story {}: {}", id, sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        int const confirmed = static_cast<int>(DestroyPending::Confirmed);
+        int const none = static_cast<int>(DestroyPending::None);
+        // The destroy is Confirmed by the story's own flag, or by its
+        // chronicle's when the story has no destroy of its own. A story at
+        // Unconfirmed is never deleted here, whatever its chronicle's flag: a
+        // registered grapher has not confirmed its destroy and #750's resend
+        // finishes it (Amendment P12). Other groups may also still owe it.
+        bool const story_confirmed =
+                state.column(1) == confirmed || (state.column(1) == none && state.column(2) == confirmed);
+        if(state.column(0) != 0 || !story_confirmed)
+            return CL_SUCCESS;
+        chronicle_id = state.column(3);
+        whole = state.column(4) != 0;
+    }
+    if(!whole)
+    {
+        // A Confirmed chronicle whose other stories still have rows stays
+        // until the last of them goes.
+        int const blocked = deleteBlockedLocked("?1", id);
+        if(blocked != CL_SUCCESS)
+            return blocked;
+        Statement story(db_, "DELETE FROM stories WHERE id = ?1");
+        if(run(story.integer(1, toSql(id))) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot delete story {} after its last pending destroy: {}",
+                      id,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        deleted = PendingDestroyDeleted::Story;
+        return CL_SUCCESS;
+    }
+    // None of the chronicle's stories has a row left, so only an acquisition
+    // can block.
+    int const blocked = deleteBlockedLocked("SELECT id FROM stories WHERE chronicle_id = ?1", fromSql(chronicle_id));
+    if(blocked != CL_SUCCESS)
+        return blocked;
+    Statement stories(db_, "DELETE FROM stories WHERE chronicle_id = ?1");
+    Statement chronicle(db_, "DELETE FROM chronicles WHERE id = ?1");
+    if(run(stories.integer(1, chronicle_id)) != SQLITE_DONE || run(chronicle.integer(1, chronicle_id)) != SQLITE_DONE)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot delete chronicle {} after the last pending destroy of story {}: {}",
+                  fromSql(chronicle_id),
+                  id,
+                  sqlite3_errmsg(db_));
+        return CL_ERR_UNKNOWN;
+    }
+    deleted = PendingDestroyDeleted::StoryAndChronicle;
+    return CL_SUCCESS;
+}
+
+int SqliteCatalogStore::forgetRecordingGroup(RecordingGroupId group)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(db_ == nullptr)
+        return CL_ERR_UNKNOWN;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return CL_ERR_UNKNOWN;
+    std::vector<StoryId> stories;
+    {
+        Statement select(db_, "SELECT story_id FROM pending_destroys WHERE group_id = ?1");
+        int rc = run(select.integer(1, group));
+        for(; rc == SQLITE_ROW; rc = select.step()) stories.push_back(fromSql(select.column(0)));
+        if(rc != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read the pending destroys of group {}: {}",
+                      group,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+    }
+    // The pending destroys first: they reference the group.
+    char const* const statements[] = {"DELETE FROM pending_destroys WHERE group_id = ?1",
+                                      "DELETE FROM pending_stops WHERE group_id = ?1",
+                                      "DELETE FROM recording_groups WHERE group_id = ?1"};
+    int counts[3] = {0, 0, 0};
+    for(int i = 0; i < 3; ++i)
+    {
+        Statement remove(db_, statements[i]);
+        if(run(remove.integer(1, group)) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot forget recording group {}: {}", group, sqlite3_errmsg(db_));
+            return CL_ERR_UNKNOWN;
+        }
+        counts[i] = sqlite3_changes(db_);
+    }
+    if(counts[0] + counts[1] + counts[2] == 0)
+        return CL_ERR_NOT_EXIST;
+    // A story whose last row went is deleted when its destroy is Confirmed.
+    // One that is held refuses the whole call and the rollback restores
+    // everything, as deletePendingDestroy refuses.
+    for(StoryId story: stories)
+    {
+        PendingDestroyDeleted deleted = PendingDestroyDeleted::Row;
+        int const status = finishDestroyLocked(story, deleted);
+        if(status == CL_ERR_ACQUIRED)
+            LOG_WARNING("[SqliteCatalogStore] Not forgetting recording group {}: story {} would lose its last "
+                        "pending destroy and be deleted, but it is held",
+                        group,
+                        story);
+        if(status != CL_SUCCESS)
+            return status;
+    }
+    if(!txn.commit())
+        return CL_ERR_UNKNOWN;
+    LOG_INFO("[SqliteCatalogStore] Forgot recording group {}: dropped {} pending destroys and {} pending stops",
+             group,
+             counts[0],
+             counts[1]);
+    return CL_SUCCESS;
 }
 
 std::string SqliteCatalogStore::pragmaValue(std::string const& name)

@@ -18,6 +18,7 @@ target_sources(chronovisor_server PRIVATE
     src/chronovisor_instance.cpp
     src/ChronoVisorConfiguration.cpp
     src/VisorClientPortal.cpp
+    src/VisorLeaseTable.cpp
     src/ClientRegistryManager.cpp
     src/ClientRegistryRecord.cpp
     src/ChronicleMetaDirectory.cpp

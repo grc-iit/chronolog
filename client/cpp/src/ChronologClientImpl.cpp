@@ -140,6 +140,16 @@ public:
             return reject(CL_SUCCESS);
         if(action_ != Action::Connect && !owner_->connected)
             return reject(CL_ERR_NO_CONNECTION);
+        // A story the Visor said this client no longer holds (a renewal
+        // answer) is acquired from the Visor again, and released locally: the
+        // Visor has nothing to release.
+        bool notHeld =
+                (action_ == Action::AcquireStory || action_ == Action::ReleaseStory) && !retry && owner_->storyteller &&
+                owner_->storyteller->removeNotHeldStoryHandle(chronicle_, story_, action_ == Action::ReleaseStory);
+        if(notHeld && owner_->reader)
+            owner_->reader->removeStoryReader(chronicle_, story_);
+        if(notHeld && action_ == Action::ReleaseStory)
+            return reject(CL_SUCCESS);
         // A retried acquire follows one with an unknown outcome, which left no
         // handle; a retried release may follow an acquire whose outcome is
         // unknown, so it asks the Visor whether this client holds the story.
@@ -184,6 +194,9 @@ public:
                                                                                   owner_,
                                                                                   owner_->procedures);
                     owner_->connected = true;
+                    // Renewing from Connect on keeps the client record alive
+                    // while the client holds nothing.
+                    owner_->startRenewal(reply.id, reply.leaseSecs, snapshot_.policy());
                 }
                 else if(action_ == Action::AcquireStory)
                 {
@@ -198,6 +211,8 @@ public:
                         reply.status = CL_ERR_OUTCOME_UNCONFIRMED;
                         uncertain = true;
                     }
+                    else
+                        owner_->observeLease(acquisition.getLeaseSecs());
                     if(reply.handle && owner_->reader && acquisition.getPlayer().is_valid())
                         owner_->reader->addStoryReader(chronicle_,
                                                        story_,
@@ -214,6 +229,7 @@ public:
                 else if(action_ == Action::Disconnect)
                 {
                     owner_->connected = false;
+                    owner_->stopRenewal();
                     owner_->clientId.store(0, std::memory_order_release);
                     owner_->storyteller->clearAcquiredStoryHandles();
                     owner_->mutations.settleAcquisitions();
@@ -261,7 +277,9 @@ private:
                                                          CLIENT_PROTOCOL_VERSION);
             if(!result.reply)
                 return {result.status, result.may_have_dispatched, std::nullopt};
-            return {CL_SUCCESS, true, Reply{result.reply->getErrorCode(), nullptr, {}, result.reply->getClientId()}};
+            Reply reply{result.reply->getErrorCode(), nullptr, {}, result.reply->getClientId()};
+            reply.leaseSecs = result.reply->getLeaseSecs();
+            return {CL_SUCCESS, true, std::move(reply)};
         }
         if(action_ == Action::AcquireStory)
         {

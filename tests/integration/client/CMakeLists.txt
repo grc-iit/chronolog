@@ -218,6 +218,7 @@ add_executable(client_acquire_deadline_test
     ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/KeeperRegistry.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/VisorAdminRuntime.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/VisorClientPortal.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/VisorLeaseTable.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/ClientRegistryManager.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/ChronicleMetaDirectory.cpp)
 target_include_directories(client_acquire_deadline_test PRIVATE

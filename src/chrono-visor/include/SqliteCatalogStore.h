@@ -18,7 +18,7 @@ namespace chronolog
 class SqliteCatalogStore: public VisorCatalogStore
 {
 public:
-    static constexpr int SCHEMA_VERSION = 1;
+    static constexpr int SCHEMA_VERSION = 2;
     static constexpr int DEFAULT_BUSY_TIMEOUT_MS = 5000;
 
     // busy_timeout_ms: how long a statement waits for a lock held elsewhere.
@@ -39,6 +39,25 @@ public:
     int deleteChronicle(ChronicleId) override;
     int setStoryDestroyPending(StoryId, bool) override;
     int setChronicleDestroyPending(ChronicleId, bool) override;
+    int insertAcquisition(CatalogAcquisition const&) override;
+    int deleteAcquisition(StoryId, ClientId, std::vector<CatalogPendingStop> const& stops = {}) override;
+    int deleteAcquisitionsOfClient(ClientId, std::vector<CatalogPendingStop> const& stops = {}) override;
+    int insertRecordingGroup(RecordingGroupId) override;
+    int upsertRecording(CatalogRecording const&) override;
+    int deleteRecording(StoryId) override;
+    int insertClient(ClientId, uint32_t lease_secs = 0) override;
+    int deleteClient(ClientId, std::vector<CatalogPendingStop> const& stops = {}) override;
+    int insertPendingStops(std::vector<CatalogPendingStop> const&) override;
+    int deletePendingStop(StoryId, RecordingGroupId, int role, std::string const& endpoint) override;
+    int destroyStoryPending(StoryId,
+                            std::string const& chronicle,
+                            std::string const& story,
+                            std::vector<RecordingGroupId> const& unregisteredGroups) override;
+    int destroyChroniclePending(ChronicleId, std::vector<RecordingGroupId> const& unregisteredGroups) override;
+    CatalogDestroyConfirmation setDestroyConfirmed(StoryId) override;
+    CatalogDestroyConfirmation setChronicleDestroyConfirmed(ChronicleId) override;
+    int deletePendingDestroy(StoryId, RecordingGroupId, PendingDestroyDeleted* deleted) override;
+    int forgetRecordingGroup(RecordingGroupId) override;
 
     // Runs "PRAGMA <name>" on the store's connection and returns its first
     // column as text, or an empty string on error. For tests and logging.
@@ -46,7 +65,36 @@ public:
 
 private:
     int openLocked();
-    int setDestroyPending(char const* sql, uint64_t id, bool pending);
+    int setDestroyPending(char const* sql, uint64_t id, int state);
+    // Runs update_sql, which sets ?2 on row ?1 only when it is flagged and
+    // pending rows remain, and then covered_sql, when not null, on ?1 in the
+    // same transaction. When update_sql changed nothing, flagged_sql (one
+    // row, whether ?1 is flagged) distinguishes a missing flag from a
+    // confirmed destroy with no pending rows.
+    CatalogDestroyConfirmation
+    moveToConfirmed(char const* update_sql, char const* flagged_sql, char const* covered_sql, uint64_t id);
+    // After a pending row of the story went, inside the caller's transaction:
+    // when none is left and the story's destroy is Confirmed, deletes the
+    // story. When its chronicle is Confirmed and no other story of it has a
+    // pending row or an Unconfirmed flag, deletes the chronicle and its
+    // remaining stories too. CL_ERR_ACQUIRED, having deleted nothing, when a
+    // story it would delete is held.
+    int finishDestroyLocked(StoryId, PendingDestroyDeleted& deleted);
+    // CL_ERR_ACQUIRED or CL_ERR_DESTROY_PENDING when a story in
+    // `story_ids` (SQL for an IN list, with the id bound as ?1) must not be
+    // deleted, CL_ERR_UNKNOWN when the check fails, CL_SUCCESS otherwise.
+    int deleteBlockedLocked(char const* story_ids, uint64_t id);
+    // Deletes the client's acquisitions and the recording of each story it
+    // was the last holder of, and inserts those stories' stops, inside the
+    // caller's transaction.
+    bool deleteAcquisitionsOfClientLocked(ClientId, std::vector<CatalogPendingStop> const& stops);
+    // For each story that no longer has an acquisition: deletes its recording
+    // and inserts its stops from `stops`. Inside the caller's transaction.
+    bool releaseUnheldLocked(std::vector<StoryId> const& stories, std::vector<CatalogPendingStop> const& stops);
+    bool insertPendingStopsLocked(std::vector<CatalogPendingStop> const& rows);
+    // Inserts the pending destroy rows the select (one bound id) yields for
+    // each group, inside the caller's transaction.
+    int insertPendingDestroysLocked(char const* select, uint64_t id, std::vector<RecordingGroupId> const& groups);
 
     std::string path_;
     int busyTimeoutMs_;

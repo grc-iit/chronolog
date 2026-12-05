@@ -79,6 +79,7 @@ clean=false
 restart=false
 force=false
 RESTART_KEEPER_HOST=""
+RESTART_VISOR=false
 
 # Keeper WAL options, passed to deploy_cluster.sh on start. WAL_ENABLED=1 in the
 # environment reaches deploy_cluster.sh as it is.
@@ -108,6 +109,8 @@ usage() {
   echo "                           keepers on one host (two cannot run there today: every conf has the same ports)."
   echo "                           Like --stop and --clean, it needs the options start was given (--keeper-bin,"
   echo "                           --work-dir, --conf-file, ...): it finds a running keeper by its binary and conf"
+  echo "  --restart-visor          Kill the visor (SIGTERM, then SIGKILL after 3 s) and relaunch it with the configuration"
+  echo "                           start generated for it; the other daemons keep running and register with it again"
   echo "  Note: Only one execution mode can be selected per run."
   echo ""
   echo "Build & Install Options:"
@@ -188,8 +191,13 @@ check_op_validity() {
   [[ $clean == true ]] && count=$((count + 1))
   [[ $restart == true ]] && count=$((count + 1))
 
+  if [[ -n "${RESTART_KEEPER_HOST}" && "${RESTART_VISOR}" == true ]]; then
+    echo -e "${ERR}Error: --restart-keeper and --restart-visor cannot be used together.${NC}" >&2
+    usage
+  fi
+
   if [[ $count -ne 1 ]]; then
-    echo -e "${ERR}Error: Please select exactly one operation in build (-b), install (-i), start (-d), stop (-s), clean (-c) and restart-keeper.${NC}" >&2
+    echo -e "${ERR}Error: Please select exactly one operation in build (-b), install (-i), start (-d), stop (-s), clean (-c), restart-keeper and restart-visor.${NC}" >&2
     usage
   fi
 }
@@ -291,11 +299,15 @@ clean() {
 }
 
 restart() {
+  if ${RESTART_VISOR}; then
+    delegate_to_deploy_cluster "--restart-visor"
+    return
+  fi
   delegate_to_deploy_cluster "--restart-keeper"
 }
 
 parse_args() {
-  TEMP=$(getopt -o t:B:I:w:m:u:v:g:p:a:q:k:o:f:n:j:r:hbidsce --long build-type:,build-dir:,install-dir:,work-dir:,monitor-dir:,output-dir:,visor-bin:,grapher-bin:,keeper-bin:,player-bin:,visor-hosts:,grapher-hosts:,keeper-hosts:,conf-file:,client-conf-file:,job-id:,record-groups:,wal,wal-dir:,catalog-dir:,restart-keeper:,force,help,build,install,start,stop,clean,verbose -- "$@")
+  TEMP=$(getopt -o t:B:I:w:m:u:v:g:p:a:q:k:o:f:n:j:r:hbidsce --long build-type:,build-dir:,install-dir:,work-dir:,monitor-dir:,output-dir:,visor-bin:,grapher-bin:,keeper-bin:,player-bin:,visor-hosts:,grapher-hosts:,keeper-hosts:,conf-file:,client-conf-file:,job-id:,record-groups:,wal,wal-dir:,catalog-dir:,restart-keeper:,restart-visor,force,help,build,install,start,stop,clean,verbose -- "$@")
   if [ $? != 0 ]; then
     echo -e "${ERR}Terminating ...${NC}" >&2
     exit 1
@@ -437,6 +449,11 @@ parse_args() {
       restart=true
       RESTART_KEEPER_HOST="$2"
       shift 2
+      ;;
+    --restart-visor)
+      restart=true
+      RESTART_VISOR=true
+      shift
       ;;
     --force)
       force=true

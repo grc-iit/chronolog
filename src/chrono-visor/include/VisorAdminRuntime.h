@@ -14,10 +14,12 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <string>
 #include <ServiceId.h>
 #include <KeeperIdCard.h>
+#include <VisorCatalogStore.h>
 namespace chronolog
 {
 class KeeperRegistry;
@@ -39,6 +41,16 @@ struct AdminObservation
 // runtime: the client's own request, then one start each for the grapher, the
 // group's keepers and the player, all reserved before the first is sent.
 inline std::size_t storyStartSlots(std::size_t keepers) { return keepers + 3; }
+
+// How many held starts may be in flight at once while a group of `keepers`
+// keepers registers: every slot but those an acquire in that group needs, its
+// request and its starts (K + 4). At least one, so held stories still start
+// on a runtime too small to leave them free.
+inline std::size_t heldStartBudget(std::size_t capacity, std::size_t keepers)
+{
+    std::size_t reserved = storyStartSlots(keepers) + 1;
+    return capacity > reserved ? capacity - reserved : 1;
+}
 
 // Says when a refused call should be logged: at most once a second, with the
 // number refused since the last line, so a flood of refusals does not flood
@@ -120,9 +132,13 @@ struct VisorAdminRuntime
     void initializeRpcDefinitions();
     void releaseNativeDescriptors(); // Only after the actual MID's native fence.
     int provision(AdminAction, uint16_t provider, rpc::RpcDeadline const&);
+    void noteTimeout(std::string const& address);
 
 private:
     std::unique_ptr<rpc::RpcProviderRegistration> registrations_;
+    unsigned savedReplyLimit_ = 64;
+    std::mutex timedOutPeersMutex_;
+    std::map<std::string, unsigned> timedOutPeers_;
 };
 enum class AdminAction
 {
@@ -141,6 +157,7 @@ struct AdminArguments
     StoryId id = 0;
     uint64_t start = 0;
     std::vector<ServiceId> keepers;
+    std::string destroyRequest = {};
 };
 struct AdminCompletion
 {
@@ -197,6 +214,16 @@ struct StoryRecording
     // it again to the same clients (stop is idempotent on each), so a
     // component that was only paused cannot hold the story closed for good.
     std::vector<std::size_t> stopTargets;
+    // processes[i] names the process clients[i] belongs to, as a pending_stops
+    // row does (group, role and endpoint; the story is this recording's).
+    std::vector<CatalogPendingStop> processes;
+    // Closing: the last holder released the story while a start was still
+    // out, so the stop targets are fixed once it settles, by the next acquire
+    // or release, or by the story's pending stops.
+    bool stopWhenSettled = false;
+    // Every process this recording's stop has to reach has a pending_stops
+    // row: once none is left, the stop is complete and the recording goes.
+    bool rowsKept = false;
     // A placeholder for a DestroyStory, not a recording: it keeps starts out
     // while the graphers delete the story. One left by a destroy that a
     // grapher did not confirm stays, with destroyInFlight false, until the

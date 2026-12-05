@@ -70,31 +70,15 @@ int ClientRegistryManager::add_story_acquisition(chl::ClientId const& client_id,
     auto clientRegistryRecord = clientRegistry_->find(client_id);
     if(clientRegistryRecord != clientRegistry_->end())
     {
-        auto clientInfo = clientRegistryRecord->second;
-        if(clientInfo.acquiredStoryList_.find(sid) != clientInfo.acquiredStoryList_.end())
+        // In place: Story objects keep pointers to this ClientInfo.
+        auto& acquiredStoryList = clientRegistryRecord->second.acquiredStoryList_;
+        if(!acquiredStoryList.emplace(sid, pStory).second)
         {
             LOG_DEBUG("[ClientRegistryManager] ClientID={} has already acquired StoryID={}", client_id, sid);
             return chronolog::CL_ERR_ACQUIRED;
         }
-        else
-        {
-            clientInfo.acquiredStoryList_.emplace(sid, pStory);
-            auto res = clientRegistry_->insert_or_assign(client_id, clientInfo);
-            if(res.second)
-            {
-                LOG_DEBUG("[ClientRegistryManager] Added a new entry for ClientID={} acquiring StoryID={}",
-                          client_id,
-                          sid);
-                return chronolog::CL_SUCCESS;
-            }
-            else
-            {
-                LOG_DEBUG("[ClientRegistryManager] Updated an existing entry for ClientID={} acquiring StoryID={}",
-                          client_id,
-                          sid);
-                return chronolog::CL_ERR_UNKNOWN;
-            }
-        }
+        LOG_DEBUG("[ClientRegistryManager] ClientID={} acquired StoryID={}", client_id, sid);
+        return chronolog::CL_SUCCESS;
     }
     else
     {
@@ -177,6 +161,41 @@ int ClientRegistryManager::add_client_record(chl::ClientId const& client_id, con
               static_cast<void*>(clientRegistry_),
               clientRegistry_->size());
     return chronolog::CL_SUCCESS;
+}
+
+int ClientRegistryManager::add_loaded_client(chl::ClientId const& client_id)
+{
+    ClientInfo record;
+    record.loaded_ = true;
+    return add_client_record(client_id, record);
+}
+
+int ClientRegistryManager::claim_loaded_client(chl::ClientId const& client_id, const ClientInfo& record)
+{
+    std::lock_guard<std::mutex> lock(g_clientRegistryMutex_);
+    auto clientRegistryRecord = clientRegistry_->find(client_id);
+    if(clientRegistryRecord == clientRegistry_->end())
+        return chronolog::CL_ERR_NOT_EXIST;
+    ClientInfo& info = clientRegistryRecord->second;
+    if(!info.loaded_)
+    {
+        LOG_WARNING("[ClientRegistryManager] Refusing duplicate ClientID={}: a client with the same packed "
+                    "(ip, port, instance) is already registered.",
+                    client_id);
+        return chronolog::CL_ERR_INVALID_ARG;
+    }
+    // The holds loaded from the catalog stay; the rest is the Connect's.
+    info.addr_ = record.addr_;
+    info.port_ = record.port_;
+    info.loaded_ = false;
+    LOG_DEBUG("[ClientRegistryManager] ClientID={} loaded from the catalog connected again", client_id);
+    return chronolog::CL_SUCCESS;
+}
+
+void ClientRegistryManager::clear()
+{
+    std::lock_guard<std::mutex> lock(g_clientRegistryMutex_);
+    clientRegistry_->clear();
 }
 
 int ClientRegistryManager::remove_client_record(const chronolog::ClientId& client_id)

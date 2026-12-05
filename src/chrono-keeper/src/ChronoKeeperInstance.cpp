@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <WalMountCheck.h>
 #include <WalRecovery.h>
 #include <KeeperRegClient.h>
+#include <RegistrationBackoff.h>
 #include <KeeperDataStore.h>
 #include <DataStoreAdminService.h>
 #include <KeeperExtractionChain.h>
@@ -255,7 +257,7 @@ struct KeeperData
     std::unique_ptr<chl::KeeperDurableWriter> durableWriter;
     std::unique_ptr<chl::KeeperRegistryClient> registry;
     bool started = false, extractionReady = false, unregistered = false;
-    std::array<std::shared_ptr<rpc::LifecycleStep>, 3> initialized;
+    std::array<std::shared_ptr<rpc::LifecycleStep>, 4> initialized;
     std::shared_ptr<rpc::LifecycleStep> walStart, start, stopCollection, durable, stopExtraction, walStop,
             publisherPermit;
     explicit KeeperData(chl::KeeperConfiguration const& c)
@@ -292,6 +294,8 @@ std::string address(chl::RPCProviderConf const& conf)
 } // namespace
 int main(int argc, char** argv)
 {
+    setenv("NA_OFI_OP_RETRY_TIMEOUT", "10000", 0);
+    setenv("FI_TCP_MAX_SAVED", "1024", 0);
     auto startupEntered = rpc::RpcDeadline::Clock::now();
     signal(SIGTERM, request_stop);
     std::string config = parse_conf_path_arg(argc, argv);
@@ -313,7 +317,8 @@ int main(int argc, char** argv)
     rpc::LifecycleRecord lifecycle;
     auto startup = rpc::RpcDeadline::fromStart(startupEntered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
     auto data = std::make_shared<KeeperData>(conf);
-    auto generation = std::make_shared<rpc::NativeProcessGeneration>(3);
+    auto generation = std::make_shared<rpc::NativeProcessGeneration>(4);
+    auto sending = std::make_shared<rpc::NativeMidRuntime>(generation);
     std::vector<std::shared_ptr<rpc::RpcRuntime>> runtimes;
     std::vector<std::shared_ptr<rpc::RpcBulkOwner>> owners;
     for(int i = 0; i < 3; ++i)
@@ -329,7 +334,7 @@ int main(int argc, char** argv)
     }
     {
         // retireServices drains the recording runtime last, so this callback
-        // runs after all three MIDs are finalized and every status step on the
+        // runs after all MIDs are finalized and every status step on the
         // admin runtime has settled.
         std::weak_ptr<KeeperData> weak = data;
         owners[2]->afterCleanup = [publisher, generation, weak]
@@ -423,6 +428,17 @@ int main(int argc, char** argv)
                                    : chl::CL_ERR_UNKNOWN;
                 },
                 &stop_requests);
+    // Start the sender before the final listener so a stop during that
+    // listener's startup can still prove retirement of every engine.
+    if(startupStatus == chl::CL_SUCCESS)
+        startupStatus = rpc::initializeRegistrySender(owners[1],
+                                                      *runtimes[1],
+                                                      sending,
+                                                      conf.DATA_STORE_ADMIN_SERVICE_CONF.PROTO_CONF + "://" +
+                                                              conf.DATA_STORE_ADMIN_SERVICE_CONF.IP,
+                                                      startup,
+                                                      data->initialized[3],
+                                                      &stop_requests);
     if(startupStatus == chl::CL_SUCCESS)
         startupStatus = rpc::initializeService(
                 owners[2],
@@ -463,7 +479,8 @@ int main(int argc, char** argv)
                 owners[1],
                 address(conf.VISOR_REGISTRY_SERVICE_CONF),
                 conf.VISOR_REGISTRY_SERVICE_CONF.SERVICE_PROVIDER_ID,
-                startup));
+                startup,
+                sending->engine()));
         startupStatus = data->registry ? chl::CL_ERR_UNKNOWN : chl::CL_ERR_SHUTDOWN_INCOMPLETE;
         while(data->registry && !startup.expired() && !stop_requests)
         {
@@ -487,13 +504,20 @@ int main(int argc, char** argv)
                                                            generation->snapshot(),
                                                            data->store.nativeHandleCount() +
                                                                    data->extraction.nativeHandleCount()));
+        // Stats every 10 s; registers again with a visor that no longer knows
+        // this keeper, keeping its pipelines. Ends with the managed stop.
+        chl::RegistrationMonitor registration(chl::RegistrationMonitor::Clock::now());
         auto nextStats = rpc::RpcDeadline::Clock::now();
         while(!stop_requests)
         {
             publisher->pump(*runtimes[1], startup, data);
+            chl::pumpRegistration(registration,
+                                  *data->registry,
+                                  chl::KeeperStatsMsg(data->id),
+                                  chl::KeeperRegistrationMsg(data->id, data->admin),
+                                  "ChronoKeeper");
             if(rpc::RpcDeadline::Clock::now() >= nextStats)
             {
-                data->registry->send_stats_msg(chl::KeeperStatsMsg(data->id));
                 if(data->wal)
                 {
                     chl::WalStats const stats = data->wal->stats();
@@ -662,9 +686,9 @@ int main(int argc, char** argv)
             if(deadline.expired())
                 return false;
             data->unregistered = true;
-            // The registry client's procedures reference the admin MID, which
-            // is finalized only once nothing does. Main is its only user, and
-            // the stats loop ended with the stop request.
+            // Main is the registry client's only user. Its stats loop ended
+            // with the stop request. The admin runtime will drop the session
+            // before retiring the sending MID.
             data->registry.reset();
         }
         return rpc::retireServices(owners, runtimes, deadline);

@@ -46,8 +46,10 @@
 #      CHRONICLE_B.
 #  14. A --clean refused by a keeper WAL directory with no exit-summary leaves
 #      the catalog file and the archive in place.
-#  15. The catalog file exists before a --clean, and the --clean removes it,
-#      its -wal and -shm, and the visor directory; the next start lists no
+#  15. The catalog file exists before a --clean, and the --clean removes it
+#      and its -wal and -shm; the visor directory is gone or holds only the
+#      visor's port history (<catalog>.sender-ports), which --clean keeps so
+#      a restart still refuses an old sending port. The next start lists no
 #      chronicles.
 #  16. Every visor this run started had the deploy's directory as its working
 #      directory, and no visor/ directory appears there (a relative
@@ -220,6 +222,15 @@ catalog_files() {
         [ -e "$f" ] && s="$s $(basename "$f")"
     done
     echo "${s# }"
+}
+
+# What is left in the catalog's directory other than the port history
+# --clean keeps; "removed" when the directory is gone.
+visor_dir_left() {
+    local dir
+    dir=$(dirname "$CATALOG")
+    [ -e "$dir" ] || { echo removed; return; }
+    find "$dir" -mindepth 1 ! -path "$CATALOG.sender-ports" -printf '%f ' | sed 's/ $//'
 }
 
 STORIES="$CHRONICLE_A/$STORY_1 $CHRONICLE_A/$STORY_2 $CHRONICLE_B/$STORY_1 $CHRONICLE_B/$STORY_2"
@@ -484,15 +495,16 @@ catalog_before=no
 [ -s "$CATALOG" ] && catalog_before=yes
 if deploy clean_last -c; then
     files=$(catalog_files)
-    if [ "$catalog_before" = yes ] && [ -z "$files" ] && [ ! -e "$(dirname "$CATALOG")" ] && start_all last; then
+    left=$(visor_dir_left)
+    if [ "$catalog_before" = yes ] && [ -z "$files" ] && { [ "$left" = removed ] || [ -z "$left" ]; } && start_all last; then
         cli empty_last "-l -c"
         if grep -q '^Chronicles (0):$' "$RUN_DIR/cli_empty_last.out"; then
-            ok "--clean removed the catalog files and the visor directory, and the next start lists no chronicle"
+            ok "--clean removed the catalog files (visor directory: ${left:-only the port history}), and the next start lists no chronicle"
         else
             bad "after --clean the start lists: $(grep -A5 '^Chronicles' "$RUN_DIR/cli_empty_last.out" | paste -sd ' ')"
         fi
     else
-        bad "catalog file before --clean: $catalog_before; after --clean: catalog files left: ${files:-none}; visor directory $([ -e "$(dirname "$CATALOG")" ] && echo kept || echo removed); or the start failed"
+        bad "catalog file before --clean: $catalog_before; after --clean: catalog files left: ${files:-none}; other files in the visor directory: ${left:-none}; or the start failed"
     fi
 else
     bad "--clean failed: $(tail -3 "$RUN_DIR/deploy_clean_last.out" | paste -sd ' ')"

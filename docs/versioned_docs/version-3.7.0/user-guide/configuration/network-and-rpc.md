@@ -52,6 +52,33 @@ libfabric's tcp provider binds the network interface named by the `FI_TCP_IFACE`
 - **One host, every `service_ip` is `127.0.0.1`:** set `FI_TCP_IFACE=lo` for the daemons, the deploy scripts' stop controller and the clients. `deploy_local.sh` exports it for the processes it starts when the conf uses `ofi+tcp`, every `service_ip` is loopback and the variable is not already set. Without it, a reply can be sent from another interface and time out; in testing this made a stop wait its whole budget.
 - **Several hosts or containers:** set it to the interface that carries the configured addresses, for example `FI_TCP_IFACE=eth0` in the distributed CI containers. Never carry `lo` into a distributed deployment.
 
+### Ports for service RPC replies
+
+ChronoVisor sends admin requests from an ephemeral port. Keepers, graphers and
+players use their own ephemeral sending ports for registry requests. In
+multi-node deployments, permit peers to open TCP connections back to these
+ports in both directions between the visor and the daemons. Keep the published
+service ports open as well. If you set `FI_TCP_PORT_LOW_RANGE` and
+`FI_TCP_PORT_HIGH_RANGE` to constrain libfabric's ephemeral ports, open that
+range between those hosts and keep the range clear of fixed service ports.
+
+With `ofi+tcp`, the service programs set `NA_OFI_OP_RETRY_TIMEOUT=10000`
+(milliseconds) and `FI_TCP_MAX_SAVED=1024` when the variables are unset.
+Set them in the service environment to override the defaults. Mercury gives up
+on retryable posts after the first limit. This affects untimed transfers to a
+restarting peer, including keeper chunk sends and player query responses. The
+second limit bounds unmatched replies saved per peer. Services log warnings
+as timed-out calls to a peer approach that limit. If late replies fill it,
+restart the process that sent the requests.
+
+The visor records its sending ports in `<catalog_db_path>.sender-ports`. If the
+new sending port matches a retained port, the visor logs the collision and
+exits before opening its service listeners. Start it again so it can get
+another port. `--clean` removes the catalog but keeps this file, so a visor
+directory that holds it is not removed. If you raise a daemon's Mercury retry
+timeout above 120 seconds, set the visor's retry timeout at least as high to
+retain port history long enough for the daemon's late replies.
+
 ## RPC Deadlines
 
 Since 3.6.0 every RPC that a client or a server component makes has a deadline. Each component reads its budgets from an `RpcPolicy` block at the top of its section (`chrono_client`, `chrono_visor`, `chrono_keeper`, `chrono_grapher`, `chrono_player`); the shipped templates set the same values everywhere:
