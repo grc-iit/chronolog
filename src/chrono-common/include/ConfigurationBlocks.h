@@ -234,11 +234,33 @@ struct LogConf
     }
 };
 
+enum class IngestWindowMode : uint8_t
+{
+    Reject,
+    Off
+};
+
+inline const char* getIngestWindowModeString(IngestWindowMode mode)
+{
+    switch(mode)
+    {
+        case IngestWindowMode::Reject:
+            return "reject";
+        case IngestWindowMode::Off:
+            return "off";
+        default:
+            return "unknown";
+    }
+}
+
 struct DataStoreConf
 {
     int max_story_chunk_size = 4096;
     int story_chunk_duration_secs = 30;
     int acceptance_window_secs = 60;
+    IngestWindowMode ingest_window_mode = IngestWindowMode::Reject;
+    int ingest_late_bound_secs = 5;
+    int ingest_early_bound_secs = 30;
     int inactive_story_delay_secs = 180;
     // Max most-recent sealed events retained per story in the keeper tail for
     // last-N playback before they age out to the extraction/archive path.
@@ -294,6 +316,9 @@ struct DataStoreConf
         return "[DATA_STORE_CONF: max_story_chunk_size: " + std::to_string(max_story_chunk_size) +
                " story_chunk_duration_secs: " + std::to_string(story_chunk_duration_secs) +
                " acceptance_window_secs: " + std::to_string(acceptance_window_secs) +
+               " ingest_window_mode: " + getIngestWindowModeString(ingest_window_mode) +
+               " ingest_late_bound_secs: " + std::to_string(ingest_late_bound_secs) +
+               " ingest_early_bound_secs: " + std::to_string(ingest_early_bound_secs) +
                " inactive_story_delay_secs: " + std::to_string(inactive_story_delay_secs) +
                " tail_capacity: " + std::to_string(tail_capacity) +
                " retention_cap_mb: " + std::to_string(retention_cap_mb) +
