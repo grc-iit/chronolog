@@ -961,8 +961,7 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 break;
             }
             leases.removeClient(client);
-            if(registry)
-                registry->keepStopRows(stopsOfStories(released, stops));
+            registry->keepStopRows(stopsOfStories(released, stops));
             for(auto sid: released)
             {
                 auto status = registry->notifyRecordingGroupOfStoryRecordingStop(sid, &deadline);
