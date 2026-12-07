@@ -300,6 +300,64 @@ check_archive_mount() {
   [[ "${verbose}" == "true" ]] && echo -e "${DEBUG}Check archive mount done${NC}" || true
 }
 
+# Prints one "WARNING: ..." line when timedatectl does not report
+# NTPSynchronized=yes, and one when `chronyc tracking` reports a System time
+# offset, slow or fast, above half of the late bound in seconds. Both
+# directions count: a keeper whose clock is ahead of a client refuses that
+# client's events as late, and two hosts off by half the bound in opposite
+# directions disagree by the whole bound. A missing timedatectl or chronyc, or
+# a chronyc that prints no System time line, prints nothing for that tool.
+# Exits 0. check_host_clocks runs this once on each deployment host.
+# deploy_local.sh does not.
+host_clock_warnings() {
+  local late=$1
+  local sync offset_line offset direction
+  if command -v timedatectl >/dev/null 2>&1; then
+    sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+    sync=${sync//$'\r'/}
+    if [[ -n "${sync}" && "${sync}" != yes ]]; then
+      echo "WARNING: timedatectl reports NTPSynchronized=${sync}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
+    fi
+  fi
+  if command -v chronyc >/dev/null 2>&1; then
+    offset_line=$(chronyc tracking 2>/dev/null | sed -n 's/^System time[[:space:]]*:[[:space:]]*//p' | head -n 1 || true)
+    if [[ "${offset_line}" =~ ^([0-9]+([.][0-9]+)?)[[:space:]]+seconds[[:space:]]+(slow|fast)[[:space:]] ]]; then
+      offset=${BASH_REMATCH[1]}
+      direction=${BASH_REMATCH[3]}
+      if awk -v off="${offset}" -v late="${late}" 'BEGIN { exit !(off > late / 2) }'; then
+        echo "WARNING: chronyc tracking reports the system clock ${offset} seconds ${direction} of NTP time, above half of ingest_late_bound_secs (${late})."
+      fi
+    fi
+  fi
+  return 0
+}
+
+# Warns, and never fails the deploy, when a host's clock is not synchronized or
+# is offset from NTP by more than half of ingest_late_bound_secs. The bound is
+# read from the keeper section of CONF_FILE and is 5 when the key is absent or
+# not a positive integer. Each host in the visor, grapher, keeper and player
+# hosts files is checked once, over ssh, the way the archive mount is checked.
+# A host that does not answer is skipped.
+check_host_clocks() {
+  local late host remote_fn remote reply line
+  late=$(jq -r '.chrono_keeper.DataStoreInternals.ingest_late_bound_secs // 5' "${CONF_FILE}" 2>/dev/null || true)
+  if [[ ! "${late}" =~ ^[1-9][0-9]*$ ]]; then
+    late=5
+  fi
+  echo -e "${INFO}Checking clocks on deployment hosts ...${NC}"
+  remote_fn=$(declare -f host_clock_warnings)
+  while IFS= read -r host; do
+    [[ -z "${host}" || "${host}" == \#* ]] && continue
+    printf -v remote '%s; host_clock_warnings %q' "${remote_fn}" "${late}"
+    reply=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${host}" "bash -c $(printf '%q' "${remote}")" 2>/dev/null) || true
+    while IFS= read -r line; do
+      [[ "${line}" == WARNING:* ]] && echo -e "${WARN}WARNING: ${host}: ${line#WARNING: }${NC}" >&2 || true
+    done <<<"${reply}"
+  done < <(sort -u "${VISOR_HOSTS}" "${GRAPHER_HOSTS}" "${KEEPER_HOSTS}" "${PLAYER_HOSTS}")
+  [[ "${verbose}" == "true" ]] && echo -e "${DEBUG}Check host clocks done${NC}" || true
+  return 0
+}
+
 check_op_validity() {
   count=0
   [[ $start == true ]] && count=$((count + 1))
@@ -934,6 +992,7 @@ start() {
   generate_conf_for_each_recording_group
   check_rpc_comm_conf
   check_archive_mount
+  check_host_clocks
 
   launch_hosts "${VISOR_HOSTS}" "${VISOR_BIN}" "${CONF_FILE}" visor
   for i in $(seq 1 "${NUM_RECORDING_GROUP}"); do
