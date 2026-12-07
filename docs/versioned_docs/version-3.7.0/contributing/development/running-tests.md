@@ -343,6 +343,8 @@ WORK_DIR=~/chronolog-install/chronolog \
   tests/integration/keeper_leave_test.sh            # ~1 min, expect 8/8
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/visor_reboot_test.sh            # ~3 min, expect 16/16
+WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
+  tests/integration/visor_restart_test.sh           # ~6 min, expect 30/30 (15 per transport)
 ```
 
 `keeper_wal_crash_test.sh`, `keeper_wal_off_test.sh`, `keeper_restart_held_test.sh`, `keeper_wal_cap_test.sh`, `keeper_wal_shutdown_test.sh` and `keeper_wal_startup_test.sh` run `chronolog-test-durable-probe`, which is built but not installed, so they need `BUILD_DIR`. The startup script also runs `chronolog-test-wal-fixture` to write its WAL directories, the crash script runs it to count the E records in the keeper's WAL, and the shutdown script preloads `libchronolog_wal_sync_hold.so`, both from the same build directory. `keeper_wal_group_test.sh` runs `chrono-bench` from the install tree. The durations are estimates from the scripts' timing settings.
@@ -377,6 +379,7 @@ Between scripts it stops any daemon left running from `WORK_DIR`'s `bin/`, and p
 | `rpc_lifecycle_deadline_test.sh` | With a keeper paused, a public tail read stays within its budget, against real daemons; once per protocol in `PROTOCOLS`. |
 | `keeper_leave_test.sh` | With two keepers in a recording group, stopping one with SIGTERM leaves the other usable: a new story is acquired, written, released and destroyed with its chronicle, a second one too, and the visor logs no refused start, no unconfirmed stop and no failed admin client. Before #743 every acquire after the keeper left returned `CL_ERR_NO_KEEPERS`. It uses the template's ports and refuses to start while any ChronoLog daemon runs on the host. |
 | `visor_reboot_test.sh` | A full restart of every component keeps the visor's chronicles and stories from its catalog, with every written event replayed once. A destroyed story stays destroyed across another restart, a `--clean` refused by a keeper WAL directory leaves the catalog, and a `--clean` that runs removes it. It also checks the catalog path in the conf, that the catalog stays after `--stop` with no `-wal` file, and that the visor logs no NFS warning. It runs `deploy_local.sh --clean` on `WORK_DIR` three times (at its start and in checks 14 and 15), which deletes that tree's archive, generated confs, logs and catalog. It refuses to start when `WORK_DIR/wal` exists or daemons of `WORK_DIR` are running. `run_integration_tests.sh` runs every `*_test.sh`, so it wipes the tree too. It needs `BUILD_DIR`, and `H5DUMP` when the source tree has no `.spack-env`. |
+| `visor_restart_test.sh` | The visor alone is killed with SIGKILL and relaunched with `deploy_local.sh --restart-visor` while the keepers, graphers, players and clients keep running, and later restarted twice more, once while running. The relaunched visor rebuilds its holds, leases, client records, rosters, pending stops and pending destroys from its catalog: every daemon registers again, a writer's calls during the outage succeed and a replay returns every acknowledged event once, a hold nobody renews and a stopped client's record expire after one lease, a destroy sent while a grapher is not registered blocks the name until that grapher registers and finishes it, and a stop owed to a keeper that was down reaches it when it registers. It runs with each transport. Like `visor_reboot_test.sh` it runs `deploy_local.sh --clean` on `WORK_DIR` and refuses to start when daemons of `WORK_DIR` run or `WORK_DIR/wal` exists. It needs `BUILD_DIR` for its probe. |
 
 Run them one at a time; each deploys its own cluster on the same ports. Each restores the configuration it patched and stops its daemons on exit. If one is interrupted, check for leftover daemons and for a `*.backup` file in `~/chronolog-install/chronolog/conf/`.
 
@@ -393,6 +396,8 @@ docker/local_distributed_ci.sh -i IMAGE --keep          # leave the containers u
 docker/local_distributed_ci.sh -i IMAGE --nfs           # also run the NFS pass (needs sudo)
 docker/local_distributed_ci.sh -i IMAGE --wal-restart      # also run stage 11c, the keeper WAL kill and restart
 docker/local_distributed_ci.sh -i IMAGE --wal-restart-only # run stage 11c alone, skipping stages 7-11
+docker/local_distributed_ci.sh -i IMAGE --visor-restart      # also run stage 11d, the visor kill and restart
+docker/local_distributed_ci.sh -i IMAGE --visor-restart-only # run stage 11d alone, skipping stages 7-11
 ```
 
 `IMAGE` is the base image with Spack and the dependencies, as CI builds it (`ghcr.io/grc-iit/chronolog-base:sha-<hash>`). A full run with `--nfs` takes about 22 minutes. See [CI/CD](../guidelines/ci-cd.md#distributed-pipeline) for what each stage checks and what the NFS pass expects.

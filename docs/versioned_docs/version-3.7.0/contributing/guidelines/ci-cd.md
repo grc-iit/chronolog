@@ -102,13 +102,17 @@ docker/local_distributed_ci.sh -i IMAGE --skip-build    # reuse the install in t
 docker/local_distributed_ci.sh -i IMAGE --nfs           # also run the NFS pass
 docker/local_distributed_ci.sh -i IMAGE --wal-restart   # also run stage 11c, the keeper WAL kill and restart
 docker/local_distributed_ci.sh -i IMAGE --wal-restart-only  # stage 11c alone, after the setup stages
+docker/local_distributed_ci.sh -i IMAGE --visor-restart      # also run stage 11d, the visor kill and restart
+docker/local_distributed_ci.sh -i IMAGE --visor-restart-only # stage 11d alone, after the setup stages
 ```
 
 `IMAGE` is the base image above. `--nfs` needs sudo: it exports a directory (`/srv/chronolog-nfs-localci` by default) to `127.0.0.1`, turns file leases off while it runs, and undoes both on exit. `--nfs-only` skips stages 3 to 7 to try mount options, and `--nfs-profile NAME=OPTIONS`, `--nfs-pass PROFILE:clean|omission[:warn|nowarn]`, `--nfs-destroy-profile` and `--nfs-cache-secs` match the dispatch inputs. A full run with `--nfs` takes about 22 minutes.
 
 Stage 11c redeploys with the keeper WAL on a volume in each keeper container, writes accepted and then durable events, kills the keeper that holds them with SIGKILL, restarts it with `--restart-keeper`, and checks that every acknowledged durable event is archived and replayed exactly once, that a replay misses at least one acknowledged accepted event (the negative control), and that the WAL segment is deleted after the grapher confirms. The Distributed Pipeline leaves it out.
 
-Run it before a pull request that changes RPC endpoints, ports, configuration plumbing, the deploy scripts or the workflow itself, with `--nfs` for changes to the archive layout, the manifest, the player's archive reads or destroy, and with `--wal-restart` for changes to the keeper WAL, durable writes or a keeper restart.
+Stage 11d kills the visor with SIGKILL while writers on two other containers hold stories and write, relaunches it with `--restart-visor`, and checks that the writer's calls during the outage succeed, that all six other daemons register again, that a client connected before the outage can acquire, release and disconnect, that a hold its killed writer no longer renews expires after one lease, that the releases reach the keepers, and that a replay returns every acknowledged event exactly once. It needs the default seven containers and `ofi+tcp`, takes about 2 minutes after the deploy and prints 8 PASS lines. The Distributed Pipeline leaves it out.
+
+Run it before a pull request that changes RPC endpoints, ports, configuration plumbing, the deploy scripts or the workflow itself, with `--nfs` for changes to the archive layout, the manifest, the player's archive reads or destroy, with `--wal-restart` for changes to the keeper WAL, durable writes or a keeper restart, and with `--visor-restart` for changes to visor recovery.
 
 ## Nightly Integration
 
