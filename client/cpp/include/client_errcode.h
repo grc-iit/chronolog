@@ -21,10 +21,9 @@ enum ClientErrorCode
     CL_ERR_NOT_READER_MODE = -11,           // Client is running in WRITER_MODE
     CL_ERR_QUERY_TIMED_OUT = -12,           // Replay query timed out
     CL_ERR_PROTOCOL_VERSION_MISMATCH = -13, // Client and server disagree on the wire-protocol version
-    // -14..-17 are deliberately skipped: the ingest acceptance-window and
-    // collision-policy work being developed in parallel already assigns them, and
-    // reusing a value here would silently change what a code means once the two
-    // meet. Leaving the gap keeps both sets stable across that merge.
+    CL_ERR_EVENT_TOO_LATE = -14,            // Keeper refused the event: timestamp is below its admission floor
+    CL_ERR_EVENT_TOO_EARLY = -15,           // Timestamp more than ingest_early_bound_secs ahead of the keeper's clock
+    // -16 and -17 are reserved.
     CL_ERR_PARTIAL_RESULT = -18, // Query returned fewer records than it had promised
     // A durable write (Durability::Durable) gets one of the next three codes.
     CL_ERR_DURABILITY_UNAVAILABLE = -19,     // The keeper has no WAL, its WAL failed, or it lacks the RPC.
@@ -80,6 +79,10 @@ inline const char* to_string(ClientErrorCode e)
             return "CL_ERR_QUERY_TIMED_OUT";
         case CL_ERR_PROTOCOL_VERSION_MISMATCH:
             return "CL_ERR_PROTOCOL_VERSION_MISMATCH";
+        case CL_ERR_EVENT_TOO_LATE:
+            return "CL_ERR_EVENT_TOO_LATE";
+        case CL_ERR_EVENT_TOO_EARLY:
+            return "CL_ERR_EVENT_TOO_EARLY";
         case CL_ERR_PARTIAL_RESULT:
             return "CL_ERR_PARTIAL_RESULT";
         case CL_ERR_DURABILITY_UNAVAILABLE:
@@ -127,6 +130,8 @@ inline const char* to_string_client(int code)
         case CL_ERR_NOT_READER_MODE:
         case CL_ERR_QUERY_TIMED_OUT:
         case CL_ERR_PROTOCOL_VERSION_MISMATCH:
+        case CL_ERR_EVENT_TOO_LATE:
+        case CL_ERR_EVENT_TOO_EARLY:
         case CL_ERR_PARTIAL_RESULT:
         case CL_ERR_DURABILITY_UNAVAILABLE:
         case CL_ERR_DURABILITY_FULL:

@@ -24,8 +24,8 @@ TEST(ClientErrcode, ReservedAndExistingCodesKeepTheirMeaning)
 {
     EXPECT_EQ(chronolog::CL_ERR_PARTIAL_RESULT, -18);
     EXPECT_STREQ(chronolog::to_string(chronolog::CL_ERR_PARTIAL_RESULT), "CL_ERR_PARTIAL_RESULT");
-    // -14..-17 stay reserved for the acceptance-window work.
-    for(int code = -17; code <= -14; ++code)
+    // -16 and -17 stay reserved.
+    for(int code = -17; code <= -16; ++code)
     {
         EXPECT_STREQ(chronolog::to_string_client(code), "UnknownClientErrorCode");
     }
