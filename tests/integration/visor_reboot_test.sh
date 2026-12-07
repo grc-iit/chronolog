@@ -14,14 +14,14 @@
 #      no earlier run leaks in.
 #   2. The generated visor conf names the absolute catalog path
 #      work_dir/visor/catalog.sqlite, and the file exists.
-#   3. Plan step 1: both chronicles are created and every event of the four
+#   3. Both chronicles are created and every event of the four
 #      stories is acknowledged. The probe calls ReleaseStory but does not check
 #      its return, so the check does not cover the release.
-#   4. Plan step 2: every acknowledged event is in the archive (h5dump), which
+#   4. Every acknowledged event is in the archive (h5dump), which
 #      is after the grapher's acceptance window. A story with fewer than EVENTS
 #      acknowledged events counts the shortfall as missing, so an empty write
 #      cannot pass.
-#   5. Plan step 3: deploy_local.sh -s succeeds and no daemon is left.
+#   5. Deploy_local.sh -s succeeds and no daemon is left.
 #   6. After -s the catalog file is still there, with no -wal and no -shm
 #      file. The visor holds an exclusive lock, so SQLite keeps its WAL index
 #      in memory and makes no -shm; an orderly stop closes the database, which
@@ -29,17 +29,17 @@
 #      left behind means the visor did not close the catalog.
 #   7. The visor log has no warning that the catalog is on NFS, and the work
 #      directory is not on NFS.
-#   8. Plan step 4: every component starts again.
-#   9. Plan step 5: ShowChronicles lists the two chronicles and ShowStories the
+#   8. Every component starts again.
+#   9. ShowChronicles lists the two chronicles and ShowStories the
 #      two stories of each, and nothing else.
-#  10. Plan step 6: a new client acquires each old story without creating its
+#  10. A new client acquires each old story without creating its
 #      chronicle and replays it: every written event comes back once, and
 #      nothing else.
-#  11. Plan step 7: DestroyStory of CHRONICLE_A/STORY_1 succeeds, its archive
+#  11. DestroyStory of CHRONICLE_A/STORY_1 succeeds, its archive
 #      files are gone after the grapher's destroy (the story directory stays,
 #      see HDF5FileChunkExtractor::delete_story_files), the manifest holds a
 #      delete record for it, and ShowStories no longer lists it.
-#  12. Plan step 8: CreateChronicle of an existing name gets
+#  12. CreateChronicle of an existing name gets
 #      CL_ERR_CHRONICLE_EXISTS.
 #  13. After another stop and start the destroyed story is still gone:
 #      ShowStories lists only STORY_2 in CHRONICLE_A and both stories in
@@ -312,9 +312,9 @@ for cs in $STORIES; do
     fi
 done
 if [ "$created" -eq 2 ] && [ -z "$write_bad" ]; then
-    ok "plan step 1: created $CHRONICLE_A and $CHRONICLE_B, and all $EVENTS events of each of the four stories were acknowledged"
+    ok "created $CHRONICLE_A and $CHRONICLE_B, and all $EVENTS events of each of the four stories were acknowledged"
 else
-    bad "plan step 1: $created of 2 chronicles created ($(grep -E '^(Chronicle|Failed)' "$RUN_DIR/cli_create.out" | paste -sd ' '));$write_bad"
+    bad "$created of 2 chronicles created ($(grep -E '^(Chronicle|Failed)' "$RUN_DIR/cli_create.out" | paste -sd ' '));$write_bad"
 fi
 
 # ------------------------------------------------------- 4. archive ----
@@ -334,16 +334,16 @@ while :; do
     sleep 10
 done
 if [ $archive_missing -eq 0 ]; then
-    ok "plan step 2: every written event is in the archive after $((SECONDS - deadline + ARCHIVE_DEADLINE))s (archived/written:$archive_summary)"
+    ok "every written event is in the archive after $((SECONDS - deadline + ARCHIVE_DEADLINE))s (archived/written:$archive_summary)"
 else
-    bad "plan step 2: $archive_missing written events not in the archive after ${ARCHIVE_DEADLINE}s (archived/written:$archive_summary)"
+    bad "$archive_missing written events not in the archive after ${ARCHIVE_DEADLINE}s (archived/written:$archive_summary)"
 fi
 
 # ---------------------------------------------------------- 5. stop ----
 if stop_all first && [ "$(daemon_count)" -eq 0 ]; then
-    ok "plan step 3: deploy_local.sh -s stopped every component, and no daemon is left"
+    ok "deploy_local.sh -s stopped every component, and no daemon is left"
 else
-    bad "plan step 3: deploy_local.sh -s: $(tail -2 "$RUN_DIR/deploy_stop_first.out" | paste -sd ' '); $(daemon_count) daemon(s) left"
+    bad "deploy_local.sh -s: $(tail -2 "$RUN_DIR/deploy_stop_first.out" | paste -sd ' '); $(daemon_count) daemon(s) left"
     kill_daemons
 fi
 
@@ -369,9 +369,9 @@ fi
 
 # --------------------------------------------------------- 8. start ----
 if start_all second; then
-    ok "plan step 4: every component started again ($(daemon_count) daemons)"
+    ok "every component started again ($(daemon_count) daemons)"
 else
-    bad "plan step 4: the restart failed"
+    bad "the restart failed"
     exit 1
 fi
 
@@ -382,9 +382,9 @@ printf '%s\n' "$CHRONICLE_A" "$CHRONICLE_B" "$STORY_1" "$STORY_1" "$STORY_2" "$S
 if diff -q "$RUN_DIR/expected.names" "$RUN_DIR/listed.names" > /dev/null &&
    grep -q '^Chronicles (2):$' "$RUN_DIR/cli_list.out" &&
    [ "$(grep -c '^Stories in Chronicle .* (2):$' "$RUN_DIR/cli_list.out")" -eq 2 ]; then
-    ok "plan step 5: ShowChronicles lists $CHRONICLE_A and $CHRONICLE_B, and ShowStories lists $STORY_1 and $STORY_2 in each"
+    ok "ShowChronicles lists $CHRONICLE_A and $CHRONICLE_B, and ShowStories lists $STORY_1 and $STORY_2 in each"
 else
-    bad "plan step 5: listed: $(grep -E '^(Chronicles|Stories|  |Chronicle does|Failed)' "$RUN_DIR/cli_list.out" | paste -sd ' ')"
+    bad "listed after the restart: $(grep -E '^(Chronicles|Stories|  |Chronicle does|Failed)' "$RUN_DIR/cli_list.out" | paste -sd ' ')"
 fi
 
 # ------------------------------------------------------- 10. replay ----
@@ -404,9 +404,9 @@ for cs in $STORIES; do
     fi
 done
 if [ -z "$replay_bad" ]; then
-    ok "plan step 6: a new client acquired each old story without creating its chronicle and replayed every written event once (replayed/written:$replay_summary)"
+    ok "a new client acquired each old story without creating its chronicle and replayed every written event once (replayed/written:$replay_summary)"
 else
-    bad "plan step 6:$replay_bad"
+    bad "the replay of the old stories:$replay_bad"
 fi
 
 # ------------------------------------------------------ 11. destroy ----
@@ -428,17 +428,17 @@ cli list_after_destroy "-l -s $CHRONICLE_A"
 listed "$RUN_DIR/cli_list_after_destroy.out" > "$RUN_DIR/listed_after_destroy.names"
 if [ "$d_status" = "CL_SUCCESS" ] && [ "$files_before" -gt 0 ] && [ "$files_after" -eq 0 ] &&
    [ "$manifest_delete" = yes ] && [ "$(cat "$RUN_DIR/listed_after_destroy.names")" = "$STORY_2" ]; then
-    ok "plan step 7: DestroyStory $CHRONICLE_A/$STORY_1 returned CL_SUCCESS, its $files_before archive file(s) are gone, the manifest holds its delete record, and ShowStories lists only $STORY_2"
+    ok "DestroyStory $CHRONICLE_A/$STORY_1 returned CL_SUCCESS, its $files_before archive file(s) are gone, the manifest holds its delete record, and ShowStories lists only $STORY_2"
 else
-    bad "plan step 7: destroy status ${d_status:-none}; archive files $files_before before, $files_after after; manifest delete record: $manifest_delete; ShowStories $CHRONICLE_A: $(paste -sd ' ' "$RUN_DIR/listed_after_destroy.names")"
+    bad "destroy status ${d_status:-none}; archive files $files_before before, $files_after after; manifest delete record: $manifest_delete; ShowStories $CHRONICLE_A: $(paste -sd ' ' "$RUN_DIR/listed_after_destroy.names")"
 fi
 
 # ----------------------------------------------- 12. create existing ----
 cli create_existing "-c $CHRONICLE_B"
 if grep -q "^Chronicle already exists: $CHRONICLE_B\$" "$RUN_DIR/cli_create_existing.out"; then
-    ok "plan step 8: CreateChronicle $CHRONICLE_B got CL_ERR_CHRONICLE_EXISTS"
+    ok "CreateChronicle $CHRONICLE_B got CL_ERR_CHRONICLE_EXISTS"
 else
-    bad "plan step 8: CreateChronicle $CHRONICLE_B: $(grep -E '^(Chronicle|Failed)' "$RUN_DIR/cli_create_existing.out" | paste -sd ' ') $(tail -1 "$RUN_DIR/cli_create_existing.out")"
+    bad "CreateChronicle $CHRONICLE_B: $(grep -E '^(Chronicle|Failed)' "$RUN_DIR/cli_create_existing.out" | paste -sd ' ') $(tail -1 "$RUN_DIR/cli_create_existing.out")"
 fi
 
 # ---------------------------------- 13. destroy survives a restart ----

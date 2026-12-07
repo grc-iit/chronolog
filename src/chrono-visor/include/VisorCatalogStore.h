@@ -61,8 +61,8 @@ public:
     virtual int deleteStory(StoryId) = 0;
     // Deletes the chronicle and its stories in one transaction.
     virtual int deleteChronicle(ChronicleId) = 0;
-    // The destroy was sent to the graphers and not every one confirmed it
-    // (plan Amendment P6). Cleared by the delete.
+    // The destroy was sent to the graphers and not every one confirmed it.
+    // Cleared by the delete.
     virtual int setStoryDestroyPending(StoryId, bool) = 0;
     virtual int setChronicleDestroyPending(ChronicleId, bool) = 0;
 };

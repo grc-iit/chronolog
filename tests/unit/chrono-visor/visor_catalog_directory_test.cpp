@@ -1,6 +1,6 @@
 // The visor's directory writes its chronicles and stories through a
 // VisorCatalogStore before it changes memory, and is rebuilt from the store's
-// rows at startup (visor persistence, PR 1). The graphers, keepers and player
+// rows at startup. The graphers, keepers and player
 // are the fake peers of admin_test_fixture.h.
 #include "admin_test_fixture.h"
 
@@ -414,7 +414,7 @@ TEST_P(VisorCatalog, DestroyFlagSetBeforeSendAndClearedWithTheRow)
     EXPECT_TRUE(store->rows().stories.empty());
 }
 
-// Review Focus 8: a destroy left unconfirmed when the visor stopped is sent
+// A destroy left unconfirmed when the visor stopped is sent
 // again by the next create or acquire of the name, before anything else, as
 // a destroy that ended unconfirmed in the same run would be.
 TEST_P(VisorCatalog, PendingDestroyFlagSeedsTheMarker)

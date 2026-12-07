@@ -251,7 +251,7 @@ public:
                                                 std::function<int()> const& before_send = {});
 
     // Destroys that a grapher had not confirmed when the visor stopped, from
-    // the catalog's destroy_pending flags (plan Amendment P6). Each is kept as
+    // the catalog's destroy_pending flags. Each is kept as
     // a destroy that ended unconfirmed, so the next destroy, create or acquire
     // of the name sends it again. Called before the registry service starts.
     void restoreUnconfirmedDestructions(CatalogSnapshot const&);

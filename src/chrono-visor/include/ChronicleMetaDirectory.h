@@ -83,8 +83,8 @@ public:
                                      std::vector<StoryId>& released_with_no_acquirers_left);
 
     // Commits the destroy_pending flag of a chronicle or story row: set before
-    // its destroy goes to the graphers, cleared with the row (plan Amendment
-    // P6). CL_SUCCESS, or CL_ERR_UNKNOWN when the store failed or has no row.
+    // its destroy goes to the graphers, cleared with the row.
+    // CL_SUCCESS, or CL_ERR_UNKNOWN when the store failed or has no row.
     int set_chronicle_destroy_pending(std::string const& chronicle_name, bool pending);
 
     int set_story_destroy_pending(std::string const& chronicle_name, std::string const& story_name, bool pending);
