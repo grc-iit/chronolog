@@ -1012,8 +1012,9 @@ clean_visor_catalog() {
   echo -e "${DEBUG}Removing visor catalog ${catalog} ...${NC}"
   printf -v cmd 'c=%q; d=%q; left=; for f in "$c" "$c-wal" "$c-shm"; do if [ -e "$f" ] || [ -L "$f" ]; then rm -f -- "$f" && echo "CATALOG_REMOVED $f"; fi; if [ -e "$f" ] || [ -L "$f" ]; then [ -n "$left" ] || left=$f; fi; done; if [ -n "$left" ]; then echo "CATALOG_LEFT $left"; exit 1; fi; if [ -n "$d" ]; then rmdir -- "$d" 2>/dev/null; fi; echo CATALOG_OK' \
     "${catalog}" "${rmdir_dir}"
-  # One ssh per hosts_visor entry, as warn_catalog_on_nfs does: the reply is
-  # attributed to the entry it was asked of, whatever `hostname` prints there.
+  # One ssh per hosts_visor entry, as launch_hosts starts a visor on each: the
+  # reply is attributed to the entry it was asked of, whatever `hostname`
+  # prints there.
   while IFS= read -r host; do
     [[ -z "${host}" || "${host}" == \#* ]] && continue
     reply=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${host}" "bash -c $(printf '%q' "${cmd}")" 2>/dev/null || true)
