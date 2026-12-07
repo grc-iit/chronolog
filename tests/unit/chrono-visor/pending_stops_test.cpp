@@ -1,5 +1,5 @@
 // Stops that a process has not confirmed are kept in the catalog's
-// pending_stops rows (visor persistence, PR 2): one row per process, written
+// pending_stops rows: one row per process, written
 // with the delete of the story's last acquisition or when a settle makes a
 // recording Closing, deleted when that process confirms, and sent again when
 // it registers or sends its stats. A row's stop never reaches a process after
@@ -274,7 +274,7 @@ TEST_P(PendingStops, RowsResentAtStartupAndWhenTheTargetRegisters)
 
 // A story held across a visor restart is released while one keeper of its
 // stored roster has not registered again: the release leaves a row for that
-// keeper (Review Focus 11), and the keeper gets the stop when it registers,
+// keeper, and the keeper gets the stop when it registers,
 // with no start, since nobody holds the story.
 TEST_P(PendingStops, ReleaseOfRebuiltStoryCoversUnregisteredKeepers)
 {

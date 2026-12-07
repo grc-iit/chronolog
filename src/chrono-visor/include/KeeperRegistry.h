@@ -248,7 +248,7 @@ public:
     };
     // Runs without registryLock before a destroy is sent: stores the unstored
     // groups, commits the destroy_pending flag and a pending_destroys row for
-    // each unregistered group (plan Amendment P7), and returns those rows. The
+    // each unregistered group, and returns those rows. The
     // registry keeps them and sends each to its group's grapher when that
     // grapher registers.
     using DestroyCommit = std::function<int(DestroyGroups const&, std::vector<CatalogPendingDestroy>&)>;
@@ -300,7 +300,7 @@ public:
     // before the registry service starts.
     void restoreHeldRecordings(CatalogSnapshot const&);
 
-    // Pending stops (plan Amendment P10). A pending_stops row names a process
+    // Pending stops. A pending_stops row names a process
     // that may still run a story's pipeline after its last holder let it go:
     // a grapher or player by its group alone (one each, endpoint ""), a
     // keeper by its recording service. A row is deleted once that process
@@ -422,7 +422,7 @@ private:
     // last holder releases it. Under registryLock.
     std::map<StoryId, RecordingGroupId> boundGroups;
 
-    // Pending destroys (plan Amendment P7), as committed in the catalog: one
+    // Pending destroys, as committed in the catalog: one
     // row per story and group whose grapher was not registered when the
     // destroy ran. Each is sent as destroy_story when that grapher registers,
     // and again after each stats message of that grapher while no send to it

@@ -1,11 +1,10 @@
-// Per-group pending destroys on top of #750's destroy (visor persistence,
-// PR 2, plan Amendments P7 and P12). A destroy reaches every registered
-// grapher as in #750; a group whose grapher is not registered gets a
-// pending_destroys row, which is sent to that grapher when it registers and
-// deleted when the grapher reports the destroy finished in its stats. The
-// peers are the fake processes of admin_test_fixture.h: group 1 has the
-// grapher at provider 1, keeper 1 at provider 2 and the player at provider 5;
-// group 2 has only a grapher, at provider 3.
+// Per-group pending destroys on top of #750's destroy. A destroy reaches
+// every registered grapher as in #750; a group whose grapher is not
+// registered gets a pending_destroys row, which is sent to that grapher when
+// it registers and deleted when the grapher reports the destroy finished in
+// its stats. The peers are the fake processes of admin_test_fixture.h:
+// group 1 has the grapher at provider 1, keeper 1 at provider 2 and the
+// player at provider 5; group 2 has only a grapher, at provider 3.
 #include "admin_test_fixture.h"
 
 #include <algorithm>
@@ -192,7 +191,7 @@ TEST_P(PendingDestroys, RowsClearedByFinishedReport)
     EXPECT_EQ(portal->CreateChronicle(100, "chronicle"), CL_SUCCESS);
 }
 
-// Review Focus 5: the grapher was sent the destroy and went away again before
+// The grapher was sent the destroy and went away again before
 // it reported; the row stays, and it is sent again when the grapher registers
 // again, also after a visor restart. Only the registration that confirmed the
 // send can clear it.

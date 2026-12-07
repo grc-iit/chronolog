@@ -1360,7 +1360,7 @@ int SqliteCatalogStore::finishDestroyLocked(StoryId id, PendingDestroyDeleted& d
         // chronicle's when the story has no destroy of its own. A story at
         // Unconfirmed is never deleted here, whatever its chronicle's flag: a
         // registered grapher has not confirmed its destroy and #750's resend
-        // finishes it (Amendment P12). Other groups may also still owe it.
+        // finishes it. Other groups may also still owe it.
         bool const story_confirmed =
                 state.column(1) == confirmed || (state.column(1) == none && state.column(2) == confirmed);
         if(state.column(0) != 0 || !story_confirmed)

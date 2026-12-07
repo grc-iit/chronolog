@@ -356,7 +356,7 @@ TEST_P(VisorCatalog, PendingDestroyFlagSeedsTheMarker)
 
 // A destroy every registered grapher confirmed (destroy_pending 2) is not a
 // marker: load does not seed it and the next create or acquire of the name
-// sends no destroy (plan Amendment P12). Its pending rows block the name.
+// sends no destroy. Its pending rows block the name.
 TEST_P(VisorCatalog, ConfirmedDestroyFlagDoesNotSeedTheMarker)
 {
     delays[1] = delays[2] = 0;

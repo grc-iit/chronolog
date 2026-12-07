@@ -16,10 +16,10 @@
 namespace chronolog
 {
 
-// The lease deadlines of the visor's acquisitions and client records (visor
-// persistence, PR 2). Deadlines live only here, in memory; the catalog stores
-// a lease's length, not its deadline, so a visor that starts gives every
-// loaded acquisition and client a full lease.
+// The lease deadlines of the visor's acquisitions and client records.
+// Deadlines live only here, in memory; the catalog stores a lease's length,
+// not its deadline, so a visor that starts gives every loaded acquisition and
+// client a full lease.
 //
 // The table has its own mutex, never held across a call out of the table, so
 // a renewal answers at once while a control action holds operationMutex.

@@ -1,7 +1,7 @@
 // Stories clients held when the visor stopped are rebuilt from the catalog's
 // recordings rows, bound to the group in each row, and started again on that
-// group's grapher, keepers and player as each registers (visor persistence,
-// PR 2). The peers are the fake grapher, keepers and player of
+// group's grapher, keepers and player as each registers. The
+// peers are the fake grapher, keepers and player of
 // admin_test_fixture.h; each test registers them itself, after the load, as a
 // restarted visor sees them.
 #include "admin_test_fixture.h"
@@ -203,7 +203,7 @@ TEST_P(HeldStoryGroups, LoadedStoryStartsOnlyOnItsGroup)
     for(int i = 0; i < 4; ++i) EXPECT_EQ(started(i).size(), 1u) << "peer " << i;
 }
 
-// Review Focus 4. Only group 1 registers. An acquire of a held story of group
+// Only group 1 registers. An acquire of a held story of group
 // 2 gets CL_ERR_NO_KEEPERS with no row written and nothing sent, while a held
 // story of group 1 and a new story are acquired as usual. The dead holder of
 // the group 2 story never renews: its lease still expires, its row and the
@@ -374,7 +374,7 @@ TEST_P(HeldStoryGroups, GrapherAndPlayerGetStartsOnRegistration)
     EXPECT_EQ(started(1), (std::vector<StoryId>{a}));
 }
 
-// Review Focus 9. After the restart a second client's acquire of a held story
+// After the restart a second client's acquire of a held story
 // answers CL_SUCCESS with the stored keepers and player. Keepers 2 and 3 are
 // not in the roster: their held starts succeed and they are still not added.
 // Nothing is sent and no roster is written for the acquire.
@@ -430,7 +430,7 @@ TEST_P(HeldStoryRoster, RebuiltStartsCountAsLaterStarts)
     EXPECT_EQ(startsOf(3, a), 0u);
 }
 
-// Review Focus 12. Each registration replies before its held starts are
+// Each registration replies before its held starts are
 // sent, although each start takes 200 ms to answer, and every one of them is
 // sent afterwards.
 TEST_P(HeldStoryWaves, RegistrationRepliesBeforeTheWaves)
@@ -461,7 +461,7 @@ TEST_P(HeldStoryWaves, RegistrationRepliesBeforeTheWaves)
             20s));
 }
 
-// Review Focus 12. While 40 held stories go out to the five processes of a
+// While 40 held stories go out to the five processes of a
 // group of 3 keepers, 7 slots (K + 4) of the 12 come free at every check, and
 // a client's acquire of a new story meanwhile gets its slots and succeeds.
 // The starts sent while only the grapher and player were registered were

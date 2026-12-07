@@ -1846,7 +1846,7 @@ int KeeperRegistry::notifyRecordingGroupOfStoryRecordingStop(StoryId const& id, 
 int KeeperRegistry::resendStops(std::shared_ptr<StoryRecording> const& recording, rpc::RpcDeadline const& deadline)
 {
     // Each target has a pending_stops row before its stop is sent, so a
-    // visor restart before it confirms sends it again (plan Amendment P10).
+    // visor restart before it confirms sends it again.
     // A settle that just made the recording Closing is stored here.
     std::vector<std::size_t> targets;
     {
@@ -2518,7 +2518,7 @@ void KeeperRegistry::restoreUnconfirmedDestructions(CatalogSnapshot const& snaps
 {
     // Only Unconfirmed is #750's marker. A Confirmed destroy was confirmed by
     // every registered grapher and is not sent again; its pending_destroys
-    // rows finish it (plan Amendment P12).
+    // rows finish it.
     for(auto const& chronicle: snapshot.chronicles)
         if(chronicle.destroyPending == DestroyPending::Unconfirmed)
             restoreUnconfirmedChronicleDestruction(chronicle.name);

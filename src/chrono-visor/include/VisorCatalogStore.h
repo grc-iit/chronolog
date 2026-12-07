@@ -15,8 +15,8 @@
 namespace chronolog
 {
 
-// The destroy_pending flag of a story or chronicle (plan Amendment P12),
-// stored as its integer value.
+// The destroy_pending flag of a story or chronicle, stored as its integer
+// value.
 enum class DestroyPending : int
 {
     None = 0,
@@ -69,7 +69,7 @@ struct CatalogAcquisition
 };
 
 // The story's keepers and player as fixed by the first acquire or kept by a
-// settle (plan Amendment P10).
+// settle.
 struct CatalogRecording
 {
     StoryId story;
@@ -184,13 +184,13 @@ public:
     // transaction.
     virtual int deleteChronicle(ChronicleId) = 0;
     // true sets DestroyPending::Unconfirmed: the destroy was sent to the
-    // graphers and not every one confirmed it (plan Amendment P6). false sets
-    // None. Cleared by the delete.
+    // graphers and not every one confirmed it. false sets None. Cleared by
+    // the delete.
     virtual int setStoryDestroyPending(StoryId, bool) = 0;
     virtual int setChronicleDestroyPending(ChronicleId, bool) = 0;
     // Every registered grapher confirmed the destroy: moves the flag to
     // DestroyPending::Confirmed, in the same statement that checks pending
-    // rows remain (Amendment P12), the story's own rows, or for a chronicle
+    // rows remain, the story's own rows, or for a chronicle
     // the rows of any of its stories. When none remains, for example because
     // a grapher's report deleted the last one while the flag was still
     // Unconfirmed, the flag is left as it was and the call succeeds with
@@ -206,8 +206,8 @@ public:
 
     virtual int insertAcquisition(CatalogAcquisition const&) = 0;
     // The three calls below delete acquisitions. For each story whose last
-    // acquisition they delete, they delete its recording (plan Amendment
-    // P10) and insert the rows of `stops` that name that story, all in one
+    // acquisition they delete, they delete its recording and
+    // insert the rows of `stops` that name that story, all in one
     // transaction; stops of a story that is still held are not written.
     virtual int deleteAcquisition(StoryId, ClientId, std::vector<CatalogPendingStop> const& stops = {}) = 0;
     // Deletes every acquisition of the client. CL_SUCCESS also when it held
@@ -228,9 +228,9 @@ public:
     virtual int deletePendingStop(StoryId, RecordingGroupId, int role, std::string const& endpoint) = 0;
     // Inserts one pending row for each group given, the known groups that are
     // NOT registered when the destroy starts, in the same transaction that
-    // sets the destroy_pending flag to Unconfirmed (#750's marker, plan
-    // Amendment P6). A registered grapher's reply counts as confirmation, as
-    // in #750; it gets no row (Amendment P7). A row already stored is kept.
+    // sets the destroy_pending flag to Unconfirmed (#750's marker).
+    // A registered grapher's reply counts as confirmation, as in #750; it
+    // gets no row. A row already stored is kept.
     virtual int destroyStoryPending(StoryId,
                                     std::string const& chronicle,
                                     std::string const& story,
@@ -252,8 +252,8 @@ public:
     // stories has a pending row or an Unconfirmed flag, the chronicle goes
     // too, with its remaining stories, which have no rows left and are
     // covered by the chronicle's destroy. While the destroy is Unconfirmed
-    // only the row goes, and #750's resend finishes the destroy (Amendment
-    // P12). A Confirmed chronicle whose other stories still have rows stays
+    // only the row goes, and #750's resend finishes the destroy.
+    // A Confirmed chronicle whose other stories still have rows stays
     // until the last of them goes. Only a story with pending rows or a flag
     // can still hold its name, so a later create of the name (the same hash
     // id) cannot meet a late report. *deleted, when not null, says what went:

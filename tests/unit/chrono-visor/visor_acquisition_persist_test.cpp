@@ -1,7 +1,7 @@
 // The visor commits each acquisition, the roster a story's first acquire
 // fixes, and each client record to its catalog store, and rebuilds its client
-// registry and the stories' holders from those rows at startup (visor
-// persistence, PR 2). The graphers, keepers and player are the fake peers of
+// registry and the stories' holders from those rows at startup. The
+// graphers, keepers and player are the fake peers of
 // admin_test_fixture.h, all in recording group 1.
 #include "admin_test_fixture.h"
 
@@ -383,7 +383,7 @@ TEST_P(VisorClients, ConnectAndDisconnectWriteRows)
     EXPECT_EQ(portal.AcquireStory(201, "chronicle", "story").getErrorCode(), CL_ERR_NO_CONNECTION);
 }
 
-// Review Focus 10: a client loaded with no acquisitions acquires and
+// A client loaded with no acquisitions acquires and
 // disconnects without Connect; a client the catalog does not know still gets
 // CL_ERR_NO_CONNECTION.
 TEST_P(VisorClients, RestartRestoresClientsWithoutHolds)

@@ -730,8 +730,7 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             bool locallyRejectedBeforeSetup = false;
             // The acquisition row is committed, and the hold taken, once the
             // registry knows the story's group and before any start is sent
-            // (plan Amendment P8). A failed commit is refused with nothing
-            // sent.
+            // A failed commit is refused with nothing sent.
             bool held = false;
             RecordingGroupId group = 0;
             auto takeHold = [&](RecordingGroupId g) -> int
@@ -822,7 +821,7 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                          chronicle);
             }
             // The stops a release of the last hold owes are committed with
-            // its delete (plan Amendment P10); they are kept only then.
+            // its delete; they are kept only then.
             auto stops = stopRowsFor({storyId});
             r->status = directory.release_story(client, chronicle, story, id, last, 0, stops);
             if(r->status == CL_SUCCESS)

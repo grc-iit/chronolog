@@ -279,7 +279,7 @@ TEST(Reregistration, BackoffDelaysDoubleFrom100msTo5s)
     EXPECT_EQ(delays, (std::vector<long>{100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000, 5000}));
 }
 
-// Review Focus 6: while the visor is down the process asks again at 100 ms
+// While the visor is down the process asks again at 100 ms
 // doubling to 5 s, never faster and never slower, so a minute of outage costs
 // about 16 calls; once a relaunched visor is up the process is registered
 // with it within 5 s.

@@ -496,7 +496,7 @@ TEST(SqliteCatalogStore, UnwritableDirectoryIsRefused)
     EXPECT_EQ(insertChronicle(store, "c"), chl::CL_ERR_UNKNOWN);
 }
 
-// Schema version 2 (visor persistence, PR 2): acquisitions, recordings,
+// Schema version 2: acquisitions, recordings,
 // clients, recording groups, pending destroys and pending stops.
 
 namespace
@@ -1405,7 +1405,7 @@ TEST(SqliteCatalogStore, VersionOneMigratesToTwo)
     TempDir dir;
     fs::path const file = dir.path() / "catalog.sqlite";
     std::string const cid = sqlId(chl::catalogChronicleIdOf("c"));
-    // A version 1 file as PR 1's store wrote it, with a flagged chronicle and story.
+    // A version 1 file as the version 1 store wrote it, with a flagged chronicle and story.
     std::string v1 = "CREATE TABLE schema_version(version INTEGER NOT NULL);"
                      "INSERT INTO schema_version(version) VALUES (1);"
                      "CREATE TABLE chronicles(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,"

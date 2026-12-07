@@ -87,7 +87,7 @@ public:
         void bindRegistry(std::shared_ptr<KeeperRegistry>);
         // The handler: deletes each reported pending_destroys row of the
         // group under operationMutex, and the name with the last one when its
-        // destroy is Confirmed (plan Amendment P12). CL_SUCCESS once every
+        // destroy is Confirmed. CL_SUCCESS once every
         // delete has committed (a row already gone counts), else
         // CL_ERR_UNKNOWN or CL_ERR_DEADLINE_EXCEEDED; the rows that did go
         // are gone from the registry too.

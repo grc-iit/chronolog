@@ -1,4 +1,4 @@
-// Acquisition leases (visor persistence, PR 2): renewals extend in-memory
+// Acquisition leases: renewals extend in-memory
 // deadlines only, and the lease timer releases an expired hold, or removes a
 // client record with no holds, through the release or disconnect path. The
 // graphers, keepers and player are the fake peers of admin_test_fixture.h,
@@ -226,7 +226,7 @@ TEST_P(VisorLeases, FullLeaseAfterRestart)
     EXPECT_EQ(portal.DestroyStory(100, "old", "a"), CL_SUCCESS);
 }
 
-// Review Focus 3. The client's release runs between the timer's scan and its
+// The client's release runs between the timer's scan and its
 // claim, and in the other order: either way one of them releases, and the
 // stop goes out once.
 TEST_P(VisorLeases, ExpiryRacesRelease)
@@ -258,7 +258,7 @@ TEST_P(VisorLeases, ExpiryRacesRelease)
     EXPECT_EQ(count(store->log(), "deleteAcquisition"), 2u);
 }
 
-// Review Focus 3. The holder acquires the story again between the timer's
+// The holder acquires the story again between the timer's
 // scan and its claim: the repeated acquire renews the lease and the expiry
 // does nothing. In the other order the expiry releases and stops the story,
 // and the acquire is a new one that starts it again.

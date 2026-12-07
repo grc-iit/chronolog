@@ -114,8 +114,8 @@ public:
                           std::vector<chronolog::CatalogPendingStop> const& stops = {});
 
     // Commits the destroy_pending flag of a story or chronicle row before its
-    // destroy goes to the graphers (plan Amendment P6), with a pending row
-    // for each group in `unregistered` (Amendment P7), and returns those rows:
+    // destroy goes to the graphers, with a pending row for each group in
+    // `unregistered`, and returns those rows:
     // for a chronicle, one per story and group. CL_SUCCESS, or CL_ERR_UNKNOWN
     // when the store failed or has no row.
     int destroy_story_pending(std::string const& chronicle_name,
