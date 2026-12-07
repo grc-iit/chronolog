@@ -182,17 +182,20 @@ deploy() {
 # --restart-visor, run once more when the new visor refused its sending port
 # because it is in <catalog>.sender-ports: the documented response to that
 # exit, and a chance collision with a port an earlier visor of this run used.
+# A failure prints the last lines of the attempt that failed.
 restart_visor() {
-    local label=$1 log="$MONITOR_DIR/chrono-visor-1.log" before rc
+    local label=$1 log="$MONITOR_DIR/chrono-visor-1.log" before after rc
     before=$(grep -c 'Refusing startup on recent sending port' "$log" 2> /dev/null)
     deploy "$label" --restart-visor
     rc=$?
-    if [ $rc -ne 0 ] &&
-       [ "$(grep -c 'Refusing startup on recent sending port' "$log" 2> /dev/null)" -gt "${before:-0}" ]; then
+    after=$(grep -c 'Refusing startup on recent sending port' "$log" 2> /dev/null)
+    if [ $rc -ne 0 ] && [ "${after:-0}" -gt "${before:-0}" ]; then
         say "$label: the visor refused a recent sending port; running --restart-visor again"
-        deploy "${label}_retry" --restart-visor
+        label="${label}_retry"
+        deploy "$label" --restart-visor
         rc=$?
     fi
+    [ $rc -eq 0 ] || say "$label: --restart-visor failed: $(tail -3 "$RUN_DIR/deploy_$label.out" | paste -sd ' ')"
     return $rc
 }
 
@@ -470,7 +473,6 @@ run_scenario() {
     local r1_rc=$?
     R1_END_MS=$(now_ms)
     say "--restart-visor exit $r1_rc after $((R1_END_MS - R1_START_MS)) ms"
-    [ $r1_rc -eq 0 ] || say "relaunch failed: $(tail -3 "$RUN_DIR/deploy_restart1.out" | paste -sd ' ')"
     destroy_loop expiry "$STORY_B" $((R1_END_MS + (LEASE_SECS + 1 + LEASE_SLACK_SECS + 10) * 1000)) &
     DESTROY_LOOP_PID=$!
     kill -STOP "${PIDS[D]}"
