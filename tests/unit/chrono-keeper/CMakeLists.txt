@@ -9,7 +9,7 @@ include(GoogleTest)
 #------------------------------------------------------------------------------
 
 add_executable(keeper_admission_window_test
-    admission_window_test.cpp
+    chrono_keeper_admission_window_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
 )
 target_include_directories(keeper_admission_window_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
@@ -20,7 +20,7 @@ if(CHRONOLOG_INSTALL_TESTS)
 endif()
 
 add_executable(keeper_pending_events_test
-    pending_events_test.cpp
+    chrono_keeper_pending_events_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
@@ -33,7 +33,7 @@ if(CHRONOLOG_INSTALL_TESTS)
 endif()
 
 add_executable(keeper_frontier_seal_test
-    frontier_seal_test.cpp
+    chrono_keeper_frontier_seal_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
