@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 1407 CTest entries: 1125 unit tests, 8 functional tests (5 disabled), 181 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 1660 CTest entries: 1373 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
