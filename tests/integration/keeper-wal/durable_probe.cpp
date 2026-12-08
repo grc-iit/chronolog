@@ -1,5 +1,6 @@
 // Client side of tests/integration/keeper_wal_crash_test.sh,
-// keeper_restart_held_test.sh and ingest_window_test.sh: writes events
+// keeper_restart_held_test.sh, ingest_window_test.sh and
+// ingest_frontier_test.sh: writes events
 // durable or accepted and prints the identity of each one the keeper
 // acknowledged, or replays a story and prints the identity of every event it
 // returns, so the script can compare the two.
@@ -47,6 +48,7 @@
 //       "DIRECT <CL_...> <time> 1 1" and then DIRECT_MS <ms the RPC took>.
 //   --send <n> --mode durable|accepted --client-id <id>
 //       [--first-index <i>] [--event-time-offset <ms>] [--timeout-ms <ms>]
+//       [--interval-ms <ms>] [--until-ns <wall ns>] [--delay-max-ms <ms>]
 //       --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port>
 //       --keeper-provider <id>
 //       sends <n> crafted events straight to one keeper, as record_event or
@@ -56,22 +58,30 @@
 //       the --write path uses (so --retry-file can resend a durable one). The
 //       client library cannot choose an event time, so this is how a test
 //       sends a late or early event. Prints "SENT <CL_...> <time> <client id>
-//       <index> <story id>" per event, then one SEND_CODE <CL_...> <count> per
-//       code. No answer within --timeout-ms (default 5000, at most 600000)
-//       prints NO_ANSWER for an accepted event and CL_ERR_DURABILITY_UNKNOWN
-//       for a durable one. The offset is at most a day either way, and the
-//       indexes stay in uint32.
+//       <index> <story id> <sent ns>" per event (sent ns is the wall clock
+//       just before the RPC), then one SEND_CODE <CL_...> <count> per code.
+//       No answer within --timeout-ms (default 5000, at most 600000) prints
+//       NO_ANSWER for an accepted event and CL_ERR_DURABILITY_UNKNOWN for a
+//       durable one. The offset is at most a day either way, and the indexes
+//       stay in uint32. --interval-ms (0 to 60000, default 0) pauses after
+//       each event; --until-ns (at most a day ahead) stops before the next
+//       event once the wall clock reaches it, so <n> is then an upper bound;
+//       --delay-max-ms (0 to 60000, default 0) waits a uniformly random time
+//       up to that long between stamping an event and sending it, as a client
+//       whose network or queue holds an event back would.
 //   --fetch-watch --range-start <ns> --range-end <ns> --until-ns <wall ns>
 //       [--interval-ms <ms>] --keeper-protocol <p> --keeper-ip <ip>
 //       --keeper-port <port> --keeper-provider <id>
 //       calls story_range_fetch for the story's [start, end) on one keeper
 //       every --interval-ms (default 200, at most 60000; the last sleep ends
 //       at <until>) until the wall clock reaches
-//       <until> (at most a day ahead), and prints "FETCH <sent ns> <answered ns> <events> <ids>" per
-//       call: events counts confirmed and unconfirmed ones (-1 when the keeper
-//       did not answer within 2 s), and ids lists them as
+//       <until> (at most a day ahead), and prints
+//       "FETCH <sent ns> <answered ns> <events> <ids> <final_below> <known_W>"
+//       per call: events counts confirmed and unconfirmed ones (-1 when the
+//       keeper did not answer within 2 s), ids lists them as
 //       "<time>:<client id>:<index>" joined by commas in byte order ("-" for
-//       none). Then FETCH_DONE <calls>.
+//       none), and final_below and known_W are the reply's fields (both -1
+//       when the keeper did not answer). Then FETCH_DONE <calls>.
 //
 // Usage: durable_probe --config <client conf> --chronicle <name> --story <name>
 //                      (--write <n> --mode durable|accepted [--bytes <n>] |
@@ -82,7 +92,8 @@
 //                       --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>)
 //        durable_probe --chronicle <name> --story <name>
 //                      (--send <n> --mode durable|accepted --client-id <id> [--first-index <i>]
-//                       [--event-time-offset <ms>] [--timeout-ms <ms>] |
+//                       [--event-time-offset <ms>] [--timeout-ms <ms>] [--interval-ms <ms>]
+//                       [--until-ns <ns>] [--delay-max-ms <ms>] |
 //                       --fetch-watch --range-start <ns> --range-end <ns> --until-ns <ns>
 //                       [--interval-ms <ms>])
 //                      --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>
@@ -105,6 +116,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -139,7 +151,8 @@ void usage(char const* name)
               << name
               << " --chronicle <name> --story <name>"
                  " (--send <n> --mode durable|accepted --client-id <id> [--first-index <i>]"
-                 " [--event-time-offset <ms>] [--timeout-ms <ms>] |"
+                 " [--event-time-offset <ms>] [--timeout-ms <ms>] [--interval-ms <ms>] [--until-ns <ns>]"
+                 " [--delay-max-ms <ms>] |"
                  " --fetch-watch --range-start <ns> --range-end <ns> --until-ns <ns> [--interval-ms <ms>])"
                  " --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>"
               << std::endl;
@@ -356,7 +369,10 @@ int direct_write(std::string const& chronicle,
 
 // --send: <count> crafted events straight to one keeper, each stamped with the
 // wall clock plus offset_ms, the way a client whose clock or network is that
-// far off would stamp it. The keeper's admission window judges the time.
+// far off would stamp it. The keeper's admission window judges the time. Each
+// event waits a random 0 to delay_max_ms between its stamp and its send, and
+// interval_ms after it; sending stops early once the wall clock reaches
+// until_ns (0: no limit).
 int send_crafted(std::string const& chronicle,
                  std::string const& story,
                  std::string const& mode,
@@ -365,6 +381,9 @@ int send_crafted(std::string const& chronicle,
                  long first_index,
                  long offset_ms,
                  long timeout_ms,
+                 long interval_ms,
+                 uint64_t until_ns,
+                 long delay_max_ms,
                  std::string const& protocol,
                  std::string const& ip,
                  uint16_t port,
@@ -382,11 +401,22 @@ int send_crafted(std::string const& chronicle,
     chronolog::StoryId const story_id = chronolog::storyIdOf(chronicle, story);
     int64_t const offset_ns = static_cast<int64_t>(offset_ms) * 1000000;
     std::map<std::string, long> codes;
+    std::mt19937_64 random(std::random_device{}());
+    std::uniform_int_distribution<long> delay(0, delay_max_ms);
     for(long i = 0; i < count; ++i)
     {
+        if(until_ns != 0 && wall_clock_ns() >= until_ns)
+        {
+            break;
+        }
         uint32_t const index = static_cast<uint32_t>(first_index + i);
         uint64_t const time = static_cast<uint64_t>(static_cast<int64_t>(wall_clock_ns()) + offset_ns);
         chronolog::LogEvent event(story_id, time, client_id, index, mode + " event " + std::to_string(index));
+        if(delay_max_ms > 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay(random)));
+        }
+        uint64_t const sent = wall_clock_ns();
         std::string code_name;
         if(durable)
         {
@@ -410,8 +440,12 @@ int send_crafted(std::string const& chronicle,
             }
         }
         ++codes[code_name];
-        std::cout << "SENT " << code_name << " " << time << " " << client_id << " " << index << " " << story_id
-                  << std::endl;
+        std::cout << "SENT " << code_name << " " << time << " " << client_id << " " << index << " " << story_id << " "
+                  << sent << std::endl;
+        if(interval_ms > 0 && i + 1 < count)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+        }
     }
     for(auto const& [code_name, n]: codes) { std::cout << "SEND_CODE " << code_name << " " << n << std::endl; }
     return EXIT_SUCCESS;
@@ -448,6 +482,8 @@ int fetch_watch(std::string const& chronicle,
         ++calls;
         uint64_t const sent = wall_clock_ns();
         long events = -1;
+        long long final_below = -1;
+        long long known_w = -1;
         std::vector<std::string> identities;
         try
         {
@@ -462,6 +498,8 @@ int fetch_watch(std::string const& chronicle,
                 }
             }
             events = static_cast<long>(identities.size());
+            final_below = static_cast<long long>(response.final_below);
+            known_w = static_cast<long long>(response.known_W);
         }
         catch(tl::timeout const&)
         {
@@ -478,7 +516,7 @@ int fetch_watch(std::string const& chronicle,
         std::string joined;
         for(auto const& identity: identities) { joined += (joined.empty() ? "" : ",") + identity; }
         std::cout << "FETCH " << sent << " " << answered << " " << events << " " << (joined.empty() ? "-" : joined)
-                  << std::endl;
+                  << " " << final_below << " " << known_w << std::endl;
         // never sleep past until_ns
         uint64_t const now = wall_clock_ns();
         if(now >= until_ns)
@@ -533,6 +571,9 @@ int main(int argc, char** argv)
     unsigned long long range_start = 0;
     unsigned long long range_end = 0;
     unsigned long long until_ns = 0;
+    bool until_given = false;
+    long delay_max_ms = 0;
+    bool delay_given = false;
 
     struct option long_options[] = {{"config", required_argument, nullptr, 'c'},
                                     {"chronicle", required_argument, nullptr, 'r'},
@@ -561,6 +602,7 @@ int main(int argc, char** argv)
                                     {"range-start", required_argument, nullptr, 1006},
                                     {"range-end", required_argument, nullptr, 1007},
                                     {"until-ns", required_argument, nullptr, 1008},
+                                    {"delay-max-ms", required_argument, nullptr, 1009},
                                     {nullptr, 0, nullptr, 0}};
     int opt;
     while((opt = getopt_long(argc, argv, "c:", long_options, nullptr)) != -1)
@@ -659,6 +701,12 @@ int main(int argc, char** argv)
             case 1008:
                 bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
                 until_ns = parsed_u;
+                until_given = true;
+                break;
+            case 1009:
+                bad_number |= !parse_signed(optarg, 0, 60000, parsed);
+                delay_max_ms = static_cast<long>(parsed);
+                delay_given = true;
                 break;
             default:
                 usage(argv[0]);
@@ -675,9 +723,11 @@ int main(int argc, char** argv)
        (write && ((mode != "durable" && mode != "accepted") || payload_bytes < 0)) ||
        (loop && (stop_file.empty() || release_file.empty() || interval_ms < 0 || timeout_ms <= 0 || attempts <= 0)) ||
        bad_number ||
-       (send && ((mode != "durable" && mode != "accepted") || send_client_id < 0 || bad_timeout ||
+       (send && ((mode != "durable" && mode != "accepted") || send_client_id < 0 || bad_timeout || bad_interval ||
+                 (until_given && (until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs)) ||
                  static_cast<unsigned long long>(first_index) + static_cast<unsigned long long>(send_count) >
                          static_cast<unsigned long long>(UINT32_MAX) + 1)) ||
+       (delay_given && !send) ||
        (watch &&
         (range_end <= range_start || until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs || bad_interval)) ||
        ((retry || direct || send || watch) && !keeper_given))
@@ -695,6 +745,9 @@ int main(int argc, char** argv)
                             first_index,
                             offset_ms,
                             timeout_given ? timeout_ms : 5000,
+                            interval_given ? interval_ms : 0,
+                            until_given ? until_ns : 0,
+                            delay_max_ms,
                             keeper_protocol,
                             keeper_ip,
                             static_cast<uint16_t>(keeper_port),
