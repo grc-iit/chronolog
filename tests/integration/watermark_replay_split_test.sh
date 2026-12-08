@@ -47,14 +47,18 @@ G_CHUNK_SECS=10
 # Probe 1 has to read the events while they are still only in keeper memory, so
 # the grapher must not have written them yet. Counting from a chunk's end:
 #
-#   keeper seals it        + keeper acceptance (15 s)      = +15
-#   the seal reaches the log and the probe replays          ~ +17
-#   the grapher writes it  + G_ACCEPT_SECS                  = +G_ACCEPT
+#   keeper seals it, reject   + late bound (5 s)            = +5
+#   keeper seals it, off      + acceptance window (15 s)    = +15
+#   the seal reaches the log and the probe replays          ~ +7 under reject
+#   the grapher writes it     + G_ACCEPT_SECS               = +G_ACCEPT
 #
-# so probe 1's margin is G_ACCEPT_SECS - 17 s. That held only because the keeper
-# now flushes its log at debug (see the conf patch): at the shipped flushlevel of
-# warning the seal line reached the file about 21 s late, which left 9 s of the
-# 45 s window -- measured 2026-09-18 -- and used to leave none at all.
+# so probe 1's margin under reject is G_ACCEPT_SECS - 7 s. The 45 s grapher
+# window was sized when the keeper still sealed one 15 s acceptance window
+# after the chunk end (margin G_ACCEPT_SECS - 17 s). That held only because the
+# keeper now flushes its log at debug (see the conf patch): at the shipped
+# flushlevel of warning the seal line reached the file about 21 s late, which
+# left 9 s of the 45 s window -- measured 2026-09-18 -- and used to leave none
+# at all.
 G_ACCEPT_SECS=45
 REPORT_SECS=1
 RESEND_SECS=40
@@ -148,10 +152,11 @@ jq ".chrono_client.ClientQueryService.rpc.service_base_port = $PROBE_QUERY_PORT"
 # ------------------------------------------------------ writer run 1 ----
 # The tail-reader example writes 30 events, then HOLDS the story acquired for
 # 40 s so they seal into the keeper tail, then releases. Probe 1 must run
-# during that hold — after the keeper seals (~25 s: 10 s chunk + 15 s
-# acceptance) but before the writer releases the story — so the data is hot
-# and the story is still live. Anchoring to the "Holding" marker (rather than
-# a fixed sleep from launch) keeps probe 1 clear of the release/teardown race.
+# during that hold — after the keeper seals (~15 s under reject: 10 s chunk +
+# 5 s late bound; ~25 s under off: 10 s chunk + 15 s acceptance) but before
+# the writer releases the story — so the data is hot and the story is still
+# live. Anchoring to the "Holding" marker (rather than a fixed sleep from
+# launch) keeps probe 1 clear of the release/teardown race.
 WRITER1_OUT="$RUN_DIR/replay_writer1.out"
 say "writer run 1: 30 events (tail-reader example, no destroy)"
 : > "$WRITER1_OUT"

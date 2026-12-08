@@ -8,16 +8,19 @@
 # events to one story and then EVENTS durable events to another, recording the
 # identity (time, client id, index) of every event the keeper acknowledged.
 # The keeper is killed with SIGKILL within KILL_WITHIN_SECS of the last durable
-# ack. The keeper conf is pinned to K_CHUNK_SECS chunks and a K_ACCEPT_SECS
-# acceptance window: a keeper chunk ships once now >= chunk end + window, and
-# the ReleaseStory after the accepted writes finalizes that story at release +
-# window, so as long as the kill comes less than K_ACCEPT_SECS after the first
-# accepted event, nothing the keeper held in memory has reached the grapher.
+# ack. The keeper conf is pinned to K_CHUNK_SECS chunks. acceptance_window_secs
+# and ingest_late_bound_secs are both K_ACCEPT_SECS, and the mode stays reject.
+# A chunk ships once the seal bound passes its end, about K_ACCEPT_SECS after
+# that end. Releasing the accepted story does not ship its open chunk at
+# release plus the acceptance window: the pipeline stays until the bound passes
+# the stop plus the early bound, and at least for the acceptance window. A kill
+# less than K_ACCEPT_SECS after the first accepted event is therefore before
+# any chunk that holds it can reach the grapher.
 # It is restarted with deploy_local.sh --restart-keeper 1, which reuses its conf
 # and WAL directory.
 #
 #   1. The kill came within KILL_WITHIN_SECS of the last durable ack and less
-#      than K_ACCEPT_SECS after the first accepted event, and the killed keeper
+#      than K_ACCEPT_SECS (the late bound) after the first accepted event, and the killed keeper
 #      left no exit-summary.
 #   2. Before the grapher has written the durable story, a replay returns every
 #      acknowledged durable identity exactly once. The grapher windows are
@@ -167,6 +170,7 @@ say "patching installed conf template: keeper ${K_CHUNK_SECS}s/${K_ACCEPT_SECS}s
 cp "$CONF_TEMPLATE" "$CONF_TEMPLATE.wal_crash_backup"
 jq ".chrono_keeper.DataStoreInternals.story_chunk_duration_secs = $K_CHUNK_SECS |
     .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_ACCEPT_SECS |
+    .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_ACCEPT_SECS |
     .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs = $VISIBILITY_SECS |
     .chrono_keeper.DataStoreInternals.shutdown_confirm_timeout_secs = 30 |
     .chrono_grapher.DataStoreInternals.story_chunk_duration_secs = $G_CHUNK_SECS |
@@ -230,9 +234,9 @@ fi
 # a later kill could come after the first accepted chunk shipped, and the
 # negative control would then not show what it claims
 if [ "$span_ms" -lt $((K_ACCEPT_SECS * 1000)) ]; then
-    ok "kill: ${span_ms} ms after the first accepted event, under the ${K_ACCEPT_SECS}s acceptance window"
+    ok "kill: ${span_ms} ms after the first accepted event, under the ${K_ACCEPT_SECS}s late bound"
 else
-    bad "kill: ${span_ms} ms after the first accepted event, not under the ${K_ACCEPT_SECS}s acceptance window; accepted chunks may have shipped"
+    bad "kill: ${span_ms} ms after the first accepted event, not under the ${K_ACCEPT_SECS}s late bound; accepted chunks may have shipped"
 fi
 # the oldest segment holds the durable records; the newer one is the spare
 held_segment=$(oldest_segment)

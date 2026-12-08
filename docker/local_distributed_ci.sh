@@ -679,9 +679,10 @@ else
           > /tmp/py_tail_writer.log 2>&1
     " || stage_fail "could not start the python writer on c2"
 
-    # The reader POLLS: an event becomes readable only once its chunk seals
-    # (story_chunk_duration_secs + acceptance_window_secs), so a single early read
-    # finds nothing.
+    # The reader POLLS: an event becomes readable only once its chunk seals.
+    # Under reject that is about story_chunk_duration_secs + ingest_late_bound_secs
+    # after the chunk starts; under off, story_chunk_duration_secs +
+    # acceptance_window_secs. A single early read finds nothing.
     if dex c3 bash -c "
         export PYTHONPATH=${WORK_DIR}/lib:\$PYTHONPATH
         export LD_LIBRARY_PATH=${WORK_DIR}/lib:\$LD_LIBRARY_PATH
@@ -782,8 +783,8 @@ fi
 # story's chunks can ship, and restarted with --restart-keeper, which reuses
 # its conf and WAL directory. Checks:
 #   1. the kill came within WAL_KILL_WITHIN_SECS of the last durable ack and
-#      less than WAL_K_ACCEPT_SECS after the first accepted event, and the
-#      killed keeper left no exit-summary;
+#      less than WAL_K_ACCEPT_SECS (the late bound) after the first accepted
+#      event, and the killed keeper left no exit-summary;
 #   2. the restarted keeper recovers its WAL: the archive holds at least
 #      WAL_EVENTS events of the story, and the segment that held the durable
 #      records stays until it does;
@@ -806,8 +807,10 @@ if [ "${WAL_RESTART}" = 1 ]; then
     WAL_STORY=WalRestartStory
     WAL_EVENTS=200
     WAL_KILL_WITHIN_SECS=2
-    # as in keeper_wal_crash_test.sh: keeper chunks ship at chunk end plus the
-    # acceptance window, so a kill less than WAL_K_ACCEPT_SECS after the first
+    # as in keeper_wal_crash_test.sh: acceptance_window_secs and
+    # ingest_late_bound_secs are both WAL_K_ACCEPT_SECS, and the mode stays
+    # reject. A chunk ships once the seal bound passes its end, about that
+    # many seconds later, so a kill less than WAL_K_ACCEPT_SECS after the first
     # event comes before any of them shipped; small grapher windows write the
     # archive soon after the restart
     WAL_K_CHUNK_SECS=10
@@ -901,6 +904,7 @@ EOF
         WAL_CONF_PATCHED=1
         dex c1 bash -c "jq '.chrono_keeper.DataStoreInternals.story_chunk_duration_secs = ${WAL_K_CHUNK_SECS} |
             .chrono_keeper.DataStoreInternals.acceptance_window_secs = ${WAL_K_ACCEPT_SECS} |
+            .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = ${WAL_K_ACCEPT_SECS} |
             .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs = 3 |
             .chrono_keeper.DataStoreInternals.shutdown_confirm_timeout_secs = 30 |
             .chrono_grapher.DataStoreInternals.story_chunk_duration_secs = ${WAL_G_CHUNK_SECS} |
@@ -978,9 +982,9 @@ EOF
             wal_bad "kill: keeper on ${WAL_KILL_HOST} killed ${gap_ms} ms after the last durable ack, over ${WAL_KILL_WITHIN_SECS}s"
         fi
         if [ "${span_ms}" -lt $(( WAL_K_ACCEPT_SECS * 1000 )) ]; then
-            wal_ok "kill: ${span_ms} ms after the first accepted event, under the ${WAL_K_ACCEPT_SECS}s acceptance window"
+            wal_ok "kill: ${span_ms} ms after the first accepted event, under the ${WAL_K_ACCEPT_SECS}s late bound"
         else
-            wal_bad "kill: ${span_ms} ms after the first accepted event, not under the ${WAL_K_ACCEPT_SECS}s acceptance window; chunks may have shipped"
+            wal_bad "kill: ${span_ms} ms after the first accepted event, not under the ${WAL_K_ACCEPT_SECS}s late bound; chunks may have shipped"
         fi
         WAL_HELD=$(wal_held_segment "${WAL_KILL_HOST}" "${WAL_KILL_DIR}")
         if dex "${WAL_KILL_HOST}" test -e "${WAL_KILL_DIR}/exit-summary"; then

@@ -11,10 +11,58 @@ import time
 from managed_stop_check import managed_stop
 
 
-def unsealed_until(events, release_started, chunk_seconds, acceptance_seconds):
+# Shipped keeper DataStoreInternals. A chunk's normal seal is this many seconds
+# after its end: the late bound under reject, the acceptance window under off.
+# Stopping a story can finalize the open chunk earlier. Under reject that is
+# release plus the later of the acceptance window and (early bound + late
+# bound): the seal bound trails the clock by about the late bound, and the
+# pipeline also stays at least the acceptance window. Under off it is release
+# plus the acceptance window.
+SHIPPED_CHUNK_SECS = 10
+SHIPPED_LATE_BOUND_SECS = 5
+SHIPPED_ACCEPTANCE_SECS = 15
+
+
+def unsealed_until(events, release_started, chunk_seconds, grace_seconds, retirement_seconds=None):
+    """Earliest time one of these events can already sit in a sealed chunk.
+
+    grace_seconds is the delay after the chunk's end. retirement_seconds is
+    the delay after release at which a stopped pipeline finalizes its open
+    chunk. The default, grace_seconds, is the off rule: release plus the
+    acceptance window can precede the chunk's own end plus that window.
+    """
     tick = chunk_seconds * 1_000_000_000
-    grace = acceptance_seconds * 1_000_000_000
-    return min([release_started + grace] + [(event[0] // tick + 1) * tick + grace for event in events])
+    grace = grace_seconds * 1_000_000_000
+    boundaries = [(event[0] // tick + 1) * tick + grace for event in events]
+    if retirement_seconds is None:
+        retirement_seconds = grace_seconds
+    boundaries.append(release_started + retirement_seconds * 1_000_000_000)
+    return min(boundaries)
+
+
+def keeper_seal_grace(conf):
+    """Return (seal_grace_secs, retirement_secs) for one keeper.
+
+    The open chunk can be sealed at the earlier of chunk end plus
+    seal_grace_secs and release plus retirement_secs.
+    """
+    if conf.get("story_chunk_duration_secs") != SHIPPED_CHUNK_SECS:
+        raise ValueError("test must use the shipped keeper chunk duration")
+    mode = conf.get("ingest_window_mode", "reject")
+    if mode == "off":
+        if conf.get("acceptance_window_secs") != SHIPPED_ACCEPTANCE_SECS:
+            raise ValueError("test must use the shipped keeper acceptance window under off")
+        return SHIPPED_ACCEPTANCE_SECS, SHIPPED_ACCEPTANCE_SECS
+    if mode != "reject":
+        raise ValueError("keeper ingest_window_mode must be reject or off")
+    if conf.get("ingest_late_bound_secs") != SHIPPED_LATE_BOUND_SECS:
+        raise ValueError("test must use the shipped keeper late bound under reject")
+    acceptance = conf.get("acceptance_window_secs")
+    early = conf.get("ingest_early_bound_secs")
+    if acceptance is None or early is None:
+        raise ValueError("test must set the keeper acceptance window and early bound under reject")
+    retirement = max(acceptance, early + SHIPPED_LATE_BOUND_SECS)
+    return SHIPPED_LATE_BOUND_SECS, retirement
 
 
 def shutdown_before_seal(text, chronicle, boundary, stop_started=0, stop_finished=2**64):
@@ -87,10 +135,13 @@ def run(work, repo, build, deploy=None):
                                   check=True, capture_output=True, text=True, timeout=10).stdout.strip()
         if zone != "+0000":
             raise ValueError("shutdown timestamp evidence requires UTC in every Keeper container")
+    graces = []
     for record in keepers:
         conf = json.loads(record["config_bytes"])["chrono_keeper"]["DataStoreInternals"]
-        if conf["story_chunk_duration_secs"] != 10 or conf["acceptance_window_secs"] != 15:
-            raise ValueError("test must use shipped Keeper chunk and acceptance windows")
+        graces.append(keeper_seal_grace(conf))
+    if len(set(graces)) != 1:
+        raise ValueError("keepers disagree on when a chunk seals")
+    grace_secs, retirement_secs = graces[0]
     original_generations = {record["config"]: json.loads(Path(record["status_file"]).read_text())["native_proof"]["generation"]
                             for record in records}
     probe_dir = build / "tests/integration/watermark-replay"
@@ -136,7 +187,8 @@ def run(work, repo, build, deploy=None):
             raise ValueError("missing actual original-primary physical retirement")
         if proof.get("application_handles") != 0:
             raise ValueError("native application handles remain")
-    boundary = unsealed_until(events, release[0], 10, 15)
+    boundary = unsealed_until(events, release[0], SHIPPED_CHUNK_SECS, grace_secs,
+                              retirement_seconds=retirement_secs)
     observations = []
     for record in keepers:
         conf = json.loads(record["config_bytes"])["chrono_keeper"]

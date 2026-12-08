@@ -51,9 +51,11 @@
 #
 # The scenario runs once with the template's protocol and once with the other
 # of ofi+tcp and ofi+sockets (PROTOCOLS="..." overrides the list). The
-# keeper and grapher chunk and acceptance times are pinned, since check 3
-# depends on them: an event is sealed on its keeper at most
-# K_CHUNK_SECS + K_ACCEPT_SECS after its time, and the grapher writes it no
+# keeper and grapher chunk times are pinned, since check 3 depends on them.
+# acceptance_window_secs and ingest_late_bound_secs are both K_ACCEPT_SECS,
+# and the mode stays reject. A chunk seals once the seal bound passes its
+# end, about K_ACCEPT_SECS after that end, so an event is sealed at most
+# K_CHUNK_SECS + K_ACCEPT_SECS after its time. The grapher writes it no
 # sooner than G_ACCEPT_SECS after its time.
 #
 # Requires an installed tree (deploy_local.sh layout) and the build tree for
@@ -104,8 +106,9 @@ K_ACCEPT_SECS=15
 G_CHUNK_SECS=30
 G_ACCEPT_SECS=60
 REPORT_SECS=1
-# an event is sealed on its keeper by SEALED_AFTER_SECS after its time, and in
-# the archive no sooner than G_ACCEPT_SECS after it; the replay of check 3
+# an event is sealed on its keeper by SEALED_AFTER_SECS after its time
+# (chunk length + late bound, plus 5 s for a collection pass), and in the
+# archive no sooner than G_ACCEPT_SECS after it; the replay of check 3
 # comes HOT_WAIT_SECS after the last event and looks at the events between
 # HOT_FROM_SECS and SEALED_AFTER_SECS before the replay started
 SEALED_AFTER_SECS=$((K_CHUNK_SECS + K_ACCEPT_SECS + 5))
@@ -224,6 +227,7 @@ run_scenario() {
         (.. | objects | select(has(\"extraction_protocol\")) | .extraction_protocol) |= \$proto |
         .chrono_keeper.DataStoreInternals.story_chunk_duration_secs = $K_CHUNK_SECS |
         .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_ACCEPT_SECS |
+        .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_ACCEPT_SECS |
         .chrono_keeper.DataStoreInternals.shutdown_confirm_timeout_secs = 60 |
         .chrono_keeper.Monitoring.monitor.filesize = 104857600 |
         .chrono_visor.Monitoring.monitor.filesize = 104857600 |

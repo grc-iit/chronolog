@@ -152,6 +152,7 @@ say "patching installed conf template: keeper ${K_CHUNK_SECS}s/${K_ACCEPT_SECS}s
 cp "$CONF_TEMPLATE" "$CONF_TEMPLATE.wal_off_backup"
 jq ".chrono_keeper.DataStoreInternals.story_chunk_duration_secs = $K_CHUNK_SECS |
     .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_ACCEPT_SECS |
+    .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_ACCEPT_SECS |
     .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs = $VISIBILITY_SECS |
     .chrono_keeper.DataStoreInternals.shutdown_confirm_timeout_secs = 30 |
     .chrono_grapher.DataStoreInternals.story_chunk_duration_secs = $G_CHUNK_SECS |

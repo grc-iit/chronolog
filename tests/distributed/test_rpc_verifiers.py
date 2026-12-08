@@ -84,6 +84,51 @@ class ShutdownTiming(unittest.TestCase):
         self.assertEqual(data_check.unsealed_until([(101_000_000_000, 2, 1)], 102_000_000_000, 10, 15),
                          117_000_000_000)
 
+    def test_reject_seal_grace_is_the_shipped_late_bound(self):
+        conf = {"story_chunk_duration_secs": 10, "acceptance_window_secs": 15,
+                "ingest_window_mode": "reject", "ingest_late_bound_secs": 5,
+                "ingest_early_bound_secs": 30}
+        # Retirement is release + max(15, 30 + 5) = release + 35, later than
+        # the chunk's own end plus the 5s late bound.
+        self.assertEqual(data_check.keeper_seal_grace(conf), (5, 35))
+        self.assertEqual(data_check.unsealed_until([(101_000_000_000, 2, 1)], 102_000_000_000, 10, 5,
+                                                    retirement_seconds=35),
+                         115_000_000_000)
+
+    def test_reject_retirement_can_precede_the_normal_seal(self):
+        conf = {"story_chunk_duration_secs": 10, "acceptance_window_secs": 1,
+                "ingest_window_mode": "reject", "ingest_late_bound_secs": 5,
+                "ingest_early_bound_secs": 1}
+        # 101s is in [100s, 110s). The normal seal is 115s. Release at 102s
+        # retires the pipeline at 102 + max(1, 1 + 5) = 108s, and that
+        # finalizes the open chunk. A shutdown at 112s is after that, so it
+        # is not proof the chunk was still unsealed.
+        self.assertEqual(data_check.keeper_seal_grace(conf), (5, 6))
+        boundary = data_check.unsealed_until([(101_000_000_000, 2, 1)], 102_000_000_000, 10, 5,
+                                             retirement_seconds=6)
+        self.assertEqual(boundary, 108_000_000_000)
+        holder = "Chronicle=test, Story=retained, StoryID=1\n"
+        shutdown = "[1970-01-01 00:01:52.000] [KeeperDataStore] Initiating shutdown of DataCollection."
+        with self.assertRaises(ValueError):
+            data_check.shutdown_before_seal(holder + shutdown, "test", boundary)
+
+    def test_off_seal_grace_is_the_acceptance_window(self):
+        conf = {"story_chunk_duration_secs": 10, "acceptance_window_secs": 15,
+                "ingest_window_mode": "off", "ingest_late_bound_secs": 5}
+        self.assertEqual(data_check.keeper_seal_grace(conf), (15, 15))
+
+    def test_reject_refuses_a_late_bound_other_than_the_shipped_one(self):
+        conf = {"story_chunk_duration_secs": 10, "acceptance_window_secs": 15,
+                "ingest_window_mode": "reject", "ingest_late_bound_secs": 15,
+                "ingest_early_bound_secs": 30}
+        with self.assertRaises(ValueError):
+            data_check.keeper_seal_grace(conf)
+
+    def test_missing_mode_is_reject(self):
+        conf = {"story_chunk_duration_secs": 10, "acceptance_window_secs": 15,
+                "ingest_late_bound_secs": 5, "ingest_early_bound_secs": 30}
+        self.assertEqual(data_check.keeper_seal_grace(conf), (5, 35))
+
     def test_late_or_missing_shutdown_timestamp_cannot_prove_unsealed_data(self):
         holder = "Chronicle=test, Story=retained, StoryID=1\n"
         late = holder + "[1970-01-01 00:01:57.000] [KeeperDataStore] Initiating shutdown of DataCollection."
