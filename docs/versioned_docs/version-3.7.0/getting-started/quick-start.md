@@ -358,31 +358,18 @@ Installation can take more than 30 minutes.
 
 ## Building ChronoLog
 
-Create and enter the build directory:
+Run the build script from the repository root. To compile with debug symbols, use `Debug` in both commands.
 
 ```bash
-mkdir build && cd build
-```
-
-Configure the build with CMake:
-
-```bash
-# Use Debug instead of Release for a debug build
-cmake -DCMAKE_BUILD_TYPE=Release ..
-```
-
-Compile ChronoLog:
-
-```bash
-make all
+tools/deploy/local_single_user_deploy.sh --build --build-type Release
 ```
 
 ## Install
 
-Install ChronoLog to the default directory:
+Install ChronoLog to the default directory.
 
 ```bash
-make install
+tools/deploy/local_single_user_deploy.sh --install --build-type Release
 ```
 
 This installs executables, libraries, configuration, and deploy scripts into `~/chronolog-install/chronolog/`.

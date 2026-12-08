@@ -28,6 +28,8 @@ can return `CL_ERR_DESTROY_PENDING` (-30).
 
 See [ChronoVisor](user-guide/architecture/chronovisor.md) and
 [Network and RPC](user-guide/configuration/network-and-rpc.md#ports-for-service-rpc-replies).
+The [restart diagram](user-guide/architecture/chronovisor.md#leases-and-visor-restart)
+shows how the daemons resume work after the visor comes back.
 
 ## Upgrading from 3.6.0
 
@@ -44,6 +46,7 @@ See [ChronoVisor](user-guide/architecture/chronovisor.md) and
   network file system.
 - A deployment upgraded from 3.6.0 starts with an empty catalog. Its archived
   stories are not listed until a client creates the chronicle and acquires them
-  again.
+  again. Wait for all graphers to register before the first destroy so the
+  catalog knows which recording groups may have archive files.
 - In multi-node deployments, allow TCP replies back to the sending ports of the
   visor and the daemons.

@@ -87,12 +87,13 @@ int Client::CreateChronicle(std::string const& chronicle_name);
 
 - Create a new chronicle named `chronicle_name`.
 - Returns `CL_SUCCESS` on success, `CL_ERR_CHRONICLE_EXISTS` if a chronicle with that name already exists, or another error code on failure. `CL_ERR_CHRONICLE_EXISTS` also comes back while an earlier destroy of the chronicle that a grapher did not confirm cannot be finished yet (see [ChronoVisor](../../user-guide/architecture/chronovisor.md#starting-and-stopping-a-story)); a later create tries again.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle name.
 
 ```cpp
 int Client::DestroyChronicle(std::string const& chronicle_name);
 ```
 
-- Permanently delete the chronicle, including all of its stories and any persisted archive data.
+- Request deletion of the chronicle and all its stories, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
 - Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if any story within the chronicle is currently acquired (by any client), or another error code on failure.
 
 ```cpp
@@ -113,6 +114,8 @@ std::pair<int, StoryHandle*> Client::AcquireStory(
 - Returns a pair `{return_code, handle}`. On success, `return_code` is `CL_SUCCESS` and `handle` is a valid pointer; on failure, `handle` is `nullptr`.
 - The `StoryHandle` is owned by the `Client` and must not be deleted by the caller.
 - Returns `CL_ERR_NOT_EXIST` if the chronicle does not exist.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle or story name.
+- If the connection lease expired and the visor returns `CL_ERR_NO_CONNECTION`, call `Disconnect()`, then `Connect()` and acquire the stories again. See [Leases and visor restart](../../user-guide/architecture/chronovisor.md#leases-and-visor-restart).
 
 ```cpp
 int Client::ReleaseStory(std::string const& chronicle_name,
@@ -127,7 +130,7 @@ int Client::DestroyStory(std::string const& chronicle_name,
                          std::string const& story_name);
 ```
 
-- Permanently delete the story, including any persisted archive data.
+- Request deletion of the story, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
 - Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if the story is currently acquired (by any client), or another error code on failure.
 
 ```cpp

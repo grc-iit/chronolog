@@ -95,6 +95,7 @@ Use this script for development on a multi-node cluster. It follows the same mod
 | `--start` | Start cluster deployment (delegates to `deploy_cluster.sh`) |
 | `--stop` | Stop cluster deployment (delegates to `deploy_cluster.sh`) |
 | `--clean` | Clean generated files (delegates to `deploy_cluster.sh`) |
+| `--restart-visor` | Restart only ChronoVisor (delegates to `deploy_cluster.sh`). See [Multi-Node](../../user-guide/deployment/multi-node.md#execution-modes). |
 
 ### Options
 

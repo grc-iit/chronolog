@@ -9,8 +9,10 @@ title: "ChronoVisor"
 
 ChronoVisor acts as the client-facing portal, managing client connections and metadata management requests. It also maintains the registry of active recording processes and distributes the load of data recording across the recording process groups.
 
-<svg viewBox="0 0 720 640" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
-  <rect x="0" y="0" width="720" height="640" rx="10" fill="#1e2330"/>
+<svg viewBox="0 0 720 706" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif" role="img" aria-labelledby="visor-components-title visor-components-desc">
+  <title id="visor-components-title">ChronoVisor components and catalog</title>
+  <desc id="visor-components-desc">ClientPortalService routes requests to VisorClientPortal. The visor keeps names, client connections, story holds, recording assignments and pending work in a local SQLite catalog. KeeperRegistry tracks live recording processes as they register.</desc>
+  <rect x="0" y="0" width="720" height="706" rx="10" fill="#1e2330"/>
 
   <!-- External: Client RPC calls -->
   <text x="360" y="16" textAnchor="middle" fill="#9ca3b0" fontSize="8" fontWeight="600">CLIENT RPC CALLS</text>
@@ -25,7 +27,7 @@ ChronoVisor acts as the client-facing portal, managing client connections and me
   <line x1="20" y1="90" x2="700" y2="90" stroke="#9ca3b0" strokeWidth="0.75" strokeDasharray="6,4" strokeOpacity="0.4"/>
 
   <!-- ChronoVisor process boundary -->
-  <rect x="20" y="96" width="680" height="536" rx="8" fill="none" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.25" strokeDasharray="8,4"/>
+  <rect x="20" y="96" width="680" height="602" rx="8" fill="none" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.25" strokeDasharray="8,4"/>
   <text x="32" y="110" fill="#c3e04d" fontSize="8" fontWeight="600" fillOpacity="0.6">CHRONOVISOR PROCESS</text>
 
   <!-- VisorClientPortal (central orchestrator) -->
@@ -78,32 +80,28 @@ ChronoVisor acts as the client-facing portal, managing client connections and me
   <text x="506" y="228" fill="#9ca3b0" fontSize="7">Manages recording groups,</text>
   <text x="506" y="238" fill="#9ca3b0" fontSize="7">assigns stories to groups</text>
 
-  <!-- Separator: internal services -->
-  <line x1="30" y1="264" x2="690" y2="264" stroke="#9ca3b0" strokeWidth="0.75" strokeDasharray="6,4" strokeOpacity="0.3"/>
+  <!-- The visor reads and writes persistent state through VisorCatalogStore. -->
+  <path d="M140 248 V257 H370 M370 248 V267 M590 248 V257 H370" fill="none" stroke="#4a90a4"/>
+  <rect x="90" y="267" width="540" height="53" rx="6" fill="#252b3b" stroke="#4a90a4"/>
+  <text x="360" y="284" textAnchor="middle" fill="#c3e04d" fontSize="11" fontWeight="600">VisorCatalogStore · SQLite on the visor's local disk</text>
+  <text x="360" y="299" textAnchor="middle" fill="#e4e7ed" fontSize="9">Chronicles and stories, client connections and holds, recording groups and keeper rosters</text>
+  <text x="360" y="312" textAnchor="middle" fill="#e4e7ed" fontSize="9">Pending stops and destroys</text>
+
+  <g transform="translate(0 66)">
 
   <!-- KeeperRegistryService (external-facing RPC) -->
-  <text x="590" y="280" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontWeight="600">REGISTRATION RPC</text>
-
   <rect x="490" y="286" width="200" height="48" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="506" cy="304" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="514" y="308" fill="#c3e04d" fontSize="10" fontWeight="600">KeeperRegistryService</text>
-  <text x="506" y="322" fill="#9ca3b0" fontSize="7">RPC listener for process registration</text>
+  <text x="506" y="322" fill="#9ca3b0" fontSize="7">Keeper, grapher and player registration and stats</text>
 
   <!-- Arrow: KeeperRegistryService -> KeeperRegistry -->
-  <line x1="590" y1="286" x2="590" y2="250" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="590,248 586,254 594,254" fill="#c3e04d" fillOpacity="0.6"/>
-
-  <!-- External arrow into KeeperRegistryService -->
-  <line x1="698" y1="310" x2="692" y2="310" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="690,310 696,306 696,314" fill="#c3e04d" fillOpacity="0.6"/>
-  <text x="714" y="302" textAnchor="end" fill="#9ca3b0" fontSize="6">Keepers</text>
-  <text x="714" y="310" textAnchor="end" fill="#9ca3b0" fontSize="6">Graphers</text>
-  <text x="714" y="318" textAnchor="end" fill="#9ca3b0" fontSize="6">Players</text>
+  <path d="M590 286 V264 H650 V188 H610 V184" fill="none" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
+  <polygon points="610,182 606,188 614,188" fill="#c3e04d" fillOpacity="0.6"/>
 
   <!-- Arrow: KeeperRegistry -> Recording Groups -->
-  <line x1="590" y1="248" x2="590" y2="258" stroke="none"/>
-  <line x1="490" y1="248" x2="360" y2="300" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="358,302 361,294 367,299" fill="#c3e04d" fillOpacity="0.6"/>
+  <path d="M690 158 H696 V275 H250 V288" fill="none" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
+  <polygon points="250,290 246,284 254,284" fill="#c3e04d" fillOpacity="0.6"/>
 
   <!-- RECORDING GROUPS SECTION -->
 
@@ -160,6 +158,7 @@ ChronoVisor acts as the client-facing portal, managing client connections and me
   <!-- Bottom annotation -->
   <text x="360" y="580" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">KeeperRegistry selects a recording group for each acquired story from its story id (rendezvous hashing),</text>
   <text x="360" y="591" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">then issues start/stop recording RPCs to all processes in that group via DataStoreAdminClient</text>
+  </g>
 </svg>
 
 | Component                              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -182,6 +181,32 @@ Since 3.6.0 every call ChronoVisor makes to a keeper, grapher or player has a de
 - **A keeper that leaves.** ChronoVisor keeps the admin client of a keeper that unregistered for `delayed_data_admin_exit_in_secs`, so calls already sent on it can finish; the next acquire after that frees it.
 
 ## Leases and visor restart
+
+<svg viewBox="0 0 620 300" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif" role="img" aria-labelledby="visor-restart-title visor-restart-desc">
+  <title id="visor-restart-title">Recovery after a visor-only restart</title>
+  <desc id="visor-restart-desc">The visor loads its SQLite catalog and restarts lease timers before opening RPC listeners. Running keepers, graphers and players receive CL_ERR_NOT_REGISTERED on their next stats RPC and register again. The visor restores held recordings and retries pending work as the relevant daemons return.</desc>
+  <rect width="620" height="300" rx="10" fill="#1e2330"/>
+  <path d="M310 73 V89 M310 140 V156 M310 207 V223" stroke="#c3e04d" strokeWidth="1.5"/>
+  <path d="M305 84 L310 89 L315 84 M305 151 L310 156 L315 151 M305 218 L310 223 L315 218" fill="none" stroke="#c3e04d" strokeWidth="1.5"/>
+  <g fill="#252b3b" stroke="#4a90a4">
+    <rect x="24" y="22" width="572" height="51" rx="6"/>
+    <rect x="24" y="89" width="572" height="51" rx="6"/>
+    <rect x="24" y="156" width="572" height="51" rx="6"/>
+    <rect x="24" y="223" width="572" height="55" rx="6"/>
+  </g>
+  <g fill="#c3e04d" fontSize="15" fontWeight="600">
+    <text x="42" y="43">ChronoVisor restarts</text>
+    <text x="42" y="110">The running daemons report stats</text>
+    <text x="42" y="177">Keepers, graphers and players register again</text>
+    <text x="42" y="244">ChronoVisor resumes catalog work as daemons return</text>
+  </g>
+  <g fill="#e4e7ed" fontSize="13">
+    <text x="42" y="62">Loads the SQLite catalog, restores leases, then opens its RPC listeners.</text>
+    <text x="42" y="129">The visor replies CL_ERR_NOT_REGISTERED.</text>
+    <text x="42" y="196">Registration rebuilds the live process registry.</text>
+    <text x="42" y="264">Sends pending stops, restores held recordings and retries pending destroys.</text>
+  </g>
+</svg>
 
 ChronoVisor stores connected clients, story holds, recording assignments and
 pending stops and destroys in its SQLite catalog. After a visor-only restart,
