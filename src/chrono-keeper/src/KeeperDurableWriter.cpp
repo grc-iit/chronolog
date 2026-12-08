@@ -1,5 +1,6 @@
 #include <optional>
 
+#include <AdmissionWindow.h>
 #include <chronolog_errcode.h>
 #include <chrono_monitor.h>
 #include <IngestionQueue.h>
@@ -15,11 +16,13 @@ chronolog::KeeperDurableWriter::KeeperDurableWriter(DurableLog* log,
                                                     IngestionQueue& ingestion_queue,
                                                     KeeperChunkRetentionStore& tail_store,
                                                     KeeperDataStore& data_store,
+                                                    AdmissionWindow& admission_window,
                                                     uint64_t durable_cap_bytes)
     : theLog(log)
     , theIngestionQueue(ingestion_queue)
     , theTailStore(tail_store)
     , theDataStore(data_store)
+    , theAdmissionWindow(admission_window)
     , durableCapBytes(durable_cap_bytes)
     , durableResumeBytes(durable_cap_bytes / 4 * 3)
 {}
@@ -51,7 +54,10 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
 
     // A retry is answered by its first attempt before anything may refuse it:
     // that attempt was ingested by its own request once its group synced.
-    std::optional<int> const earlier = theLog->lookupDurable(story_id, identity);
+    // Otherwise this request holds the identity from here, and every refusal
+    // below releases it with its code.
+    DurableClaim claim;
+    std::optional<int> const earlier = theLog->claimDurable(story_id, identity, claim);
     if(earlier.has_value())
     {
         LOG_DEBUG("[KeeperDurableWriter] StoryId={} event {}:{}:{} answered from the WAL: {}",
@@ -62,20 +68,46 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
                   *earlier);
         return *earlier;
     }
+    auto refuse = [&claim](int status)
+    {
+        claim.release(status);
+        return status;
+    };
 
     if(event.getRecord().empty())
     {
-        return chl::CL_ERR_INVALID_ARG;
+        return refuse(chl::CL_ERR_INVALID_ARG);
     }
 
-    switch(theLog->admit())
+    // A failed or stopped WAL answers before the window: when a group's sync
+    // and erase both failed, the WAL forgot the group's identities while an
+    // earlier attempt's record may still be on disk, so a retry must get
+    // CL_ERR_DURABILITY_UNAVAILABLE, as without the window, and never
+    // CL_ERR_EVENT_TOO_LATE. A WAL below its free-space reserve is refused
+    // after the window, so a late event is still answered as late.
+    WalAdmit const wal_admit = theLog->admit();
+    if(wal_admit == WalAdmit::Unavailable)
     {
-        case WalAdmit::Ok:
+        return refuse(chl::CL_ERR_DURABILITY_UNAVAILABLE);
+    }
+
+    // Checked after the claim, so a retry that comes while this request goes
+    // on to store the event joins it instead of being refused here. The
+    // registration is held until the event is queued below.
+    auto [admission, registration] = theAdmissionWindow.check(event.time());
+    switch(admission)
+    {
+        case Admission::Admitted:
             break;
-        case WalAdmit::Unavailable:
-            return chl::CL_ERR_DURABILITY_UNAVAILABLE;
-        case WalAdmit::Full:
-            return chl::CL_ERR_DURABILITY_FULL;
+        case Admission::TooLate:
+            return refuse(chl::CL_ERR_EVENT_TOO_LATE);
+        case Admission::TooEarly:
+            return refuse(chl::CL_ERR_EVENT_TOO_EARLY);
+    }
+
+    if(wal_admit == WalAdmit::Full)
+    {
+        return refuse(chl::CL_ERR_DURABILITY_FULL);
     }
 
     // Only chunks the grapher has not confirmed count: a confirmed chunk the
@@ -91,7 +123,7 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
                         durableCapBytes,
                         durableResumeBytes);
         }
-        return chl::CL_ERR_DURABILITY_FULL;
+        return refuse(chl::CL_ERR_DURABILITY_FULL);
     }
     if(overCap.load())
     {
@@ -101,7 +133,7 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
                       story_id,
                       unconfirmed,
                       durableResumeBytes);
-            return chl::CL_ERR_DURABILITY_FULL;
+            return refuse(chl::CL_ERR_DURABILITY_FULL);
         }
         if(overCap.exchange(false))
         {
@@ -126,23 +158,19 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
                       chronicle,
                       story,
                       pipeline_status);
-            return chl::CL_ERR_DURABILITY_UNAVAILABLE;
+            return refuse(chl::CL_ERR_DURABILITY_UNAVAILABLE);
         }
     }
 
-    // The lookup above can miss an attempt with this identity that is still
-    // on its way to the WAL (held past the client's deadline before it got
-    // there); appendDurable then joins it. That attempt ingests the event, so
-    // this one must not: copies in two chunks would be shipped twice.
-    bool wrote = false;
-    int const status = theLog->appendDurable(chronicle, story, event, wrote);
+    // Every other attempt with this identity joined the claim, so this request
+    // is the only one to queue the record and to ingest the event: copies in
+    // two chunks would be shipped twice.
+    int const status = theLog->appendClaimed(chronicle, story, event, claim);
     if(status != chl::CL_SUCCESS)
     {
         return status;
     }
-    if(wrote)
-    {
-        theIngestionQueue.ingestLogEvent(event);
-    }
+    theIngestionQueue.ingestLogEvent(event);
+    // the window's registration is released here, after the enqueue
     return chl::CL_SUCCESS;
 }

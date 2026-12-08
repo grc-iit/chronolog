@@ -179,10 +179,13 @@ public:
                     case Outcome::Answered:
                         // The keeper answers a retry from its WAL, or joins it
                         // to the in-flight attempt with the same identity,
-                        // before it applies the ingest window; so
-                        // CL_ERR_EVENT_TOO_LATE and CL_ERR_EVENT_TOO_EARLY mean
-                        // no earlier attempt stored the event and pass through
-                        // unchanged without retrying.
+                        // before it applies the ingest window, and
+                        // CL_ERR_EVENT_TOO_LATE and CL_ERR_EVENT_TOO_EARLY pass
+                        // through unchanged without retrying. Once the keeper
+                        // has forgotten an earlier attempt (its chunk was
+                        // confirmed), a late retry can get CL_ERR_EVENT_TOO_LATE
+                        // although that attempt stored the event; see
+                        // chronolog_client.h.
                         if(mayBeStored && (code == CL_ERR_DURABILITY_UNAVAILABLE || code == CL_ERR_DURABILITY_FULL))
                             code = CL_ERR_DURABILITY_UNKNOWN;
                         return {CL_SUCCESS, true, code};

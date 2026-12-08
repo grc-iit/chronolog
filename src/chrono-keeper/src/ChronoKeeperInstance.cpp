@@ -485,12 +485,14 @@ int main(int argc, char** argv)
                 {
                     // The keeper side of record_event_durable. With no WAL it
                     // answers every durable write CL_ERR_DURABILITY_UNAVAILABLE
-                    // and ingests nothing.
+                    // and ingests nothing. It checks the same admission window
+                    // as record_event.
                     data->durableWriter =
                             std::make_unique<chl::KeeperDurableWriter>(data->wal.get(),
                                                                        data->ingestion,
                                                                        data->retained,
                                                                        data->store,
+                                                                       data->admission,
                                                                        data->conf.WAL_CONF.durableCapBytes());
                     return chl::KeeperRecordingService::CreateKeeperRecordingService(
                                    owner,

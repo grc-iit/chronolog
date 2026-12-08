@@ -106,8 +106,10 @@ public:
         if(admissionWindow == nullptr || admissionWindow->mode() == IngestMode::Off)
             return 0;
 
-        // A03 orders the floor raise before the registration scan. If the
-        // scan misses a released ticket, read the queues after its enqueue.
+        // AdmissionWindow::raiseToClock raises the floor before
+        // lowestRegistered scans the registrations: a check the scan misses
+        // read the raised floor. If the scan misses a released ticket, read
+        // the queues after its enqueue.
         auto floor = admissionWindow->raiseToClock();
         auto registered = admissionWindow->lowestRegistered();
         auto pending = theIngestionQueue.oldestPendingTime(story_id);

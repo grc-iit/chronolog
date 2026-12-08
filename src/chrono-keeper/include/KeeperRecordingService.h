@@ -35,6 +35,7 @@ using DurableWriteFunction = std::function<int(ChronicleName const&, StoryName c
 // Test-only: called by record_event with an admitted event's ticket held,
 // right before ingestLogEvent queues it. It can observe the event and hold
 // the handler; it cannot replace the enqueue. Empty in the keeper.
+// It must not throw: the handler would then send no answer.
 using BeforeEnqueueObserver = std::function<void(LogEvent const&)>;
 
 class KeeperRecordingService: public tl::provider<KeeperRecordingService>

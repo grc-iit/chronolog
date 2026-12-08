@@ -517,3 +517,42 @@ gtest_discover_tests(keeper_durable_writer_test TEST_PREFIX "Unit_ChronoKeeper_"
 if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_durable_writer_test DESTINATION tests)
 endif()
+
+# KeeperDurableWriter with the real KeeperWal (GTest) — the claim a durable
+# write takes on its identity before the admission window, so a retry joins
+# the attempt instead of being refused while that attempt stores the event;
+# no WAL record for a refused event; the window registration held across the
+# group's sync. Temporary directory, fault-injecting sink, ULT requests.
+add_executable(keeper_durable_writer_wal_test
+    chrono_keeper_durable_writer_wal_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDurableWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperWal.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalRecovery.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalSegmentManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalReleaseTracker.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalFileSink.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalFormat.cpp
+)
+
+target_include_directories(keeper_durable_writer_wal_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(keeper_durable_writer_wal_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+)
+
+set_target_properties(keeper_durable_writer_wal_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-durable-writer-wal)
+# a waiter that is never answered shows as a hang
+gtest_discover_tests(keeper_durable_writer_wal_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 60)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_durable_writer_wal_test DESTINATION tests)
+endif()

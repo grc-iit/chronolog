@@ -10,8 +10,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -64,10 +67,17 @@ void ensureLogger() // and Argobots
 constexpr uint32_t kChunkDurationSecs = 30;
 constexpr std::size_t kTailCapacity = 1024;
 constexpr uint64_t kNoCap = UINT64_MAX;
+constexpr uint64_t kSecond = 1000000000ull;
+constexpr uint64_t kLateNs = 5 * kSecond;
+constexpr uint64_t kEarlyNs = 30 * kSecond;
 // the id the visor gives ("chron", "story"); the writer refuses any other
 chl::StoryId const kStory = chl::storyIdOf("chron", "story");
 
-uint64_t now() { return std::chrono::high_resolution_clock::now().time_since_epoch().count(); }
+uint64_t now()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+}
 
 // The keeper's data store and the queues it works on, with no services. Live
 // tail reads are on so an event a pipeline collected is visible before its
@@ -94,6 +104,9 @@ struct Keeper
         data_store.retireDecayedPipelines();
     }
 
+    // the template's window on the system clock: every event a test stamps
+    // with now() is admitted
+    chl::AdmissionWindow window{chl::IngestMode::Reject, kLateNs, kEarlyNs};
     chl::IngestionQueue ingestion_queue;
     chl::StoryChunkExtractionQueue extraction_queue;
     chl::KeeperChunkRetentionStore retention_store{extraction_queue, kTailCapacity, 0, /*live_tail_read=*/true};
@@ -123,66 +136,141 @@ chl::LogEvent makeEvent(uint32_t index, std::string const& record = "payload")
     return chl::LogEvent(kStory, now(), /*client=*/9, index, record);
 }
 
-// A DurableLog that answers as told and records every call, in order.
+// A DurableLog that answers as told and records every call, in order. Its
+// claims behave as KeeperWal's: a claim of an identity another attempt holds
+// waits for that attempt and returns its answer.
 class FakeDurableLog: public chl::DurableLog
 {
 public:
     chl::WalAdmit admit() const override
     {
-        calls.push_back("admit");
+        record("admit");
         return admitAnswer;
     }
 
     bool isDurable(chl::StoryId story_id, chl::EventSequence const& identity) const
     {
+        std::lock_guard<std::mutex> lock(mutex);
         return durable.count({story_id, identity}) != 0;
     }
 
-    std::optional<int> lookupDurable(chl::StoryId story_id, chl::EventSequence const& identity) override
+    std::optional<int>
+    claimDurable(chl::StoryId story_id, chl::EventSequence const& identity, chl::DurableClaim& claim) override
     {
-        calls.push_back("lookup");
+        record("claim");
         if(lookupAnswer.has_value())
         {
             return lookupAnswer;
         }
-        if(isDurable(story_id, identity))
+        std::unique_lock<std::mutex> lock(mutex);
+        if(durable.count({story_id, identity}) != 0)
         {
             return chl::CL_SUCCESS;
         }
+        auto held = claims.find({story_id, identity});
+        if(held != claims.end())
+        {
+            std::shared_ptr<Answer> const earlier = held->second;
+            ++joined;
+            changed.notify_all();
+            changed.wait(lock, [&]() { return earlier->status.has_value(); });
+            return *earlier->status;
+        }
+        auto answer = std::make_shared<Answer>();
+        claims.emplace(std::make_pair(story_id, identity), answer);
+        hold(claim, story_id, identity, answer);
         return std::nullopt;
     }
 
-    int appendDurable(chl::ChronicleName const& chronicle,
+    int appendClaimed(chl::ChronicleName const& chronicle,
                       chl::StoryName const& story,
                       chl::LogEvent const& event,
-                      bool& wrote) override
+                      chl::DurableClaim& claim) override
     {
-        calls.push_back("append");
-        appended.push_back({chronicle, story});
+        record("append");
+        if(beforeAppend)
+        {
+            // the claim is still held: the record is not in the WAL yet
+            beforeAppend();
+        }
+        std::shared_ptr<Answer> const answer =
+                std::static_pointer_cast<Answer>(take(claim, event.getStoryId(), identityOf(event)));
+        EXPECT_NE(answer, nullptr);
         if(onAppend)
         {
             onAppend();
         }
+        std::lock_guard<std::mutex> lock(mutex);
+        appended.push_back({chronicle, story});
         if(appendAnswer == chl::CL_SUCCESS)
         {
             durable.insert({event.getStoryId(), identityOf(event)});
         }
-        wrote = appendWrote;
+        claims.erase({event.getStoryId(), identityOf(event)});
+        if(answer)
+        {
+            answer->status = appendAnswer;
+        }
+        changed.notify_all();
         return appendAnswer;
     }
 
+    // The attempts that joined a claim, waiting or answered.
+    std::size_t joinedCount() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return joined;
+    }
+
+    std::vector<std::string> callList() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return calls;
+    }
+
     chl::WalAdmit admitAnswer = chl::WalAdmit::Ok;
-    // when set, lookupDurable returns it for every identity: the result of an
+    // when set, claimDurable returns it for every identity: the result of an
     // earlier attempt the request waited for
     std::optional<int> lookupAnswer;
     int appendAnswer = chl::CL_SUCCESS;
-    // false: the append joined an earlier attempt with the same identity
-    bool appendWrote = true;
+    std::function<void()> beforeAppend;
     std::function<void()> onAppend;
 
     std::set<std::pair<chl::StoryId, chl::EventSequence>> durable;
     mutable std::vector<std::string> calls;
     std::vector<std::pair<chl::ChronicleName, chl::StoryName>> appended;
+    // the status of every claim released without an append, in order
+    std::vector<int> released;
+
+private:
+    struct Answer
+    {
+        std::optional<int> status;
+    };
+
+    void releaseClaim(chl::StoryId story_id,
+                      chl::EventSequence const& identity,
+                      std::shared_ptr<void> token,
+                      int status) noexcept override
+    {
+        record("release");
+        std::lock_guard<std::mutex> lock(mutex);
+        claims.erase({story_id, identity});
+        std::static_pointer_cast<Answer>(token)->status = status;
+        released.push_back(status);
+        changed.notify_all();
+    }
+
+    void record(char const* call) const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        calls.push_back(call);
+    }
+
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    std::map<std::pair<chl::StoryId, chl::EventSequence>, std::shared_ptr<Answer>> claims;
+    std::size_t joined = 0;
 };
 
 // Records the chunks the retention store discards for a destroyed story.
@@ -209,7 +297,12 @@ TEST(KeeperDurableWriter, WalOffIsUnavailable)
 {
     ensureLogger();
     Keeper keeper;
-    chl::KeeperDurableWriter writer(nullptr, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(nullptr,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     EXPECT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_ERR_DURABILITY_UNAVAILABLE);
     EXPECT_EQ(keeper.ingested(kStory), 0u);
@@ -225,7 +318,12 @@ TEST(KeeperDurableWriter, LookupPrecedesEveryOtherCheck)
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     chl::LogEvent const event = makeEvent(0);
     wal.durable.insert({kStory, identityOf(event)});
@@ -235,15 +333,20 @@ TEST(KeeperDurableWriter, LookupPrecedesEveryOtherCheck)
         wal.admitAnswer = answer;
         wal.calls.clear();
         EXPECT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
-        EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup"}));
+        EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim"}));
     }
 
     // the same for a cap the retained data exceeds
     keeper.retention_store.ingestSealedChunk(77, sealedChunk(77, 1000));
-    chl::KeeperDurableWriter capped(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, 0);
+    chl::KeeperDurableWriter capped(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    0);
     wal.calls.clear();
     EXPECT_EQ(capped.write("chron", "story", event), chl::CL_SUCCESS);
-    EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup"}));
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim"}));
 
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_EQ(keeper.ingested(kStory), 0u);
@@ -257,26 +360,38 @@ TEST(KeeperDurableWriter, FailedEarlierAttemptIsReturned)
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     wal.lookupAnswer = chl::CL_ERR_DURABILITY_UNAVAILABLE;
     EXPECT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_ERR_DURABILITY_UNAVAILABLE);
-    EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup"}));
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim"}));
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_EQ(keeper.ingested(kStory), 0u);
 }
 
 // Today the pipeline drops an empty record after answering, which would be a
-// false durable answer; the lookup still comes first.
+// false durable answer; the lookup still comes first, and the claim it took
+// is released with the refusal.
 TEST(KeeperDurableWriter, EmptyRecordIsRefusedAfterTheLookup)
 {
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     EXPECT_EQ(writer.write("chron", "story", makeEvent(0, "")), chl::CL_ERR_INVALID_ARG);
-    EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup"}));
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "release"}));
+    EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_INVALID_ARG}));
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_EQ(keeper.ingested(kStory), 0u);
 }
@@ -290,7 +405,12 @@ TEST(KeeperDurableWriter, StoryIdThatIsNotTheNamesIsRefused)
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     chl::StoryId const other = chl::storyIdOf("chron", "other");
     ASSERT_NE(other, kStory);
@@ -305,11 +425,11 @@ TEST(KeeperDurableWriter, StoryIdThatIsNotTheNamesIsRefused)
 
     chl::LogEvent const event = makeEvent(2);
     ASSERT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
-    EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup", "admit", "append"}));
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "admit", "append"}));
 
     wal.calls.clear();
     EXPECT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
-    EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup"}));
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim"}));
     EXPECT_EQ(wal.appended.size(), 1u);
     EXPECT_EQ(keeper.ingested(kStory), 1u);
 }
@@ -319,7 +439,12 @@ TEST(KeeperDurableWriter, FullAndCapAreFullAndNothingIngested)
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     wal.admitAnswer = chl::WalAdmit::Full;
     EXPECT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_ERR_DURABILITY_FULL);
@@ -337,13 +462,19 @@ TEST(KeeperDurableWriter, FullAndCapAreFullAndNothingIngested)
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
                                     keeper.data_store,
+                                    keeper.window,
                                     retained - 1);
     EXPECT_EQ(capped.write("chron", "story", makeEvent(2)), chl::CL_ERR_DURABILITY_FULL);
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_EQ(keeper.ingested(kStory), 0u);
 
     // at the cap the write goes through
-    chl::KeeperDurableWriter at_cap(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, retained);
+    chl::KeeperDurableWriter at_cap(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    retained);
     EXPECT_EQ(at_cap.write("chron", "story", makeEvent(3)), chl::CL_SUCCESS);
     EXPECT_EQ(wal.appended.size(), 1u);
     EXPECT_EQ(keeper.ingested(kStory), 1u);
@@ -363,7 +494,12 @@ TEST(KeeperDurableWriter, OverTheCapRefusesUntilThreeQuartersOfIt)
     ASSERT_GT(four, 0u);
     ASSERT_EQ(four % 4, 0u);
     std::size_t const one = four / 4;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, four - 1);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    four - 1);
 
     EXPECT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_ERR_DURABILITY_FULL);
 
@@ -386,7 +522,12 @@ TEST(KeeperDurableWriter, FailedAppendIsNotIngested)
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     // -21: the WAL could not erase the failed group, so the event may be on
     // disk, but it was not synced and is not ingested either
@@ -407,7 +548,12 @@ TEST(KeeperDurableWriter, UnknownStoryGetsAPipeline)
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     chl::LogEvent const event = makeEvent(0);
     ASSERT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
@@ -448,7 +594,12 @@ TEST(KeeperDurableWriter, DurablePipelineRetiresUnlessAStartKeepsIt)
     // a durable write for the retired story starts a new pipeline, which takes
     // the orphan in at the next collection
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
     ASSERT_EQ(writer.write("chron", "story", makeEvent(1)), chl::CL_SUCCESS);
     EXPECT_EQ(keeper.ingested(kStory), 2u);
     EXPECT_EQ(keeper.ingested(kKept), 1u);
@@ -496,7 +647,12 @@ TEST(KeeperDurableWriter, NoPipelineStartsAfterDataCollectionShutsDown)
     EXPECT_NE(keeper.data_store.ensureStoryPipeline("chron", "story", kStory), chl::CL_SUCCESS);
 
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
     EXPECT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_ERR_DURABILITY_UNAVAILABLE);
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_FALSE(keeper.ingestion_queue.hasStoryIngestionHandle(kStory));
@@ -520,7 +676,12 @@ TEST(KeeperDurableWriter, StoryWithAnIngestionHandleSkipsTheDataStore)
     keeper.ingestion_queue.addStoryIngestionHandle(kStory, &handle);
 
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
     ASSERT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_SUCCESS);
     EXPECT_EQ(active.size(), 1u);
 
@@ -551,7 +712,12 @@ TEST(KeeperDurableWriter, EnsureStoryPipelineKeepsTheDropMark)
 
     // through the writer as well
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
     ASSERT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_SUCCESS);
     keeper.retention_store.ingestSealedChunk(kStory, sealedChunk(kStory, 2000));
     EXPECT_EQ(observer.discarded, (std::vector<chl::StoryId>{kStory, kStory}));
@@ -574,7 +740,12 @@ TEST(KeeperDurableWriter, RecordEventDurableAnswersWithTheWalOff)
     ensureLogger();
     constexpr uint16_t kProvider = 31;
     Keeper keeper;
-    chl::KeeperDurableWriter writer(nullptr, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(nullptr,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
     chl::AdmissionWindow window(chl::IngestMode::Off, 0, 0);
     tl::engine keeper_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     tl::engine client_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
@@ -644,40 +815,442 @@ TEST(KeeperDurableWriter, StoppedStoryRetiresWhileEventsKeepArriving)
     EXPECT_FALSE(keeper.ingestion_queue.hasStoryIngestionHandle(kStory));
 }
 
-// The first attempt is held before it reaches the WAL, so the retry's lookup
-// finds nothing; the retry's append then joins the first attempt and both
-// succeed. Only the attempt that wrote the record ingests the event: two
-// copies in two chunks would be shipped twice.
-TEST(KeeperDurableWriter, AppendThatJoinedAnEarlierAttemptIsNotIngested)
-{
-    ensureLogger();
-    Keeper keeper;
-    FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
-
-    chl::LogEvent const event = makeEvent(0);
-    ASSERT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
-    EXPECT_EQ(keeper.ingested(kStory), 1u);
-
-    wal.durable.clear(); // the retry's lookup misses the first attempt
-    wal.appendWrote = false;
-    ASSERT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
-    EXPECT_EQ(keeper.ingested(kStory), 1u);
-}
-
 TEST(KeeperDurableWriter, IngestHappensAfterAppendReturns)
 {
     ensureLogger();
     Keeper keeper;
     FakeDurableLog wal;
-    chl::KeeperDurableWriter writer(&wal, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    keeper.window,
+                                    kNoCap);
 
     std::optional<std::size_t> ingested_during_append;
     wal.onAppend = [&]() { ingested_during_append = keeper.ingested(kStory); };
 
     ASSERT_EQ(writer.write("chron", "story", makeEvent(0)), chl::CL_SUCCESS);
-    EXPECT_EQ(wal.calls, (std::vector<std::string>{"lookup", "admit", "append"}));
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "admit", "append"}));
     ASSERT_TRUE(ingested_during_append.has_value());
     EXPECT_EQ(*ingested_during_append, 0u);
     EXPECT_EQ(keeper.ingested(kStory), 1u);
+}
+
+// The admission window. The tests below run it on a clock they set, which
+// starts at the time the test starts, so the pipeline a write starts (at the
+// system clock) holds the events without prepending chunks for years.
+namespace
+{
+uint64_t const kClockStart = now();
+
+chl::LogEvent eventAt(uint64_t time, uint32_t index = 0)
+{
+    return chl::LogEvent(kStory, time, /*client=*/9, index, "payload");
+}
+
+// Opens once; wait() returns at once after that.
+class Gate
+{
+public:
+    void open()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        opened = true;
+        changed.notify_all();
+    }
+    void wait()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [this]() { return opened; });
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool opened = false;
+};
+
+bool waitUntil(std::function<bool()> const& done)
+{
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while(!done())
+    {
+        if(std::chrono::steady_clock::now() > deadline)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+} // namespace
+
+// A new event below the floor is refused before admit(): the WAL gets no
+// append, the claim the lookup took is released with the refusal, and nothing
+// is ingested. The claim does not outlive the refusal: the same event sent
+// again is checked again, not left waiting. An event at the floor is admitted.
+TEST(KeeperDurableWriter, LateEventIsRefusedAndNothingAppended)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    chl::LogEvent const late = eventAt(kClockStart - kLateNs - 1);
+    EXPECT_EQ(writer.write("chron", "story", late), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(writer.write("chron", "story", late), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "admit", "release", "claim", "admit", "release"}));
+    EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_EVENT_TOO_LATE, chl::CL_ERR_EVENT_TOO_LATE}));
+    EXPECT_TRUE(wal.appended.empty());
+    EXPECT_FALSE(wal.isDurable(kStory, identityOf(late)));
+    EXPECT_EQ(keeper.ingested(kStory), 0u);
+    EXPECT_EQ(window.counts().too_late, 2u);
+    EXPECT_EQ(window.lowestRegistered(), UINT64_MAX);
+
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - kLateNs, 1)), chl::CL_SUCCESS);
+    EXPECT_EQ(wal.appended.size(), 1u);
+    EXPECT_EQ(keeper.ingested(kStory), 1u);
+}
+
+TEST(KeeperDurableWriter, EarlyEventIsRefusedAndNothingAppended)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart + kEarlyNs + 1)), chl::CL_ERR_EVENT_TOO_EARLY);
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "admit", "release"}));
+    EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_EVENT_TOO_EARLY}));
+    EXPECT_TRUE(wal.appended.empty());
+    EXPECT_EQ(keeper.ingested(kStory), 0u);
+    EXPECT_EQ(window.counts().too_early, 1u);
+
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart + kEarlyNs, 1)), chl::CL_SUCCESS);
+    EXPECT_EQ(wal.appended.size(), 1u);
+    EXPECT_EQ(keeper.ingested(kStory), 1u);
+}
+
+// A retry of a stored event is answered from the WAL whatever its age: here
+// the floor has passed the event's time, and the retry still gets CL_SUCCESS
+// without reaching the window, and the keeper holds one copy. A new event at
+// the same time is refused.
+TEST(KeeperDurableWriter, RetryOfAStoredEventBelowTheFloorGetsItsStoredAnswer)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    chl::LogEvent const event = eventAt(kClockStart);
+    ASSERT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
+
+    clock = kClockStart + 100 * kSecond;
+    ASSERT_GT(window.raiseToClock(), event.time());
+    wal.calls.clear();
+    EXPECT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim"}));
+    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_EQ(wal.appended.size(), 1u);
+    EXPECT_EQ(keeper.ingested(kStory), 1u);
+
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart, 1)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(wal.appended.size(), 1u);
+}
+
+// An admitted write keeps its registration through the WAL append and sync
+// and until the event is queued, so a seal pass cannot pass the event's time
+// meanwhile. The story's ingestion handle is locked by the test, so the
+// writer stops inside the enqueue; the registration is still there, at the
+// floor the check saw, and goes once the event is queued.
+TEST(KeeperDurableWriter, RegistrationIsHeldThroughTheAppendUntilTheEventIsQueued)
+{
+    ensureLogger();
+    Keeper keeper;
+    std::mutex handle_mutex;
+    chl::EventDeque active;
+    chl::EventDeque passive;
+    chl::StoryIngestionHandle handle(handle_mutex, &active, &passive);
+    keeper.ingestion_queue.addStoryIngestionHandle(kStory, &handle);
+
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+    uint64_t const floor = window.floor();
+
+    std::atomic<uint64_t> registered_during_append{0};
+    std::atomic<bool> appended{false};
+    wal.onAppend = [&]()
+    {
+        registered_during_append = window.lowestRegistered();
+        appended = true;
+    };
+
+    std::atomic<int> status{1};
+    std::atomic<bool> done{false};
+    std::thread attempt;
+    {
+        std::lock_guard<std::mutex> hold_the_enqueue(handle_mutex);
+        attempt = std::thread(
+                [&]()
+                {
+                    status = writer.write("chron", "story", eventAt(kClockStart));
+                    done = true;
+                });
+        EXPECT_TRUE(waitUntil([&]() { return appended.load(); }));
+        // the writer is past the append and waits for the handle's mutex
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        EXPECT_FALSE(done.load());
+        EXPECT_TRUE(active.empty());
+        EXPECT_EQ(window.lowestRegistered(), floor);
+    }
+    attempt.join();
+    EXPECT_EQ(status.load(), chl::CL_SUCCESS);
+    EXPECT_EQ(registered_during_append.load(), floor);
+    EXPECT_EQ(active.size(), 1u);
+    EXPECT_EQ(window.lowestRegistered(), UINT64_MAX);
+
+    keeper.ingestion_queue.removeIngestionHandle(kStory);
+}
+
+// A retry racing its first attempt. The first attempt passed the window and
+// is held before the WAL has its record (here on its way into it); the floor then
+// passes the event's time. A retry arriving now must not be refused as too
+// late while the first attempt goes on to store the event: it joins the first
+// attempt's claim, never reaches the window, and gets its answer. One copy is
+// appended and ingested.
+TEST(KeeperDurableWriter, RetryJoinsAnAttemptHeldBetweenItsCheckAndItsAppend)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    Gate in_append;
+    Gate leave_append;
+    wal.beforeAppend = [&]()
+    {
+        in_append.open();
+        leave_append.wait();
+    };
+
+    chl::LogEvent const event = eventAt(kClockStart - 3 * kSecond);
+    std::atomic<int> first{1};
+    std::atomic<int> retry{1};
+    std::atomic<bool> retry_done{false};
+    std::thread first_attempt([&]() { first = writer.write("chron", "story", event); });
+    in_append.wait();
+
+    clock = kClockStart + 100 * kSecond;
+    EXPECT_GT(window.raiseToClock(), event.time());
+    std::thread retry_attempt(
+            [&]()
+            {
+                retry = writer.write("chron", "story", event);
+                retry_done = true;
+            });
+    // not ASSERT: the threads must still be joined
+    EXPECT_TRUE(waitUntil([&]() { return wal.joinedCount() == 1; }));
+    EXPECT_FALSE(retry_done.load());
+    EXPECT_EQ(window.counts().too_late, 0u);
+
+    leave_append.open();
+    first_attempt.join();
+    retry_attempt.join();
+    EXPECT_EQ(first.load(), chl::CL_SUCCESS);
+    EXPECT_EQ(retry.load(), chl::CL_SUCCESS);
+    EXPECT_EQ(wal.callList(), (std::vector<std::string>{"claim", "admit", "append", "claim"}));
+    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_EQ(window.counts().admitted, 1u);
+    EXPECT_EQ(wal.appended.size(), 1u);
+    EXPECT_EQ(keeper.ingested(kStory), 1u);
+}
+
+// The same, with the held first attempt failing in the WAL after its check:
+// the retry that joined gets the same answer, nothing is stored, and the
+// identity is free again, so a later attempt is checked on its own, now
+// against the raised floor, instead of waiting for a claim nobody holds.
+TEST(KeeperDurableWriter, RetryJoinedToAFailedAttemptGetsItsAnswer)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    Gate in_append;
+    Gate leave_append;
+    wal.appendAnswer = chl::CL_ERR_DURABILITY_UNAVAILABLE;
+    wal.beforeAppend = [&]()
+    {
+        in_append.open();
+        leave_append.wait();
+    };
+
+    chl::LogEvent const event = eventAt(kClockStart - 3 * kSecond);
+    std::atomic<int> first{1};
+    std::atomic<int> retry{1};
+    std::thread first_attempt([&]() { first = writer.write("chron", "story", event); });
+    in_append.wait();
+
+    clock = kClockStart + 100 * kSecond;
+    std::thread retry_attempt([&]() { retry = writer.write("chron", "story", event); });
+    // not ASSERT: the threads must still be joined
+    EXPECT_TRUE(waitUntil([&]() { return wal.joinedCount() == 1; }));
+    leave_append.open();
+    first_attempt.join();
+    retry_attempt.join();
+    EXPECT_EQ(first.load(), chl::CL_ERR_DURABILITY_UNAVAILABLE);
+    EXPECT_EQ(retry.load(), chl::CL_ERR_DURABILITY_UNAVAILABLE);
+    EXPECT_FALSE(wal.isDurable(kStory, identityOf(event)));
+
+    wal.beforeAppend = nullptr;
+    wal.appendAnswer = chl::CL_SUCCESS;
+    EXPECT_EQ(writer.write("chron", "story", event), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(wal.joinedCount(), 1u);
+    EXPECT_EQ(wal.appended.size(), 1u);
+    EXPECT_EQ(keeper.ingested(kStory), 0u);
+}
+
+// With ingest_window_mode off every event is admitted, as in v3.6.0, and
+// counted; no registration is held while the WAL syncs.
+TEST(KeeperDurableWriter, OffAdmitsEverything)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Off, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    std::vector<uint64_t> registered_during_append;
+    wal.onAppend = [&]() { registered_during_append.push_back(window.lowestRegistered()); };
+
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - 60 * kSecond)), chl::CL_SUCCESS);
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart, 1)), chl::CL_SUCCESS);
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart + kEarlyNs + 1, 2)), chl::CL_SUCCESS);
+    EXPECT_EQ(wal.appended.size(), 3u);
+    EXPECT_TRUE(wal.released.empty());
+    EXPECT_EQ(keeper.ingested(kStory), 3u);
+    EXPECT_EQ(registered_during_append, (std::vector<uint64_t>{UINT64_MAX, UINT64_MAX, UINT64_MAX}));
+    chl::AdmissionWindow::Counts const counts = window.counts();
+    EXPECT_EQ(counts.admitted, 3u);
+    EXPECT_EQ(counts.too_late, 1u);
+    EXPECT_EQ(counts.too_early, 1u);
+}
+
+// A WAL that failed answers before the window: a late retry to it gets
+// CL_ERR_DURABILITY_UNAVAILABLE, never CL_ERR_EVENT_TOO_LATE, because a group
+// whose sync and erase failed may have left an earlier attempt on disk that
+// the WAL no longer knows. The window is not asked.
+TEST(KeeperDurableWriter, FailedWalAnswersBeforeTheWindow)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+
+    wal.admitAnswer = chl::WalAdmit::Unavailable;
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - kLateNs - 1)), chl::CL_ERR_DURABILITY_UNAVAILABLE);
+    EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "admit", "release"}));
+    EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_DURABILITY_UNAVAILABLE}));
+    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_TRUE(wal.appended.empty());
+}
+
+// A WAL below its free-space reserve and a retention store over the cap
+// refuse only after the window, as before it: a late event is still answered
+// CL_ERR_EVENT_TOO_LATE and counted as late, and an event inside the window
+// gets CL_ERR_DURABILITY_FULL. Nothing is appended.
+TEST(KeeperDurableWriter, FullWalOrCapRefusesAfterTheWindow)
+{
+    ensureLogger();
+    Keeper keeper;
+    FakeDurableLog wal;
+    std::atomic<uint64_t> clock{kClockStart};
+    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+
+    // the disk reserve
+    chl::KeeperDurableWriter writer(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    kNoCap);
+    wal.admitAnswer = chl::WalAdmit::Full;
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - kLateNs - 1, 0)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(window.counts().too_late, 1u);
+    EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart, 1)), chl::CL_ERR_DURABILITY_FULL);
+    EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_EVENT_TOO_LATE, chl::CL_ERR_DURABILITY_FULL}));
+
+    // the retained-data cap
+    wal.admitAnswer = chl::WalAdmit::Ok;
+    keeper.retention_store.ingestSealedChunk(77, sealedChunk(77, 1000));
+    uint64_t const retained = keeper.retention_store.unconfirmedByteCount();
+    ASSERT_GT(retained, 0u);
+    chl::KeeperDurableWriter capped(&wal,
+                                    keeper.ingestion_queue,
+                                    keeper.retention_store,
+                                    keeper.data_store,
+                                    window,
+                                    retained - 1);
+    EXPECT_EQ(capped.write("chron", "story", eventAt(kClockStart - kLateNs - 1, 2)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(window.counts().too_late, 2u);
+    EXPECT_EQ(capped.write("chron", "story", eventAt(kClockStart, 3)), chl::CL_ERR_DURABILITY_FULL);
+
+    EXPECT_TRUE(wal.appended.empty());
+    EXPECT_EQ(keeper.ingested(kStory), 0u);
 }

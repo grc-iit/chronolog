@@ -245,9 +245,14 @@ public:
     // Accepted and Durable writes, without retrying or taking a new stamp. For
     // Durable writes, the keeper answers a retry from its WAL, or joins it to
     // the in-flight attempt with the same identity, before it applies the
-    // ingest window; so either refusal means no attempt stored the event and is
-    // never rewritten to CL_ERR_DURABILITY_UNKNOWN even after an unanswered
-    // attempt.
+    // ingest window, and either refusal is never rewritten to
+    // CL_ERR_DURABILITY_UNKNOWN even after an unanswered attempt. A retry
+    // answered CL_ERR_EVENT_TOO_LATE means nothing was stored only while the
+    // keeper still holds an earlier attempt of the event. The keeper forgets
+    // it once the event's chunk is confirmed (archived by the grapher or
+    // extracted); after that a retry can get CL_ERR_EVENT_TOO_LATE although an
+    // earlier unanswered attempt stored the event. A short budget of
+    // attempts * timeout_ms makes that unlikely.
     //
     // The default implementation sends Accepted through log_event(record) and
     // answers CL_ERR_DURABILITY_UNAVAILABLE to Durable, sending nothing.
