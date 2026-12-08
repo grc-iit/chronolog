@@ -15,6 +15,7 @@ target_include_directories(chrono_keeper PRIVATE
 target_sources(chrono_keeper PRIVATE
     src/ChronoKeeperInstance.cpp
     src/ChronoKeeperConfiguration.cpp
+    src/AdmissionFloorFile.cpp
     src/AdmissionWindow.cpp
     src/KeeperStoryPipeline.cpp
     src/KeeperDataStore.cpp

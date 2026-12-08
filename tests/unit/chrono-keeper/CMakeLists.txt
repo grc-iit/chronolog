@@ -20,6 +20,22 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_admission_window_test DESTINATION tests)
 endif()
 
+add_executable(keeper_admission_floor_file_test
+    chrono_keeper_admission_floor_file_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionFloorFile.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalFileSink.cpp
+)
+target_include_directories(keeper_admission_floor_file_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_admission_floor_file_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+set_target_properties(keeper_admission_floor_file_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-admission-floor-file)
+gtest_discover_tests(keeper_admission_floor_file_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 20)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_admission_floor_file_test DESTINATION tests)
+endif()
+
 add_executable(keeper_pending_events_test
     chrono_keeper_pending_events_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp

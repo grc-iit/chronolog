@@ -21,15 +21,7 @@
 namespace chl = chronolog;
 namespace tl = thallium;
 
-uint64_t chronolog::KeeperDataStore::wallTimeNs() const
-{
-    if(clock)
-        return clock();
-    auto elapsed = std::chrono::system_clock::now().time_since_epoch();
-    return elapsed <= decltype(elapsed)::zero()
-                   ? 0
-                   : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-}
+uint64_t chronolog::KeeperDataStore::wallTimeNs() const { return clock ? clock() : keeperWallTimeNs(); }
 
 uint64_t chronolog::KeeperDataStore::retirementCutoff(uint64_t stop_time) const
 {

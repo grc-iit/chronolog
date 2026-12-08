@@ -6,10 +6,16 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <utility>
 
 namespace chronolog
 {
+
+inline constexpr char keeperTestClockOffsetEnv[] = "CHRONOLOG_KEEPER_TEST_CLOCK_OFFSET_SECS";
+// Read once at keeper startup. An unset variable leaves seconds empty.
+bool configureKeeperTestClockOffset(std::optional<int64_t>& seconds);
+uint64_t keeperWallTimeNs();
 
 enum class IngestMode : uint8_t
 {
@@ -70,6 +76,7 @@ public:
     // In Reject, read the admission floor before this scan and pending events after it.
     uint64_t lowestRegistered() const;
     uint64_t floor() const;
+    uint64_t clockFloor() const;
     void raiseFloor(uint64_t at_least);
     IngestMode mode() const { return ingestMode; }
     uint64_t earlyBound() const { return earlyNs; }
