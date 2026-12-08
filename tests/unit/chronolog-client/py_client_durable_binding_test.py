@@ -50,6 +50,32 @@ check(m.StoryHandle.log_event(fake, "x", durable) == (2, 42),
       "trampoline did not reach the Python override with options")
 
 
+# Ingest-window refusal codes (-14 too late, -15 too early) pass through
+# StoryHandle.log_event(record, options) as plain Python ints with event_time 0
+# for both Accepted and Durable writes.
+class WindowRefusalHandle(m.StoryHandle):
+    def __init__(self, code):
+        m.StoryHandle.__init__(self)
+        self.code = code
+
+    def log_event(self, record, options=None):
+        if options is None:
+            return 0
+        return (self.code, 0)
+
+
+accepted = m.LogEventOptions()
+for code in (-14, -15):
+    refusing = WindowRefusalHandle(code)
+    for label, opts in (("Accepted", accepted), ("Durable", durable)):
+        status, event_time = m.StoryHandle.log_event(refusing, "x", opts)
+        check(type(status) is int and status == code,
+              "%s refusal returned %r (%s), want %d" % (label, status, type(status), code))
+        check(event_time == 0, "%s refusal event_time was %r, want 0" % (label, event_time))
+    check(m.StoryHandle.log_event(refusing, "x") == 0,
+          "one-argument log_event did not return 0 for code %d" % code)
+
+
 # A subclass written before the options overload overrides only
 # log_event(self, log_string). log_event(record, options) runs the default
 # C++ body, which sends Accepted through that override and answers Durable

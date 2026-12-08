@@ -177,6 +177,12 @@ public:
                 switch(sendOnce(operation, chronicle, story, event, timeoutMs, code))
                 {
                     case Outcome::Answered:
+                        // The keeper answers a retry from its WAL, or joins it
+                        // to the in-flight attempt with the same identity,
+                        // before it applies the ingest window; so
+                        // CL_ERR_EVENT_TOO_LATE and CL_ERR_EVENT_TOO_EARLY mean
+                        // no earlier attempt stored the event and pass through
+                        // unchanged without retrying.
                         if(mayBeStored && (code == CL_ERR_DURABILITY_UNAVAILABLE || code == CL_ERR_DURABILITY_FULL))
                             code = CL_ERR_DURABILITY_UNKNOWN;
                         return {CL_SUCCESS, true, code};

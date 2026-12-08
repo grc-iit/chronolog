@@ -191,6 +191,9 @@ public:
     // Acknowledged means Keeper acceptance, not archive or disk durability.
     // A stamped identity is retained even when the outcome is uncertain. Never
     // retry an Unconfirmed result as though the Keeper rejected the event.
+    // When the Keeper refuses an event (including CL_ERR_EVENT_TOO_LATE and
+    // CL_ERR_EVENT_TOO_EARLY), returns {code, AppendOutcome::Rejected,
+    // timestamp, event_index} without retrying or taking a new stamp.
     // Legacy subclasses cannot supply an index or distinguish a zero result.
     // Their overridden code must cooperate with the caller's deadline.
     virtual AppendResult append_event(std::string const& payload)
@@ -236,6 +239,15 @@ public:
     // second event with a new identity. With that code event_time is still the
     // event's timestamp, so the caller can check later whether it was stored;
     // every other failure leaves event_time 0.
+    //
+    // A keeper ingest-window refusal (CL_ERR_EVENT_TOO_LATE or
+    // CL_ERR_EVENT_TOO_EARLY) is returned as-is with event_time 0 for both
+    // Accepted and Durable writes, without retrying or taking a new stamp. For
+    // Durable writes, the keeper answers a retry from its WAL, or joins it to
+    // the in-flight attempt with the same identity, before it applies the
+    // ingest window; so either refusal means no attempt stored the event and is
+    // never rewritten to CL_ERR_DURABILITY_UNKNOWN even after an unanswered
+    // attempt.
     //
     // The default implementation sends Accepted through log_event(record) and
     // answers CL_ERR_DURABILITY_UNAVAILABLE to Durable, sending nothing.
