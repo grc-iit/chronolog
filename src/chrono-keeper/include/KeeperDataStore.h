@@ -2,6 +2,8 @@
 #define KEEPER_DATA_STORE_H
 
 #include <algorithm>
+#include <atomic>
+#include <limits>
 #include <vector>
 #include <list>
 #include <map>
@@ -103,20 +105,11 @@ public:
 
     // Zero means no bound with the window unset or Off. When sealing a
     // pipeline, hold dataStoreMutex to keep its handle attached.
-    uint64_t sealBound(StoryId story_id)
-    {
-        if(!usesAdmissionWindow())
-            return 0;
+    uint64_t sealBound(StoryId story_id);
 
-        // AdmissionWindow::raiseToClock raises the floor before
-        // lowestRegistered scans the registrations: a check the scan misses
-        // read the raised floor. If the scan misses a released ticket, read
-        // the queues after its enqueue.
-        auto floor = admissionWindow->raiseToClock();
-        auto registered = admissionWindow->lowestRegistered();
-        auto pending = theIngestionQueue.oldestPendingTime(story_id);
-        return std::min({floor, registered, pending});
-    }
+    // Sample before fetching retained chunks, with the retention lock released.
+    uint64_t sealedFrontier(StoryId story_id);
+    void setFrontierCeiling(uint64_t ceiling); // 0: no claim (restart gate closed)
 
     void extractDecayedStoryChunks();
 
@@ -177,6 +170,8 @@ private:
     KeeperChunkRetentionStore& theTailStore;
     AdmissionWindow* const admissionWindow; // The owner keeps the window alive through collection.
     AdmissionWindow::Clock const clock;
+    std::atomic<uint64_t> registrationFrontier{0};
+    std::atomic<uint64_t> frontierCeiling{std::numeric_limits<uint64_t>::max()};
 
     uint32_t story_chunk_size;
     uint32_t story_chunk_duration_secs;
@@ -209,6 +204,9 @@ private:
     // named recovery chunk. Grows with the number of distinct retired stories;
     // a bounded cache is a possible future refinement.
     std::unordered_map<StoryId, std::pair<ChronicleName, StoryName>> retiredStoryNames;
+    // Guarded by dataStoreMutex. Created with a pipeline and kept after
+    // retirement and destroy because the same names reuse the same story id.
+    std::unordered_map<StoryId, uint64_t> sealedFrontierHighWater;
 };
 
 } // namespace chronolog

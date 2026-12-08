@@ -69,7 +69,7 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
 
     auto timeline_start_point = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>{}
                                 // epoch_time_point{};
-                                + std::chrono::nanoseconds(TimelineStart());
+                                + std::chrono::nanoseconds(timelineStartLocked());
     std::time_t time_t_story_start = std::chrono::high_resolution_clock::to_time_t(timeline_start_point);
     auto timeline_end_point = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>{} +
                               std::chrono::nanoseconds(TimelineEnd());
@@ -79,7 +79,7 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
              storyId,
              chronicleName,
              storyName,
-             TimelineStart(),
+             timelineStartLocked(),
              TimelineEnd(),
              std::ctime(&time_t_story_start),
              std::ctime(&time_t_story_end),
@@ -165,24 +165,24 @@ std::map<uint64_t, chronolog::StoryChunk*>::iterator chronolog::KeeperStoryPipel
     // prepend a storyChunk at the begining of  storyTimeline and return the iterator to the new node
 #ifdef TRACE_CHUNKING
     std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds> epoch_time_point{};
-    auto chunk_start_point = epoch_time_point + std::chrono::nanoseconds(TimelineStart() - chunkGranularity);
+    auto chunk_start_point = epoch_time_point + std::chrono::nanoseconds(timelineStartLocked() - chunkGranularity);
     std::time_t time_t_chunk_start = std::chrono::high_resolution_clock::to_time_t(chunk_start_point);
-    auto chunk_end_point = epoch_time_point + std::chrono::nanoseconds(TimelineStart());
+    auto chunk_end_point = epoch_time_point + std::chrono::nanoseconds(timelineStartLocked());
     std::time_t time_t_chunk_end = std::chrono::high_resolution_clock::to_time_t(chunk_end_point);
     LOG_TRACE("[KeeperStoryPipeline] Prepending new chunk for StoryID={} timeline {}-{} prepend_chunk {}-{}",
               storyId,
-              TimelineStart(),
+              timelineStartLocked(),
               TimelineEnd(),
               std::ctime(&time_t_chunk_start),
               std::ctime(&time_t_chunk_end));
 #endif
-    auto result = storyTimelineMap.insert(
-            std::pair<uint64_t, chronolog::StoryChunk*>(TimelineStart() - chunkGranularity,
-                                                        new chronolog::StoryChunk(chronicleName,
-                                                                                  storyName,
-                                                                                  storyId,
-                                                                                  TimelineStart() - chunkGranularity,
-                                                                                  TimelineStart())));
+    auto result = storyTimelineMap.insert(std::pair<uint64_t, chronolog::StoryChunk*>(
+            timelineStartLocked() - chunkGranularity,
+            new chronolog::StoryChunk(chronicleName,
+                                      storyName,
+                                      storyId,
+                                      timelineStartLocked() - chunkGranularity,
+                                      timelineStartLocked())));
     if(!result.second)
     {
         return storyTimelineMap.end();
@@ -205,7 +205,7 @@ std::map<uint64_t, chronolog::StoryChunk*>::iterator chronolog::KeeperStoryPipel
     std::time_t time_t_chunk_end = std::chrono::high_resolution_clock::to_time_t(chunk_end_point);
     LOG_TRACE("[KeeperStoryPipeline] Appending new chunk for StoryID={} timeline {}-{} new_chunk {}-{}",
               storyId,
-              TimelineStart(),
+              timelineStartLocked(),
               TimelineEnd(),
               time_t_chunk_start,
               time_t_chunk_end);
@@ -306,70 +306,52 @@ bool chronolog::KeeperStoryPipeline::findActiveEvent(chronolog::EventSequence co
     return true;
 }
 
+uint64_t chronolog::KeeperStoryPipeline::TimelineStart() const
+{
+    std::lock_guard lock(sequencingMutex);
+    return timelineStartLocked();
+}
+
 void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_time)
 {
 #ifdef TRACE_CHUNK_EXTRACTION
-    auto current_point = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>{}
-                         // epoch_time_point{};
-                         + std::chrono::nanoseconds(current_time);
-    std::time_t time_t_current_time = std::chrono::high_resolution_clock::to_time_t(current_point);
-    uint64_t head_chunk_end_time = (*storyTimelineMap.begin()).second->getEndTime();
-    auto decay_point = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>{}
-                       // epoch_time_point{};
-                       + std::chrono::nanoseconds(head_chunk_end_time + acceptanceWindow);
-    std::time_t time_t_decay = std::chrono::high_resolution_clock::to_time_t(decay_point);
-    LOG_TRACE("[KeeperStoryPipeline] StoryID: {} - Current time: {} - Timeline size: {} - Head chunk decay time: {}",
-              storyId,
-              std::ctime(&time_t_current_time),
-              storyTimelineMap.size(),
-              std::ctime(&time_t_decay));
-#endif
-
-    while(current_time >= acceptanceWindow + (*storyTimelineMap.begin()).second->getEndTime())
     {
-        StoryChunk* extractedChunk = nullptr;
-
-        {
-            // lock the TimelineMap & check that the decayed storychunk is still there
-            // with the loop's own test: a stricter one here would leave a
-            // chunk ending exactly current_time - acceptanceWindow in place
-            // and the loop would never end
-            std::lock_guard<std::mutex> lock(sequencingMutex);
-            if(current_time >= acceptanceWindow + (*storyTimelineMap.begin()).second->getEndTime())
-            {
-                extractedChunk = (*storyTimelineMap.begin()).second;
-                storyTimelineMap.erase(storyTimelineMap.begin());
-                if(storyTimelineMap.size() < 2)
-                //keep at least 2 chunks in the map of active pipeline as merging relies on it ...
-                {
-                    appendStoryChunk();
-                }
-            }
-        }
-
-        if(extractedChunk != nullptr)
-        {
-#ifdef TRACE_CHUNK_EXTRACTION
-            LOG_TRACE("[KeeperStoryPipeline] StoryID: {} - Extracted chunk with start time {} is empty: {}",
-                      storyId,
-                      extractedChunk->getStartTime(),
-                      (extractedChunk->empty() ? "Yes" : "No"));
+        std::lock_guard lock(sequencingMutex);
+        auto current_point = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>{} +
+                             std::chrono::nanoseconds(current_time);
+        std::time_t time_t_current_time = std::chrono::high_resolution_clock::to_time_t(current_point);
+        uint64_t head_chunk_end_time = storyTimelineMap.begin()->second->getEndTime();
+        auto decay_point = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>{} +
+                           std::chrono::nanoseconds(head_chunk_end_time + acceptanceWindow);
+        std::time_t time_t_decay = std::chrono::high_resolution_clock::to_time_t(decay_point);
+        LOG_TRACE(
+                "[KeeperStoryPipeline] StoryID: {} - Current time: {} - Timeline size: {} - Head chunk decay time: {}",
+                storyId,
+                std::ctime(&time_t_current_time),
+                storyTimelineMap.size(),
+                std::ctime(&time_t_decay));
+    }
 #endif
-            if(extractedChunk->empty())
-            { // there's no need to carry an empty chunk any further...
-                delete extractedChunk;
-            }
-            else
-            {
-                // Hand the sealed chunk to the retention store. It takes
-                // ownership, indexes the events into the per-story last-N tail
-                // (tail reads are served from keeper memory) and stashes the
-                // pointer to the extraction queue immediately (ship-on-seal);
-                // the payload is retained until the grapher's persisted
-                // watermark confirms it durable.
-                theTailStore.ingestSealedChunk(storyId, extractedChunk);
-            }
-        }
+
+    for(;;)
+    {
+        std::lock_guard lock(sequencingMutex);
+        auto head = storyTimelineMap.begin();
+        if(current_time < acceptanceWindow + head->second->getEndTime())
+            break;
+
+        auto* chunk = head->second;
+        storyTimelineMap.erase(head);
+        if(storyTimelineMap.size() < 2)
+            appendStoryChunk();
+
+#ifdef TRACE_CHUNK_EXTRACTION
+        LOG_TRACE("[KeeperStoryPipeline] StoryID: {} - Extracted chunk with start time {} is empty: {}",
+                  storyId,
+                  chunk->getStartTime(),
+                  chunk->empty() ? "Yes" : "No");
+#endif
+        theTailStore.ingestSealedChunk(storyId, chunk);
     }
 #ifdef TRACE_CHUNK_EXTRACTION
     LOG_TRACE("[KeeperStoryPipeline] Extracting decayed chunks for StoryID={}. Queue size: {}",
@@ -382,18 +364,17 @@ void chronolog::KeeperStoryPipeline::sealStoryChunksThrough(uint64_t bound)
 {
     for(;;)
     {
-        StoryChunk* chunk;
-        {
-            std::lock_guard<std::mutex> lock(sequencingMutex);
-            auto head = storyTimelineMap.begin();
-            if(head->second->getEndTime() > bound)
-                return;
+        // TimelineStart takes this lock, so the erased chunk must reach
+        // retention before a reader can see the next chunk's start.
+        std::lock_guard lock(sequencingMutex);
+        auto head = storyTimelineMap.begin();
+        if(head->second->getEndTime() > bound)
+            return;
 
-            chunk = head->second;
-            storyTimelineMap.erase(head);
-            if(storyTimelineMap.size() < 2)
-                appendStoryChunk();
-        }
+        auto* chunk = head->second;
+        storyTimelineMap.erase(head);
+        if(storyTimelineMap.size() < 2)
+            appendStoryChunk();
         theTailStore.ingestSealedChunk(storyId, chunk);
     }
 }
@@ -436,10 +417,10 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
         event = event_deque.front();
         LOG_DEBUG("[KeeperStoryPipeline] StoryID: {} [Start: {}, End: {}]: Merging event time: {}",
                   storyId,
-                  TimelineStart(),
+                  timelineStartLocked(),
                   TimelineEnd(),
                   event.time());
-        if(TimelineStart() <= event.time() && event.time() < TimelineEnd())
+        if(timelineStartLocked() <= event.time() && event.time() < TimelineEnd())
         {
             // we expect the events in the deque to be mostly monotonous
             // so we'd try the most recently used chunk first and only look for the new chunk
@@ -489,7 +470,7 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
             LOG_ERROR("[KeeperStoryPipeline] StoryID={} late_merge: discarding event {} before timeline start {}",
                       storyId,
                       event.time(),
-                      TimelineStart());
+                      timelineStartLocked());
             discardEvent(event, /*late_merge=*/true);
         }
         else
@@ -498,21 +479,21 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
             // we need (1) to extend the pipeline into the past by prepending the story chunks and (2) to increase the acceptance window so that we don't have to keep prepending story chunks for the slow client - chrono_keeper connection case...
             LOG_DEBUG("[KeeperStoryPipeline] StoryId {} timeline {}-{} : delayed event {} - need to prepend chunks ",
                       storyId,
-                      TimelineStart(),
+                      timelineStartLocked(),
                       TimelineEnd(),
                       event.time());
 
             //we also increase the acceptance window for the slow story environment so that we do not have to keep prepending StoryChunks
             // and deal with auxiliary files if recording of this particular Story turns to be slow...
-            acceptanceWindow = (TimelineStart() - event.time()) + 3000; //current delay + 3 microseconds buffer
+            acceptanceWindow = (timelineStartLocked() - event.time()) + 3000; //current delay + 3 microseconds buffer
 
             LOG_INFO("[KeeperStoryPipeline] StoryId {} timeline {}-{} : increased acceptanceWindow to {} seconds",
                      storyId,
-                     TimelineStart(),
+                     timelineStartLocked(),
                      TimelineEnd(),
                      acceptanceWindow / 1000000000);
 
-            while(event.time() < TimelineStart())
+            while(event.time() < timelineStartLocked())
             {
                 chunk_to_merge_iter = chl::KeeperStoryPipeline::prependStoryChunk();
                 if(chunk_to_merge_iter == storyTimelineMap.end())

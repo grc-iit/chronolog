@@ -48,6 +48,20 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_frontier_seal_test DESTINATION tests)
 endif()
 
+add_executable(keeper_sealed_frontier_test
+    chrono_keeper_sealed_frontier_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_sealed_frontier_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_sealed_frontier_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+set_target_properties(keeper_sealed_frontier_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-sealed-frontier)
+gtest_discover_tests(keeper_sealed_frontier_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 30)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_sealed_frontier_test DESTINATION tests)
+endif()
+
 # KeeperRecordingService's admission check (GTest) — record_event refuses an
 # event outside the ingest window without queueing it and keeps an admitted
 # event's registration until it is queued. Over ofi+sockets and ofi+tcp on
