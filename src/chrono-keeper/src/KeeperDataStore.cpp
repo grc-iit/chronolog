@@ -228,6 +228,11 @@ void chronolog::KeeperDataStore::extractDecayedStoryChunks()
 {
     bool const use_bound = usesAdmissionWindow();
     uint64_t const current_time = use_bound ? 0 : wallTimeNs();
+    // Raise the floor on every pass, in both modes and with no story
+    // recorded, so off counts the same refusals reject makes after an idle
+    // period and a backward clock step.
+    if(admissionWindow != nullptr)
+        admissionWindow->raiseToClock();
     std::lock_guard storeLock(dataStoreMutex);
     LOG_DEBUG("[KeeperDataStore] Initiating extraction of decayed story chunks. Current state={}, Active "
               "KeeperStoryPipelines={}, PipelinesWaitingForExit={}, ThreadID={}",

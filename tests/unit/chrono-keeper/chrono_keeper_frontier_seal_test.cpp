@@ -401,4 +401,39 @@ TEST_F(KeeperFrontierSeal, OffStillPrependsWidensAndRetires)
     EXPECT_EQ(queue.ingestCounters().counts(story).late_merges, 0u);
     EXPECT_EQ(queue.ingestCounters().counts(story).discards, 0u);
 }
+
+// Off counts what reject would refuse. Reject raises its floor on every seal
+// pass, so after an idle minute and a clock step back it still refuses an
+// event stamped before that minute. Off must count that event as too late.
+TEST_F(KeeperFrontierSeal, OffRaisesTheFloorOnIdlePassesAsRejectDoes)
+{
+    chl::AdmissionWindow off(chl::IngestMode::Off, late, early, [this] { return now.load(); });
+    chl::KeeperDataStore offStore{queue, extraction, tail, 4096, chunkSeconds, 15, 300, 300, &off, [this] {
+                                      return now.load();
+                                  }};
+    // The fixture's store records story on the shared queue; this one records another.
+    chl::StoryId const offStory = story + 1;
+    ASSERT_EQ(offStore.startStoryRecording("chronicle", "off story", offStory, start), chl::CL_SUCCESS);
+    startStory();
+
+    now = start + 60 * second + 1;
+    offStore.extractDecayedStoryChunks();
+    store.extractDecayedStoryChunks();
+    EXPECT_EQ(window.floor(), start + 60 * second + 1 - late);
+    EXPECT_EQ(off.floor(), window.floor());
+
+    now = start + 10 * second;
+    uint64_t const stamped = start + 20 * second;
+    chl::Admission classification = chl::Admission::Admitted;
+    auto [decision, ticket] = off.check(stamped, &classification);
+    EXPECT_EQ(decision, chl::Admission::Admitted);
+    EXPECT_EQ(classification, chl::Admission::TooLate);
+    auto [rejected, rejectTicket] = window.check(stamped);
+    EXPECT_EQ(rejected, chl::Admission::TooLate);
+
+    ASSERT_EQ(offStore.stopStoryRecording(offStory), chl::CL_SUCCESS);
+    now = start + 200 * second;
+    offStore.retireDecayedPipelines();
+    EXPECT_FALSE(queue.hasStoryIngestionHandle(offStory));
+}
 } // namespace
