@@ -43,7 +43,7 @@ docker compose version
 ### Step 1: Pull ChronoLog Docker Image
 
 ```bash
-docker pull ghcr.io/grc-iit/chronolog:v3.6.0
+docker pull ghcr.io/grc-iit/chronolog:v3.7.0
 ```
 
 ### Step 2: Download the Deployment Script
@@ -51,7 +51,7 @@ docker pull ghcr.io/grc-iit/chronolog:v3.6.0
 Retrieve the dynamic deployment script and make it executable:
 
 ```bash
-wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/heads/develop/docker/dynamic_deploy.sh
+wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/tags/v3.7.0/docker/dynamic_deploy.sh
 ```
 
 ```bash
@@ -63,7 +63,7 @@ chmod +x dynamic_deploy.sh
 **Default deployment (1 of each component):**
 
 ```bash
-./dynamic_deploy.sh
+./dynamic_deploy.sh -i ghcr.io/grc-iit/chronolog:v3.7.0
 ```
 
 **Customized deployment:**
@@ -78,7 +78,7 @@ Use flags for a custom setup:
 Example:
 
 ```bash
-./dynamic_deploy.sh -n 7 -k 2 -g 2 -p 2
+./dynamic_deploy.sh -i ghcr.io/grc-iit/chronolog:v3.7.0 -n 7 -k 2 -g 2 -p 2
 ```
 
 This example will deploy a Docker instance for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
