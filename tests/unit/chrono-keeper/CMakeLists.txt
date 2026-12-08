@@ -8,6 +8,17 @@ include(GoogleTest)
 # chrono_keeper unit tests
 #------------------------------------------------------------------------------
 
+add_executable(keeper_admission_window_test
+    admission_window_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+)
+target_include_directories(keeper_admission_window_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_admission_window_test PRIVATE GTest::gtest_main thallium)
+gtest_discover_tests(keeper_admission_window_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 20)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_admission_window_test DESTINATION tests)
+endif()
+
 # KeeperChunkRetentionStore (GTest) — header-only store, no network needed
 add_executable(keeper_retention_store_test
     chrono_keeper_retention_store_test.cpp
