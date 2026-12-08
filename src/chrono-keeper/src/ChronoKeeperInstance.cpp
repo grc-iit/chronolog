@@ -542,7 +542,9 @@ int main(int argc, char** argv)
                                    [writer = data->durableWriter.get()](chl::ChronicleName const& chronicle,
                                                                         chl::StoryName const& story,
                                                                         chl::LogEvent const& event)
-                                   { return writer->write(chronicle, story, event); })
+                                   { return writer->write(chronicle, story, event); },
+                                   {},
+                                   [store = &data->store](chl::StoryId story) { return store->sealedFrontier(story); })
                                    ? chl::CL_SUCCESS
                                    : chl::CL_ERR_UNKNOWN;
                 },

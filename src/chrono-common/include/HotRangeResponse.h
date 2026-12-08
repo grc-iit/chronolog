@@ -20,6 +20,14 @@ namespace chronolog
 // written (acknowledged, and its receipt settled; see ChunkReceipt.h).
 // known_W and hot_floor decide where the player splits the replay between
 // the archive and the keepers; see HotRangeSplit.h.
+//
+// For every event of the story in [start, end) below final_below that this
+// keeper holds or will hold, the reply has it, or it is already visible in
+// the archive (fetchRange leaves out archive-visible events below known_W,
+// and the keeper frees a chunk only after that). The exception is a story
+// the grapher destroyed, where dropStory frees chunks that were never
+// written. It says nothing about events outside [start, end). 0 means no
+// claim: mode off, the restart gate, or a truncated reply.
 struct HotRangeResponse
 {
     std::vector<LogEvent> events;             // ascending EventSequence order
@@ -27,6 +35,7 @@ struct HotRangeResponse
     uint64_t hot_floor = UINT64_MAX;          // oldest retained tick; UINT64_MAX if none retained
     uint64_t known_W = 0;                     // keeper's last-seen persisted watermark (0 if none)
     bool truncated = false;                   // max_events cap hit; caller may re-request with a higher start
+    uint64_t final_below = 0;                 // keeper's sealed frontier for the story; 0 means no claim
     // Set by the player, not the keeper, and so not serialized: false means the
     // keeper never answered (timeout, RPC error, or no client for it). Its
     // known_W and everything it has already freed are then unknown, which the
@@ -41,6 +50,7 @@ struct HotRangeResponse
         serT & hot_floor;
         serT & known_W;
         serT & truncated;
+        serT & final_below;
     }
 };
 

@@ -62,6 +62,33 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_sealed_frontier_test DESTINATION tests)
 endif()
 
+# HotRangeResponse::final_below and KeeperRecordingService::story_range_fetch
+# (GTest) — wire serialization round trip, sampling before the retention
+# snapshot, truncation, mode Off, restart gate, and concurrent sealing/retirement.
+add_executable(keeper_final_below_test
+    chrono_keeper_final_below_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_final_below_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+target_link_libraries(keeper_final_below_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+)
+set_target_properties(keeper_final_below_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-final-below)
+gtest_discover_tests(keeper_final_below_test TEST_PREFIX "Unit_ChronoKeeper_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_final_below_test DESTINATION tests)
+endif()
+
 # KeeperRecordingService's admission check (GTest) — record_event refuses an
 # event outside the ingest window without queueing it and keeps an admitted
 # event's registration until it is queued. Over ofi+sockets and ofi+tcp on

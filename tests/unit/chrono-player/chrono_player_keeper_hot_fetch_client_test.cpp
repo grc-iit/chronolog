@@ -54,6 +54,13 @@ TEST(HotFetchPhaseDeadline, DoesNotExtendAnEarlierReplayExpiry)
     EXPECT_EQ(replay.expiresAt(), phase.expiresAt());
 }
 
+TEST(HotFetchUnanswered, ReportsZeroFinalBelow)
+{
+    chl::HotRangeResponse const response = chl::KeeperHotFetchClient::unansweredResponse();
+    EXPECT_FALSE(response.answered);
+    EXPECT_EQ(response.final_below, 0u);
+}
+
 namespace
 {
 constexpr uint16_t kLiveKeeperProvider = 21;
@@ -118,6 +125,7 @@ public:
         }
         chl::HotRangeResponse response;
         response.hot_floor = 0;
+        response.final_below = 500;
         request.respond(response);
         replies++;
         active--;
@@ -157,7 +165,9 @@ protected:
                 // a keeper without a WAL; these tests make no
                 // durable writes
                 [](chl::ChronicleName const&, chl::StoryName const&, chl::LogEvent const&)
-                { return chl::CL_ERR_DURABILITY_UNAVAILABLE; });
+                { return chl::CL_ERR_DURABILITY_UNAVAILABLE; },
+                {},
+                [this](chl::StoryId) { return liveFrontier.load(); });
         hungKeeper = std::make_unique<HungKeeper>(*keeperEngine, kHungKeeperProvider);
     }
 
@@ -196,6 +206,7 @@ protected:
     chl::IngestionQueue ingestionQueue;
     chl::StoryChunkExtractionQueue extractionQueue;
     chl::KeeperChunkRetentionStore retentionStore{extractionQueue, 0};
+    std::atomic<uint64_t> liveFrontier{200};
     std::unique_ptr<tl::engine> keeperEngine;
     std::unique_ptr<tl::engine> playerEngine;
     unsigned runtimeCapacity = 2;
@@ -219,6 +230,7 @@ TEST_P(KeeperHotFetch, LiveKeeperReturnsItsRetainedRange)
     ASSERT_EQ(response.unconfirmed_events.size(), 1u);
     EXPECT_EQ(response.unconfirmed_events.front().time(), 150u);
     EXPECT_EQ(response.hot_floor, 150u);
+    EXPECT_EQ(response.final_below, 200u);
 }
 
 // Two replays can race to create the client of one keeper; the player keeps one
@@ -297,6 +309,7 @@ TEST_P(KeeperHotFetch, HungKeeperCostsTheDeadlineAndDropsOutOfTheMin)
     // the player has to tell this apart from a keeper that holds nothing: this
     // keeper's watermark is unknown, and what it has already freed with it
     EXPECT_FALSE(response.answered);
+    EXPECT_EQ(response.final_below, 0u);
 }
 
 // The keeper holds the fetch without answering. The timed forward is
