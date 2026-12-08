@@ -82,7 +82,7 @@ endif()
 
 # IngestWindowConfig (GTest): the keeper's ingest window mode and bounds
 add_executable(ingest_window_config_test
-    ingest_window_config_test.cpp
+    chrono_common_ingest_window_config_test.cpp
 )
 
 target_include_directories(ingest_window_config_test PRIVATE
