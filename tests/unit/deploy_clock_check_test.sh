@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Checks the deploy-time clock warning in deploy_cluster.sh. Stub timedatectl
 # and chronyc binaries on PATH cover a synchronized host, an unsynchronized
-# host, a chrony offset below and above half of ingest_late_bound_secs, both
-# tools missing, and a timedatectl that prints yes but exits nonzero. The
-# deploy check runs once per host over the ssh stub and always exits 0. The
+# host, a chrony offset below and above half of ingest_late_bound_secs, a
+# chrony Leap status other than Normal, both tools missing, chronyc alone
+# unable to reach its daemon, and a timedatectl that prints yes but exits
+# nonzero. The last three warn that synchronization could not be confirmed.
+# The deploy check runs once per host over the ssh stub, warns for a host ssh
+# cannot reach, and always exits 0. The
 # stub drops stdin, the way ssh -n does, and runs the remote command with
 # /bin/sh.
 set -uo pipefail
@@ -29,7 +32,7 @@ ERR='' INFO='' DEBUG='' WARN='' NC=''
 verbose=false
 # The stubs are separate processes; they read these from the environment.
 export STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.000001 STUB_CHRONY_DIRECTION=slow STUB_CHRONY_FAIL=
-export STUB_NTP_FAIL= STUB_NTP_EXIT=
+export STUB_NTP_FAIL= STUB_NTP_EXIT= STUB_CHRONY_LEAP=Normal
 
 minpath="$fixture/minpath"
 stubs="$fixture/stubs"
@@ -60,6 +63,7 @@ if [[ "${1:-}" == tracking ]]; then
         exit 1
     fi
     printf 'Reference ID    : TEST\n'
+    printf 'Leap status     : %s\n' "${STUB_CHRONY_LEAP:-Normal}"
     printf 'System time     : %s seconds %s of NTP time\n' \
         "${STUB_CHRONY_OFFSET:-0.000001}" "${STUB_CHRONY_DIRECTION:-slow}"
     exit 0
@@ -122,11 +126,37 @@ grep -q '2.6 seconds fast' "$fixture/warn-out" && [[ "$(cat "$fixture/warn-statu
 
 STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=9 STUB_CHRONY_DIRECTION=slow
 warnings_of 5 "$minpath"
-check_quiet "both timedatectl and chronyc missing prints nothing and exits 0"
+[[ "$(grep -c . "$fixture/warn-out")" == 1 ]] &&
+    grep -q 'clock synchronization could not be confirmed' "$fixture/warn-out" &&
+    [[ "$(cat "$fixture/warn-status")" == 0 ]] &&
+    pass "both timedatectl and chronyc missing warns once that synchronization could not be confirmed" ||
+    fail "both timedatectl and chronyc missing warns once that synchronization could not be confirmed: $(cat "$fixture/warn-out")"
+
+STUB_CHRONY_OFFSET=0.000001 STUB_CHRONY_LEAP='Not synchronised'
+warnings_of 5 "$only_chrony:$minpath"
+grep -q 'Leap status: Not synchronised' "$fixture/warn-out" &&
+    ! grep -q 'could not be confirmed' "$fixture/warn-out" &&
+    [[ "$(cat "$fixture/warn-status")" == 0 ]] &&
+    pass "chrony alone with Leap status Not synchronised and a tiny offset warns" ||
+    fail "chrony alone with Leap status Not synchronised and a tiny offset warns: $(cat "$fixture/warn-out")"
+STUB_CHRONY_LEAP=Normal
+
+STUB_CHRONY_OFFSET=0.1
+warnings_of 5 "$only_chrony:$minpath"
+check_quiet "chrony alone with Leap status Normal and a 0.1 s offset does not warn"
+
+STUB_CHRONY_FAIL=1
+warnings_of 5 "$only_chrony:$minpath"
+grep -q 'clock synchronization could not be confirmed' "$fixture/warn-out" &&
+    [[ "$(cat "$fixture/warn-status")" == 0 ]] &&
+    pass "chronyc alone that cannot talk to its daemon warns that synchronization could not be confirmed" ||
+    fail "chronyc alone that cannot talk to its daemon warns that synchronization could not be confirmed: $(cat "$fixture/warn-out")"
+STUB_CHRONY_FAIL=
 
 STUB_CHRONY_OFFSET=4 STUB_CHRONY_DIRECTION=slow
 warnings_of 5 "$only_chrony:$minpath"
 grep -q '4 seconds slow' "$fixture/warn-out" && ! grep -q 'NTPSynchronized' "$fixture/warn-out" &&
+    ! grep -q 'could not be confirmed' "$fixture/warn-out" &&
     [[ "$(cat "$fixture/warn-status")" == 0 ]] &&
     pass "a missing timedatectl still reports a chrony offset and exits 0" ||
     fail "a missing timedatectl still reports a chrony offset and exits 0: $(cat "$fixture/warn-out")"
@@ -210,7 +240,7 @@ nodeLate)
     exit 255
     ;;
 esac
-export STUB_NTP_SYNCHRONIZED STUB_CHRONY_OFFSET STUB_CHRONY_DIRECTION STUB_CHRONY_FAIL STUB_NTP_FAIL
+export STUB_NTP_SYNCHRONIZED STUB_CHRONY_OFFSET STUB_CHRONY_DIRECTION STUB_CHRONY_FAIL STUB_NTP_FAIL STUB_CHRONY_LEAP
 export PATH="${CLOCK_TEST_TOOL_PATH:?}:/usr/bin:/bin"
 exec /bin/sh -c "$*"
 EOF
@@ -261,9 +291,11 @@ grep -q 'NTPSynchronized=no' "$fixture/check-err" &&
 printf 'nodeDown\n' >> "$KEEPER_HOSTS"
 run_check
 grep -q 'nodeLate:' "$fixture/check-err" && grep -q 'nodeDown' "$fixture/ssh-hosts" &&
+    grep -q 'nodeDown: the clock could not be checked; the probe exited with status 255' "$fixture/check-err" &&
+    ! grep -q 'nodeSync:' "$fixture/check-err" &&
     [[ "$(cat "$fixture/check-status")" == 0 ]] &&
-    pass "a host that does not answer does not fail the check" ||
-    fail "a host that does not answer does not fail the check: status=$(cat "$fixture/check-status") $(cat "$fixture/check-err")"
+    pass "a host that does not answer warns and does not fail the check" ||
+    fail "a host that does not answer warns and does not fail the check: status=$(cat "$fixture/check-status") $(cat "$fixture/check-err")"
 
 # A connected probe that stalls. timeout 20s must win over the 60 s sleep,
 # warn, and still contact a host that sorts after nodeStall. nodeLate sorts

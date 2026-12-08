@@ -125,11 +125,15 @@ by more than `ingest_early_bound_secs` (30 s), as too early. See
 keeper and player host files, and prints a warning naming the host when:
 
 - `timedatectl show -p NTPSynchronized --value` does not answer `yes`, or fails;
+- `chronyc tracking` reports a `Leap status` other than `Normal`;
 - `chronyc tracking` reports an offset from NTP above half of `ingest_late_bound_secs`, which it
   reads from the `chrono_keeper` section of the `-f` conf (5 if absent);
-- the check on a host does not finish within 20 s.
+- neither tool confirms that the clock is synchronized, for example neither is installed, or
+  `chronyc` is the only one and cannot reach its daemon;
+- the check on a host does not finish within 20 s, or ssh cannot run it, for example the host does
+  not answer.
 
-A tool that is not installed is skipped, and so is a host that does not answer. The check only warns;
+A tool that is not installed is skipped when the other one confirms synchronization. The check only warns;
 the deployment goes ahead. It does not check client hosts that are in none of those files, and it does
 not run on `--stop`, `--clean`, `--restart-keeper` or `--restart-visor`. `deploy_local.sh` does not
 check clocks.
