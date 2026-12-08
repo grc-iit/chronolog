@@ -1,8 +1,8 @@
-// Client side of tests/integration/keeper_wal_crash_test.sh and
-// keeper_restart_held_test.sh: writes events durable or accepted and prints
-// the identity of each one the keeper acknowledged, or replays a story and
-// prints the identity of every event it returns, so the script can compare
-// the two.
+// Client side of tests/integration/keeper_wal_crash_test.sh,
+// keeper_restart_held_test.sh and ingest_window_test.sh: writes events
+// durable or accepted and prints the identity of each one the keeper
+// acknowledged, or replays a story and prints the identity of every event it
+// returns, so the script can compare the two.
 //
 //   --write <n> --mode durable|accepted [--bytes <n>]
 //       acquires the story, logs <n> events through
@@ -45,6 +45,33 @@
 //       sends one record_event_durable with client id 1 and index 1 straight
 //       to the keeper, without AcquireStory, and prints
 //       "DIRECT <CL_...> <time> 1 1" and then DIRECT_MS <ms the RPC took>.
+//   --send <n> --mode durable|accepted --client-id <id>
+//       [--first-index <i>] [--event-time-offset <ms>] [--timeout-ms <ms>]
+//       --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port>
+//       --keeper-provider <id>
+//       sends <n> crafted events straight to one keeper, as record_event or
+//       record_event_durable, without AcquireStory: client id <id>, indexes
+//       from <i> (default 1), each stamped with the wall clock plus the signed
+//       offset in milliseconds (default 0), the record "<mode> event <index>"
+//       the --write path uses (so --retry-file can resend a durable one). The
+//       client library cannot choose an event time, so this is how a test
+//       sends a late or early event. Prints "SENT <CL_...> <time> <client id>
+//       <index> <story id>" per event, then one SEND_CODE <CL_...> <count> per
+//       code. No answer within --timeout-ms (default 5000, at most 600000)
+//       prints NO_ANSWER for an accepted event and CL_ERR_DURABILITY_UNKNOWN
+//       for a durable one. The offset is at most a day either way, and the
+//       indexes stay in uint32.
+//   --fetch-watch --range-start <ns> --range-end <ns> --until-ns <wall ns>
+//       [--interval-ms <ms>] --keeper-protocol <p> --keeper-ip <ip>
+//       --keeper-port <port> --keeper-provider <id>
+//       calls story_range_fetch for the story's [start, end) on one keeper
+//       every --interval-ms (default 200, at most 60000; the last sleep ends
+//       at <until>) until the wall clock reaches
+//       <until> (at most a day ahead), and prints "FETCH <sent ns> <answered ns> <events> <ids>" per
+//       call: events counts confirmed and unconfirmed ones (-1 when the keeper
+//       did not answer within 2 s), and ids lists them as
+//       "<time>:<client id>:<index>" joined by commas in byte order ("-" for
+//       none). Then FETCH_DONE <calls>.
 //
 // Usage: durable_probe --config <client conf> --chronicle <name> --story <name>
 //                      (--write <n> --mode durable|accepted [--bytes <n>] |
@@ -53,6 +80,12 @@
 //                       [--interval-ms <ms>] [--timeout-ms <ms>] [--attempts <n>] |
 //                       (--retry-file <path> | --direct-write) --keeper-protocol <p>
 //                       --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>)
+//        durable_probe --chronicle <name> --story <name>
+//                      (--send <n> --mode durable|accepted --client-id <id> [--first-index <i>]
+//                       [--event-time-offset <ms>] [--timeout-ms <ms>] |
+//                       --fetch-watch --range-start <ns> --range-end <ns> --until-ns <ns>
+//                       [--interval-ms <ms>])
+//                      --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>
 //
 // The client API does not return an event's index. This client is new and logs
 // nothing else, and every call that returns CL_SUCCESS or a keeper's error took
@@ -60,7 +93,9 @@
 // returns before the index is taken, and CL_ERR_NO_KEEPERS before or after it,
 // so the probe stops at the first call that returns either.
 
+#include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -77,6 +112,7 @@
 #include <thallium.hpp>
 
 #include <ClientConfiguration.h>
+#include <HotRangeResponse.h>
 #include <chronolog_types.h>
 #include <thallium/serialization/stl/string.hpp>
 #include <ServiceId.h>
@@ -99,7 +135,13 @@ void usage(char const* name)
                  " --config <client conf> --loop --stop-file <path> --release-file <path>"
                  " [--interval-ms <ms>] [--timeout-ms <ms>] [--attempts <n>] |"
                  " --retry-file <path> --keeper-protocol <p> --keeper-ip <ip>"
-                 " --keeper-port <port> --keeper-provider <id>)"
+                 " --keeper-port <port> --keeper-provider <id>)\n       "
+              << name
+              << " --chronicle <name> --story <name>"
+                 " (--send <n> --mode durable|accepted --client-id <id> [--first-index <i>]"
+                 " [--event-time-offset <ms>] [--timeout-ms <ms>] |"
+                 " --fetch-watch --range-start <ns> --range-end <ns> --until-ns <ns> [--interval-ms <ms>])"
+                 " --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>"
               << std::endl;
 }
 
@@ -108,6 +150,49 @@ uint64_t wall_clock_ns()
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
             .count();
 }
+
+// Whole-string decimal parses for the --send and --fetch-watch options: an
+// empty value, trailing characters, a value out of [min, max] or one that
+// does not fit the type is refused, so a typo cannot become another time.
+bool parse_signed(char const* text, long long min, long long max, long long& out)
+{
+    if(text == nullptr || (*text != '-' && *text != '+' && (*text < '0' || *text > '9')))
+    {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    long long const value = std::strtoll(text, &end, 10);
+    if(errno != 0 || end == text || *end != '\0' || value < min || value > max)
+    {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+// As parse_signed, with no sign accepted: strtoull would wrap "-1" to the
+// largest value.
+bool parse_unsigned(char const* text, unsigned long long max, unsigned long long& out)
+{
+    if(text == nullptr || *text < '0' || *text > '9')
+    {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long const value = std::strtoull(text, &end, 10);
+    if(errno != 0 || end == text || *end != '\0' || value > max)
+    {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+// --event-time-offset and --until-ns stay within a day of the wall clock
+constexpr long long kMaxOffsetMs = 24LL * 3600 * 1000;
+constexpr unsigned long long kMaxAheadNs = 24ULL * 3600 * 1000000000ULL;
 
 // --loop: logs events until stop_file exists, odd calls accepted and even
 // calls durable, then holds the story until release_file exists. Returns the
@@ -162,6 +247,11 @@ int send_durable(tl::remote_procedure& rpc,
     {
         int code = rpc.on(keeper).timed(std::chrono::milliseconds(timeout_ms), chronicle, story, event);
         return code;
+    }
+    // tl::timeout does not derive from tl::exception
+    catch(tl::timeout const&)
+    {
+        return chronolog::CL_ERR_DURABILITY_UNKNOWN;
     }
     catch(tl::exception const&)
     {
@@ -264,6 +354,144 @@ int direct_write(std::string const& chronicle,
     return EXIT_SUCCESS;
 }
 
+// --send: <count> crafted events straight to one keeper, each stamped with the
+// wall clock plus offset_ms, the way a client whose clock or network is that
+// far off would stamp it. The keeper's admission window judges the time.
+int send_crafted(std::string const& chronicle,
+                 std::string const& story,
+                 std::string const& mode,
+                 long count,
+                 chronolog::ClientId client_id,
+                 long first_index,
+                 long offset_ms,
+                 long timeout_ms,
+                 std::string const& protocol,
+                 std::string const& ip,
+                 uint16_t port,
+                 uint16_t provider)
+{
+    if(chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::err, "durable_probe_send") == 1)
+    {
+        return EXIT_FAILURE;
+    }
+    tl::engine engine(protocol + "://" + ip, THALLIUM_CLIENT_MODE, true, 1);
+    bool const durable = (mode == "durable");
+    tl::remote_procedure rpc = engine.define(durable ? "record_event_durable" : "record_event");
+    tl::provider_handle keeper(engine.lookup(protocol + "://" + ip + ":" + std::to_string(port)), provider);
+
+    chronolog::StoryId const story_id = chronolog::storyIdOf(chronicle, story);
+    int64_t const offset_ns = static_cast<int64_t>(offset_ms) * 1000000;
+    std::map<std::string, long> codes;
+    for(long i = 0; i < count; ++i)
+    {
+        uint32_t const index = static_cast<uint32_t>(first_index + i);
+        uint64_t const time = static_cast<uint64_t>(static_cast<int64_t>(wall_clock_ns()) + offset_ns);
+        chronolog::LogEvent event(story_id, time, client_id, index, mode + " event " + std::to_string(index));
+        std::string code_name;
+        if(durable)
+        {
+            int const code = send_durable(rpc, keeper, chronicle, story, event, timeout_ms);
+            code_name = chronolog::to_string_client(code);
+        }
+        else
+        {
+            try
+            {
+                int const code = rpc.on(keeper).timed(std::chrono::milliseconds(timeout_ms), event);
+                code_name = chronolog::to_string_client(code);
+            }
+            catch(tl::timeout const&)
+            {
+                code_name = "NO_ANSWER";
+            }
+            catch(tl::exception const&)
+            {
+                code_name = "NO_ANSWER";
+            }
+        }
+        ++codes[code_name];
+        std::cout << "SENT " << code_name << " " << time << " " << client_id << " " << index << " " << story_id
+                  << std::endl;
+    }
+    for(auto const& [code_name, n]: codes) { std::cout << "SEND_CODE " << code_name << " " << n << std::endl; }
+    return EXIT_SUCCESS;
+}
+
+// --fetch-watch: polls one keeper's story_range_fetch for [range_start,
+// range_end) until the wall clock reaches until_ns, so a script can tell when
+// the keeper sealed the chunk holding the range: the keeper serves only sealed
+// chunks while live_tail_read is false.
+int fetch_watch(std::string const& chronicle,
+                std::string const& story,
+                uint64_t range_start,
+                uint64_t range_end,
+                uint64_t until_ns,
+                long interval_ms,
+                std::string const& protocol,
+                std::string const& ip,
+                uint16_t port,
+                uint16_t provider)
+{
+    if(chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::err, "durable_probe_fetch") == 1)
+    {
+        return EXIT_FAILURE;
+    }
+    tl::engine engine(protocol + "://" + ip, THALLIUM_CLIENT_MODE, true, 1);
+    tl::remote_procedure rpc = engine.define("story_range_fetch");
+    tl::provider_handle keeper(engine.lookup(protocol + "://" + ip + ":" + std::to_string(port)), provider);
+
+    chronolog::StoryId const story_id = chronolog::storyIdOf(chronicle, story);
+    uint64_t const max_events = 1000000;
+    long calls = 0;
+    while(wall_clock_ns() < until_ns)
+    {
+        ++calls;
+        uint64_t const sent = wall_clock_ns();
+        long events = -1;
+        std::vector<std::string> identities;
+        try
+        {
+            chronolog::HotRangeResponse response =
+                    rpc.on(keeper).timed(std::chrono::milliseconds(2000), story_id, range_start, range_end, max_events);
+            for(auto const* part: {&response.events, &response.unconfirmed_events})
+            {
+                for(auto const& event: *part)
+                {
+                    identities.push_back(std::to_string(event.time()) + ":" + std::to_string(event.getClientId()) +
+                                         ":" + std::to_string(event.index()));
+                }
+            }
+            events = static_cast<long>(identities.size());
+        }
+        catch(tl::timeout const&)
+        {
+            identities.clear();
+        }
+        catch(tl::exception const&)
+        {
+            identities.clear();
+        }
+        uint64_t const answered = wall_clock_ns();
+        // the reply's identities in byte order, so a script can compare one
+        // reply with the set it expects as a single string
+        std::sort(identities.begin(), identities.end());
+        std::string joined;
+        for(auto const& identity: identities) { joined += (joined.empty() ? "" : ",") + identity; }
+        std::cout << "FETCH " << sent << " " << answered << " " << events << " " << (joined.empty() ? "-" : joined)
+                  << std::endl;
+        // never sleep past until_ns
+        uint64_t const now = wall_clock_ns();
+        if(now >= until_ns)
+        {
+            break;
+        }
+        uint64_t const pause_ns = std::min<uint64_t>(static_cast<uint64_t>(interval_ms) * 1000000, until_ns - now);
+        std::this_thread::sleep_for(std::chrono::nanoseconds(pause_ns));
+    }
+    std::cout << "FETCH_DONE " << calls << std::endl;
+    return EXIT_SUCCESS;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -289,6 +517,22 @@ int main(int argc, char** argv)
     bool direct = false;
     bool timeout_given = false;
     bool attempts_given = false;
+    bool interval_given = false;
+    long send_count = -1;
+    long long send_client_id = -1;
+    long first_index = 1;
+    long offset_ms = 0;
+    bool bad_number = false;
+    // --interval-ms and --timeout-ms parsed whole; only --send and
+    // --fetch-watch refuse a malformed value, the older modes keep strtol's
+    bool bad_interval = false;
+    bool bad_timeout = false;
+    long long parsed = 0;
+    unsigned long long parsed_u = 0;
+    bool watch = false;
+    unsigned long long range_start = 0;
+    unsigned long long range_end = 0;
+    unsigned long long until_ns = 0;
 
     struct option long_options[] = {{"config", required_argument, nullptr, 'c'},
                                     {"chronicle", required_argument, nullptr, 'r'},
@@ -309,6 +553,14 @@ int main(int argc, char** argv)
                                     {"keeper-port", required_argument, nullptr, 'K'},
                                     {"keeper-provider", required_argument, nullptr, 'V'},
                                     {"direct-write", no_argument, nullptr, 'd'},
+                                    {"send", required_argument, nullptr, 1001},
+                                    {"client-id", required_argument, nullptr, 1002},
+                                    {"first-index", required_argument, nullptr, 1003},
+                                    {"event-time-offset", required_argument, nullptr, 1004},
+                                    {"fetch-watch", no_argument, nullptr, 1005},
+                                    {"range-start", required_argument, nullptr, 1006},
+                                    {"range-end", required_argument, nullptr, 1007},
+                                    {"until-ns", required_argument, nullptr, 1008},
                                     {nullptr, 0, nullptr, 0}};
     int opt;
     while((opt = getopt_long(argc, argv, "c:", long_options, nullptr)) != -1)
@@ -344,9 +596,12 @@ int main(int argc, char** argv)
                 break;
             case 'i':
                 interval_ms = std::strtol(optarg, nullptr, 10);
+                bad_interval = !parse_signed(optarg, 0, 60000, parsed);
+                interval_given = true;
                 break;
             case 't':
                 timeout_ms = std::strtol(optarg, nullptr, 10);
+                bad_timeout = !parse_signed(optarg, 1, 600000, parsed);
                 timeout_given = true;
                 break;
             case 'a':
@@ -374,6 +629,37 @@ int main(int argc, char** argv)
             case 'd':
                 direct = true;
                 break;
+            case 1001:
+                bad_number |= !parse_signed(optarg, 0, 1000000, parsed);
+                send_count = static_cast<long>(parsed);
+                break;
+            case 1002:
+                bad_number |= !parse_signed(optarg, 0, INT64_MAX, parsed);
+                send_client_id = parsed;
+                break;
+            case 1003:
+                bad_number |= !parse_signed(optarg, 0, UINT32_MAX, parsed);
+                first_index = static_cast<long>(parsed);
+                break;
+            case 1004:
+                bad_number |= !parse_signed(optarg, -kMaxOffsetMs, kMaxOffsetMs, parsed);
+                offset_ms = static_cast<long>(parsed);
+                break;
+            case 1005:
+                watch = true;
+                break;
+            case 1006:
+                bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
+                range_start = parsed_u;
+                break;
+            case 1007:
+                bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
+                range_end = parsed_u;
+                break;
+            case 1008:
+                bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
+                until_ns = parsed_u;
+                break;
             default:
                 usage(argv[0]);
                 return EXIT_FAILURE;
@@ -381,16 +667,51 @@ int main(int argc, char** argv)
     }
     bool const write = (write_count >= 0);
     bool const retry = !retry_file.empty();
+    bool const send = (send_count >= 0);
     bool const keeper_given = !keeper_protocol.empty() && !keeper_ip.empty() && keeper_port > 0 &&
                               keeper_port <= 65535 && keeper_provider >= 0 && keeper_provider <= 65535;
     if(chronicle_name.empty() || story_name.empty() ||
-       (int(write) + int(replay) + int(loop) + int(retry) + int(direct)) != 1 ||
+       (int(write) + int(replay) + int(loop) + int(retry) + int(direct) + int(send) + int(watch)) != 1 ||
        (write && ((mode != "durable" && mode != "accepted") || payload_bytes < 0)) ||
        (loop && (stop_file.empty() || release_file.empty() || interval_ms < 0 || timeout_ms <= 0 || attempts <= 0)) ||
-       ((retry || direct) && !keeper_given))
+       bad_number ||
+       (send && ((mode != "durable" && mode != "accepted") || send_client_id < 0 || bad_timeout ||
+                 static_cast<unsigned long long>(first_index) + static_cast<unsigned long long>(send_count) >
+                         static_cast<unsigned long long>(UINT32_MAX) + 1)) ||
+       (watch &&
+        (range_end <= range_start || until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs || bad_interval)) ||
+       ((retry || direct || send || watch) && !keeper_given))
     {
         usage(argv[0]);
         return EXIT_FAILURE;
+    }
+    if(send)
+    {
+        return send_crafted(chronicle_name,
+                            story_name,
+                            mode,
+                            send_count,
+                            static_cast<chronolog::ClientId>(send_client_id),
+                            first_index,
+                            offset_ms,
+                            timeout_given ? timeout_ms : 5000,
+                            keeper_protocol,
+                            keeper_ip,
+                            static_cast<uint16_t>(keeper_port),
+                            static_cast<uint16_t>(keeper_provider));
+    }
+    if(watch)
+    {
+        return fetch_watch(chronicle_name,
+                           story_name,
+                           range_start,
+                           range_end,
+                           until_ns,
+                           interval_given ? interval_ms : 200,
+                           keeper_protocol,
+                           keeper_ip,
+                           static_cast<uint16_t>(keeper_port),
+                           static_cast<uint16_t>(keeper_provider));
     }
     if(retry || direct)
     {
