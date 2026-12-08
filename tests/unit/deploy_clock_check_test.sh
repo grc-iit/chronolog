@@ -27,6 +27,7 @@ ERR='' INFO='' DEBUG='' WARN='' NC=''
 verbose=false
 # The stubs are separate processes; they read these from the environment.
 export STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.000001 STUB_CHRONY_DIRECTION=slow STUB_CHRONY_FAIL=
+export STUB_NTP_FAIL=
 
 minpath="$fixture/minpath"
 stubs="$fixture/stubs"
@@ -38,6 +39,11 @@ for tool in awk sed head; do
 done
 cat > "$stubs/timedatectl" << 'EOF'
 #!/bin/bash
+# Installed, but D-Bus does not answer: empty stdout, noise on stderr, exit 1.
+if [[ -n "${STUB_NTP_FAIL:-}" ]]; then
+    echo "Failed to connect to bus: No such file or directory" >&2
+    exit 1
+fi
 if [[ "${1:-}" == show ]]; then
     printf '%s\n' "${STUB_NTP_SYNCHRONIZED:-yes}"
     exit 0
@@ -135,7 +141,19 @@ warnings_of 5 "$both"
 check_quiet "chronyc that cannot talk to its daemon does not warn and exits 0"
 STUB_CHRONY_FAIL=
 
+STUB_NTP_FAIL=1 STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.1 STUB_CHRONY_DIRECTION=slow
+warnings_of 5 "$both"
+grep -q 'clock synchronization could not be confirmed' "$fixture/warn-out" &&
+    ! grep -q 'chronyc tracking' "$fixture/warn-out" &&
+    [[ "$(cat "$fixture/warn-status")" == 0 ]] &&
+    pass "timedatectl that prints nothing and exits 1 warns and exits 0" ||
+    fail "timedatectl that prints nothing and exits 1 warns and exits 0: $(cat "$fixture/warn-out") err=$(cat "$fixture/warn-err")"
+STUB_NTP_FAIL=
+
 # The deploy loop: one ssh per host, the bound from the conf, never a failure.
+# ssh is a program on PATH, because check_host_clocks runs it under timeout,
+# which cannot see a shell function. The program runs the remote command
+# through /bin/sh, which is dash here, so a $'...' quoted script is refused.
 WORK_DIR="$fixture/work"
 CONF_DIR="$WORK_DIR/conf"
 CONF_FILE="$CONF_DIR/default-chrono-conf.json"
@@ -143,35 +161,46 @@ VISOR_HOSTS="$CONF_DIR/hosts_visor"
 GRAPHER_HOSTS="$CONF_DIR/hosts_grapher"
 KEEPER_HOSTS="$CONF_DIR/hosts_keeper"
 PLAYER_HOSTS="$CONF_DIR/hosts_player"
-mkdir -p "$CONF_DIR"
-ssh() { # -n [-o OPTION]... HOST COMMAND, as check_host_clocks calls it
-    [[ "$1" == -n ]] || return 255
-    shift
-    while [[ "${1:-}" == -o ]]; do
-        shift 2
-    done
-    local host=$1
-    local cmd=$2
-    printf '%s\n' "$host" >> "$fixture/ssh-hosts"
-    if [[ "$host" == nodeDown ]]; then
-        return 255
-    fi
-    case "$host" in
-    nodeSync)
-        STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.1 STUB_CHRONY_DIRECTION=slow
-        ;;
-    nodeLate)
-        STUB_NTP_SYNCHRONIZED=no STUB_CHRONY_OFFSET=3 STUB_CHRONY_DIRECTION=slow
-        ;;
-    *)
-        return 255
-        ;;
+mkdir -p "$CONF_DIR" "$fixture/sshbin"
+export CLOCK_TEST_SSH_LOG="$fixture/ssh-hosts" CLOCK_TEST_TOOL_PATH="$both"
+export CLOCK_TEST_STALL_HOST= CLOCK_TEST_STALL_SECS=60
+cat > "$fixture/sshbin/ssh" << 'EOF'
+#!/bin/bash
+# Stands in for ssh. The remote command is executed by /bin/sh (dash), with
+# this process's stdin as the script bash -s reads.
+log=${CLOCK_TEST_SSH_LOG:?}
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -n) shift ;;
+    -o) shift 2 ;;
+    *) break ;;
     esac
-    export STUB_NTP_SYNCHRONIZED STUB_CHRONY_OFFSET STUB_CHRONY_DIRECTION STUB_CHRONY_FAIL
-    # The remote command is "bash -c <script>", so bash itself has to be on PATH
-    # after the stubs. The stubs stay first, ahead of a real timedatectl or chronyc.
-    PATH="$both:/usr/bin:/bin" bash -c "$cmd" < /dev/null
-}
+done
+host=$1
+shift
+printf '%s\n' "$host" >> "$log"
+if [[ "$host" == nodeDown ]]; then
+    exit 255
+fi
+if [[ -n "${CLOCK_TEST_STALL_HOST:-}" && "$host" == "$CLOCK_TEST_STALL_HOST" ]]; then
+    exec sleep "${CLOCK_TEST_STALL_SECS:-60}"
+fi
+case "$host" in
+nodeSync)
+    STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.1 STUB_CHRONY_DIRECTION=slow STUB_NTP_FAIL=
+    ;;
+nodeLate)
+    STUB_NTP_SYNCHRONIZED=no STUB_CHRONY_OFFSET=3 STUB_CHRONY_DIRECTION=slow STUB_NTP_FAIL=
+    ;;
+*)
+    exit 255
+    ;;
+esac
+export STUB_NTP_SYNCHRONIZED STUB_CHRONY_OFFSET STUB_CHRONY_DIRECTION STUB_CHRONY_FAIL STUB_NTP_FAIL
+export PATH="${CLOCK_TEST_TOOL_PATH:?}:/usr/bin:/bin"
+exec /bin/sh -c "$*"
+EOF
+chmod +x "$fixture/sshbin/ssh"
 
 write_hosts() {
     printf 'nodeSync\n' > "$VISOR_HOSTS"
@@ -187,7 +216,7 @@ run_check() {
     : > "$fixture/ssh-hosts"
     (
         set -e
-        check_host_clocks > "$fixture/check-out" 2> "$fixture/check-err"
+        PATH="$fixture/sshbin:$PATH" check_host_clocks > "$fixture/check-out" 2> "$fixture/check-err"
     )
     echo $? > "$fixture/check-status"
 }
@@ -221,6 +250,23 @@ grep -q 'nodeLate:' "$fixture/check-err" && grep -q 'nodeDown' "$fixture/ssh-hos
     [[ "$(cat "$fixture/check-status")" == 0 ]] &&
     pass "a host that does not answer does not fail the check" ||
     fail "a host that does not answer does not fail the check: status=$(cat "$fixture/check-status") $(cat "$fixture/check-err")"
+
+# A connected probe that stalls. timeout 20s must win over the 60 s sleep,
+# warn, and still check the other host. Under 30 s is the deadline plus slack;
+# 15 s or more shows the probe was not skipped at once.
+write_hosts
+printf 'nodeStall\n' >> "$KEEPER_HOSTS"
+CLOCK_TEST_STALL_HOST=nodeStall
+SECONDS=0
+run_check
+stalled=$SECONDS
+CLOCK_TEST_STALL_HOST=
+[[ "$stalled" -ge 15 && "$stalled" -lt 30 ]] &&
+    grep -q 'nodeStall: the clock could not be checked' "$fixture/check-err" &&
+    grep -q 'nodeLate:' "$fixture/check-err" &&
+    [[ "$(cat "$fixture/check-status")" == 0 ]] &&
+    pass "a probe that stalls is given up within 20 s and the next host is checked (${stalled} s)" ||
+    fail "a probe that stalls is given up within 20 s and the next host is checked (${stalled} s): status=$(cat "$fixture/check-status") $(cat "$fixture/check-err")"
 
 echo "$passes passed, $failures failed"
 test "$failures" -eq 0

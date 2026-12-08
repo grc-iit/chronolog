@@ -305,8 +305,10 @@ check_archive_mount() {
 # offset, slow or fast, above half of the late bound in seconds. Both
 # directions count: a keeper whose clock is ahead of a client refuses that
 # client's events as late, and two hosts off by half the bound in opposite
-# directions disagree by the whole bound. A missing timedatectl or chronyc, or
-# a chronyc that prints no System time line, prints nothing for that tool.
+# directions disagree by the whole bound. A timedatectl that is installed but
+# exits nonzero or prints nothing (it could not reach D-Bus) warns that
+# synchronization could not be confirmed. A missing timedatectl or chronyc,
+# or a chronyc that prints no System time line, prints nothing for that tool.
 # Exits 0. check_host_clocks runs this once on each deployment host.
 # deploy_local.sh does not.
 host_clock_warnings() {
@@ -315,8 +317,14 @@ host_clock_warnings() {
   if command -v timedatectl >/dev/null 2>&1; then
     sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
     sync=${sync//$'\r'/}
-    if [[ -n "${sync}" && "${sync}" != yes ]]; then
-      echo "WARNING: timedatectl reports NTPSynchronized=${sync}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
+    sync=${sync#"${sync%%[![:space:]]*}"}
+    sync=${sync%"${sync##*[![:space:]]}"}
+    if [[ "${sync}" != yes ]]; then
+      if [[ -z "${sync}" ]]; then
+        echo "WARNING: timedatectl did not report NTPSynchronized=yes; clock synchronization could not be confirmed."
+      else
+        echo "WARNING: timedatectl reports NTPSynchronized=${sync}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
+      fi
     fi
   fi
   if command -v chronyc >/dev/null 2>&1; then
@@ -337,19 +345,28 @@ host_clock_warnings() {
 # read from the keeper section of CONF_FILE and is 5 when the key is absent or
 # not a positive integer. Each host in the visor, grapher, keeper and player
 # hosts files is checked once, over ssh, the way the archive mount is checked.
-# A host that does not answer is skipped.
+# The function is bash on the host's stdin and the bound is an argument, so the
+# remote login shell only parses "bash -s -- <bound>". ConnectTimeout covers
+# the connection only: timeout bounds the whole probe, so a timedatectl that
+# has connected and is waiting on D-Bus cannot hold up start. A probe that
+# does not finish warns, and the next host is checked. A host that does not
+# answer is skipped.
 check_host_clocks() {
-  local late host remote_fn remote reply line
+  local late host remote_body reply line probe_status
   late=$(jq -r '.chrono_keeper.DataStoreInternals.ingest_late_bound_secs // 5' "${CONF_FILE}" 2>/dev/null || true)
   if [[ ! "${late}" =~ ^[1-9][0-9]*$ ]]; then
     late=5
   fi
   echo -e "${INFO}Checking clocks on deployment hosts ...${NC}"
-  remote_fn=$(declare -f host_clock_warnings)
+  # $1 is for the remote bash -s, not this shell.
+  remote_body=$(declare -f host_clock_warnings)$'\n''host_clock_warnings "$1"'
   while IFS= read -r host; do
     [[ -z "${host}" || "${host}" == \#* ]] && continue
-    printf -v remote '%s; host_clock_warnings %q' "${remote_fn}" "${late}"
-    reply=$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${host}" "bash -c $(printf '%q' "${remote}")" 2>/dev/null) || true
+    probe_status=0
+    reply=$(printf '%s\n' "${remote_body}" | timeout 20s ssh -o BatchMode=yes -o ConnectTimeout=10 "${host}" bash -s -- "${late}" 2>/dev/null) || probe_status=$?
+    if ((probe_status == 124)); then
+      echo -e "${WARN}WARNING: ${host}: the clock could not be checked; the probe did not finish within 20 s.${NC}" >&2
+    fi
     while IFS= read -r line; do
       [[ "${line}" == WARNING:* ]] && echo -e "${WARN}WARNING: ${host}: ${line#WARNING: }${NC}" >&2 || true
     done <<<"${reply}"
