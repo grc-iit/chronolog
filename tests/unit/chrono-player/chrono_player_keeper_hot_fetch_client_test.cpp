@@ -23,6 +23,7 @@
 #include <StoryChunk.h>
 #include <StoryChunkExtractionQueue.h>
 
+#include <AdmissionWindow.h>
 #include <IngestionQueue.h>
 #include <KeeperChunkRetentionStore.h>
 #include <KeeperRecordingService.h>
@@ -152,6 +153,7 @@ protected:
                 kLiveKeeperProvider,
                 ingestionQueue,
                 retentionStore,
+                admissionWindow,
                 // a keeper without a WAL; these tests make no
                 // durable writes
                 [](chl::ChronicleName const&, chl::StoryName const&, chl::LogEvent const&)
@@ -189,6 +191,8 @@ protected:
                                                                       kDeadline));
     }
 
+    // these tests record no events
+    chl::AdmissionWindow admissionWindow{chl::IngestMode::Off, 0, 0};
     chl::IngestionQueue ingestionQueue;
     chl::StoryChunkExtractionQueue extractionQueue;
     chl::KeeperChunkRetentionStore retentionStore{extractionQueue, 0};

@@ -1,0 +1,335 @@
+// The admission check in the keeper's record_event handler: an event outside
+// the ingest window is answered CL_ERR_EVENT_TOO_LATE or CL_ERR_EVENT_TOO_EARLY
+// and never queued, an admitted event keeps its registration until it is
+// queued, orphans are checked the same way, and mode Off admits everything.
+//
+// The handler runs behind a real recording service on 127.0.0.1, over each
+// transport. The service's before-enqueue observer records the lowest
+// registration the window reports and can hold the handler there until the
+// test lets it go; record_event then queues into a real IngestionQueue whose
+// story handle has test-owned deques. The window's clock is fixed.
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <abt.h>
+#include <thallium.hpp>
+
+#include <chrono_monitor.h>
+#include <chronolog_errcode.h>
+#include <chronolog_types.h>
+
+#include <AdmissionWindow.h>
+#include <IngestionQueue.h>
+#include <KeeperChunkRetentionStore.h>
+#include <KeeperRecordingService.h>
+#include <StoryChunkExtractionQueue.h>
+#include <StoryIngestionHandle.h>
+
+namespace chl = chronolog;
+namespace tl = thallium;
+
+namespace
+{
+void ensureLogger() // and Argobots
+{
+    static bool done = false;
+    if(!done)
+    {
+        chl::chrono_monitor::initialize("console", "", chronolog::LogLevel::err, "recording_window_test_logger");
+        // Never finalized, so margo leaves Argobots alone at engine finalize.
+        ABT_init(0, nullptr);
+        done = true;
+    }
+}
+
+constexpr uint64_t kSecond = 1000000000ull;
+constexpr uint64_t kNow = 1000 * kSecond;
+constexpr uint64_t kLate = 5 * kSecond;
+constexpr uint64_t kEarly = 30 * kSecond;
+constexpr uint64_t kFloor = kNow - kLate;
+constexpr uint64_t kNoRegistration = std::numeric_limits<uint64_t>::max();
+constexpr uint16_t kProvider = 37;
+chl::StoryId const kStory = 11;
+chl::StoryId const kOrphanStory = 12; // no handle: its events become orphans
+
+chl::LogEvent eventAt(chl::StoryId story, uint64_t time, uint32_t index)
+{
+    return chl::LogEvent(story, time, /*client=*/9, index, "payload");
+}
+
+// The observer's gate. While closed, the handler that reaches the observer
+// signals its entry and waits there, before it queues the event.
+class EnqueueGate
+{
+public:
+    void close()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        closed = true;
+        entered = false;
+    }
+
+    void open()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        closed = false;
+        changed.notify_all();
+    }
+
+    // Called by the handler, on the keeper's RPC stream.
+    void pass()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        changed.notify_all();
+        changed.wait(lock, [this] { return !closed; });
+    }
+
+    bool enteredWithin(std::chrono::seconds limit)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return changed.wait_for(lock, limit, [this] { return entered; });
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool closed = false;
+    bool entered = false;
+};
+
+// One keeper recording service and the client engine that calls it.
+struct RecordingKeeper
+{
+    RecordingKeeper(chl::IngestMode mode, std::string const& transport)
+        : window(mode, kLate, kEarly, [] { return kNow; })
+    {
+        ensureLogger();
+        queue.addStoryIngestionHandle(kStory, &handle);
+        keeperEngine = std::make_unique<tl::engine>(transport + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+        clientEngine = std::make_unique<tl::engine>(transport + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+        chl::KeeperRecordingService::CreateKeeperRecordingService(*keeperEngine,
+                                                                  kProvider,
+                                                                  queue,
+                                                                  retained,
+                                                                  window,
+                                                                  {},
+                                                                  [this](chl::LogEvent const&)
+                                                                  {
+                                                                      {
+                                                                          std::lock_guard<std::mutex> lock(seenMutex);
+                                                                          registeredAtEnqueue.push_back(
+                                                                                  window.lowestRegistered());
+                                                                      }
+                                                                      gate.pass();
+                                                                  });
+        recordEvent.emplace(clientEngine->define("record_event"));
+        keeperHandle.emplace(clientEngine->lookup(keeperEngine->self()), kProvider);
+    }
+
+    ~RecordingKeeper()
+    {
+        gate.open();
+        // the handle frees its address on the client engine, so before it goes
+        keeperHandle.reset();
+        recordEvent.reset();
+        clientEngine->finalize();
+        // deletes the recording service before the queue and the window
+        keeperEngine->finalize();
+        queue.removeIngestionHandle(kStory);
+    }
+
+    int record(chl::LogEvent const& event) { return recordEvent->on(*keeperHandle)(event); }
+
+    // Sends the event with the gate closed, so its handler stops right before
+    // the enqueue with its ticket in hand. The destructor opens the gate and
+    // collects the answer, also when an assertion returns early.
+    class HeldRecord
+    {
+    public:
+        HeldRecord(RecordingKeeper& keeper, chl::LogEvent const& event)
+            : gate(closed(keeper.gate))
+            , answer(keeper.recordEvent->on(*keeper.keeperHandle).async(event))
+        {}
+        ~HeldRecord() { finish(); }
+
+        bool answered() { return answer.received(); }
+
+        int finish()
+        {
+            gate.open();
+            if(!result)
+                result = answer.wait();
+            return *result;
+        }
+
+    private:
+        static EnqueueGate& closed(EnqueueGate& gate)
+        {
+            gate.close();
+            return gate;
+        }
+
+        EnqueueGate& gate;
+        tl::async_response answer;
+        std::optional<int> result;
+    };
+
+    std::size_t queued()
+    {
+        std::lock_guard<std::mutex> lock(handleMutex);
+        return active.size();
+    }
+
+    std::size_t orphans(chl::StoryId story) { return queue.extractOrphansForStory(story).size(); }
+
+    std::vector<uint64_t> registrationsSeenAtEnqueue()
+    {
+        std::lock_guard<std::mutex> lock(seenMutex);
+        return registeredAtEnqueue;
+    }
+
+    chl::AdmissionWindow window;
+    std::mutex handleMutex;
+    chl::EventDeque active, passive;
+    chl::StoryIngestionHandle handle{handleMutex, &active, &passive};
+    chl::IngestionQueue queue;
+    chl::StoryChunkExtractionQueue extraction;
+    chl::KeeperChunkRetentionStore retained{extraction, 1024, 0};
+    EnqueueGate gate;
+    std::mutex seenMutex;
+    std::vector<uint64_t> registeredAtEnqueue;
+    std::unique_ptr<tl::engine> keeperEngine, clientEngine;
+    std::optional<tl::remote_procedure> recordEvent;
+    std::optional<tl::provider_handle> keeperHandle;
+};
+
+class KeeperRecordingServiceWindow: public ::testing::TestWithParam<char const*>
+{
+};
+
+} // namespace
+
+// One nanosecond below the admission floor is refused and nothing is queued.
+TEST_P(KeeperRecordingServiceWindow, LateEventIsRefusedAndNotQueued)
+{
+    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    EXPECT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 0)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(keeper.record(eventAt(kStory, 1, 1)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_TRUE(keeper.registrationsSeenAtEnqueue().empty());
+    EXPECT_EQ(keeper.window.counts().too_late, 2u);
+    EXPECT_EQ(keeper.window.counts().admitted, 0u);
+    EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
+}
+
+// One nanosecond beyond now + early bound is refused and nothing is queued.
+TEST_P(KeeperRecordingServiceWindow, EarlyEventIsRefusedAndNotQueued)
+{
+    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    EXPECT_EQ(keeper.record(eventAt(kStory, kNow + kEarly + 1, 0)), chl::CL_ERR_EVENT_TOO_EARLY);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_TRUE(keeper.registrationsSeenAtEnqueue().empty());
+    EXPECT_EQ(keeper.window.counts().too_early, 1u);
+    EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
+}
+
+// The floor itself, the clock and now + early bound are all admitted and
+// queued, in order, each with its registration live just before its enqueue; refusals
+// in between change nothing.
+TEST_P(KeeperRecordingServiceWindow, EventsInsideTheWindowAreQueued)
+{
+    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    EXPECT_EQ(keeper.record(eventAt(kStory, kFloor, 0)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 1)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(keeper.record(eventAt(kStory, kNow, 2)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.record(eventAt(kStory, kNow + kEarly + 1, 3)), chl::CL_ERR_EVENT_TOO_EARLY);
+    EXPECT_EQ(keeper.record(eventAt(kStory, kNow + kEarly, 4)), chl::CL_SUCCESS);
+    ASSERT_EQ(keeper.queued(), 3u);
+    EXPECT_EQ(keeper.active[0].time(), kFloor);
+    EXPECT_EQ(keeper.active[1].time(), kNow);
+    EXPECT_EQ(keeper.active[2].time(), kNow + kEarly);
+    EXPECT_EQ(keeper.registrationsSeenAtEnqueue(), std::vector<uint64_t>(3, kFloor));
+    EXPECT_EQ(keeper.window.counts().admitted, 3u);
+    EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
+}
+
+// While the handler is held at the observer, before the event is queued,
+// the admitted event's registration is visible to a seal pass's scan at the
+// floor it checked against. It is released once the event is queued, before
+// the answer reaches the client.
+TEST_P(KeeperRecordingServiceWindow, RegistrationIsLiveUntilTheEventIsQueued)
+{
+    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    RecordingKeeper::HeldRecord held(keeper, eventAt(kStory, kNow, 0));
+    ASSERT_TRUE(keeper.gate.enteredWithin(std::chrono::seconds(10)));
+    EXPECT_EQ(keeper.window.lowestRegistered(), kFloor);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_FALSE(held.answered());
+
+    EXPECT_EQ(held.finish(), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.queued(), 1u);
+    EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
+}
+
+// An event for a story without a pipeline goes through ingestLogEvent to the
+// orphan queue only if the window admits it, with its registration live.
+TEST_P(KeeperRecordingServiceWindow, OrphanEventsAreChecked)
+{
+    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    EXPECT_EQ(keeper.record(eventAt(kOrphanStory, kFloor - 1, 0)), chl::CL_ERR_EVENT_TOO_LATE);
+    EXPECT_EQ(keeper.record(eventAt(kOrphanStory, kNow + kEarly + 1, 1)), chl::CL_ERR_EVENT_TOO_EARLY);
+    EXPECT_TRUE(keeper.queue.orphanStoryIds().empty());
+    EXPECT_EQ(keeper.record(eventAt(kOrphanStory, kNow, 2)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.orphans(kOrphanStory), 1u);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_EQ(keeper.registrationsSeenAtEnqueue(), std::vector<uint64_t>(1, kFloor));
+    EXPECT_EQ(keeper.window.counts().too_late, 1u);
+    EXPECT_EQ(keeper.window.counts().too_early, 1u);
+    EXPECT_EQ(keeper.window.counts().admitted, 1u);
+}
+
+// Mode Off admits and queues every event, orphans included, holds no
+// registration before the enqueue, and counts what Reject would have refused.
+TEST_P(KeeperRecordingServiceWindow, OffAdmitsEverything)
+{
+    RecordingKeeper keeper(chl::IngestMode::Off, GetParam());
+    EXPECT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 0)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.record(eventAt(kStory, 1, 1)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.record(eventAt(kStory, kNow, 2)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.record(eventAt(kStory, kNow + kEarly + 1, 3)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.record(eventAt(kOrphanStory, kFloor - 1, 4)), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.queued(), 4u);
+    EXPECT_EQ(keeper.orphans(kOrphanStory), 1u);
+    EXPECT_EQ(keeper.registrationsSeenAtEnqueue(), std::vector<uint64_t>(5, kNoRegistration));
+    EXPECT_EQ(keeper.window.counts().admitted, 5u);
+    EXPECT_EQ(keeper.window.counts().too_late, 3u);
+    EXPECT_EQ(keeper.window.counts().too_early, 1u);
+}
+
+// Under Off the ticket is already released when check() returns, so a
+// handler held right before the enqueue holds no registration.
+TEST_P(KeeperRecordingServiceWindow, OffHoldsNoRegistrationWhileQueueing)
+{
+    RecordingKeeper keeper(chl::IngestMode::Off, GetParam());
+    RecordingKeeper::HeldRecord held(keeper, eventAt(kStory, kFloor - 1, 0));
+    ASSERT_TRUE(keeper.gate.enteredWithin(std::chrono::seconds(10)));
+    EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_FALSE(held.answered());
+
+    EXPECT_EQ(held.finish(), chl::CL_SUCCESS);
+    EXPECT_EQ(keeper.queued(), 1u);
+}
+
+INSTANTIATE_TEST_SUITE_P(Transports, KeeperRecordingServiceWindow, ::testing::Values("ofi+sockets", "ofi+tcp"));

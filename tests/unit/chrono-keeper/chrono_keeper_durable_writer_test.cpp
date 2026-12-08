@@ -29,6 +29,7 @@
 #include <chronolog_errcode.h>
 #include <chronolog_types.h>
 
+#include <AdmissionWindow.h>
 #include <ChunkReceipt.h>
 #include <IngestionQueue.h>
 #include <KeeperChunkRetentionStore.h>
@@ -574,6 +575,7 @@ TEST(KeeperDurableWriter, RecordEventDurableAnswersWithTheWalOff)
     constexpr uint16_t kProvider = 31;
     Keeper keeper;
     chl::KeeperDurableWriter writer(nullptr, keeper.ingestion_queue, keeper.retention_store, keeper.data_store, kNoCap);
+    chl::AdmissionWindow window(chl::IngestMode::Off, 0, 0);
     tl::engine keeper_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     tl::engine client_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     chl::KeeperRecordingService::CreateKeeperRecordingService(
@@ -581,6 +583,7 @@ TEST(KeeperDurableWriter, RecordEventDurableAnswersWithTheWalOff)
             kProvider,
             keeper.ingestion_queue,
             keeper.retention_store,
+            window,
             [&writer](chl::ChronicleName const& chronicle, chl::StoryName const& story, chl::LogEvent const& event)
             { return writer.write(chronicle, story, event); });
 

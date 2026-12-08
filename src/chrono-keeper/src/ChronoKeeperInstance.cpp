@@ -2,11 +2,13 @@
 #include <sys/uio.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <AdmissionWindow.h>
 #include <KeeperRecordingService.h>
 #include <KeeperDurableWriter.h>
 #include <KeeperWal.h>
@@ -242,11 +244,33 @@ void request_stop(int)
     if(stop_requests < SIG_ATOMIC_MAX)
         ++stop_requests;
 }
+chl::IngestMode ingestModeOf(chl::IngestWindowMode mode)
+{
+    switch(mode)
+    {
+        case chl::IngestWindowMode::Off:
+            return chl::IngestMode::Off;
+        case chl::IngestWindowMode::Reject:
+        default:
+            return chl::IngestMode::Reject;
+    }
+}
+uint64_t nanosecondsOf(int secs)
+{
+    return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(secs)).count());
+}
 struct KeeperData
 {
     chl::KeeperConfiguration conf;
     chl::KeeperIdCard id;
     chl::ServiceId admin;
+    // The keeper's one admission window, shared by all stories. KeeperData is
+    // each RPC owner's dependencies, which its cleanup releases only after the
+    // providers and Margo's handler fence, so the window outlives every
+    // record_event handler and the ticket it holds. Declared before the data
+    // store and the durable writer so it also outlives them.
+    chl::AdmissionWindow admission;
     // The WAL for durable writes, when WAL.enabled. Declared before the
     // retention store, which keeps a pointer to it as its WalObserver.
     std::unique_ptr<chl::KeeperWal> wal;
@@ -271,6 +295,9 @@ struct KeeperData
                 c.DATA_STORE_ADMIN_SERVICE_CONF.IP,
                 c.DATA_STORE_ADMIN_SERVICE_CONF.BASE_PORT,
                 c.DATA_STORE_ADMIN_SERVICE_CONF.SERVICE_PROVIDER_ID)
+        , admission(ingestModeOf(c.DATA_STORE_CONF.ingest_window_mode),
+                    nanosecondsOf(c.DATA_STORE_CONF.ingest_late_bound_secs),
+                    nanosecondsOf(c.DATA_STORE_CONF.ingest_early_bound_secs))
         , extraction(c.EXTRACTION_MODULE_CONF.extraction_stream_count)
         , retained(extraction.getExtractionQueue(),
                    c.DATA_STORE_CONF.tail_capacity,
@@ -317,6 +344,11 @@ int main(int argc, char** argv)
     rpc::LifecycleRecord lifecycle;
     auto startup = rpc::RpcDeadline::fromStart(startupEntered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
     auto data = std::make_shared<KeeperData>(conf);
+    LOG_INFO("[ChronoKeeperInstance] Ingest window: mode {}, late bound {} s, early bound {} s, admission floor {}",
+             chl::getIngestWindowModeString(conf.DATA_STORE_CONF.ingest_window_mode),
+             conf.DATA_STORE_CONF.ingest_late_bound_secs,
+             conf.DATA_STORE_CONF.ingest_early_bound_secs,
+             data->admission.floor());
     auto generation = std::make_shared<rpc::NativeProcessGeneration>(4);
     auto sending = std::make_shared<rpc::NativeMidRuntime>(generation);
     std::vector<std::shared_ptr<rpc::RpcRuntime>> runtimes;
@@ -465,6 +497,7 @@ int main(int argc, char** argv)
                                    data->conf.KEEPER_RECORDING_SERVICE_CONF.RPC_CONF.SERVICE_PROVIDER_ID,
                                    data->ingestion,
                                    data->retained,
+                                   data->admission,
                                    [writer = data->durableWriter.get()](chl::ChronicleName const& chronicle,
                                                                         chl::StoryName const& story,
                                                                         chl::LogEvent const& event)

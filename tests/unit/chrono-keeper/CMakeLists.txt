@@ -32,6 +32,36 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_pending_events_test DESTINATION tests)
 endif()
 
+# KeeperRecordingService's admission check (GTest) — record_event refuses an
+# event outside the ingest window without queueing it and keeps an admitted
+# event's registration until it is queued. Over ofi+sockets and ofi+tcp on
+# 127.0.0.1.
+add_executable(keeper_recording_service_window_test
+    chrono_keeper_recording_service_window_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+)
+
+target_include_directories(keeper_recording_service_window_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(keeper_recording_service_window_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+)
+
+set_target_properties(keeper_recording_service_window_test PROPERTIES
+    OUTPUT_NAME chronolog-test-keeper-recording-service-window)
+gtest_discover_tests(keeper_recording_service_window_test TEST_PREFIX "Unit_ChronoKeeper_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_recording_service_window_test DESTINATION tests)
+endif()
+
 # KeeperChunkRetentionStore (GTest) — header-only store, no network needed
 add_executable(keeper_retention_store_test
     chrono_keeper_retention_store_test.cpp
@@ -464,6 +494,7 @@ endif()
 add_executable(keeper_durable_writer_test
     chrono_keeper_durable_writer_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDurableWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
 )
