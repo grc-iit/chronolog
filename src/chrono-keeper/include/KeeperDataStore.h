@@ -52,12 +52,14 @@ public:
                     uint32_t acceptance_window_secs = 60,
                     uint32_t inactive_pipeline_delay_secs = 300,
                     uint32_t watermark_resend_timeout_secs = 300,
-                    AdmissionWindow* admission_window = nullptr)
+                    AdmissionWindow* admission_window = nullptr,
+                    AdmissionWindow::Clock clock_source = {})
         : state(UNKNOWN)
         , theIngestionQueue(ingestion_queue)
         , theExtractionQueue(extraction_queue)
         , theTailStore(tail_store)
         , admissionWindow(admission_window)
+        , clock(std::move(clock_source))
         , story_chunk_size(max_chunk_size)
         , story_chunk_duration_secs(story_chunk_duration_secs)
         , acceptance_window_secs(acceptance_window_secs)
@@ -103,7 +105,7 @@ public:
     // pipeline, hold dataStoreMutex to keep its handle attached.
     uint64_t sealBound(StoryId story_id)
     {
-        if(admissionWindow == nullptr || admissionWindow->mode() == IngestMode::Off)
+        if(!usesAdmissionWindow())
             return 0;
 
         // AdmissionWindow::raiseToClock raises the floor before
@@ -159,6 +161,13 @@ private:
     // the pipeline, or nullptr when it could not be added.
     KeeperStoryPipeline* addStoryPipeline(ChronicleName const&, StoryName const&, StoryId const&, uint64_t start_time);
 
+    bool usesAdmissionWindow() const
+    {
+        return admissionWindow != nullptr && admissionWindow->mode() == IngestMode::Reject;
+    }
+    uint64_t wallTimeNs() const;
+    uint64_t retirementCutoff(uint64_t stop_time) const;
+
     std::atomic<std::size_t> nativeHandles_{0};
     std::atomic<DataStoreState> state;
     rpc::JoinRecord collectionJoin;
@@ -167,6 +176,7 @@ private:
     StoryChunkExtractionQueue& theExtractionQueue;
     KeeperChunkRetentionStore& theTailStore;
     AdmissionWindow* const admissionWindow; // The owner keeps the window alive through collection.
+    AdmissionWindow::Clock const clock;
 
     uint32_t story_chunk_size;
     uint32_t story_chunk_duration_secs;
@@ -182,7 +192,14 @@ private:
     // no pipeline (guarded by dataStoreMutex)
     bool acceptingPipelines = true;
     std::unordered_map<StoryId, KeeperStoryPipeline*> theMapOfStoryPipelines;
-    std::unordered_map<StoryId, std::pair<KeeperStoryPipeline*, uint64_t>> pipelinesWaitingForExit;
+    struct WaitingForExit
+    {
+        KeeperStoryPipeline* pipeline;
+        uint64_t exitTime;
+        uint64_t sealThrough;
+        bool durableLapseRecorded = false;
+    };
+    std::unordered_map<StoryId, WaitingForExit> pipelinesWaitingForExit;
     // Pipelines ensureStoryPipeline started and no start_story_recording has
     // taken over: retirement keeps one while events keep reaching it, since a
     // client may still hold the story (guarded by dataStoreMutex).

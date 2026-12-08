@@ -71,6 +71,7 @@ public:
     uint64_t floor() const;
     void raiseFloor(uint64_t at_least);
     IngestMode mode() const { return ingestMode; }
+    uint64_t earlyBound() const { return earlyNs; }
 
     struct Counts
     {

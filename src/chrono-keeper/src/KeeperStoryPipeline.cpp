@@ -29,7 +29,9 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
                                                     chronolog::StoryId const& story_id,
                                                     uint64_t story_start_time,
                                                     uint32_t chunk_granularity,
-                                                    uint32_t acceptance_window)
+                                                    uint32_t acceptance_window,
+                                                    IngestMode ingest_mode,
+                                                    AdmissionWindow::Clock arrival_clock)
     : theExtractionQueue(extractionQueue)
     , theTailStore(tail_store)
     , storyId(story_id)
@@ -37,6 +39,8 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
     , storyName(story_name)
     , chunkGranularity(chunk_granularity)
     , acceptanceWindow(acceptance_window)
+    , ingestMode(ingest_mode)
+    , arrivalClock(std::move(arrival_clock))
     , activeIngestionHandle(nullptr)
 {
     activeIngestionHandle = new chl::StoryIngestionHandle(ingestionMutex, &eventQueue1, &eventQueue2);
@@ -368,6 +372,26 @@ void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_
 #endif
 }
 
+void chronolog::KeeperStoryPipeline::sealStoryChunksThrough(uint64_t bound)
+{
+    for(;;)
+    {
+        StoryChunk* chunk;
+        {
+            std::lock_guard<std::mutex> lock(sequencingMutex);
+            auto head = storyTimelineMap.begin();
+            if(head->second->getEndTime() > bound)
+                return;
+
+            chunk = head->second;
+            storyTimelineMap.erase(head);
+            if(storyTimelineMap.size() < 2)
+                appendStoryChunk();
+        }
+        theTailStore.ingestSealedChunk(storyId, chunk);
+    }
+}
+
 ////////////////////
 
 void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_deque)
@@ -378,7 +402,12 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
     }
 
     std::lock_guard<std::mutex> lock(sequencingMutex);
-    lastArrival.store(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    if(arrivalClock)
+        lastArrival.store(arrivalClock());
+    else
+        lastArrival.store(std::chrono::time_point_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now())
+                                  .time_since_epoch()
+                                  .count());
     chl::LogEvent event;
     // the last chunk is most likely the one that would get the events, so we'd start with the last
     // chunk and do the lookup only if it's not the one
@@ -436,6 +465,15 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                           event.time());
                 theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
             }
+        }
+        else if(ingestMode == IngestMode::Reject)
+        {
+            lateMerge.fetch_add(1, std::memory_order_relaxed);
+            LOG_ERROR("[KeeperStoryPipeline] StoryID={} late_merge: discarding event {} before timeline start {}",
+                      storyId,
+                      event.time(),
+                      TimelineStart());
+            theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
         }
         else
         {

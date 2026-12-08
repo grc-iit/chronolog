@@ -6,6 +6,7 @@
 #include <chrono>
 #include <string>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <deque>
 #include <unordered_set>
@@ -19,12 +20,21 @@
 namespace chl = chronolog;
 namespace tl = thallium;
 
-///////////////////////
-class ClocksourceCPPStyle
+uint64_t chronolog::KeeperDataStore::wallTimeNs() const
 {
-public:
-    uint64_t getTimestamp() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
-};
+    if(clock)
+        return clock();
+    auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+    return elapsed <= decltype(elapsed)::zero()
+                   ? 0
+                   : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+}
+
+uint64_t chronolog::KeeperDataStore::retirementCutoff(uint64_t stop_time) const
+{
+    auto const early = admissionWindow ? admissionWindow->earlyBound() : 0;
+    return stop_time + std::min(early, std::numeric_limits<uint64_t>::max() - stop_time);
+}
 
 ////////////////////////
 
@@ -70,16 +80,29 @@ chronolog::KeeperStoryPipeline* chronolog::KeeperDataStore::addStoryPipeline(std
                                                                              chronolog::StoryId const& story_id,
                                                                              uint64_t start_time)
 {
-    auto result = theMapOfStoryPipelines.emplace(
-            std::pair<chl::StoryId, chl::KeeperStoryPipeline*>(story_id,
-                                                               new chl::KeeperStoryPipeline(theExtractionQueue,
-                                                                                            theTailStore,
-                                                                                            chronicle,
-                                                                                            story,
-                                                                                            story_id,
-                                                                                            start_time,
-                                                                                            story_chunk_duration_secs,
-                                                                                            acceptance_window_secs)));
+    IngestMode mode = IngestMode::Off;
+    if(usesAdmissionWindow())
+    {
+        mode = IngestMode::Reject;
+        // A check that publishes after the scan passes its slot uses at least
+        // this floor. A released ticket already queued its event for the orphan read.
+        auto floor = admissionWindow->floor();
+        auto registered = admissionWindow->lowestRegistered();
+        auto oldest_orphan = theIngestionQueue.oldestOrphanTime(story_id);
+        start_time = std::min({start_time, floor, registered, oldest_orphan});
+    }
+    auto result = theMapOfStoryPipelines.emplace(std::pair<chl::StoryId, chl::KeeperStoryPipeline*>(
+            story_id,
+            new chl::KeeperStoryPipeline(theExtractionQueue,
+                                         theTailStore,
+                                         chronicle,
+                                         story,
+                                         story_id,
+                                         start_time,
+                                         story_chunk_duration_secs,
+                                         acceptance_window_secs,
+                                         mode,
+                                         [this] { return wallTimeNs(); })));
 
     if(result.second)
     {
@@ -129,7 +152,7 @@ int chronolog::KeeperDataStore::ensureStoryPipeline(std::string const& chronicle
              chronicle,
              story,
              story_id);
-    uint64_t const current_time = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    uint64_t const current_time = wallTimeNs();
     KeeperStoryPipeline* pipeline = addStoryPipeline(chronicle, story, story_id, current_time);
     if(pipeline == nullptr)
     {
@@ -139,7 +162,9 @@ int chronolog::KeeperDataStore::ensureStoryPipeline(std::string const& chronicle
     // stopped story's pipeline does: it retires an acceptance window from now
     // unless a start_story_recording takes it off the list first. A later
     // durable write for the retired story starts a new one.
-    pipelinesWaitingForExit[story_id] = std::make_pair(pipeline, current_time + pipeline->getAcceptanceWindow());
+    pipelinesWaitingForExit[story_id] = {pipeline,
+                                         current_time + pipeline->getAcceptanceWindow(),
+                                         retirementCutoff(current_time)};
     startedByDurableWrite.insert(story_id);
     return chronolog::CL_SUCCESS;
 }
@@ -148,6 +173,7 @@ int chronolog::KeeperDataStore::ensureStoryPipeline(std::string const& chronicle
 
 int chronolog::KeeperDataStore::stopStoryRecording(chronolog::StoryId const& story_id)
 {
+    uint64_t const stop_time = usesAdmissionWindow() ? wallTimeNs() : 0;
     LOG_DEBUG("[KeeperDataStore] Initiating stop recording for StoryID={}", story_id);
     // we do not yet disengage the KeeperStoryPipeline from the IngestionQueue right away
     // but put it on the WaitingForExit list to be finalized, persisted to disk , and
@@ -157,10 +183,9 @@ int chronolog::KeeperDataStore::stopStoryRecording(chronolog::StoryId const& sto
     auto pipeline_iter = theMapOfStoryPipelines.find(story_id);
     if(pipeline_iter != theMapOfStoryPipelines.end())
     {
-        uint64_t exit_time = std::chrono::high_resolution_clock::now().time_since_epoch().count() +
-                             (*pipeline_iter).second->getAcceptanceWindow();
-        pipelinesWaitingForExit[(*pipeline_iter).first] =
-                (std::pair<chl::KeeperStoryPipeline*, uint64_t>((*pipeline_iter).second, exit_time));
+        auto* pipeline = pipeline_iter->second;
+        uint64_t const exit_time = wallTimeNs() + pipeline->getAcceptanceWindow();
+        pipelinesWaitingForExit[story_id] = {pipeline, exit_time, retirementCutoff(stop_time)};
         // the visor stopped it: it decays as any stopped story's
         startedByDurableWrite.erase(story_id);
         LOG_INFO(
@@ -179,6 +204,8 @@ int chronolog::KeeperDataStore::stopStoryRecording(chronolog::StoryId const& sto
 
 void chronolog::KeeperDataStore::collectIngestedEvents()
 {
+    theIngestionQueue.drainOrphanEvents();
+    std::lock_guard storeLock(dataStoreMutex);
     LOG_DEBUG("[KeeperDataStore] Initiating collection of ingested events. Current state={}, Active "
               "KeeperStoryPipelines={}, "
               "PipelinesWaitingForExit={}, ThreadID={}",
@@ -186,9 +213,6 @@ void chronolog::KeeperDataStore::collectIngestedEvents()
               theMapOfStoryPipelines.size(),
               pipelinesWaitingForExit.size(),
               chronolog::rpc::nativeThreadLabel());
-    theIngestionQueue.drainOrphanEvents();
-
-    std::lock_guard storeLock(dataStoreMutex);
     for(auto pipeline_iter = theMapOfStoryPipelines.begin(); pipeline_iter != theMapOfStoryPipelines.end();
         ++pipeline_iter)
     {
@@ -200,6 +224,9 @@ void chronolog::KeeperDataStore::collectIngestedEvents()
 ////////////////////////
 void chronolog::KeeperDataStore::extractDecayedStoryChunks()
 {
+    bool const use_bound = usesAdmissionWindow();
+    uint64_t const current_time = use_bound ? 0 : wallTimeNs();
+    std::lock_guard storeLock(dataStoreMutex);
     LOG_DEBUG("[KeeperDataStore] Initiating extraction of decayed story chunks. Current state={}, Active "
               "KeeperStoryPipelines={}, PipelinesWaitingForExit={}, ThreadID={}",
               state.load(),
@@ -207,65 +234,83 @@ void chronolog::KeeperDataStore::extractDecayedStoryChunks()
               pipelinesWaitingForExit.size(),
               chronolog::rpc::nativeThreadLabel());
 
-    uint64_t current_time = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-
-    std::lock_guard storeLock(dataStoreMutex);
-    for(auto pipeline_iter = theMapOfStoryPipelines.begin(); pipeline_iter != theMapOfStoryPipelines.end();
-        ++pipeline_iter)
+    for(auto const& [story_id, pipeline]: theMapOfStoryPipelines)
     {
-        (*pipeline_iter).second->extractDecayedStoryChunks(current_time);
+        if(use_bound)
+            pipeline->sealStoryChunksThrough(sealBound(story_id));
+        else
+            pipeline->extractDecayedStoryChunks(current_time);
     }
 }
 ////////////////////////
 
 void chronolog::KeeperDataStore::retireDecayedPipelines()
 {
-    LOG_DEBUG("[KeeperDataStore] Initiating retirement of decayed pipelines. Current state={}, Active "
-              "KeeperStoryPipelines={}, PipelinesWaitingForExit={}, ThreadID={}",
-              state.load(),
-              theMapOfStoryPipelines.size(),
-              pipelinesWaitingForExit.size(),
-              chronolog::rpc::nativeThreadLabel());
-
-    if(!theMapOfStoryPipelines.empty())
     {
         std::lock_guard storeLock(dataStoreMutex);
+        LOG_DEBUG("[KeeperDataStore] Initiating retirement of decayed pipelines. Current state={}, Active "
+                  "KeeperStoryPipelines={}, PipelinesWaitingForExit={}, ThreadID={}",
+                  state.load(),
+                  theMapOfStoryPipelines.size(),
+                  pipelinesWaitingForExit.size(),
+                  chronolog::rpc::nativeThreadLabel());
 
-        uint64_t current_time = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+        uint64_t const current_time = wallTimeNs();
+        bool const use_bound = usesAdmissionWindow();
         for(auto pipeline_iter = pipelinesWaitingForExit.begin(); pipeline_iter != pipelinesWaitingForExit.end();)
         {
-            if(current_time >= (*pipeline_iter).second.second)
+            auto& waiting = pipeline_iter->second;
+            if(current_time < waiting.exitTime)
             {
-                //current_time >= pipeline exit_time
-                KeeperStoryPipeline* pipeline = (*pipeline_iter).second.first;
-                chl::StoryId const story_id = pipeline->getStoryId();
-                // a pipeline a durable write started, still taking events in:
-                // its client may still hold the story, so it stays an
-                // acceptance window past the last of them
-                uint64_t const kept_until = pipeline->lastEventArrival() + pipeline->getAcceptanceWindow();
-                if(acceptingPipelines && startedByDurableWrite.count(story_id) != 0 && kept_until > current_time)
+                ++pipeline_iter;
+                continue;
+            }
+
+            auto* pipeline = waiting.pipeline;
+            auto const story_id = pipeline_iter->first;
+            if(acceptingPipelines && startedByDurableWrite.count(story_id) != 0)
+            {
+                // The client may still hold this story, so each merge extends
+                // the exit delay and starts a new wait for the keepalive to lapse.
+                auto const kept_until = pipeline->lastEventArrival() + pipeline->getAcceptanceWindow();
+                if(kept_until > waiting.exitTime)
                 {
-                    (*pipeline_iter).second.second = kept_until;
-                    pipeline_iter++;
+                    waiting.exitTime = kept_until;
+                    waiting.durableLapseRecorded = false;
+                    if(current_time < waiting.exitTime)
+                    {
+                        ++pipeline_iter;
+                        continue;
+                    }
+                }
+                if(use_bound && !waiting.durableLapseRecorded)
+                {
+                    // This is the stop time for admissions since the last merge.
+                    // Save it once so the bound can catch up on later passes.
+                    waiting.sealThrough = std::max(waiting.sealThrough, retirementCutoff(current_time));
+                    waiting.durableLapseRecorded = true;
+                    ++pipeline_iter;
                     continue;
                 }
-                startedByDurableWrite.erase(story_id);
-                // remember the story's names before the pipeline is gone so that
-                // any late orphaned events (which carry only a storyId) can still
-                // be sealed with the correct chronicle/story identity.
-                retiredStoryNames[story_id] = std::make_pair(pipeline->getChronicleName(), pipeline->getStoryName());
-                theMapOfStoryPipelines.erase(story_id);
-                theIngestionQueue.removeIngestionHandle(story_id);
-                pipeline_iter = pipelinesWaitingForExit.erase(pipeline_iter); //pipeline->getStoryId());
-                // deleting the pipeline seals its last chunks into the retention
-                // store; after that nothing records the story here
-                delete pipeline;
-                theTailStore.releaseStoryTail(story_id);
             }
-            else
+
+            // Pre-stop admissions can be stamped as late as stop time plus
+            // the early bound. A backward clock step can put one beyond that
+            // cutoff. If it arrives after retirement, orphan rescue archives it.
+            // The daemon drains recording RPCs before closing collection.
+            if(acceptingPipelines && use_bound && sealBound(story_id) <= waiting.sealThrough)
             {
-                pipeline_iter++;
+                ++pipeline_iter;
+                continue;
             }
+
+            startedByDurableWrite.erase(story_id);
+            retiredStoryNames[story_id] = std::make_pair(pipeline->getChronicleName(), pipeline->getStoryName());
+            theMapOfStoryPipelines.erase(story_id);
+            theIngestionQueue.removeIngestionHandle(story_id);
+            pipeline_iter = pipelinesWaitingForExit.erase(pipeline_iter);
+            delete pipeline;
+            theTailStore.releaseStoryTail(story_id);
         }
     }
 
@@ -275,12 +320,7 @@ void chronolog::KeeperDataStore::retireDecayedPipelines()
     // including the per-tick one -- always performs the rescue.
     sealOrphanedEvents();
 
-    //swipe through pipelineswaiting and remove all those with nullptr
-    LOG_DEBUG("[KeeperDataStore] Completed retirement of decayed pipelines. Current state={}, Active "
-              "KeeperStoryPipelines={}, PipelinesWaitingForExit={}, ThreadID={}",
-              state.load(),
-              theMapOfStoryPipelines.size(),
-              pipelinesWaitingForExit.size(),
+    LOG_DEBUG("[KeeperDataStore] Completed retirement of decayed pipelines. ThreadID={}",
               chronolog::rpc::nativeThreadLabel());
 }
 
@@ -472,8 +512,14 @@ void chronolog::KeeperDataStore::dataCollectionTask()
               es.get_rank(),
               chronolog::rpc::nativeThreadLabel());
 
-    while(!is_shutting_down() || !theIngestionQueue.is_empty() || !theMapOfStoryPipelines.empty())
+    for(;;)
     {
+        if(is_shutting_down())
+        {
+            std::lock_guard storeLock(dataStoreMutex);
+            if(theMapOfStoryPipelines.empty() && theIngestionQueue.is_empty())
+                break;
+        }
         LOG_DEBUG("[KeeperDataStore] Running DataCollection iteration. ESrank={}, ThreadID={}",
                   es.get_rank(),
                   chronolog::rpc::nativeThreadLabel());
@@ -535,45 +581,30 @@ void chronolog::KeeperDataStore::shutdownDataCollection()
     collectionJoin.finish(
             [this]
             {
-                LOG_INFO("[KeeperDataStore] Initiating shutdown of DataCollection. CurrentState={}, Active "
-                         "KeeperStoryPipelines={}, "
-                         "PipelinesWaitingForExit={}",
-                         state.load(),
-                         theMapOfStoryPipelines.size(),
-                         pipelinesWaitingForExit.size());
-
                 {
                     // Closed before the state changes: a collection thread exits only
                     // once it sees SHUTTING_DOWN and no pipeline left, so a pipeline that
                     // ensureStoryPipeline added before this keeps the threads running
                     // until it retires, and none is added after.
                     std::lock_guard storeLock(dataStoreMutex);
+                    LOG_INFO("[KeeperDataStore] Initiating shutdown of DataCollection. CurrentState={}, Active "
+                             "KeeperStoryPipelines={}, PipelinesWaitingForExit={}",
+                             state.load(),
+                             theMapOfStoryPipelines.size(),
+                             pipelinesWaitingForExit.size());
                     acceptingPipelines = false;
+                    uint64_t const current_time = wallTimeNs();
+                    for(auto const& [story_id, pipeline]: theMapOfStoryPipelines)
+                    {
+                        pipelinesWaitingForExit.try_emplace(
+                                story_id,
+                                WaitingForExit{pipeline, current_time + pipeline->getAcceptanceWindow(), 0});
+                    }
                 }
                 // switch the state to shuttingDown
                 {
                     std::lock_guard stateLock(dataStoreStateMutex);
                     state = SHUTTING_DOWN;
-                }
-
-                if(!theMapOfStoryPipelines.empty())
-                {
-                    // label all existing Pipelines as waiting to exit
-                    std::lock_guard storeLock(dataStoreMutex);
-                    uint64_t current_time = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-
-                    for(auto pipeline_iter = theMapOfStoryPipelines.begin();
-                        pipeline_iter != theMapOfStoryPipelines.end();
-                        ++pipeline_iter)
-                    {
-                        if(pipelinesWaitingForExit.find((*pipeline_iter).first) == pipelinesWaitingForExit.end())
-                        {
-                            uint64_t exit_time = current_time + (*pipeline_iter).second->getAcceptanceWindow();
-                            pipelinesWaitingForExit[(*pipeline_iter).first] =
-                                    (std::pair<chl::KeeperStoryPipeline*, uint64_t>((*pipeline_iter).second,
-                                                                                    exit_time));
-                        }
-                    }
                 }
 
                 // Join threads & execution streams after publishing state under a short lock
@@ -599,9 +630,6 @@ void chronolog::KeeperDataStore::shutdownDataCollection()
 //
 chronolog::KeeperDataStore::~KeeperDataStore()
 {
-    LOG_INFO("[KeeperDataStore] Destructor called. Initiating shutdown. Active KeeperStoryPipelines count={}",
-             theMapOfStoryPipelines.size());
+    LOG_INFO("[KeeperDataStore] Destructor called. Initiating shutdown.");
     shutdownDataCollection();
-    LOG_INFO("[KeeperDataStore] Shutdown completed successfully. Active KeeperStoryPipelines count={}",
-             theMapOfStoryPipelines.size());
 }

@@ -311,7 +311,8 @@ struct KeeperData
                 c.DATA_STORE_CONF.story_chunk_duration_secs,
                 c.DATA_STORE_CONF.acceptance_window_secs,
                 c.DATA_STORE_CONF.inactive_story_delay_secs,
-                c.DATA_STORE_CONF.watermark_resend_timeout_secs)
+                c.DATA_STORE_CONF.watermark_resend_timeout_secs,
+                &admission)
     {}
 };
 std::string address(chl::RPCProviderConf const& conf)
@@ -349,6 +350,9 @@ int main(int argc, char** argv)
              conf.DATA_STORE_CONF.ingest_late_bound_secs,
              conf.DATA_STORE_CONF.ingest_early_bound_secs,
              data->admission.floor());
+    if(data->admission.mode() == chl::IngestMode::Reject)
+        LOG_INFO("[ChronoKeeperInstance] Keeper chunk sealing follows the admission floor. "
+                 "acceptance_window_secs is unused for sealing.");
     auto generation = std::make_shared<rpc::NativeProcessGeneration>(4);
     auto sending = std::make_shared<rpc::NativeMidRuntime>(generation);
     std::vector<std::shared_ptr<rpc::RpcRuntime>> runtimes;

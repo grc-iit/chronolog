@@ -26,6 +26,7 @@ using namespace std::chrono_literals;
 constexpr uint64_t second = 1000000000ULL;
 constexpr uint64_t start = 100 * second;
 constexpr uint64_t late = 3 * second;
+constexpr uint64_t early = 30 * second;
 constexpr uint64_t noPending = std::numeric_limits<uint64_t>::max();
 constexpr chl::StoryId story = 42;
 constexpr chl::StoryId otherStory = 43;
@@ -45,6 +46,8 @@ protected:
             if(queue.hasStoryIngestionHandle(id))
                 store.stopStoryRecording(id);
         }
+        now.fetch_add(early + late + second);
+        store.collectIngestedEvents();
         store.retireDecayedPipelines();
     }
 
@@ -64,11 +67,11 @@ protected:
 
     thallium::abt argobots;
     std::atomic<uint64_t> now{start + late};
-    chl::AdmissionWindow window{chl::IngestMode::Reject, late, 30 * second, [this] { return now.load(); }};
+    chl::AdmissionWindow window{chl::IngestMode::Reject, late, early, [this] { return now.load(); }};
     chl::IngestionQueue queue;
     chl::StoryChunkExtractionQueue extraction;
     chl::KeeperChunkRetentionStore tail{extraction, 2048, 0, true};
-    chl::KeeperDataStore store{queue, extraction, tail, 4096, 1, 0, 300, 300, &window};
+    chl::KeeperDataStore store{queue, extraction, tail, 4096, 1, 0, 300, 300, &window, [this] { return now.load(); }};
 };
 
 // Pause the native thread that holds the production merge or retention lock.
@@ -189,13 +192,14 @@ TEST_F(KeeperPendingEvents, OrphanRescueRemainsPendingUntilRetentionCompletes)
 {
     startStory();
     ASSERT_EQ(store.stopStoryRecording(story), chl::CL_SUCCESS);
+    now.fetch_add(early + late + second);
     store.retireDecayedPipelines();
     ASSERT_FALSE(queue.hasStoryIngestionHandle(story));
     tail.confirmPersisted(story, chl::kStoryDroppedWatermark);
 
-    const uint64_t oldest = start + 1;
+    const uint64_t oldest = window.floor() + 1;
     admit({story, oldest, 1, 0, "retired story orphan"});
-    now.store(start + 10 * second);
+    const uint64_t new_floor = now.fetch_add(10 * second) + 10 * second - late;
 
     PausedDiscard pause;
     tail.setWalObserver(&pause);
@@ -207,14 +211,14 @@ TEST_F(KeeperPendingEvents, OrphanRescueRemainsPendingUntilRetentionCompletes)
     {
         EXPECT_EQ(queue.oldestOrphanTime(story), oldest);
         EXPECT_EQ(store.sealBound(story), oldest);
-        EXPECT_EQ(store.sealBound(otherStory), start + 7 * second);
+        EXPECT_EQ(store.sealBound(otherStory), new_floor);
     }
     pause.resume.set_value();
     rescuer.join();
     tail.setWalObserver(nullptr);
 
     EXPECT_EQ(queue.oldestOrphanTime(story), noPending);
-    EXPECT_EQ(store.sealBound(otherStory), start + 7 * second);
+    EXPECT_EQ(store.sealBound(otherStory), new_floor);
 }
 
 void KeeperPendingEvents::checkConcurrentCollection(bool startWithOrphans)
