@@ -298,6 +298,12 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
         return;
     }
 
+    struct OrphanRescueGuard
+    {
+        IngestionQueue& queue;
+        ~OrphanRescueGuard() { queue.finishOrphanRescue(); }
+    };
+
     std::lock_guard storeLock(dataStoreMutex);
     for(chl::StoryId const& story_id: orphan_story_ids)
     {
@@ -315,6 +321,7 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
             continue;
         }
 
+        OrphanRescueGuard rescueGuard{theIngestionQueue};
         std::deque<chl::LogEvent> orphans = theIngestionQueue.extractOrphansForStory(story_id, /*keep_pending=*/true);
         if(orphans.empty())
         {
@@ -329,19 +336,15 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
             max_time = std::max(max_time, orphan_event.time());
         }
         // StoryChunk end_time is exclusive; +1 so the latest event fits.
-        chl::StoryChunk* recovery_chunk = new chl::StoryChunk(name_iter->second.first,
-                                                              name_iter->second.second,
-                                                              story_id,
-                                                              min_time,
-                                                              max_time + 1,
-                                                              orphans.size());
+        auto recovery_chunk = std::make_unique<chl::StoryChunk>(name_iter->second.first,
+                                                                name_iter->second.second,
+                                                                story_id,
+                                                                min_time,
+                                                                max_time + 1,
+                                                                orphans.size());
         for(auto const& orphan_event: orphans) { recovery_chunk->insertEvent(orphan_event); }
 
-        if(recovery_chunk->empty())
-        {
-            delete recovery_chunk;
-        }
-        else
+        if(!recovery_chunk->empty())
         {
             LOG_WARNING("[KeeperDataStore] Sealed {} late orphaned event(s) for retired story {} into a recovery "
                         "chunk for archival.",
@@ -350,12 +353,11 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
             // through the retention store (which stashes it to the extraction
             // queue itself) so the recovery data gets the same durability
             // gating as a regular sealed chunk
-            theTailStore.ingestSealedChunk(story_id, recovery_chunk);
+            theTailStore.ingestSealedChunk(story_id, recovery_chunk.release());
             // the story is retired: nothing reads its tail, and without the
             // release the recovery chunk would never be freed
             theTailStore.releaseStoryTail(story_id);
         }
-        theIngestionQueue.finishOrphanRescue();
     }
 }
 

@@ -60,6 +60,8 @@ protected:
         queue.ingestLogEvent(event);
     }
 
+    void checkConcurrentCollection(bool startWithOrphans);
+
     thallium::abt argobots;
     std::atomic<uint64_t> now{start + late};
     chl::AdmissionWindow window{chl::IngestMode::Reject, late, 30 * second, [this] { return now.load(); }};
@@ -149,22 +151,36 @@ TEST_F(KeeperPendingEvents, PassiveMinimumSurvivesUntilMergeReturns)
     EXPECT_EQ(store.sealBound(story), start + 17 * second);
 }
 
+TEST_F(KeeperPendingEvents, UndrainedOrphanOnlyHoldsItsOwnStory)
+{
+    startStory(otherStory);
+    const uint64_t oldest = start + 1;
+    admit({story, oldest, 1, 0, "orphan of a story never started here"});
+    now.store(start + 10 * second);
+
+    store.collectIngestedEvents();
+    store.sealOrphanedEvents();
+    EXPECT_EQ(store.sealBound(otherStory), start + 7 * second);
+    EXPECT_EQ(store.sealBound(story), oldest);
+}
+
 TEST_F(KeeperPendingEvents, OrphanDrainMovesTheBoundToTheHandle)
 {
     const uint64_t oldest = start + 1;
     admit({story, oldest, 1, 0, "first orphan"});
     admit({otherStory, start + 2, 1, 1, "second orphan"});
     now.store(start + 10 * second);
-    EXPECT_EQ(store.sealBound(otherStory), oldest);
+    EXPECT_EQ(store.sealBound(otherStory), start + 2);
 
     startStory();
     queue.drainOrphanEvents();
-    EXPECT_EQ(queue.oldestOrphanTime(), start + 2);
+    EXPECT_EQ(queue.oldestOrphanTime(story), noPending);
+    EXPECT_EQ(queue.oldestOrphanTime(otherStory), start + 2);
     EXPECT_EQ(store.sealBound(story), oldest);
 
     startStory(otherStory);
     store.collectIngestedEvents();
-    EXPECT_EQ(queue.oldestOrphanTime(), noPending);
+    EXPECT_EQ(queue.oldestOrphanTime(story), noPending);
     EXPECT_EQ(store.sealBound(story), start + 7 * second);
     EXPECT_EQ(tail.getTailSequences(story, 1), (std::vector<chl::EventSequence>{{oldest, 1, 0}}));
 }
@@ -189,24 +205,28 @@ TEST_F(KeeperPendingEvents, OrphanRescueRemainsPendingUntilRetentionCompletes)
     EXPECT_EQ(status, std::future_status::ready);
     if(status == std::future_status::ready)
     {
-        EXPECT_EQ(queue.oldestOrphanTime(), oldest);
-        EXPECT_EQ(store.sealBound(otherStory), oldest);
+        EXPECT_EQ(queue.oldestOrphanTime(story), oldest);
+        EXPECT_EQ(store.sealBound(story), oldest);
+        EXPECT_EQ(store.sealBound(otherStory), start + 7 * second);
     }
     pause.resume.set_value();
     rescuer.join();
     tail.setWalObserver(nullptr);
 
-    EXPECT_EQ(queue.oldestOrphanTime(), noPending);
+    EXPECT_EQ(queue.oldestOrphanTime(story), noPending);
     EXPECT_EQ(store.sealBound(otherStory), start + 7 * second);
 }
 
-TEST_F(KeeperPendingEvents, ConcurrentCollectionDoesNotMergeIntoSealedChunks)
+void KeeperPendingEvents::checkConcurrentCollection(bool startWithOrphans)
 {
-    startStory();
+    if(!startWithOrphans)
+        startStory();
     constexpr unsigned writerCount = 16;
     constexpr unsigned eventsPerWriter = 64;
     constexpr unsigned eventCount = writerCount * eventsPerWriter;
     std::atomic<bool> go{false};
+    std::atomic<bool> pipelineStarted{!startWithOrphans};
+    std::atomic<bool> scannedOrphans{false};
     std::atomic<unsigned> liveWriters{writerCount};
     std::atomic<unsigned> admitted{0};
     std::mutex collectionAndSeal; // Model the production store lock around merge and seal.
@@ -233,6 +253,10 @@ TEST_F(KeeperPendingEvents, ConcurrentCollectionDoesNotMergeIntoSealedChunks)
                     while(!go.load()) { std::this_thread::yield(); }
                     for(unsigned i = 0; i < eventsPerWriter; ++i)
                     {
+                        if(i == 1)
+                        {
+                            while(!pipelineStarted.load()) { std::this_thread::yield(); }
+                        }
                         auto time = now.fetch_add(second / writerCount);
                         auto [admission, ticket] = window.check(time);
                         if(admission == chl::Admission::Admitted)
@@ -255,6 +279,9 @@ TEST_F(KeeperPendingEvents, ConcurrentCollectionDoesNotMergeIntoSealedChunks)
             {
                 while(liveWriters.load() != 0)
                 {
+                    // Production drains orphans before taking the store lock.
+                    if(startWithOrphans)
+                        queue.drainOrphanEvents();
                     collect();
                     std::this_thread::yield();
                 }
@@ -266,13 +293,27 @@ TEST_F(KeeperPendingEvents, ConcurrentCollectionDoesNotMergeIntoSealedChunks)
                 {
                     {
                         std::lock_guard lock(collectionAndSeal);
+                        const bool firstOrphans = !pipelineStarted.load() && !scannedOrphans.load() &&
+                                                  queue.oldestOrphanTime(story) != noPending;
+                        if(firstOrphans)
+                            now.fetch_add(2 * late);
                         auto bound = store.sealBound(story);
                         sealedThrough = std::max(sealedThrough, bound - bound % second);
+                        if(firstOrphans)
+                            scannedOrphans.store(true);
                     }
                     std::this_thread::yield();
                 }
             });
     go.store(true);
+    if(startWithOrphans)
+    {
+        // Let the seal thread observe an orphan before creating its handle.
+        while(!scannedOrphans.load()) { std::this_thread::yield(); }
+        std::lock_guard lock(collectionAndSeal);
+        startStory();
+        pipelineStarted.store(true);
+    }
 
     for(auto& writer: writers) writer.join();
     collector.join();
@@ -282,6 +323,17 @@ TEST_F(KeeperPendingEvents, ConcurrentCollectionDoesNotMergeIntoSealedChunks)
     EXPECT_GT(sealedThrough, start);
     EXPECT_GE(admitted.load(), writerCount);
     EXPECT_EQ(merged.size(), admitted.load());
+    EXPECT_EQ(queue.oldestOrphanTime(story), noPending);
+}
+
+TEST_F(KeeperPendingEvents, ConcurrentCollectionDoesNotMergeIntoSealedChunks)
+{
+    checkConcurrentCollection(/*startWithOrphans=*/false);
+}
+
+TEST_F(KeeperPendingEvents, ConcurrentOrphanDrainDoesNotMergeIntoSealedChunks)
+{
+    checkConcurrentCollection(/*startWithOrphans=*/true);
 }
 
 } // namespace
