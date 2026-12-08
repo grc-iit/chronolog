@@ -2,6 +2,7 @@
 #define CHRONOLOG_CLIENT_RPC_CONTEXT_H
 #include "ChronologTimer.h"
 #include "ClientNativeRuntime.h"
+#include "LeaseRenewal.h"
 #include "MetadataOperationState.h"
 #include "RpcPolicyContext.h"
 #include <RpcRuntime.h>
@@ -35,6 +36,7 @@ struct ClientRpcProcedures
         DestroyStory,
         ShowChronicles,
         ShowStories,
+        RenewAcquisitions,
         RecordEvent,
         RecordEventDurable,
         TailSequences,
@@ -105,6 +107,16 @@ public:
     // Logical replay records: public waiters, queued/running submissions and
     // receive owners share these two permits. Unknown work keeps its permit.
     rpc::BulkPermits replayQueries;
+    // The lease renewal thread (LeaseRenewal.h). A confirmed Connect starts
+    // it with the lease the Visor answered, a confirmed acquire passes its
+    // lease on, and a confirmed Disconnect stops it without waiting; cleanup()
+    // stops it and waits before anything native is retired. Callers hold
+    // metadataMutex. The policy is the one Connect froze; a renewal gets
+    // control_ms, and never more than shutdown_ms.
+    void startRenewal(ClientId, uint32_t leaseSecs, RpcTimeoutPolicy const& frozen);
+    void observeLease(uint32_t leaseSecs);
+    void stopRenewal() noexcept;
+    bool renewalRunning() const;
     // Runs the test observer, if any, on the worker after a metadata mutation
     // was admitted and before it is sent to the Visor.
     void observeMetadataSend() const
@@ -132,6 +144,16 @@ private:
     // dispatch stays rooted with the quarantined owner.
     void disconnectFinalOwner();
     rpc::RpcCallState finalDisconnect_;
+    // Sends one renewal on renewalRuntime_, never on the runtime that writes
+    // and control calls share, so a renewal neither waits for their two slots
+    // nor takes one of them.
+    std::optional<RenewAcquisitionsResponseMsg> sendRenewal(ClientId, std::vector<StoryId> const&);
+    std::shared_ptr<rpc::RpcRuntime> renewalRuntime_;
+    std::chrono::milliseconds renewalBudget_{0};
+    uint64_t renewalAttemptMs_ = 0;
+    // Last, so it is destroyed, and its thread joined, before the members its
+    // thread uses.
+    LeaseRenewal renewal_;
 };
 } // namespace chronolog
 #endif

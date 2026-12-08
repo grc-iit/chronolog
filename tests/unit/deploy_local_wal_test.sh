@@ -19,7 +19,7 @@ check() {
 }
 
 # Load the production functions without starting daemons.
-for fn in generate_config_files read_exit_summary report_wal_exit_summaries clean_wal_dirs restart_keeper parse_args; do
+for fn in generate_config_files read_exit_summary report_wal_exit_summaries clean_wal_dirs restart_keeper restart_visor parse_args clean_visor_catalog visor_catalog_path clean; do
     source <(sed -n "/^${fn}() {/,/^}/p" "$script")
 done
 ERR='' INFO='' DEBUG='' NC=''
@@ -28,7 +28,7 @@ quiet() { "$@" > /dev/null; }
 
 reset_args() {
     start=false stop=false clean=false restart=false force=false
-    EXEC_MODE_COUNT=0 RESTART_KEEPER_INDEX="" WAL_ENABLED=0
+    EXEC_MODE_COUNT=0 RESTART_KEEPER_INDEX="" RESTART_VISOR=false WAL_ENABLED=0
 }
 
 # Conf patch -----------------------------------------------------------------------------------------
@@ -68,6 +68,10 @@ parse_args --restart-keeper 2
 check "--restart-keeper selects the restart mode" test "$restart" = true
 check "--restart-keeper keeps the keeper index" test "$RESTART_KEEPER_INDEX" = 2
 reset_args
+parse_args --restart-visor
+check "--restart-visor selects the restart mode" test "$restart" = true
+check "--restart-visor sets RESTART_VISOR" test "$RESTART_VISOR" = true
+reset_args
 parse_args --clean --force
 check "--force is accepted with --clean" test "$force" = true
 reset_args
@@ -76,6 +80,7 @@ refused() { ! ( usage() { exit 1; }; reset_args; parse_args "$@" ) > /dev/null 2
 check "--restart-keeper refuses a non-number" refused --restart-keeper x
 check "--restart-keeper refuses keeper 0" refused --restart-keeper 0
 check "--restart-keeper refuses another mode with it" refused --stop --restart-keeper 1
+check "--restart-visor refuses --stop with it" refused --stop --restart-visor
 
 # Stop summary ---------------------------------------------------------------------------------------
 stop_case() {
@@ -144,6 +149,70 @@ mkdir -p "$conf_dir"
 generate_config_files 1 "$template" "$conf_dir" "$fixture/output" 1 "$fixture/monitor" "$client_template" "" > /dev/null
 check "stop: WAL off has nothing to check and exits 0" quiet report_wal_exit_summaries "$conf_dir"
 
+# Visor catalog --------------------------------------------------------------------------------------
+catalog_conf="$fixture/catalog/conf"
+mkdir -p "$catalog_conf"
+generate_config_files 1 "$template" "$catalog_conf" "$fixture/output" 1 "$fixture/monitor" "$client_template" "" \
+    "$fixture/catalog/work/visor/catalog.sqlite" > /dev/null
+check "catalog: the visor conf names the absolute path" \
+    test "$(jq -r '.chrono_visor.catalog_db_path' "$catalog_conf/chrono-visor-conf.json")" = "$fixture/catalog/work/visor/catalog.sqlite"
+check "catalog: the visor conf differs from the template only in catalog_db_path and the monitor file" \
+    test "$(jq -c 'del(.chrono_visor.catalog_db_path, .chrono_visor.Monitoring.monitor.file)' "$catalog_conf/chrono-visor-conf.json")" = \
+    "$(jq -c 'del(.chrono_visor.catalog_db_path, .chrono_visor.Monitoring.monitor.file)' "$template")"
+check "catalog: without the ninth argument the template's value stays" \
+    test "$(jq -r '.chrono_visor.catalog_db_path' "$off_conf/chrono-visor-conf.json")" = "$(jq -r '.chrono_visor.catalog_db_path' "$template")"
+
+catalog_dir="$fixture/catalog/work/visor"
+mkdir -p "$catalog_dir"
+touch "$catalog_dir/catalog.sqlite" "$catalog_dir/catalog.sqlite-wal" "$catalog_dir/keep.txt"
+ln -s "$fixture/catalog/nowhere" "$catalog_dir/catalog.sqlite-shm"
+quiet clean_visor_catalog "$catalog_dir/catalog.sqlite"
+check "catalog clean: the catalog, its -wal file and a dangling -shm symlink are removed" \
+    test ! -e "$catalog_dir/catalog.sqlite" -a ! -e "$catalog_dir/catalog.sqlite-wal" -a ! -L "$catalog_dir/catalog.sqlite-shm"
+check "catalog clean: another file in the directory is kept, and so is the directory" test -f "$catalog_dir/keep.txt"
+rm -f "$catalog_dir/keep.txt"
+touch "$catalog_dir/catalog.sqlite"
+quiet clean_visor_catalog "$catalog_dir/catalog.sqlite"
+check "catalog clean: the directory is removed once empty" test ! -e "$catalog_dir"
+check "catalog clean: no catalog and no directory is not an error" quiet clean_visor_catalog "$catalog_dir/catalog.sqlite"
+
+# The catalog goes before the archive, and a failing catalog removal stops clean
+# (set -e, as in the script) before the archive is touched.
+order_log="$fixture/order"
+check_work_dir() { :; }
+fence_mutation() { :; }
+clean_wal_dirs() { :; }
+clean_output_dir() { echo archive >> "$order_log"; }
+WORK_DIR="$fixture/order-work" CONF_DIR="$fixture/order-conf" MONITOR_DIR="$fixture/order-monitor" OUTPUT_DIR="$fixture/order-output" force=false
+mkdir -p "$CONF_DIR" "$MONITOR_DIR"
+real_clean_visor_catalog=$(declare -f clean_visor_catalog)
+clean_visor_catalog() { echo catalog >> "$order_log"; }
+: > "$order_log"
+( set -e; clean ) > /dev/null 2>&1
+check "clean: the catalog is removed before the archive" test "$(tr '\n' ' ' < "$order_log")" = "catalog archive "
+clean_visor_catalog() { echo catalog >> "$order_log"; return 1; }
+: > "$order_log"
+touch "$CONF_DIR/chrono-visor-conf.json" "$CONF_DIR/chrono-keeper-conf-1.json" "$MONITOR_DIR/chrono-visor.log"
+set +e
+( set -e; clean ) > /dev/null 2>&1
+rc=$?
+set -e
+check "clean: a failing catalog removal stops clean before the archive" test "$rc" -ne 0 -a "$(tr '\n' ' ' < "$order_log")" = "catalog "
+check "clean: a failing catalog removal keeps the generated confs" \
+    test -f "$CONF_DIR/chrono-visor-conf.json" -a -f "$CONF_DIR/chrono-keeper-conf-1.json"
+check "clean: a failing catalog removal keeps the logs" test -f "$MONITOR_DIR/chrono-visor.log"
+eval "$real_clean_visor_catalog"
+mkdir -p "$(dirname "$(visor_catalog_path)")"
+touch "$(visor_catalog_path)"
+rm() { if [[ "$1" == -f && "${*: -1}" == "$(visor_catalog_path)" ]]; then return 1; fi; command rm "$@"; }
+: > "$order_log"
+if ( clean ) > /dev/null 2>&1; then rc=0; else rc=$?; fi
+unset -f rm
+check "clean: real catalog removal failure keeps the archive when errexit is ignored" \
+    test "$rc" -ne 0 -a ! -s "$order_log"
+
+source <(sed -n "/^clean_wal_dirs() {/,/^}/p" "$script")
+
 # Clean ----------------------------------------------------------------------------------------------
 wal_root="$fixture/clean/wal"
 mkdir -p "$wal_root/keeper-1" "$wal_root/keeper-2"
@@ -200,6 +269,17 @@ check "restart: nothing relaunched for a keeper without a conf" test ! -e "$fixt
 lifecycle() { return 27; }
 if restart_keeper 2 > /dev/null 2>&1; then rc=0; else rc=$?; fi
 check "restart: a refused relaunch fails" test "$rc" -ne 0
+rm -f "$fixture/restart/args"
+VISOR_BIN="$fixture/restart/chrono-visor"
+if restart_visor > /dev/null 2>&1; then rc=0; else rc=$?; fi
+check "restart-visor: a missing visor conf is refused" test "$rc" -ne 0
+check "restart-visor: nothing relaunched without a conf" test ! -e "$fixture/restart/args"
+lifecycle() { echo "$*" > "$fixture/restart/args"; }
+visor_conf="$restart_conf/chrono-visor-conf.json"
+test -f "$visor_conf" || echo '{}' > "$visor_conf"
+restart_visor > /dev/null
+check "restart-visor: the lifecycle relaunches the visor with its generated conf and launch log" \
+    test "$(cat "$fixture/restart/args" 2>/dev/null)" = "restart-visor --executable $VISOR_BIN --config $visor_conf --output $MONITOR_DIR/chrono-visor.launch.log"
 unset -f lifecycle
 
 # Given binaries -------------------------------------------------------------------------------------

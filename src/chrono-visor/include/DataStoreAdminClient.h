@@ -45,7 +45,7 @@ public:
                 reply = native.callable().timed(*attempt, args.id);
                 break;
             case AdminAction::DestroyStory:
-                reply = native.callable().timed(*attempt, args.chronicle, args.story, args.id);
+                reply = native.callable().timed(*attempt, args.chronicle, args.story, args.id, args.destroyRequest);
                 break;
             case AdminAction::DestroyChronicle:
                 reply = native.callable().timed(*attempt, args.chronicle);

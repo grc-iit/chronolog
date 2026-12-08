@@ -54,6 +54,7 @@ restart=false
 force=false
 EXEC_MODE_COUNT=0
 RESTART_KEEPER_INDEX=""
+RESTART_VISOR=false
 # The keeper WAL is on with --wal or WAL_ENABLED=1 in the environment, so the
 # integration scripts can run with it without passing a new flag.
 WAL_ENABLED="${WAL_ENABLED:-0}"
@@ -106,6 +107,8 @@ generate_config_files() {
     # The keepers' WAL root, absolute; empty when the WAL is off, which leaves
     # the template's WAL block as it is.
     local wal_root=$8
+    # The visor's catalog file, absolute; empty leaves the template's value.
+    local catalog_db_path=${9:-}
 
     mkdir -p "${monitor_dir}"
 
@@ -251,6 +254,11 @@ generate_config_files() {
     jq --arg monitor_dir "$monitor_dir" \
         --arg visor_monitoring_file_name "$visor_monitoring_file_name" \
        '.chrono_visor.Monitoring.monitor.file = ($monitor_dir + "/" + $visor_monitoring_file_name)' "$default_conf" > "$visor_output_file"
+    if [[ -n "${catalog_db_path}" ]]; then
+        jq --arg catalog_db_path "$catalog_db_path" \
+            '.chrono_visor.catalog_db_path = $catalog_db_path' "$visor_output_file" > "${visor_output_file}.tmp" &&
+            mv "${visor_output_file}.tmp" "$visor_output_file"
+    fi
     echo "Generated $visor_output_file"
 
     echo "Generating client configuration file ..."
@@ -456,6 +464,22 @@ restart_keeper() {
         --output "${MONITOR_DIR}/chrono-keeper-${n}.launch.log"
 }
 
+# Kills the visor of the running deployment (SIGTERM, then SIGKILL after a short
+# grace) and relaunches it with the conf start generated for it. The other
+# daemons keep running. The visor's managed stop waits for every daemon to
+# unregister, so a stop of the visor alone cannot do this. lifecycle exports
+# FI_TCP_IFACE through select_tcp_iface, as for every other call.
+restart_visor() {
+    local conf="${CONF_DIR}/chrono-visor-conf.json"
+    if [[ ! -f "${conf}" ]]; then
+        echo -e "${ERR}No generated configuration ${conf}; start the deployment first.${NC}" >&2
+        return 1
+    fi
+    echo -e "${DEBUG}Relaunching ${VISOR_BIN} --config ${conf} ...${NC}"
+    lifecycle restart-visor --executable "${VISOR_BIN}" --config "${conf}" \
+        --output "${MONITOR_DIR}/chrono-visor.launch.log"
+}
+
 # Main functions ------------------------------------------------------------------------------------
 start() {
     echo -e "${INFO}Preparing to start ChronoLog...${NC}"
@@ -467,7 +491,7 @@ start() {
     if wal_enabled; then
         wal_root=$(realpath -m "${WORK_DIR}/wal")
     fi
-    generate_config_files "${NUM_KEEPERS}" "${CONF_FILE}" "${CONF_DIR}" "${OUTPUT_DIR}" "${NUM_RECORDING_GROUPS}" "${MONITOR_DIR}" "${CLIENT_CONF_FILE}" "${wal_root}"
+    generate_config_files "${NUM_KEEPERS}" "${CONF_FILE}" "${CONF_DIR}" "${OUTPUT_DIR}" "${NUM_RECORDING_GROUPS}" "${MONITOR_DIR}" "${CLIENT_CONF_FILE}" "${wal_root}" "$(visor_catalog_path)"
     echo -e "${INFO}Starting ChronoLog...${NC}"
     start_service "${VISOR_BIN}" "${CONF_DIR}/chrono-visor-conf.json" visor "chrono-visor.launch.log"
     for (( i=1; i<=NUM_RECORDING_GROUPS; i++ )); do
@@ -506,8 +530,22 @@ stop() {
 }
 
 restart() {
-    echo -e "${INFO}Restarting keeper ${RESTART_KEEPER_INDEX}...${NC}"
     check_work_dir
+    if ${RESTART_VISOR}; then
+        echo -e "${INFO}Restarting the visor...${NC}"
+        # 3: the visor exited during startup; any other failure leaves the
+        # outcome unknown.
+        local visor_status=0
+        restart_visor || visor_status=$?
+        if [[ ${visor_status} -eq 3 ]]; then
+            echo -e "${ERR}The visor exited during startup; see its launch log.${NC}" >&2
+            exit 3
+        fi
+        [[ ${visor_status} -eq 0 ]] || exit 1
+        echo -e "${INFO}Visor relaunched.${NC}"
+        return 0
+    fi
+    echo -e "${INFO}Restarting keeper ${RESTART_KEEPER_INDEX}...${NC}"
     # 3: the keeper exited during startup (a WAL it cannot recover, for one);
     # any other failure leaves the outcome unknown.
     local status=0
@@ -520,12 +558,47 @@ restart() {
     echo -e "${INFO}Keeper ${RESTART_KEEPER_INDEX} relaunched.${NC}"
 }
 
+# The visor's catalog file, in the work directory's visor directory.
+visor_catalog_path() {
+    realpath -m "${WORK_DIR}/visor/catalog.sqlite"
+}
+
+# Removes the catalog file and its -wal and -shm siblings, so a cleaned
+# deployment starts with no chronicles or stories that name deleted archive
+# files. Takes the catalog path; only those three names are touched.
+clean_visor_catalog() {
+    local catalog=$1
+    [[ -n "${catalog}" ]] || return 0
+    local file
+    for file in "${catalog}" "${catalog}-wal" "${catalog}-shm"; do
+        if [[ -e "${file}" || -L "${file}" ]]; then
+            rm -f -- "${file}" || return 1
+            if [[ -e "${file}" || -L "${file}" ]]; then
+                echo -e "${ERR}Visor catalog file ${file} was not removed${NC}" >&2
+                return 1
+            fi
+            echo -e "${DEBUG}Removed visor catalog file ${file}${NC}"
+        fi
+    done
+    rmdir -- "$(dirname "${catalog}")" 2> /dev/null || true
+}
+
 clean() {
     echo -e "${INFO}Cleaning ChronoLog...${NC}"
     check_work_dir
     fence_mutation clean
     # First, so a refusal leaves the generated confs a restart needs.
     clean_wal_dirs "${WORK_DIR}/wal" "${force}" || exit 1
+
+    # Before the confs, the logs and the archive: a catalog that cannot be
+    # removed keeps all three, and a catalog without its archive would name
+    # files that are gone.
+    echo -e "${DEBUG}Removing visor catalog${NC}"
+    clean_visor_catalog "$(visor_catalog_path)" || {
+        echo -e "${ERR}Visor catalog not removed; the archive in ${OUTPUT_DIR} is kept. Run --clean again${NC}" >&2
+        exit 1
+    }
+
     echo -e "${DEBUG}Removing config files${NC}"
     rm -f "${CONF_DIR}/chrono-grapher-conf"*.json
     rm -f "${CONF_DIR}/chrono-player-conf"*.json
@@ -560,6 +633,8 @@ usage() {
     echo "  -s|--stop           Stop ChronoLog Deployment"
     echo "  -c|--clean          Clean ChronoLog logging artifacts"
     echo "  --restart-keeper <n>  Relaunch keeper n with its generated configuration"
+    echo "  --restart-visor     Kill the visor (SIGTERM, then SIGKILL after 3 s) and relaunch it with its generated"
+    echo "                      configuration; the other daemons keep running and register with it again"
     echo ""
     echo "Deployment Options:"
     echo "  -k|--keepers <number>            Total number of keeper processes (default: 1)"
@@ -620,6 +695,11 @@ parse_args() {
                 RESTART_KEEPER_INDEX="$2"
                 ((++EXEC_MODE_COUNT))
                 shift 2 ;;
+            --restart-visor)
+                restart=true
+                RESTART_VISOR=true
+                ((++EXEC_MODE_COUNT))
+                shift ;;
             --wal)
                 WAL_ENABLED=1
                 shift ;;
@@ -682,7 +762,7 @@ parse_args() {
         echo -e "${ERR}Error: Only one execution mode can be selected at a time.${NC}"
         usage
     elif [[ $EXEC_MODE_COUNT -eq 0 ]]; then
-        echo -e "${ERR}Error: Please specify an execution mode (start, stop, clean or restart-keeper).${NC}"
+        echo -e "${ERR}Error: Please specify an execution mode (start, stop, clean, restart-keeper or restart-visor).${NC}"
         usage
     fi
 }

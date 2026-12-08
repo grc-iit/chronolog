@@ -27,22 +27,24 @@ enum ClientErrorCode
     // meet. Leaving the gap keeps both sets stable across that merge.
     CL_ERR_PARTIAL_RESULT = -18, // Query returned fewer records than it had promised
     // A durable write (Durability::Durable) gets one of the next three codes.
-    CL_ERR_DURABILITY_UNAVAILABLE = -19,    // The keeper has no WAL, its WAL failed, or it lacks the RPC.
-                                            // Nothing was stored; retrying will not help until an operator acts
-    CL_ERR_DURABILITY_FULL = -20,           // The WAL file system is below its reserve, or the keeper holds more
-                                            // unconfirmed data than durable_cap_mb. Nothing was stored; retry later
-    CL_ERR_DURABILITY_UNKNOWN = -21,        // The event may be stored: no attempt was answered, an attempt went
-                                            // unanswered and a later answer could not rule out that it stored the
-                                            // event, or the keeper's WAL failed while writing it and could not
-                                            // erase it. A new log_event call creates a second event with a new
-                                            // identity. event_time holds the event's timestamp
-    CL_ERR_DEADLINE_EXCEEDED = -22,         // The local operation budget expired
-    CL_ERR_OUTCOME_UNCONFIRMED = -23,       // A dispatched operation has no confirmed outcome
-    CL_ERR_RPC_CAPACITY = -24,              // Owned RPC work or policy admission is unavailable
-    CL_ERR_CLOCK_UNAVAILABLE = -25,         // Event time could not be read
-    CL_ERR_TIMESTAMP_EXHAUSTED = -26,       // No larger local timestamp can be assigned
-    CL_ERR_SHUTDOWN_INCOMPLETE = -27,       // Shutdown expired while owned work remains
-    CL_ERR_NATIVE_RUNTIME_UNSUPPORTED = -28 // Preexisting native runtime cannot be adopted
+    CL_ERR_DURABILITY_UNAVAILABLE = -19,     // The keeper has no WAL, its WAL failed, or it lacks the RPC.
+                                             // Nothing was stored; retrying will not help until an operator acts
+    CL_ERR_DURABILITY_FULL = -20,            // The WAL file system is below its reserve, or the keeper holds more
+                                             // unconfirmed data than durable_cap_mb. Nothing was stored; retry later
+    CL_ERR_DURABILITY_UNKNOWN = -21,         // The event may be stored: no attempt was answered, an attempt went
+                                             // unanswered and a later answer could not rule out that it stored the
+                                             // event, or the keeper's WAL failed while writing it and could not
+                                             // erase it. A new log_event call creates a second event with a new
+                                             // identity. event_time holds the event's timestamp
+    CL_ERR_DEADLINE_EXCEEDED = -22,          // The local operation budget expired
+    CL_ERR_OUTCOME_UNCONFIRMED = -23,        // A dispatched operation has no confirmed outcome
+    CL_ERR_RPC_CAPACITY = -24,               // Owned RPC work or policy admission is unavailable
+    CL_ERR_CLOCK_UNAVAILABLE = -25,          // Event time could not be read
+    CL_ERR_TIMESTAMP_EXHAUSTED = -26,        // No larger local timestamp can be assigned
+    CL_ERR_SHUTDOWN_INCOMPLETE = -27,        // Shutdown expired while owned work remains
+    CL_ERR_NATIVE_RUNTIME_UNSUPPORTED = -28, // Preexisting native runtime cannot be adopted
+    CL_ERR_DESTROY_PENDING =
+            -30 // A destroy of this name is waiting for a grapher that is not registered; try again later
 };
 
 // Convert enum value to its name (for logging)
@@ -100,6 +102,8 @@ inline const char* to_string(ClientErrorCode e)
             return "CL_ERR_SHUTDOWN_INCOMPLETE";
         case CL_ERR_NATIVE_RUNTIME_UNSUPPORTED:
             return "CL_ERR_NATIVE_RUNTIME_UNSUPPORTED";
+        case CL_ERR_DESTROY_PENDING:
+            return "CL_ERR_DESTROY_PENDING";
         default:
             return "UnknownClientErrorCode";
     }
@@ -134,6 +138,7 @@ inline const char* to_string_client(int code)
         case CL_ERR_TIMESTAMP_EXHAUSTED:
         case CL_ERR_SHUTDOWN_INCOMPLETE:
         case CL_ERR_NATIVE_RUNTIME_UNSUPPORTED:
+        case CL_ERR_DESTROY_PENDING:
             return to_string(static_cast<chronolog::ClientErrorCode>(code));
         default:
             return "UnknownClientErrorCode";

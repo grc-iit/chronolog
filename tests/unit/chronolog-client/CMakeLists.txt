@@ -167,6 +167,27 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_errcode_durability_test DESTINATION tests)
 endif()
 
+# Visor error codes
+add_executable(chronolog_client_errcode_visor_test
+    client_errcode_visor_test.cpp
+)
+
+target_include_directories(chronolog_client_errcode_visor_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+)
+
+target_link_libraries(chronolog_client_errcode_visor_test PRIVATE
+    GTest::gtest_main
+    chronolog_client
+)
+
+set_target_properties(chronolog_client_errcode_visor_test PROPERTIES OUTPUT_NAME chronolog-test-client-errcode-visor)
+gtest_discover_tests(chronolog_client_errcode_visor_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_errcode_visor_test DESTINATION tests)
+endif()
+
 # StoryHandle::log_event(record, options, event_time) and LogEventOptions
 add_executable(chronolog_client_log_event_options_test
     client_log_event_options_test.cpp
@@ -197,6 +218,17 @@ add_dependencies(durable_deadline_test client_native_peer)
 # This fixture and its child native peer bind only 127.0.0.1.
 gtest_discover_tests(durable_deadline_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
+
+# Lease renewal from Connect to Disconnect, against a Visor in the child native
+# peer.
+add_executable(client_lease_renewal_test client_lease_renewal_test.cpp)
+target_include_directories(client_lease_renewal_test PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(client_lease_renewal_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(client_lease_renewal_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(client_lease_renewal_test client_native_peer)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(client_lease_renewal_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
 
 # Python binding of Durability, LogEventOptions and log_event(record, options)
 if(TARGET py_chronolog_client)

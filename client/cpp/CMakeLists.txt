@@ -26,6 +26,8 @@ add_library(chronolog_client
     src/ChronologClient.cpp
     src/ChronologClientImpl.cpp
     src/ClientRpcContext.cpp
+    src/LeaseRenewal.h
+    src/LeaseRenewal.cpp
     src/ClientNativeRuntime.cpp
     src/ClientConfiguration.cpp
     src/QueryServiceAddress.h

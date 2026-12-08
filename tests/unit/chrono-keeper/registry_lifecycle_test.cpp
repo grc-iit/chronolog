@@ -1,9 +1,11 @@
 #include <chrono_monitor.h>
 #include <KeeperRegClient.h>
 #include <private/RpcBulkOwner.h>
+#include <private/ServiceLifecycle.h>
 #include <chrono_monitor.h>
 #include <gtest/gtest.h>
 #include <future>
+#include <optional>
 #include <thread>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -15,12 +17,15 @@ namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 namespace
 {
+uint16_t portOf(std::string const& address) { return uint16_t(std::stoul(address.substr(address.rfind(':') + 1))); }
 struct Peer
 {
     struct Shared
     {
         std::atomic<bool> hold{true};
         std::atomic<unsigned> entries{0};
+        std::atomic<unsigned> statsEntries{0};
+        std::atomic<uint16_t> registerPort{0}, statsPort{0}, unregisterPort{0};
     };
     Shared* shared;
     pid_t pid;
@@ -40,11 +45,12 @@ struct Peer
             close(ready[0]);
             thallium::engine server(protocol + "://127.0.0.1:0", THALLIUM_SERVER_MODE, true, 1);
             std::string address = server.self();
-            auto servicePort = uint16_t(std::stoul(address.substr(address.rfind(':') + 1)));
+            auto servicePort = portOf(address);
             auto reg = server.define(
                     "register_keeper",
                     [this, &server](thallium::request const& request, chl::KeeperRegistrationMsg const&)
                     {
+                        shared->registerPort = portOf(request.get_endpoint());
                         ++shared->entries;
                         while(shared->hold) margo_thread_sleep(server.get_margo_instance(), 1);
                         request.respond(int(chl::CL_SUCCESS));
@@ -52,13 +58,21 @@ struct Peer
                     uint16_t{25});
             auto stats = server.define(
                     "handle_stats_msg",
-                    [](thallium::request const&, chl::KeeperStatsMsg const&) {},
+                    [this, &server](thallium::request const& request, chl::KeeperStatsMsg const&)
+                    {
+                        shared->statsPort = portOf(request.get_endpoint());
+                        ++shared->statsEntries;
+                        while(shared->hold) margo_thread_sleep(server.get_margo_instance(), 1);
+                        request.respond(int(chl::CL_SUCCESS));
+                    },
                     uint16_t{25});
-            stats.disable_response();
             auto unreg = server.define(
                     "unregister_keeper",
-                    [](thallium::request const& request, chl::KeeperIdCard const&)
-                    { request.respond(int(chl::CL_SUCCESS)); },
+                    [this](thallium::request const& request, chl::KeeperIdCard const&)
+                    {
+                        shared->unregisterPort = portOf(request.get_endpoint());
+                        request.respond(int(chl::CL_SUCCESS));
+                    },
                     uint16_t{25});
             write(ready[1], &servicePort, sizeof(servicePort));
             close(ready[1]);
@@ -95,6 +109,57 @@ struct Construct: rpc::OwnedRpcWork<int>
 class RegistryLifecycle: public ::testing::TestWithParam<char const*>
 {
 };
+TEST(RegistryReplyLimit, UsesLibfabricIntegerSyntaxAndWarnsAtRoundedFractions)
+{
+    EXPECT_EQ(rpc::ofiTcpSavedReplyLimit(nullptr), 64u);
+    EXPECT_EQ(rpc::ofiTcpSavedReplyLimit("0x400"), 1024u);
+    EXPECT_EQ(rpc::ofiTcpSavedReplyLimit("010"), 8u);
+    EXPECT_EQ(rpc::ofiTcpSavedReplyLimit("  +7"), 7u);
+    EXPECT_EQ(rpc::ofiTcpSavedReplyLimit("0"), 1u);
+    EXPECT_FALSE(rpc::ofiSavedReplyWarningDue(1, 5));
+    for(auto count: {2u, 3u, 4u, 5u}) EXPECT_TRUE(rpc::ofiSavedReplyWarningDue(count, 5));
+    EXPECT_FALSE(rpc::ofiSavedReplyWarningDue(6, 5));
+}
+TEST_P(RegistryLifecycle, UsesAndRetiresTheSeparateSendingEngine)
+{
+    chl::chrono_monitor::initialize("console", "", chl::LogLevel::critical, "registry_lifecycle");
+    Peer peer(GetParam());
+    peer.shared->hold = false;
+    auto runtime = std::make_shared<rpc::RpcRuntime>();
+    auto process = std::make_shared<rpc::NativeProcessGeneration>(2);
+    auto owner = rpc::RpcBulkOwner::Prepare(runtime, {}, false, std::make_unique<rpc::NativeMidRuntime>(process));
+    auto sending = std::make_shared<rpc::NativeMidRuntime>(process);
+    auto deadline = rpc::RpcDeadline::after(5s);
+    auto made = runtime->invoke<int>(deadline, std::make_shared<Construct>(owner, GetParam()));
+    ASSERT_EQ(made.reply, chl::CL_SUCCESS);
+    std::shared_ptr<rpc::LifecycleStep> step;
+    auto bind = std::string(GetParam()) + "://127.0.0.1";
+    ASSERT_EQ(rpc::initializeRegistrySender(owner, *runtime, sending, bind, deadline, step, nullptr), chl::CL_SUCCESS);
+    auto port = portOf(sending->engine()->self());
+    ASSERT_NE(port, portOf(owner->engine->self()));
+    auto address = bind + ":" + std::to_string(peer.port);
+    auto session = rpc::RegistrySession::Create(owner, "keeper", address, 25, deadline, sending->engine());
+    ASSERT_TRUE(session);
+    chl::KeeperIdCard id(1, chl::ServiceId(GetParam(), "127.0.0.1", 6666, 66));
+    auto message = chl::KeeperRegistrationMsg(id, chl::ServiceId(GetParam(), "127.0.0.1", 7777, 77));
+    EXPECT_EQ(session->send(rpc::RegistrySession::Register, message, deadline), chl::CL_SUCCESS);
+    EXPECT_EQ(session->send(rpc::RegistrySession::Stats, chl::KeeperStatsMsg(id), deadline), chl::CL_SUCCESS);
+    EXPECT_EQ(session->send(rpc::RegistrySession::Unregister, id, deadline), chl::CL_SUCCESS);
+    EXPECT_EQ(peer.shared->registerPort.load(), port);
+    EXPECT_EQ(peer.shared->statsPort.load(), port);
+    EXPECT_EQ(peer.shared->unregisterPort.load(), port);
+    session.reset();
+    owner->retirementReady = true;
+    owner.reset();
+    EXPECT_EQ(runtime->drain(rpc::RpcDeadline::after(5s)), chl::CL_SUCCESS);
+    auto proof = process->snapshot();
+    EXPECT_EQ(proof.initializedMids, 2);
+    EXPECT_EQ(proof.finalizedMids, 2);
+    EXPECT_EQ(proof.poolsCreated, proof.poolsRetired);
+    EXPECT_EQ(proof.rpcStreamsCreated, proof.rpcStreamsRetired);
+    EXPECT_TRUE(proof.abtUninitialized);
+    EXPECT_TRUE(process->cleanupComplete());
+}
 TEST_P(RegistryLifecycle, RegisterExpiresWithoutReplacingTheOriginalLiveNativeCall)
 {
     chl::chrono_monitor::initialize("console", "", chl::LogLevel::critical, "registry_lifecycle");
@@ -127,6 +192,67 @@ TEST_P(RegistryLifecycle, RegisterExpiresWithoutReplacingTheOriginalLiveNativeCa
     EXPECT_EQ(chl::CL_SUCCESS, runtime->drain(rpc::RpcDeadline::after(5s)));
     EXPECT_TRUE(process->cleanupComplete());
     EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
+}
+// A visor that never answers, as one killed in its SIGTERM grace may leave
+// the forward: a stats message and a registration started without waiting
+// settle as not answered within about attempt_ms, give their slot back, and
+// the next stats message is sent as a new forward. The main loops then go on
+// asking with backoff instead of waiting on the first call forever.
+TEST_P(RegistryLifecycle, UnansweredStatsAndRegistrationAgainSettleAfterTheirAttempt)
+{
+    chl::chrono_monitor::initialize("console", "", chl::LogLevel::critical, "registry_lifecycle");
+    Peer peer(GetParam());
+    chl::RpcTimeoutPolicy policy;
+    policy.attempt_ms = 50;
+    auto runtime = std::make_shared<rpc::RpcRuntime>();
+    auto process = std::make_shared<rpc::NativeProcessGeneration>();
+    auto owner = rpc::RpcBulkOwner::Prepare(runtime, policy, false, std::make_unique<rpc::NativeMidRuntime>(process));
+    auto made = runtime->invoke<int>(rpc::RpcDeadline::after(5s), std::make_shared<Construct>(owner, GetParam()));
+    ASSERT_TRUE(made.reply);
+    ASSERT_EQ(chl::CL_SUCCESS, *made.reply);
+    std::string address = std::string(GetParam()) + "://127.0.0.1:" + std::to_string(peer.port);
+    auto client = std::unique_ptr<chl::KeeperRegistryClient>(
+            chl::KeeperRegistryClient::CreateKeeperRegistryClient(*owner->engine, address, 25));
+    ASSERT_TRUE(client);
+    // Releases the held handlers on every exit, so a failed assertion fails
+    // the test instead of leaving the client's calls waiting on the peer.
+    struct Release
+    {
+        Peer& peer;
+        ~Release() { peer.shared->hold = false; }
+    } release{peer};
+    chl::KeeperIdCard id(1, chl::ServiceId(GetParam(), "127.0.0.1", 6666, 66));
+    auto settle = [](auto take) -> std::optional<rpc::RegistrySession::Reply>
+    {
+        for(auto end = std::chrono::steady_clock::now() + 1s; std::chrono::steady_clock::now() < end;
+            std::this_thread::sleep_for(1ms))
+            if(auto reply = take())
+                return reply;
+        return std::nullopt;
+    };
+    ASSERT_EQ(chl::CL_SUCCESS, client->start_stats_msg(chl::KeeperStatsMsg(id)));
+    auto first = settle([&] { return client->take_stats_reply(); });
+    ASSERT_TRUE(first) << "an unanswered stats call never settled";
+    EXPECT_FALSE(first->answered);
+    ASSERT_EQ(chl::CL_SUCCESS, client->start_stats_msg(chl::KeeperStatsMsg(id)));
+    auto second = settle([&] { return client->take_stats_reply(); });
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(second->answered);
+    for(auto end = std::chrono::steady_clock::now() + 1s;
+        peer.shared->statsEntries.load() < 2 && std::chrono::steady_clock::now() < end;)
+        std::this_thread::sleep_for(1ms);
+    EXPECT_EQ(2u, peer.shared->statsEntries.load()); // Two forwards, not one call kept.
+
+    auto message = chl::KeeperRegistrationMsg(id, chl::ServiceId(GetParam(), "127.0.0.1", 7777, 77));
+    ASSERT_EQ(chl::CL_SUCCESS, client->start_register_again_msg(message));
+    auto registration = settle([&] { return client->take_register_reply(); });
+    ASSERT_TRUE(registration) << "an unanswered registration never settled";
+    EXPECT_FALSE(registration->answered);
+    peer.shared->hold = false;
+    client.reset();
+    owner->retirementReady = true;
+    owner.reset();
+    EXPECT_EQ(chl::CL_SUCCESS, runtime->drain(rpc::RpcDeadline::after(5s)));
 }
 INSTANTIATE_TEST_SUITE_P(Transports, RegistryLifecycle, ::testing::Values("ofi+sockets", "ofi+tcp"));
 } // namespace

@@ -1,6 +1,6 @@
 > [!IMPORTANT]
-> **ChronoLog v3.6.0 is now available.**
-> Every RPC a client or a service makes now has a deadline taken from its conf, so a call to a dead or stopped component returns an error instead of hanging. The default transport is now `ofi+tcp`, and MPICH is built without Argobots, so rebuild MPI applications against the new environment. Mixed versions are not supported: run every component and client at 3.6.0.
+> **ChronoLog v3.7.0 is now available.**
+> ChronoVisor keeps its chronicles, stories, client connections and story holds in a SQLite catalog on a local disk, so they survive a restart. `--restart-visor` restarts the visor alone while keepers, graphers, players and clients keep running, and leases release the holds of clients that die. Clients use protocol 4: rebuild C++ applications and install the matching Python client. Mixed versions are not supported: run every component and client at 3.7.0.
 > [Releases on chronolog.dev](https://www.chronolog.dev/releases) · [Release notes](https://github.com/grc-iit/ChronoLog/releases/latest) · [All releases on GitHub](https://github.com/grc-iit/ChronoLog/releases) · [Documentation](https://www.chronolog.dev/docs)
 
 <p align="center">
@@ -85,13 +85,13 @@ Best for trying ChronoLog quickly on a Linux x86_64 host.
 Download the tarball:
 
 ```bash
-wget https://github.com/grc-iit/ChronoLog/releases/download/v3.6.0/chronolog-3.6.0-linux-x86_64.tar.gz
+wget https://github.com/grc-iit/ChronoLog/releases/download/v3.7.0/chronolog-3.7.0-linux-x86_64.tar.gz
 ```
 
 Extract it:
 
 ```bash
-tar -xzf chronolog-3.6.0-linux-x86_64.tar.gz
+tar -xzf chronolog-3.7.0-linux-x86_64.tar.gz
 ```
 
 Full guide → [Quick Start: Release Archive](https://www.chronolog.dev/docs/getting-started/quick-start)
@@ -104,7 +104,7 @@ Full guide → [Quick Start: Release Archive](https://www.chronolog.dev/docs/get
 System-wide install via `apt` for Debian, Ubuntu, and compatible distributions.
 
 ```bash
-sudo apt install ./chronolog-3.6.0-linux-x86_64.deb
+sudo apt install ./chronolog-3.7.0-linux-x86_64.deb
 ```
 
 Full guide → [Quick Start: DEB Package](https://www.chronolog.dev/docs/getting-started/quick-start)
@@ -117,7 +117,7 @@ Full guide → [Quick Start: DEB Package](https://www.chronolog.dev/docs/getting
 System-wide install via `dnf` (or `yum`) for RHEL-family distributions.
 
 ```bash
-sudo dnf install ./chronolog-3.6.0-linux-x86_64.rpm
+sudo dnf install ./chronolog-3.7.0-linux-x86_64.rpm
 ```
 
 Full guide → [Quick Start: RPM Package](https://www.chronolog.dev/docs/getting-started/quick-start)

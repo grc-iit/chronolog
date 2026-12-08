@@ -5,6 +5,7 @@
 #include "StorytellerClient.h"
 #include "rpcVisorClient.h"
 #include <margo.h>
+#include <algorithm>
 #include <unistd.h>
 #include <thread>
 #include <chrono_monitor.h>
@@ -21,6 +22,7 @@ constexpr char const* names[] = {"Connect",
                                  "DestroyStory",
                                  "ShowChronicles",
                                  "ShowStories",
+                                 "RenewAcquisitions",
                                  "record_event",
                                  "record_event_durable",
                                  "tail_get_sequences",
@@ -51,6 +53,13 @@ ClientRpcContext::ClientRpcContext(ClientPortalServiceConf const& portal,
     , portalConf(portal)
     , queryConf(query)
     , readerMode(mode)
+    , renewal_([this](ClientId client, std::vector<StoryId> const& stories) { return sendRenewal(client, stories); },
+               [this] { return storyteller ? storyteller->heldStories() : std::vector<HeldStory>{}; },
+               [this](std::vector<HeldStory> const& lost)
+               {
+                   if(storyteller)
+                       storyteller->markNotHeld(lost);
+               })
 {
     // A pull of a replay answer and the answer to the player end at these
     // limits, as the services' receives do, so a player that died cannot keep
@@ -143,6 +152,97 @@ std::pair<int, ClientQueryService*> ClientRpcContext::admitReader(rpc::RpcDeadli
     return {reader ? CL_SUCCESS : CL_ERR_NO_PLAYERS, reader};
 }
 
+namespace
+{
+// One RenewAcquisitions. It holds a native lease, so cleanup() retires the
+// engine only after the renewal has returned.
+class RenewWork final: public rpc::OwnedRpcWork<RenewAcquisitionsResponseMsg>
+{
+public:
+    RenewWork(ClientRpcContext::NativeLease lease,
+              RpcVisorClient& visor,
+              uint64_t attemptMs,
+              ClientId client,
+              std::vector<StoryId> stories)
+        : lease_(std::move(lease))
+        , visor_(visor)
+        , attemptMs_(attemptMs)
+        , client_(client)
+        , stories_(std::move(stories))
+    {}
+    rpc::RpcResult<RenewAcquisitionsResponseMsg> run(rpc::OperationContext& operation) override
+    {
+        return visor_.call<RenewAcquisitionsResponseMsg>(ClientRpcProcedures::RenewAcquisitions,
+                                                         operation,
+                                                         attemptMs_,
+                                                         native_,
+                                                         client_,
+                                                         stories_);
+    }
+
+private:
+    ClientRpcContext::NativeLease lease_;
+    RpcVisorClient& visor_;
+    uint64_t attemptMs_;
+    ClientId client_;
+    std::vector<StoryId> stories_;
+    rpc::RpcCallState native_;
+};
+} // namespace
+void ClientRpcContext::startRenewal(ClientId client, uint32_t leaseSecs, RpcTimeoutPolicy const& frozen)
+{
+    // The Connect is confirmed already; a renewal that cannot start leaves
+    // the client connected without renewals, and says so.
+    try
+    {
+        if(!renewalRuntime_)
+        {
+            // Written once, before the first thread that reads them starts.
+            // The thread takes no policy snapshot: the try-lock it would hold
+            // can get a write or a control call CL_ERR_RPC_CAPACITY.
+            renewalBudget_ = std::chrono::milliseconds(std::min(frozen.control_ms, frozen.shutdown_ms));
+            renewalAttemptMs_ = frozen.attempt_ms;
+            renewalRuntime_ = std::make_shared<rpc::RpcRuntime>(1);
+        }
+        renewal_.start(client, std::chrono::seconds(leaseSecs));
+    }
+    catch(std::exception const& error)
+    {
+        LOG_ERROR("[ClientRpcContext] ClientID={} cannot start lease renewal: {}; its acquisitions expire after one "
+                  "lease",
+                  client,
+                  error.what());
+    }
+}
+void ClientRpcContext::observeLease(uint32_t leaseSecs) { renewal_.observeLease(std::chrono::seconds(leaseSecs)); }
+void ClientRpcContext::stopRenewal() noexcept { renewal_.stop(); }
+bool ClientRpcContext::renewalRunning() const { return renewal_.running(); }
+std::optional<RenewAcquisitionsResponseMsg> ClientRpcContext::sendRenewal(ClientId client,
+                                                                          std::vector<StoryId> const& stories)
+{
+    auto lease = [this]() -> std::optional<NativeLease>
+    {
+        try
+        {
+            return acquireNative();
+        }
+        catch(std::bad_weak_ptr const&)
+        {
+            return std::nullopt; // destroyed without having been cleaned up
+        }
+    }();
+    if(!lease || !visor || !renewalRuntime_)
+        return std::nullopt;
+    // invoke() returns by the deadline, so cleanup()'s join of the thread
+    // waits at most renewalBudget_ for a renewal being sent. A call still
+    // running then keeps its native lease, and cleanup() also waits for that
+    // before it retires anything native.
+    auto deadline = rpc::RpcDeadline::after(renewalBudget_);
+    auto result = renewalRuntime_->invoke<RenewAcquisitionsResponseMsg>(
+            deadline,
+            std::make_shared<RenewWork>(std::move(*lease), *visor, renewalAttemptMs_, client, stories));
+    return std::move(result.reply);
+}
 ClientRpcContext::~ClientRpcContext() = default;
 bool ClientRpcContext::retainFacade() noexcept
 {
@@ -242,6 +342,11 @@ void ClientRpcContext::disconnectFinalOwner()
 void ClientRpcContext::cleanup()
 {
     nativeUses_.fetch_or(Closed, std::memory_order_acq_rel);
+    // No renewal starts once native uses are closed; wait for the one being
+    // sent, if any. Dropping the renewal runtime lets its worker exit once
+    // that renewal has settled.
+    renewal_.join();
+    renewalRuntime_.reset();
     if(storyteller)
         storyteller->quiesceNativeEntries();
     // The final Disconnect below settles unknown acquire and release outcomes.
