@@ -94,7 +94,10 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
     // Checked after the claim, so a retry that comes while this request goes
     // on to store the event joins it instead of being refused here. The
     // registration is held until the event is queued below.
-    auto [admission, registration] = theAdmissionWindow.check(event.time());
+    Admission classification;
+    auto [admission, registration] = theAdmissionWindow.check(event.time(), &classification);
+    // Count admission to the window even if a later capacity check returns DURABILITY_FULL.
+    theIngestionQueue.ingestCounters().recordAdmission(story_id, admission, classification);
     switch(admission)
     {
         case Admission::Admitted:

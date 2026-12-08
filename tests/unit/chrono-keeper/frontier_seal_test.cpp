@@ -160,6 +160,8 @@ TEST_F(KeeperFrontierSeal, DurablePipelineStartsBelowARegisteredEvent)
     store.collectIngestedEvents();
     store.extractDecayedStoryChunks();
     expectChunk(start - chunkDuration, start, {event, 1, 0});
+    EXPECT_EQ(queue.ingestCounters().counts(story).late_merges, 0u);
+    EXPECT_EQ(queue.ingestCounters().counts(story).discards, 0u);
     EXPECT_TRUE(extraction.empty());
 }
 
@@ -347,8 +349,17 @@ TEST_F(KeeperFrontierSeal, RejectDiscardsBeforeTimelineStartAndCountsTheEvent)
 {
     DiscardObserver observer;
     tail.setWalObserver(&observer);
-    chl::KeeperStoryPipeline
-            pipeline(extraction, tail, "chronicle", "story", story, start, chunkSeconds, 60, chl::IngestMode::Reject);
+    chl::KeeperStoryPipeline pipeline(extraction,
+                                      tail,
+                                      "chronicle",
+                                      "story",
+                                      story,
+                                      start,
+                                      chunkSeconds,
+                                      60,
+                                      chl::IngestMode::Reject,
+                                      {},
+                                      &queue.ingestCounters());
     std::deque<chl::LogEvent> events{{story, start - 1, 1, 0, "late"}};
     pipeline.mergeEvents(events);
     tail.setWalObserver(nullptr);
@@ -356,7 +367,12 @@ TEST_F(KeeperFrontierSeal, RejectDiscardsBeforeTimelineStartAndCountsTheEvent)
     EXPECT_TRUE(events.empty());
     EXPECT_EQ(pipeline.TimelineStart(), start);
     EXPECT_EQ(pipeline.getAcceptanceWindow(), 60 * second);
-    EXPECT_EQ(pipeline.lateMergeCount(), 1u);
+    auto const story_counts = queue.ingestCounters().counts(story);
+    EXPECT_EQ(story_counts.late_merges, 1u);
+    EXPECT_EQ(story_counts.discards, 1u);
+    auto const totals = queue.ingestCounters().snapshot().totals;
+    EXPECT_EQ(totals.late_merges, 1u);
+    EXPECT_EQ(totals.discards, 1u);
     EXPECT_TRUE(pipeline.activeTailSequences(1).empty());
     EXPECT_EQ(observer.discarded,
               (std::vector<std::pair<chl::StoryId, chl::EventSequence>>{{story, {start - 1, 1, 0}}}));
@@ -382,5 +398,7 @@ TEST_F(KeeperFrontierSeal, OffStillPrependsWidensAndRetires)
     offStore.retireDecayedPipelines();
     EXPECT_FALSE(queue.hasStoryIngestionHandle(story));
     expectChunk(start - chunkDuration, start, {event, 1, 0});
+    EXPECT_EQ(queue.ingestCounters().counts(story).late_merges, 0u);
+    EXPECT_EQ(queue.ingestCounters().counts(story).discards, 0u);
 }
 } // namespace

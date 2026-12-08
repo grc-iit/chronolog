@@ -11,6 +11,7 @@
 
 #include <StoryChunk.h>
 #include <KeeperStoryPipeline.h>
+#include <KeeperIngestCounters.h>
 #include <StoryIngestionHandle.h>
 #include <StoryChunkExtractionQueue.h>
 #include <chrono_monitor.h>
@@ -31,7 +32,8 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
                                                     uint32_t chunk_granularity,
                                                     uint32_t acceptance_window,
                                                     IngestMode ingest_mode,
-                                                    AdmissionWindow::Clock arrival_clock)
+                                                    AdmissionWindow::Clock arrival_clock,
+                                                    KeeperIngestCounters* ingest_counters)
     : theExtractionQueue(extractionQueue)
     , theTailStore(tail_store)
     , storyId(story_id)
@@ -41,6 +43,7 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
     , acceptanceWindow(acceptance_window)
     , ingestMode(ingest_mode)
     , arrivalClock(std::move(arrival_clock))
+    , ingestCounters(ingest_counters)
     , activeIngestionHandle(nullptr)
 {
     activeIngestionHandle = new chl::StoryIngestionHandle(ingestionMutex, &eventQueue1, &eventQueue2);
@@ -394,6 +397,18 @@ void chronolog::KeeperStoryPipeline::sealStoryChunksThrough(uint64_t bound)
 
 ////////////////////
 
+void chronolog::KeeperStoryPipeline::discardEvent(LogEvent const& event, bool late_merge)
+{
+    if(ingestCounters)
+    {
+        if(late_merge)
+            ingestCounters->recordLateMergeDiscard(storyId);
+        else
+            ingestCounters->recordDiscard(storyId);
+    }
+    theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+}
+
 void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_deque)
 {
     if(event_deque.empty())
@@ -444,7 +459,7 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                     LOG_ERROR("[KeeperStoryPipeline] StoryID: {} - Discarded event with timestamp: {}",
                               storyId,
                               event.time());
-                    theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+                    discardEvent(event);
                 }
             }
         }
@@ -463,17 +478,16 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                 LOG_ERROR("[KeeperStoryPipeline] StoryID: {} - Discarding event with timestamp: {}",
                           storyId,
                           event.time());
-                theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+                discardEvent(event);
             }
         }
         else if(ingestMode == IngestMode::Reject)
         {
-            lateMerge.fetch_add(1, std::memory_order_relaxed);
             LOG_ERROR("[KeeperStoryPipeline] StoryID={} late_merge: discarding event {} before timeline start {}",
                       storyId,
                       event.time(),
                       TimelineStart());
-            theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+            discardEvent(event, /*late_merge=*/true);
         }
         else
         {
@@ -508,7 +522,7 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                 LOG_ERROR("[KeeperStoryPipeline] StoryID: {} - Discarding event with timestamp: {}",
                           storyId,
                           event.time());
-                theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+                discardEvent(event);
             }
         }
         event_deque.pop_front();

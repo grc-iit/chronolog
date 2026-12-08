@@ -95,6 +95,22 @@ TEST(AdmissionWindow, OffAdmitsAndCountsWouldBeRefusals)
     EXPECT_EQ(counts.too_early, 1u);
 }
 
+TEST(AdmissionWindow, OffReturnsTheClassificationFromItsSingleClockSample)
+{
+    auto now = uint64_t{99};
+    AdmissionWindow window(IngestMode::Off, 10, 20, [&] { return ++now; });
+    auto classification = Admission::Admitted;
+    EXPECT_EQ(window.check(90, &classification).first, Admission::Admitted);
+    EXPECT_EQ(classification, Admission::TooLate);
+    EXPECT_EQ(now, 101u);
+    EXPECT_EQ(window.check(123, &classification).first, Admission::Admitted);
+    EXPECT_EQ(classification, Admission::TooEarly);
+    EXPECT_EQ(now, 102u);
+    EXPECT_EQ(window.check(103, &classification).first, Admission::Admitted);
+    EXPECT_EQ(classification, Admission::Admitted);
+    EXPECT_EQ(window.lowestRegistered(), maxTime);
+}
+
 TEST(AdmissionWindow, ConcurrentChecksRespectPublishedFloor)
 {
     constexpr unsigned threadCount = 16;

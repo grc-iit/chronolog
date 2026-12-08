@@ -15,6 +15,7 @@
 #include <chrono_monitor.h>
 #include <chronolog_types.h>
 
+#include "KeeperIngestCounters.h"
 #include "StoryIngestionHandle.h"
 
 //
@@ -41,6 +42,8 @@ public:
     IngestionQueue() {}
 
     ~IngestionQueue() { shutDown(); }
+
+    KeeperIngestCounters& ingestCounters() { return counters; }
 
     void addStoryIngestionHandle(StoryId const& story_id, StoryIngestionHandle* ingestion_handle)
     {
@@ -229,8 +232,12 @@ public:
         rescuingOrphan.reset();
     }
 
+    // Called after recording and collection are quiescent.
     void shutDown()
     {
+        if(std::exchange(shutdownComplete, true))
+            return;
+
         {
             std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
             std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
@@ -258,6 +265,7 @@ public:
                 for(auto const& [story_id, batch]: orphanEvents)
                 {
                     eventCount += batch.events.size();
+                    counters.recordDiscard(story_id, batch.events.size());
                     story_breakdown << " story=" << story_id << ":" << batch.events.size();
                 }
                 LOG_ERROR("[IngestionQueue] Shutdown is dropping {} un-drainable orphan event(s) across {} "
@@ -299,6 +307,9 @@ private:
     mutable std::mutex orphanQueueMutex;
     std::unordered_map<StoryId, OrphanBatch> orphanEvents;
     std::optional<std::pair<StoryId, uint64_t>> rescuingOrphan;
+
+    KeeperIngestCounters counters;
+    bool shutdownComplete = false;
 
     //Timer to triger periodic attempt to drain orphan queue and collect/log statistics
 };

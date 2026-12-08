@@ -10,6 +10,8 @@
 // story handle has test-owned deques. The window's clock is fixed.
 
 #include <gtest/gtest.h>
+#include <thread>
+#include <atomic>
 
 #include <chrono>
 #include <condition_variable>
@@ -297,6 +299,10 @@ TEST_P(KeeperRecordingServiceWindow, OrphanEventsAreChecked)
     EXPECT_EQ(keeper.window.counts().too_late, 1u);
     EXPECT_EQ(keeper.window.counts().too_early, 1u);
     EXPECT_EQ(keeper.window.counts().admitted, 1u);
+    auto const story_counts = keeper.queue.ingestCounters().counts(kOrphanStory);
+    EXPECT_EQ(story_counts.admitted, 1u);
+    EXPECT_EQ(story_counts.too_late, 1u);
+    EXPECT_EQ(story_counts.too_early, 1u);
 }
 
 // Mode Off admits and queues every event, orphans included, holds no
@@ -315,6 +321,124 @@ TEST_P(KeeperRecordingServiceWindow, OffAdmitsEverything)
     EXPECT_EQ(keeper.window.counts().admitted, 5u);
     EXPECT_EQ(keeper.window.counts().too_late, 3u);
     EXPECT_EQ(keeper.window.counts().too_early, 1u);
+}
+
+TEST_P(KeeperRecordingServiceWindow, AggregatesWouldBeRefusalsAndDiscardsByStory)
+{
+    RecordingKeeper keeper(chl::IngestMode::Off, GetParam());
+    ASSERT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 0)), chl::CL_SUCCESS);
+    ASSERT_EQ(keeper.record(eventAt(kStory, kNow, 1)), chl::CL_SUCCESS);
+    ASSERT_EQ(keeper.record(eventAt(kOrphanStory, kNow + kEarly + 1, 2)), chl::CL_SUCCESS);
+    ASSERT_EQ(keeper.record(eventAt(kOrphanStory, kNow, 3)), chl::CL_SUCCESS);
+
+    keeper.queue.shutDown();
+    keeper.queue.shutDown();
+    auto snapshot = keeper.queue.ingestCounters().snapshot();
+    EXPECT_EQ(snapshot.totals.admitted, 4u);
+    EXPECT_EQ(snapshot.totals.too_late, 1u);
+    EXPECT_EQ(snapshot.totals.too_early, 1u);
+    EXPECT_EQ(snapshot.totals.late_merges, 0u);
+    EXPECT_EQ(snapshot.totals.discards, 2u);
+    EXPECT_EQ(snapshot.stories.size(), 2u);
+
+    auto const active = keeper.queue.ingestCounters().counts(kStory);
+    EXPECT_EQ(active.admitted, 2u);
+    EXPECT_EQ(active.too_late, 1u);
+    EXPECT_EQ(active.too_early, 0u);
+    EXPECT_EQ(active.discards, 0u);
+    auto const orphan = keeper.queue.ingestCounters().counts(kOrphanStory);
+    EXPECT_EQ(orphan.admitted, 2u);
+    EXPECT_EQ(orphan.too_late, 0u);
+    EXPECT_EQ(orphan.too_early, 1u);
+    EXPECT_EQ(orphan.discards, 2u);
+}
+
+TEST(KeeperIngestCounters, ConcurrentFirstWritesShareOneCounterPerStory)
+{
+    chl::KeeperIngestCounters counters;
+    constexpr unsigned writer_count = 8;
+    constexpr unsigned story_count = 32;
+    std::atomic<unsigned> ready{0};
+    std::vector<std::thread> writers;
+    for(unsigned i = 0; i < writer_count; ++i)
+    {
+        writers.emplace_back(
+                [&]
+                {
+                    ++ready;
+                    while(ready.load() < writer_count) std::this_thread::yield();
+                    for(chl::StoryId story = 0; story < story_count; ++story)
+                        counters.recordAdmission(story * 128, chl::Admission::Admitted, chl::Admission::TooLate);
+                });
+    }
+    for(auto& writer: writers) writer.join();
+
+    for(chl::StoryId story = 0; story < story_count; ++story)
+    {
+        EXPECT_EQ(counters.counts(story * 128).admitted, writer_count);
+        EXPECT_EQ(counters.counts(story * 128).too_late, writer_count);
+    }
+    auto const snapshot = counters.snapshot();
+    EXPECT_EQ(snapshot.totals.admitted, writer_count * story_count);
+    EXPECT_EQ(snapshot.totals.too_late, writer_count * story_count);
+    EXPECT_EQ(snapshot.stories.size(), story_count);
+    EXPECT_EQ(snapshot.summaryStories().size(), 8u);
+}
+
+
+TEST(KeeperIngestCounters, FullBucketCountsOverflowAndKeepsOtherBucketsAvailable)
+{
+    chl::KeeperIngestCounters counters;
+    for(chl::StoryId i = 0; i < 16; ++i)
+        counters.recordAdmission(i * 256, chl::Admission::Admitted, chl::Admission::Admitted);
+
+    constexpr chl::StoryId overflow = 16 * 256;
+    counters.recordAdmission(overflow, chl::Admission::Admitted, chl::Admission::TooLate);
+    counters.recordAdmission(overflow + 256, chl::Admission::TooEarly, chl::Admission::TooEarly);
+    counters.recordDiscard(overflow, 2);
+    counters.recordLateMergeDiscard(overflow);
+    counters.recordAdmission(1, chl::Admission::TooLate, chl::Admission::TooLate);
+
+    auto const snapshot = counters.snapshot();
+    EXPECT_EQ(snapshot.totals.admitted, 17u);
+    EXPECT_EQ(snapshot.totals.too_late, 2u);
+    EXPECT_EQ(snapshot.totals.too_early, 1u);
+    EXPECT_EQ(snapshot.totals.late_merges, 1u);
+    EXPECT_EQ(snapshot.totals.discards, 3u);
+    EXPECT_EQ(snapshot.other_stories.admitted, 1u);
+    EXPECT_EQ(snapshot.other_stories.too_late, 1u);
+    EXPECT_EQ(snapshot.other_stories.too_early, 1u);
+    EXPECT_EQ(snapshot.other_stories.late_merges, 1u);
+    EXPECT_EQ(snapshot.other_stories.discards, 3u);
+    EXPECT_EQ(counters.counts(overflow), chl::IngestCounts{});
+    auto const selected = snapshot.summaryStories();
+    ASSERT_EQ(selected.size(), 1u);
+    EXPECT_EQ(selected.front().first, 1u);
+}
+
+TEST(KeeperIngestCounters, PeriodicSummaryRanksNewProblemsAndExitRanksCumulativeTotals)
+{
+    chl::KeeperIngestCounters counters;
+    for(chl::StoryId story = 0; story < 8; ++story) counters.recordDiscard(story, 20);
+    auto const previous = counters.snapshot();
+
+    counters.recordDiscard(7, 1);
+    counters.recordDiscard(9, 2);
+    counters.recordAdmission(9, chl::Admission::TooEarly, chl::Admission::TooEarly);
+    counters.recordAdmission(6, chl::Admission::Admitted, chl::Admission::Admitted);
+    auto const current = counters.snapshot();
+
+    auto const recent = current.summaryStories(&previous);
+    ASSERT_EQ(recent.size(), 8u);
+    EXPECT_EQ(recent[0].first, 9u);
+    EXPECT_EQ(recent[1].first, 7u);
+    EXPECT_EQ(recent[2].first, 6u);
+
+    auto const cumulative = current.summaryStories();
+    ASSERT_EQ(cumulative.size(), 8u);
+    EXPECT_EQ(cumulative[0].first, 7u);
+    EXPECT_EQ(cumulative[1].first, 0u);
+    EXPECT_EQ(cumulative.back().first, 6u);
 }
 
 // Under Off the ticket is already released when check() returns, so a

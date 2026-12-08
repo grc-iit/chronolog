@@ -23,6 +23,7 @@ namespace chronolog
 
 
 class StoryIngestionHandle;
+class KeeperIngestCounters;
 
 // Implements ActiveTailSource so the KeeperChunkRetentionStore can serve the most-recent
 // events straight from this pipeline's active (unsealed) timeline when
@@ -40,7 +41,8 @@ public:
                         uint32_t chunk_granularity = 15, // seconds
                         uint32_t acceptance_window = 30, // seconds
                         IngestMode ingest_mode = IngestMode::Off,
-                        AdmissionWindow::Clock arrival_clock = {});
+                        AdmissionWindow::Clock arrival_clock = {},
+                        KeeperIngestCounters* ingest_counters = nullptr);
 
     KeeperStoryPipeline(KeeperStoryPipeline const&) = delete;
 
@@ -67,8 +69,6 @@ public:
 
     uint64_t getAcceptanceWindow() const { return acceptanceWindow; }
 
-    uint64_t lateMergeCount() const { return lateMerge.load(std::memory_order_relaxed); }
-
     // Time of the last merge in Unix nanoseconds, or 0 before the first merge.
     uint64_t lastEventArrival() const { return lastArrival.load(); }
 
@@ -88,6 +88,8 @@ public:
 
 
 private:
+    void discardEvent(LogEvent const& event, bool late_merge = false);
+
     StoryChunkExtractionQueue& theExtractionQueue;
     KeeperChunkRetentionStore& theTailStore;
     StoryId storyId;
@@ -101,7 +103,7 @@ private:
     IngestMode const ingestMode;
     AdmissionWindow::Clock const arrivalClock;
     std::atomic<uint64_t> lastArrival{0};
-    std::atomic<uint64_t> lateMerge{0};
+    KeeperIngestCounters* const ingestCounters;
 
     // mutex used to protect the IngestionQueue from concurrent access
     // by RecordingService threads

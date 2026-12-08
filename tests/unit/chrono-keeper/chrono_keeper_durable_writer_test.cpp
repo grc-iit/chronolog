@@ -1183,6 +1183,10 @@ TEST(KeeperDurableWriter, OffAdmitsEverything)
     EXPECT_EQ(counts.admitted, 3u);
     EXPECT_EQ(counts.too_late, 1u);
     EXPECT_EQ(counts.too_early, 1u);
+    auto const story_counts = keeper.ingestion_queue.ingestCounters().counts(kStory);
+    EXPECT_EQ(story_counts.admitted, 3u);
+    EXPECT_EQ(story_counts.too_late, 1u);
+    EXPECT_EQ(story_counts.too_early, 1u);
 }
 
 // A WAL that failed answers before the window: a late retry to it gets

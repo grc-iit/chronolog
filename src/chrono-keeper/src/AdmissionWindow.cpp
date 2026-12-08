@@ -95,7 +95,7 @@ AdmissionWindow::Ticket AdmissionWindow::takeSlot()
     }
 }
 
-std::pair<Admission, AdmissionWindow::Ticket> AdmissionWindow::check(uint64_t event_time)
+std::pair<Admission, AdmissionWindow::Ticket> AdmissionWindow::check(uint64_t event_time, Admission* classification)
 {
     auto ticket = takeSlot();
     auto now = clock();
@@ -118,6 +118,8 @@ std::pair<Admission, AdmissionWindow::Ticket> AdmissionWindow::check(uint64_t ev
         result = Admission::TooEarly;
     }
 
+    if(classification)
+        *classification = result;
     if(ingestMode == IngestMode::Off)
         result = Admission::Admitted;
     if(result == Admission::Admitted)

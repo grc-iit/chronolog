@@ -91,18 +91,20 @@ chronolog::KeeperStoryPipeline* chronolog::KeeperDataStore::addStoryPipeline(std
         auto oldest_orphan = theIngestionQueue.oldestOrphanTime(story_id);
         start_time = std::min({start_time, floor, registered, oldest_orphan});
     }
-    auto result = theMapOfStoryPipelines.emplace(std::pair<chl::StoryId, chl::KeeperStoryPipeline*>(
-            story_id,
-            new chl::KeeperStoryPipeline(theExtractionQueue,
-                                         theTailStore,
-                                         chronicle,
-                                         story,
-                                         story_id,
-                                         start_time,
-                                         story_chunk_duration_secs,
-                                         acceptance_window_secs,
-                                         mode,
-                                         [this] { return wallTimeNs(); })));
+    auto result = theMapOfStoryPipelines.emplace(
+            std::pair<chl::StoryId, chl::KeeperStoryPipeline*>(story_id,
+                                                               new chl::KeeperStoryPipeline(
+                                                                       theExtractionQueue,
+                                                                       theTailStore,
+                                                                       chronicle,
+                                                                       story,
+                                                                       story_id,
+                                                                       start_time,
+                                                                       story_chunk_duration_secs,
+                                                                       acceptance_window_secs,
+                                                                       mode,
+                                                                       [this] { return wallTimeNs(); },
+                                                                       &theIngestionQueue.ingestCounters())));
 
     if(result.second)
     {
@@ -382,7 +384,9 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
                                                                 min_time,
                                                                 max_time + 1,
                                                                 orphans.size());
-        for(auto const& orphan_event: orphans) { recovery_chunk->insertEvent(orphan_event); }
+        for(auto const& orphan_event: orphans)
+            if(!recovery_chunk->insertEvent(orphan_event))
+                theIngestionQueue.ingestCounters().recordDiscard(story_id);
 
         if(!recovery_chunk->empty())
         {
@@ -473,6 +477,7 @@ std::size_t chronolog::KeeperDataStore::replayRecoveredEvents(chronolog::Recover
                             recovered_event.time(),
                             recovered_event.getClientId(),
                             recovered_event.index());
+                theIngestionQueue.ingestCounters().recordDiscard(story_id);
                 theTailStore.eventDiscarded(story_id, sequence);
             }
         }

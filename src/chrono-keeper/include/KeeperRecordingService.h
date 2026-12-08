@@ -123,7 +123,9 @@ public:
         // released. check() waits only with Argobots yields.
         int answer = chronolog::CL_SUCCESS;
         {
-            auto [admission, ticket] = theAdmissionWindow.check(log_event.time());
+            Admission classification;
+            auto [admission, ticket] = theAdmissionWindow.check(log_event.time(), &classification);
+            theIngestionQueue.ingestCounters().recordAdmission(log_event.getStoryId(), admission, classification);
             if(admission == Admission::Admitted)
             {
                 if(owner)

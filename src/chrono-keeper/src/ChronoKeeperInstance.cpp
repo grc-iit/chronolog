@@ -8,6 +8,8 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <utility>
 #include <AdmissionWindow.h>
 #include <KeeperRecordingService.h>
 #include <KeeperDurableWriter.h>
@@ -30,6 +32,39 @@
 namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 using namespace std::chrono_literals;
+
+static void log_ingest_summary(char const* reason,
+                               chl::KeeperIngestCounters::Snapshot const& snapshot,
+                               chl::KeeperIngestCounters::Snapshot const* previous = nullptr)
+{
+    auto const selected = snapshot.summaryStories(previous);
+    std::ostringstream stories;
+    for(auto const& [story, counts]: selected)
+    {
+        stories << " StoryId=" << story << "{admitted=" << counts.admitted << " too_late=" << counts.too_late
+                << " too_early=" << counts.too_early << " late_merges=" << counts.late_merges
+                << " discards=" << counts.discards << '}';
+    }
+    auto const& totals = snapshot.totals;
+    auto const& other = snapshot.other_stories;
+    LOG_INFO("[ChronoKeeper] Ingest counts ({}) admitted={} too_late={} too_early={} late_merges={} discards={} "
+             "affected_stories={} omitted_stories={}{} "
+             "other_stories={admitted:{} too_late:{} too_early:{} late_merges:{} discards:{}}",
+             reason,
+             totals.admitted,
+             totals.too_late,
+             totals.too_early,
+             totals.late_merges,
+             totals.discards,
+             snapshot.stories.size(),
+             snapshot.stories.size() - selected.size(),
+             stories.str(),
+             other.admitted,
+             other.too_late,
+             other.too_early,
+             other.late_merges,
+             other.discards);
+}
 
 // The file a keeper with the WAL on leaves in its WAL directory when it exits:
 // "pending_events=<n> pending_bytes=<b>", the durable events the grapher had
@@ -547,6 +582,8 @@ int main(int argc, char** argv)
         // this keeper, keeping its pipelines. Ends with the managed stop.
         chl::RegistrationMonitor registration(chl::RegistrationMonitor::Clock::now());
         auto nextStats = rpc::RpcDeadline::Clock::now();
+        auto nextIngestSummary = nextStats + 1min;
+        chl::KeeperIngestCounters::Snapshot lastIngestSummary;
         while(!stop_requests)
         {
             publisher->pump(*runtimes[1], startup, data);
@@ -571,6 +608,17 @@ int main(int argc, char** argv)
                              stats.segments);
                 }
                 nextStats = rpc::RpcDeadline::Clock::now() + 10s;
+            }
+            auto const now = rpc::RpcDeadline::Clock::now();
+            if(now >= nextIngestSummary)
+            {
+                auto snapshot = data->ingestion.ingestCounters().snapshot();
+                if(!(snapshot.totals == lastIngestSummary.totals))
+                {
+                    log_ingest_summary("periodic", snapshot, &lastIngestSummary);
+                    lastIngestSummary = std::move(snapshot);
+                }
+                nextIngestSummary = now + 1min;
             }
             std::this_thread::sleep_for(100ms);
         }
@@ -798,6 +846,8 @@ int main(int argc, char** argv)
         if(stop(deadline) && publisher->terminalPublished())
         {
             lifecycle.stopped();
+            data->ingestion.shutDown();
+            log_ingest_summary("exit", data->ingestion.ingestCounters().snapshot());
             return exitCode;
         }
         lifecycle.draining();

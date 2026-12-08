@@ -62,7 +62,8 @@ public:
     // Keep an admitted Reject ticket alive until the event is queued. Off and
     // refusals return released tickets. The window must outlive its checks and
     // tickets. Drop locks needed by ticket holders before calling check().
-    std::pair<Admission, Ticket> check(uint64_t event_time);
+    // If requested, classification is the decision before Off admits the event.
+    std::pair<Admission, Ticket> check(uint64_t event_time, Admission* classification = nullptr);
 
     uint64_t raiseToClock();
     // The lowest published floor, or UINT64_MAX when no registration is seen.
