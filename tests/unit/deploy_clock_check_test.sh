@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Checks the deploy-time clock warning in deploy_cluster.sh. Stub timedatectl
 # and chronyc binaries on PATH cover a synchronized host, an unsynchronized
-# host, a chrony offset below and above half of ingest_late_bound_secs, and
-# both tools missing. The deploy check runs once per host over the ssh stub
-# and always exits 0.
+# host, a chrony offset below and above half of ingest_late_bound_secs, both
+# tools missing, and a timedatectl that prints yes but exits nonzero. The
+# deploy check runs once per host over the ssh stub and always exits 0. The
+# stub drops stdin, the way ssh -n does, and runs the remote command with
+# /bin/sh.
 set -uo pipefail
 repo_root=${1:?repository root required}
 script="$repo_root/tools/deploy/deploy_cluster.sh"
@@ -27,7 +29,7 @@ ERR='' INFO='' DEBUG='' WARN='' NC=''
 verbose=false
 # The stubs are separate processes; they read these from the environment.
 export STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.000001 STUB_CHRONY_DIRECTION=slow STUB_CHRONY_FAIL=
-export STUB_NTP_FAIL=
+export STUB_NTP_FAIL= STUB_NTP_EXIT=
 
 minpath="$fixture/minpath"
 stubs="$fixture/stubs"
@@ -46,7 +48,7 @@ if [[ -n "${STUB_NTP_FAIL:-}" ]]; then
 fi
 if [[ "${1:-}" == show ]]; then
     printf '%s\n' "${STUB_NTP_SYNCHRONIZED:-yes}"
-    exit 0
+    exit "${STUB_NTP_EXIT:-0}"
 fi
 exit 1
 EOF
@@ -150,10 +152,21 @@ grep -q 'clock synchronization could not be confirmed' "$fixture/warn-out" &&
     fail "timedatectl that prints nothing and exits 1 warns and exits 0: $(cat "$fixture/warn-out") err=$(cat "$fixture/warn-err")"
 STUB_NTP_FAIL=
 
+STUB_NTP_EXIT=1 STUB_NTP_SYNCHRONIZED=yes STUB_CHRONY_OFFSET=0.1 STUB_CHRONY_DIRECTION=slow
+warnings_of 5 "$both"
+grep -q 'clock synchronization could not be confirmed' "$fixture/warn-out" &&
+    ! grep -q 'reports NTPSynchronized' "$fixture/warn-out" &&
+    ! grep -q 'chronyc tracking' "$fixture/warn-out" &&
+    [[ "$(cat "$fixture/warn-status")" == 0 ]] &&
+    pass "timedatectl that prints yes and exits 1 warns that synchronization could not be confirmed" ||
+    fail "timedatectl that prints yes and exits 1 warns that synchronization could not be confirmed: $(cat "$fixture/warn-out") err=$(cat "$fixture/warn-err")"
+STUB_NTP_EXIT=
+
 # The deploy loop: one ssh per host, the bound from the conf, never a failure.
 # ssh is a program on PATH, because check_host_clocks runs it under timeout,
-# which cannot see a shell function. The program runs the remote command
-# through /bin/sh, which is dash here, so a $'...' quoted script is refused.
+# which cannot see a shell function. It discards stdin, as ssh -n does, and
+# runs the remote command through /bin/sh, which is dash here. A script sent
+# on stdin, or a $'...' quote, never runs.
 WORK_DIR="$fixture/work"
 CONF_DIR="$WORK_DIR/conf"
 CONF_FILE="$CONF_DIR/default-chrono-conf.json"
@@ -166,9 +179,10 @@ export CLOCK_TEST_SSH_LOG="$fixture/ssh-hosts" CLOCK_TEST_TOOL_PATH="$both"
 export CLOCK_TEST_STALL_HOST= CLOCK_TEST_STALL_SECS=60
 cat > "$fixture/sshbin/ssh" << 'EOF'
 #!/bin/bash
-# Stands in for ssh. The remote command is executed by /bin/sh (dash), with
-# this process's stdin as the script bash -s reads.
+# Stands in for ssh -n. Stdin is not forwarded, so a script delivered on
+# stdin never runs. The remote command is executed by /bin/sh (dash).
 log=${CLOCK_TEST_SSH_LOG:?}
+exec 0</dev/null
 while [[ $# -gt 0 ]]; do
     case "$1" in
     -n) shift ;;
@@ -252,8 +266,10 @@ grep -q 'nodeLate:' "$fixture/check-err" && grep -q 'nodeDown' "$fixture/ssh-hos
     fail "a host that does not answer does not fail the check: status=$(cat "$fixture/check-status") $(cat "$fixture/check-err")"
 
 # A connected probe that stalls. timeout 20s must win over the 60 s sleep,
-# warn, and still check the other host. Under 30 s is the deadline plus slack;
-# 15 s or more shows the probe was not skipped at once.
+# warn, and still contact a host that sorts after nodeStall. nodeLate sorts
+# before it, so that warning alone would pass if the loop stopped on the
+# timeout. Under 30 s is the deadline plus slack; 15 s or more shows the
+# probe was not skipped at once.
 write_hosts
 printf 'nodeStall\n' >> "$KEEPER_HOSTS"
 CLOCK_TEST_STALL_HOST=nodeStall
@@ -264,9 +280,10 @@ CLOCK_TEST_STALL_HOST=
 [[ "$stalled" -ge 15 && "$stalled" -lt 30 ]] &&
     grep -q 'nodeStall: the clock could not be checked' "$fixture/check-err" &&
     grep -q 'nodeLate:' "$fixture/check-err" &&
+    awk '$0 == "nodeStall" { stall = 1 } stall && $0 == "nodeSync" { sync = 1 } END { exit !sync }' "$fixture/ssh-hosts" &&
     [[ "$(cat "$fixture/check-status")" == 0 ]] &&
-    pass "a probe that stalls is given up within 20 s and the next host is checked (${stalled} s)" ||
-    fail "a probe that stalls is given up within 20 s and the next host is checked (${stalled} s): status=$(cat "$fixture/check-status") $(cat "$fixture/check-err")"
+    pass "a probe that stalls is given up within 20 s and nodeSync is still contacted (${stalled} s)" ||
+    fail "a probe that stalls is given up within 20 s and nodeSync is still contacted (${stalled} s): status=$(cat "$fixture/check-status") hosts=$(cat "$fixture/ssh-hosts") $(cat "$fixture/check-err")"
 
 echo "$passes passed, $failures failed"
 test "$failures" -eq 0

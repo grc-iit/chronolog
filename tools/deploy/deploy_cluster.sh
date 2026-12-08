@@ -306,25 +306,25 @@ check_archive_mount() {
 # directions count: a keeper whose clock is ahead of a client refuses that
 # client's events as late, and two hosts off by half the bound in opposite
 # directions disagree by the whole bound. A timedatectl that is installed but
-# exits nonzero or prints nothing (it could not reach D-Bus) warns that
-# synchronization could not be confirmed. A missing timedatectl or chronyc,
-# or a chronyc that prints no System time line, prints nothing for that tool.
+# exits nonzero, or prints nothing (it could not reach D-Bus), warns that
+# synchronization could not be confirmed. Stdout of yes is trusted only
+# together with exit status 0. A missing timedatectl or chronyc, or a chronyc
+# that prints no System time line, prints nothing for that tool.
 # Exits 0. check_host_clocks runs this once on each deployment host.
 # deploy_local.sh does not.
 host_clock_warnings() {
   local late=$1
-  local sync offset_line offset direction
+  local sync offset_line offset direction ntp_status
   if command -v timedatectl >/dev/null 2>&1; then
-    sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+    ntp_status=0
+    sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) || ntp_status=$?
     sync=${sync//$'\r'/}
     sync=${sync#"${sync%%[![:space:]]*}"}
     sync=${sync%"${sync##*[![:space:]]}"}
-    if [[ "${sync}" != yes ]]; then
-      if [[ -z "${sync}" ]]; then
-        echo "WARNING: timedatectl did not report NTPSynchronized=yes; clock synchronization could not be confirmed."
-      else
-        echo "WARNING: timedatectl reports NTPSynchronized=${sync}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
-      fi
+    if [[ "${ntp_status}" -ne 0 || -z "${sync}" ]]; then
+      echo "WARNING: timedatectl did not report NTPSynchronized=yes; clock synchronization could not be confirmed."
+    elif [[ "${sync}" != yes ]]; then
+      echo "WARNING: timedatectl reports NTPSynchronized=${sync}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
     fi
   fi
   if command -v chronyc >/dev/null 2>&1; then
@@ -345,25 +345,36 @@ host_clock_warnings() {
 # read from the keeper section of CONF_FILE and is 5 when the key is absent or
 # not a positive integer. Each host in the visor, grapher, keeper and player
 # hosts files is checked once, over ssh, the way the archive mount is checked.
-# The function is bash on the host's stdin and the bound is an argument, so the
-# remote login shell only parses "bash -s -- <bound>". ConnectTimeout covers
-# the connection only: timeout bounds the whole probe, so a timedatectl that
-# has connected and is waiting on D-Bus cannot hold up start. A probe that
-# does not finish warns, and the next host is checked. A host that does not
-# answer is skipped.
+# The check script is one base64 argument of the remote command. ssh -n does
+# not forward stdin, so an ssh config with StdinNull, or any client that
+# drops stdin, cannot discard the script. The remote command is POSIX:
+# printf the base64, decode it, and run it with bash. -o StdinNull=no is not
+# set. OpenSSH before 8.7 rejects an unknown option, and RHEL 8 ships 8.0,
+# so a refused option would skip the host with no warning. ConnectTimeout
+# covers the connection only: timeout bounds the whole probe, so a
+# timedatectl that has connected and is waiting on D-Bus cannot hold up
+# start. A probe that does not finish warns, and the next host is checked.
+# A host that does not answer is skipped.
 check_host_clocks() {
-  local late host remote_body reply line probe_status
+  local late host remote_body remote_b64 reply line probe_status
   late=$(jq -r '.chrono_keeper.DataStoreInternals.ingest_late_bound_secs // 5' "${CONF_FILE}" 2>/dev/null || true)
   if [[ ! "${late}" =~ ^[1-9][0-9]*$ ]]; then
     late=5
   fi
   echo -e "${INFO}Checking clocks on deployment hosts ...${NC}"
-  # $1 is for the remote bash -s, not this shell.
+  # $1 is for the remote bash -s, not this shell. base64 -w 0 keeps the
+  # argument to [A-Za-z0-9+/=], which single quotes can carry.
   remote_body=$(declare -f host_clock_warnings)$'\n''host_clock_warnings "$1"'
+  remote_b64=$(printf '%s\n' "${remote_body}" | base64 -w 0) || remote_b64=
+  if [[ ! "${remote_b64}" =~ ^[A-Za-z0-9+/=]+$ ]]; then
+    echo -e "${WARN}WARNING: the clock check could not be sent; deployment hosts were not checked.${NC}" >&2
+    return 0
+  fi
   while IFS= read -r host; do
     [[ -z "${host}" || "${host}" == \#* ]] && continue
     probe_status=0
-    reply=$(printf '%s\n' "${remote_body}" | timeout 20s ssh -o BatchMode=yes -o ConnectTimeout=10 "${host}" bash -s -- "${late}" 2>/dev/null) || probe_status=$?
+    reply=$(timeout 20s ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${host}" \
+      "printf '%s' '${remote_b64}' | base64 -d | bash -s -- '${late}'" 2>/dev/null) || probe_status=$?
     if ((probe_status == 124)); then
       echo -e "${WARN}WARNING: ${host}: the clock could not be checked; the probe did not finish within 20 s.${NC}" >&2
     fi
