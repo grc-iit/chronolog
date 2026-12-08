@@ -356,7 +356,7 @@ When the ChronoGrapher receives partial StoryChunks for the same story and overl
 
 ## Acceptance Windows
 
-Each tier in the pipeline holds onto its StoryChunks for a configurable **acceptance window** before forwarding them downstream. This window provides tolerance for network delays and late-arriving events — an event that arrives slightly after its chunk's time range has ended can still be inserted into the correct chunk, as long as the acceptance window has not yet expired.
+Each tier in the pipeline holds onto its StoryChunks for a while before forwarding them downstream, to tolerate network delays. An event that arrives slightly after its chunk's time range has ended can still be inserted into the correct chunk. A ChronoKeeper bounds this with its [ingest window](../architecture/chronokeeper.md#ingest-window): it refuses an event older than its admission floor (its clock minus `ingest_late_bound_secs`), and seals a chunk once no older event can still arrive. The ChronoGrapher waits a fixed **acceptance window** after a chunk's end. The figure below is schematic; its times are not the template's.
 
 <svg viewBox="0 0 720 260" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="260" rx="10" fill="#1e2330"/>
@@ -409,7 +409,7 @@ Each tier in the pipeline holds onto its StoryChunks for a configurable **accept
   <text x="130" y="108" textAnchor="end" fill="#c3e04d" fontSize="7" fontWeight="600">Keeper</text>
   <text x="130" y="117" textAnchor="end" fill="#c3e04d" fontSize="7" fontWeight="600">Window</text>
   <rect x="160" y="96" width="240" height="28" rx="4" fill="none" stroke="#4a90a4" strokeWidth="0.75" strokeDasharray="6,3" strokeOpacity="0.4"/>
-  <text x="340" y="114" textAnchor="middle" fill="#9ca3b0" fontSize="5" fontStyle="italic">late events still accepted (network delay tolerance)</text>
+  <text x="340" y="114" textAnchor="middle" fill="#9ca3b0" fontSize="5" fontStyle="italic">events inside the ingest window accepted</text>
   {/* Late event dots */}
   <circle cx="290" cy="106" r="2" fill="#c3e04d" fillOpacity="0.3"/>
   <circle cx="310" cy="106" r="2" fill="#c3e04d" fillOpacity="0.3"/>
@@ -448,11 +448,11 @@ Each tier in the pipeline holds onto its StoryChunks for a configurable **accept
 
 The lifecycle of a single StoryChunk follows these phases:
 
-1. **Chunk Duration** — During the chunk's time window (default: 30 seconds), the ChronoKeeper groups arriving events into the chunk by StoryId and timestamp.
-2. **Keeper Acceptance Window** — After the chunk's time range ends, the Keeper continues accepting late events for a configurable window (default: 60 seconds from chunk start) to tolerate network delays.
-3. **Extract and Transfer** — When the acceptance window expires, the chunk seals and the Keeper sends the partial StoryChunk to the ChronoGrapher via RDMA bulk transfer. A chunk whose transfer fails is sent again.
+1. **Chunk Duration** — During the chunk's time window (template: 10 seconds), the ChronoKeeper groups arriving events into the chunk by StoryId and timestamp.
+2. **Keeper Late Bound** — After the chunk's time range ends, the Keeper still admits events of that range that arrive within `ingest_late_bound_secs` (5 seconds) of their timestamp, and refuses older ones with an error.
+3. **Extract and Transfer** — Once the admission floor has passed the chunk's end and its events are merged, the chunk seals and the Keeper sends the partial StoryChunk to the ChronoGrapher via RDMA bulk transfer. A chunk whose transfer fails is sent again.
 4. **Keeper Retention** — The Keeper keeps the sealed chunk in memory, where it serves low-latency `playback()` (tail-read) queries and the recent part of replays, until the ChronoGrapher confirms it is written to HDF5. With the keeper WAL on, the chunk's durable events also stay in the WAL until then. See [Durable Chunk Retention](../architecture/durable-retention.md) and [Keeper WAL](../architecture/keeper-wal.md).
-5. **Grapher Acceptance Window** — The ChronoGrapher holds the chunk in its own pipeline (default: 180 seconds), during which it merges partial chunks from different Keepers into complete StoryChunks.
+5. **Grapher Acceptance Window** — The ChronoGrapher holds the chunk in its own pipeline (template: 60 seconds after the chunk's end), during which it merges partial chunks from different Keepers into complete StoryChunks.
 6. **Archive** — When the Grapher's acceptance window expires, the complete StoryChunk is extracted and written to HDF5 persistent storage.
 
 All timing parameters are configurable per deployment to balance between latency (shorter windows) and completeness (longer windows that tolerate more delay).
@@ -465,5 +465,5 @@ The distributed Story Pipeline model provides several key advantages for high-th
 - **On-demand in-memory tail reads** — Keeping sealed chunks in `KeeperChunkRetentionStore` until they are persisted enables client applications to read the most recent $N$ events directly from keeper RAM (`playback`) with millisecond-scale response times (~0.4 ms median), without waiting for the Grapher/HDF5 archive path.
 - **Batch data movement** — Moving events in presorted batches (StoryChunks) between compute and storage nodes, rather than forwarding individual events, provides significantly higher overall throughput across the network.
 - **Progressive ordering** — Events are first locally sorted within each Keeper, then globally merged at the Grapher. This two-phase approach avoids the bottleneck of a centralized sequencer.
-- **Network delay tolerance** — Configurable acceptance windows at each tier ensure that late-arriving events are correctly placed, without sacrificing pipeline throughput.
+- **Network delay tolerance** — The Keeper's ingest window and the Grapher's acceptance window ensure that events delayed within those bounds are correctly placed, without sacrificing pipeline throughput.
 - **Decoupled processing** — Each tier operates independently: Keepers can continue ingesting while the Grapher merges and archives, preventing back-pressure from slowing down client applications.

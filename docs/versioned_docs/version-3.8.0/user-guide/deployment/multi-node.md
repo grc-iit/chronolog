@@ -112,6 +112,28 @@ the keeper's `archive_visibility_delay_secs`. The deployment goes ahead either w
 
 Lustre keeps client caches coherent through its lock manager, so this section is specific to NFS.
 
+## Clock synchronization
+
+Synchronize the clocks of every host that runs a ChronoLog service or a client with NTP or chrony,
+and keep their offsets well under the keepers' `ingest_late_bound_secs` (5 s). A client stamps an
+event with its own clock and the keeper judges the stamp with its clock: if a client is behind a
+keeper by more than the late bound, that keeper refuses all its events as too late, and if it is ahead
+by more than `ingest_early_bound_secs` (30 s), as too early. See
+[ChronoKeeper → Ingest Window](../architecture/chronokeeper.md#ingest-window).
+
+`deploy_cluster.sh --start` checks the clocks over ssh, once on each host in the visor, grapher,
+keeper and player host files, and prints a warning naming the host when:
+
+- `timedatectl show -p NTPSynchronized --value` does not answer `yes`, or fails;
+- `chronyc tracking` reports an offset from NTP above half of `ingest_late_bound_secs`, which it
+  reads from the `chrono_keeper` section of the `-f` conf (5 if absent);
+- the check on a host does not finish within 20 s.
+
+A tool that is not installed is skipped, and so is a host that does not answer. The check only warns;
+the deployment goes ahead. It does not check client hosts that are in none of those files, and it does
+not run on `--stop`, `--clean`, `--restart-keeper` or `--restart-visor`. `deploy_local.sh` does not
+check clocks.
+
 ## Keeper WAL
 
 With `--wal`, every keeper runs with a write-ahead log, so clients can make durable writes (see

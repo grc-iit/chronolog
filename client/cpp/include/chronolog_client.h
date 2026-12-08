@@ -230,7 +230,8 @@ public:
     // starts at the call and covers admission, lookup, every attempt and the
     // pause after an attempt that failed at once. An attempt that gets no
     // answer is sent again with the identical event to the same keeper, so
-    // the keeper stores it at most once. The whole write holds one RPC slot of
+    // the keeper stores it at most once while it tracks the identity (see
+    // below). The whole write holds one RPC slot of
     // the Client; with no slot free it returns CL_ERR_RPC_CAPACITY and sends
     // nothing. CL_ERR_DURABILITY_UNKNOWN means the event may be stored: no
     // attempt was answered, an attempt went unanswered and a later answer
@@ -246,13 +247,16 @@ public:
     // Durable writes, the keeper answers a retry from its WAL, or joins it to
     // the in-flight attempt with the same identity, before it applies the
     // ingest window, and either refusal is never rewritten to
-    // CL_ERR_DURABILITY_UNKNOWN even after an unanswered attempt. A retry
-    // answered CL_ERR_EVENT_TOO_LATE means nothing was stored only while the
-    // keeper still holds an earlier attempt of the event. The keeper forgets
-    // it once the event's chunk is confirmed (archived by the grapher or
-    // extracted); after that a retry can get CL_ERR_EVENT_TOO_LATE although an
-    // earlier unanswered attempt stored the event. A short budget of
-    // attempts * timeout_ms makes that unlikely.
+    // CL_ERR_DURABILITY_UNKNOWN even after an unanswered attempt. The keeper
+    // deduplicates only while it tracks the identity: it forgets it once the
+    // event's chunk is confirmed (archived by the grapher or extracted) and
+    // then checks a retry as a new write. Such a retry can get
+    // CL_ERR_EVENT_TOO_LATE although an earlier unanswered attempt stored the
+    // event, or, if still inside the window, be stored again as a second
+    // copy. A short budget of attempts * timeout_ms makes that unlikely.
+    // Likewise, a retry answered CL_ERR_EVENT_TOO_EARLY stored nothing
+    // itself, but an earlier attempt that reaches the keeper later can still
+    // be admitted and stored.
     //
     // The default implementation sends Accepted through log_event(record) and
     // answers CL_ERR_DURABILITY_UNAVAILABLE to Durable, sending nothing.

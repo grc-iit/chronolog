@@ -35,15 +35,20 @@ RPC, `record_event_durable`, that also carries the chronicle and story names. Th
    synced and not yet released, it answers `CL_SUCCESS` and stores nothing; if an earlier attempt is
    still waiting for its sync, it waits for that attempt's result. This is how a client's retry gets
    the first attempt's answer before any later check can refuse it; only the WAL-off, shutdown and
-   story-id checks come first. A released event is no longer found: a retry that arrives after the
-   grapher confirmed it, which takes a retry budget over about a minute, is stored again, and reads
-   drop the second copy;
-4. answers `CL_ERR_INVALID_ARG` to an empty record, `CL_ERR_DURABILITY_UNAVAILABLE` if its WAL has
-   failed, and `CL_ERR_DURABILITY_FULL` if the WAL's file system is below its reserve or the keeper
+   story-id checks come first. Deduplication lasts only while the keeper tracks the identity. A
+   released event is no longer found, and a retry of it (normally only with a retry budget over about
+   a minute when there is a grapher) is checked as a new write: with `ingest_window_mode` `reject` it
+   can get `CL_ERR_EVENT_TOO_LATE`, or, if still inside the window (for example a future-stamped event
+   that a keeper without a grapher confirmed when a stopped pipeline retired), be stored again; with
+   `off` it is stored again. Reads drop a second copy;
+4. answers `CL_ERR_INVALID_ARG` to an empty record and `CL_ERR_DURABILITY_UNAVAILABLE` if its WAL has
+   failed. Then it checks the [ingest window](./chronokeeper.md#ingest-window) and answers
+   `CL_ERR_EVENT_TOO_LATE` or `CL_ERR_EVENT_TOO_EARLY`, writing nothing to the WAL. Then it answers
+   `CL_ERR_DURABILITY_FULL` if the WAL's file system is below its reserve or the keeper
    holds more than `durable_cap_mb` of chunks the grapher has not confirmed (once over the cap, it
    refuses until those chunks are down to three quarters of it);
-5. starts a pipeline for the story if it has none, as `start_story_recording` would. It retires one
-   acceptance window later unless the visor starts the story;
+5. starts a pipeline for the story if it has none, as `start_story_recording` would. It retires, no
+   sooner than one `acceptance_window_secs` later, unless the visor starts the story;
 6. queues the event and waits. A committer on its own thread takes everything queued, up to
    `group_commit_max_bytes`, writes it with one `writev` and syncs it with one `fdatasync`, so
    concurrent durable writes share a sync;
@@ -265,7 +270,7 @@ burst of writes, against 0.27 ms in 3.3.0 without the syncs.
 | Keeper receives SIGTERM | New durable writes get `CL_ERR_DURABILITY_UNAVAILABLE` and new accepted writes `CL_ERR_UNKNOWN`, with nothing stored. Durable writes already queued are synced and answered. The keeper finishes the stop by itself, also when a stop attempt runs out. See [Shutdown](#shutdown). |
 | Keeper exits with unconfirmed durable events | It logs how many and writes them to `exit-summary`. `deploy_cluster.sh --stop` reads that file; a missing one means the keeper crashed. |
 | Story destroyed | The keeper writes a `D` record and releases the story's events. A power loss before the `D` record synced can bring the story's events back from a WAL replay; a grapher that still holds the story's tombstone refuses them. When the `D` record's group fails, or the WAL has already failed, the keeper records the destroy in `dropped-unlogged` instead, and recovery discards the story's events from the segments up to the active one. A `D` record whose segment is deleted before an older segment is added to `dropped-unlogged` first. |
-| Durable event the pipeline cannot place | The keeper answers `CL_SUCCESS` once the event is synced, before the story's pipeline merges it into a chunk. The pipeline drops an event only when it cannot add a chunk for its time, which takes a timestamp so far off that chunk start times wrap around; long before that, the pipeline's chunk-by-chunk extension toward such a timestamp stalls the story. The dropped event is released from the WAL, so a restart does not bring it back: a durable `CL_SUCCESS` for such a timestamp is not kept. A timestamp check before the answer belongs to the acceptance-window work. |
+| Durable event the pipeline cannot place | The keeper answers `CL_SUCCESS` once the event is synced, before the story's pipeline merges it into a chunk. The pipeline drops an event only when it cannot add a chunk for its time, which takes a timestamp so far off that chunk start times wrap around; long before that, the pipeline's chunk-by-chunk extension toward such a timestamp stalls the story. The dropped event is released from the WAL, so a restart does not bring it back: a durable `CL_SUCCESS` for such a timestamp is not kept. With `ingest_window_mode` `reject`, such a timestamp is refused as too early before anything is written. |
 
 ---
 

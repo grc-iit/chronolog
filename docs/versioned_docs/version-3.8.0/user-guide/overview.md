@@ -32,7 +32,7 @@ ChronoLog is configured through a single JSON file that controls every component
 - **Client configuration** — connection endpoints, timeouts, and logging
 - **Server configuration** — per-component settings for ChronoVisor, ChronoKeeper, ChronoGrapher, and ChronoPlayer
 - **Network & RPC** — protocol selection and multi-node networking
-- **Performance tuning** — story chunk sizes, acceptance windows, and storage tier knobs
+- **Performance tuning** — story chunk sizes, the ingest window, and storage tier knobs
 
 See [Configuration Overview](./configuration/overview.md) to get started.
 

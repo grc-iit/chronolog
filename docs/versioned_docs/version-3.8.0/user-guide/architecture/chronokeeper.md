@@ -255,8 +255,8 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
 | Component                       | Description                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ---------------------------------| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **Keeper Data Store**           | The main ChronoKeeper module. A collection of Story pipelines for all actively recorded Stories in the Recording Group. Instantiates a Story pipeline when ChronoKeeper receives a StartStoryRecording notification and dismantles it after StopStoryRecording. Sequencing threads are responsible for ordering ingested log events and grouping them into time-range bound StoryChunks. (See ChronoLog Story Pipeline Data Model for reference.) |
-| **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), serves on-demand tail reads directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`). |
-| **Keeper Durable Writer (`KeeperDurableWriter`)** | Answers `record_event_durable`. It checks that the story id matches the chronicle and story names, refuses the write with `CL_ERR_DURABILITY_FULL` above `durable_cap_mb` of chunks ChronoGrapher has not confirmed, appends the event to the WAL, and answers `CL_SUCCESS` only after the WAL's sync; then it passes the event to the Ingestion Queue. A retry of an event the WAL already holds gets the first attempt's answer. See [Keeper WAL](./keeper-wal.md). |
+| **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), refuses events outside the [ingest window](#ingest-window), serves on-demand tail reads directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`). |
+| **Keeper Durable Writer (`KeeperDurableWriter`)** | Answers `record_event_durable`. It checks that the story id matches the chronicle and story names, refuses an event outside the [ingest window](#ingest-window), refuses the write with `CL_ERR_DURABILITY_FULL` above `durable_cap_mb` of chunks ChronoGrapher has not confirmed, appends the event to the WAL, and answers `CL_SUCCESS` only after the WAL's sync; then it passes the event to the Ingestion Queue. A retry of an event the WAL already holds gets the first attempt's answer. See [Keeper WAL](./keeper-wal.md). |
 | **Keeper WAL (`KeeperWal`)** | The write-ahead log, used only when `WAL.enabled` is set. It writes every durable event queued while the previous `fdatasync` ran as one group to pre-zeroed segments on a local drive, and answers the whole group after the sync. The retention store tells it when a chunk is confirmed, and a segment is deleted once none of its events are pending. At startup the keeper recovers the WAL and replays its events into sealed chunks before it takes requests. See [Keeper WAL](./keeper-wal.md). |
 | **Keeper Chunk Retention Store (`KeeperChunkRetentionStore`)** | Owns every sealed StoryChunk until ChronoGrapher confirms it is written to HDF5, and indexes the most recent sealed events per story to serve `playback(N)` from memory with no payload copy. See [Durable Chunk Retention](./durable-retention.md). |
 | **Ingestion Queue**             | A collection of IngestionHandles for actively recorded stories the ChronoKeeper is expecting events for. Receives log events from the Keeper Recording Service and attributes them to the appropriate Story Ingestion Handles. Also recovers late orphaned events for retired stories before archival.                                                                                                                                            |
@@ -264,6 +264,76 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
 | **ExtractionModule**            | A configurable pipeline of extractors that consumes retired StoryChunks from the extraction queue and forwards each chunk through every extractor in the chain. The module owns a fixed-size pool of extraction-stream threads (`extraction_stream_count`) that drain the queue in parallel. Available extractor types: **`csv_extractor`** writes chunks to a local POSIX directory; **`single_endpoint_rdma_extractor`** drains chunks to a single RDMA endpoint (typically a ChronoGrapher); **`dual_endpoint_rdma_extractor`** fans chunks out to two RDMA endpoints simultaneously (typically a ChronoGrapher and a ChronoPlayer). The chain is assembled from JSON at startup — see [Server Configuration → ExtractionModule](../configuration/server-configuration.md#extractionmodule). |
 | **KeeperRegistryClient**        | The client side of RPC communication between the ChronoKeeper process and ChronoVisor's Recording Process Registry Service. Sends register/unregister and heartbeat/statistics messages to ChronoVisor.                                                                                                                                                                                                                                           |
 | **DataStoreAdminService**       | Listens to Start/Stop Story recording notifications from ChronoVisor, which trigger instantiation or dismantling of the appropriate StoryPipelines, and to ChronoGrapher's persisted-watermark reports (`report_story_watermarks`), which let the retention store free persisted chunks. |
+
+---
+
+## Ingest Window
+
+A ChronoKeeper admits an event only if its timestamp, which the client assigned, falls inside the
+keeper's ingest window. The window is judged by the keeper's own clock and applies to every story the
+keeper records:
+
+- **Admission floor.** The oldest timestamp the keeper admits. It is the keeper's clock minus
+  `ingest_late_bound_secs` (5 s), and it never decreases: a keeper clock that steps back does not
+  move it back. An event older than the floor is refused with `CL_ERR_EVENT_TOO_LATE` (-14).
+- **Early bound.** An event more than `ingest_early_bound_secs` (30 s) ahead of the keeper's clock is
+  refused with `CL_ERR_EVENT_TOO_EARLY` (-15).
+
+The check covers accepted and durable writes, also for a story the keeper has no pipeline for yet. A
+refused attempt stores nothing: not in a chunk and not in the WAL. (An earlier attempt of a retried
+durable write may still be stored.) See
+[the error codes](../../client/cpp/error-codes.md#ingest-window-codes) for what the client does. A
+durable retry of an event the keeper's WAL already holds is answered from the WAL before the window is
+checked. Events read back from the WAL after a restart are not checked again. The floor is kept in
+memory, so a restarted keeper takes it from its clock again.
+
+The settings are the keeper's
+[`DataStoreInternals`](../configuration/server-configuration.md#ingest-window) keys, and the clocks
+of client and keeper hosts have to be [synchronized](../deployment/multi-node.md#clock-synchronization).
+
+### Sealing follows the admission floor
+
+With `ingest_window_mode` `reject`, the default, a keeper seals a chunk once the **seal bound** has
+reached the chunk's end. The seal bound is the admission floor, held back by:
+
+- any admission still in progress on the keeper, of any story, from the window check until the event
+  is queued. A durable write waiting for its WAL sync can therefore hold back another story's seal;
+- any event of the story that the keeper admitted and has not yet merged into a chunk.
+
+Nothing older than the bound can still arrive in that chunk. An idle story seals too, because the
+sealing pass advances the floor itself.
+
+So `story_chunk_duration_secs` and `ingest_late_bound_secs` set how soon a chunk seals. With the
+template's 10 s and 5 s, the chunk starting at time `c` normally seals at about `c + 15 s`, plus up to
+about 1 s for the keeper's collection pass, which is about 5 to 16 s after an event's timestamp. That
+is an estimate for normal operation, not a limit on the time from a write to its visibility: a held
+back bound delays the seal, and an event stamped ahead of the keeper's clock waits that much longer.
+In this mode `acceptance_window_secs` does not decide when a chunk seals; it is only the minimum time
+a stopped story's pipeline is kept (below). Also, no chunk is ever added before the start of a story's
+timeline for a late event.
+
+When a story stops recording, its pipeline stays until the seal bound has passed the time of the stop
+plus `ingest_early_bound_secs`, so that every event admitted before the stop, including one stamped
+ahead of the keeper's clock, is in the pipeline when it retires. With the template this is about 35 s.
+It is never shorter than `acceptance_window_secs`. Chunks that have not sealed by then are sealed
+when the pipeline retires. The exception is a keeper clock that steps backward between an event's
+admission and the stop: the event can miss the pipeline, and then goes to a recovery chunk, which is
+archived.
+
+A new pipeline starts early enough to take the admitted events that are already waiting for it.
+
+### `off` mode
+
+With `ingest_window_mode` `off`, the keeper behaves as in 3.7.0: it admits every event, and seals a
+chunk `acceptance_window_secs` after the chunk's end (the decay grace). An event older than the
+story's timeline makes the keeper add chunks before it and change that story's decay grace.
+
+### Change from 3.7.0
+
+Up to 3.7.0 a keeper answered a late event with `CL_SUCCESS`. The event could end up in a recovery
+chunk, or be dropped, and the writer was not told. Chunks sealed `acceptance_window_secs` after their
+end, 25 s after their start with the template. With the default `reject` mode a late or early event is
+now refused with an error, and chunks seal about 10 s sooner.
 
 ---
 

@@ -106,17 +106,49 @@ The defaults below are the template's. The first four keys have a different temp
 | --------------------------- | ------- | ------- | --------------------------------------------------------------------- |
 | `max_story_chunk_size`      | integer | `4096`  | Not used for now. Each component reads it, but nothing limits a chunk by its event count: a chunk covers a time range of `story_chunk_duration_secs`. |
 | `story_chunk_duration_secs` | integer | keeper `10`, grapher `30`, player `60` | How long a chunk remains open. |
-| `acceptance_window_secs`    | integer | keeper `15`, grapher `60`, player `300` | Maximum allowed age of an incoming event relative to wall-clock time. |
+| `acceptance_window_secs`    | integer | keeper `15`, grapher `60`, player `300` | How long after its end a chunk stays open before it is sealed or written (the decay grace). On the keeper it is the decay grace with `ingest_window_mode` `off`; with `reject` it is only the minimum time a stopped story's pipeline is kept. See [Ingest window](#ingest-window). |
 | `inactive_story_delay_secs` | integer | keeper `120`, grapher `300`, player `300` | Idle time before an in-memory story is evicted. |
+| `ingest_window_mode`        | string  | `"reject"` | *(Keeper only)* `"reject"` or `"off"`. See [Ingest window](#ingest-window). |
+| `ingest_late_bound_secs`    | integer | `5`     | *(Keeper only)* How far behind the keeper's clock an event's timestamp may be. |
+| `ingest_early_bound_secs`   | integer | `30`    | *(Keeper only)* How far ahead of the keeper's clock an event's timestamp may be. |
 | `tail_capacity`             | integer | `65536` | *(Keeper only)* Maximum most-recent sealed events indexed per story for tail reads. A chunk with events in the index stays in memory; the index is released when the story retires. Must be $>0$. |
 | `live_tail_read`            | boolean | `false` | *(Keeper only)* When true, tail reads also serve unsealed events from the active timeline in addition to sealed chunks, dropping visibility latency to sub-second. |
-| `retention_cap_mb`          | integer | `4096`  | *(Keeper only)* Retained-chunk memory, in MB, above which the keeper logs a warning while it waits for ChronoGrapher to persist chunks. Nothing is dropped. Set it above the memory a healthy keeper holds, or the warning fires in normal operation: about `3 × 125 s × peak per-keeper MB/s` with the template's windows. `0` turns the warning off. See [Durable Chunk Retention](../architecture/durable-retention.md). The keeper's [`WAL`](#wal--keeper-write-ahead-log) block has its own cap, `durable_cap_mb`, on the part of that memory the grapher has not confirmed. |
+| `retention_cap_mb`          | integer | `4096`  | *(Keeper only)* Retained-chunk memory, in MB, above which the keeper logs a warning while it waits for ChronoGrapher to persist chunks. Nothing is dropped. Set it above the memory a healthy keeper holds, or the warning fires in normal operation: about `3 × 115 s × peak per-keeper MB/s` with the template's windows. `0` turns the warning off. See [Durable Chunk Retention](../architecture/durable-retention.md). The keeper's [`WAL`](#wal--keeper-write-ahead-log) block has its own cap, `durable_cap_mb`, on the part of that memory the grapher has not confirmed. |
 | `watermark_resend_timeout_secs` | integer | `300` | *(Keeper only)* Seconds a keeper waits for ChronoGrapher to confirm a chunk written before sending it again. Keep it at least twice ChronoGrapher's `story_chunk_duration_secs` plus `acceptance_window_secs`; see [Timing rules across components](#timing-rules-across-components). Must be positive. |
 | `archive_visibility_delay_secs` | integer | `10` | *(Keeper only)* Seconds a keeper keeps a chunk after ChronoGrapher confirms it written, serving its events to replays meanwhile. ChronoGrapher records the file in the [archive manifest](../architecture/hdf5-archive.md#archive-manifest) before it confirms, and a player reads the manifest before each archive read, so this only covers a replay already under way when the confirmation arrives; see [Timing rules across components](#timing-rules-across-components). `0` frees on confirmation. See [Durable Chunk Retention](../architecture/durable-retention.md). |
 | `shutdown_confirm_timeout_secs` | integer | `150` | *(Keeper only)* Seconds a keeper stopped with SIGTERM waits for ChronoGrapher to confirm its chunks written before it exits. Cover ChronoGrapher's `story_chunk_duration_secs` plus `acceptance_window_secs`; see [Timing rules across components](#timing-rules-across-components). `0` exits without waiting. |
 | `watermark_report_interval_secs` | integer | `1` | *(Grapher only)* How often ChronoGrapher sends changed persisted watermarks and unwritten receipts to the keepers. |
 | `duplicate_receipt_hold_secs` | integer | `600` | *(Grapher only)* Seconds ChronoGrapher remembers a keeper partial chunk it received after its events are written, so a keeper that sends it again gets the first receipt instead of the events being written twice. Keep it above the keepers' `watermark_resend_timeout_secs`. `0` or more. |
 
+
+#### Ingest window {#ingest-window}
+
+The three `ingest_*` keys go in `chrono_keeper.DataStoreInternals`. They have no effect on the grapher
+or the player. One setting applies to every story a keeper records; give the keepers of a deployment
+the same values.
+
+```json
+"chrono_keeper": {
+  "DataStoreInternals": {
+    "ingest_window_mode": "reject",
+    "ingest_late_bound_secs": 5,
+    "ingest_early_bound_secs": 30
+  }
+}
+```
+
+- `ingest_window_mode`: `reject` refuses an event older than the admission floor (the keeper's clock
+  minus the late bound, never decreasing) or further ahead than the early bound, and seals chunks by
+  that floor. `off` admits every event and seals by `acceptance_window_secs`, as 3.7.0 did.
+- `ingest_late_bound_secs` and `ingest_early_bound_secs`: seconds, each a positive integer.
+
+A missing key takes the default, so a configuration written for 3.7.0 runs in `reject` mode. The mode
+must be exactly the string `reject` or `off`, and a bound must be a positive integer that fits in a
+32-bit signed integer; with any other value the keeper prints an error and does not start.
+
+A larger late bound admits events that took longer to arrive and delays sealing by the same amount.
+See [ChronoKeeper → Ingest Window](../architecture/chronokeeper.md#ingest-window) and
+[Clock synchronization](../deployment/multi-node.md#clock-synchronization).
 
 ### Timing rules across components
 
@@ -125,16 +157,19 @@ ChronoGrapher to write its chunks, and a player has to find a file before the ke
 go. Each component reads only its own settings, so nothing checks these relations when a component
 starts. If you change any of the settings below, keep the rules. The values are the template's.
 
+In the rules, the keeper's **seal delay** is `ingest_late_bound_secs` (5 s) with `ingest_window_mode`
+`reject`, and the keeper's `acceptance_window_secs` (15 s) with `off`.
+
 | Rule | Template values | Why | If it is broken |
 | --- | --- | --- | --- |
-| grapher `acceptance_window_secs` > keeper `story_chunk_duration_secs` + keeper `acceptance_window_secs` | 60 > 10 + 15 | A keeper ships a chunk that long after its first event; it has to reach the grapher before the grapher's window for that time closes. | Every keeper chunk arrives after its window was written and lands in a second file for that window. |
+| grapher `acceptance_window_secs` > keeper `story_chunk_duration_secs` + keeper seal delay | 60 > 10 + 5 | A keeper ships a chunk that long after the chunk starts; it has to reach the grapher before the grapher's window for that time closes. | Every keeper chunk arrives after its window was written and lands in a second file for that window. |
 | grapher `story_chunk_duration_secs` + `acceptance_window_secs` (the write window) stays short | 30 + 60 = 90 s | An event reaches the archive within the write window, and a keeper holds each chunk at least that long. | Keepers hold more memory and replays read more from the keepers. |
 | keeper `watermark_resend_timeout_secs` ≥ 2 × the grapher's write window | 300 ≥ 180 | A keeper sends a chunk again only when the grapher has had time to write it. | A delivery about to be confirmed is replaced by a new one that has to be confirmed from the start; chunks are sent and written again, and a keeper can wait indefinitely. |
 | grapher `duplicate_receipt_hold_secs` > keeper `watermark_resend_timeout_secs` | 600 > 300 | A resend of a chunk already written still finds its receipt. | The resent chunk's events are written a second time; reads drop the copies, but the archive holds them twice. |
 | keeper `shutdown_confirm_timeout_secs` ≥ the grapher's write window | 150 ≥ 90 | A keeper stopped with SIGTERM waits for the grapher to write the chunks it just sent. | The keeper exits before its last chunks are confirmed, and frees them unconfirmed with a warning. |
-| keeper `retention_cap_mb` ≥ 3 × peak per-keeper MB/s × (keeper `story_chunk_duration_secs` + `acceptance_window_secs` + the grapher's write window + grapher `watermark_report_interval_secs` + keeper `archive_visibility_delay_secs`) | 4096 ≥ 3 × 10 × 126 | That is how long a healthy keeper holds each chunk; the factor 3 leaves room for a short grapher stall. | The retention warning fires in normal operation and stops meaning anything. Nothing is dropped. |
+| keeper `retention_cap_mb` ≥ 3 × peak per-keeper MB/s × (keeper `story_chunk_duration_secs` + keeper seal delay + the grapher's write window + grapher `watermark_report_interval_secs` + keeper `archive_visibility_delay_secs`) | 4096 ≥ 3 × 10 × 116 | That is how long a healthy keeper holds each chunk; the factor 3 leaves room for a short grapher stall. | The retention warning fires in normal operation and stops meaning anything. Nothing is dropped. |
 | grapher `watermark_report_interval_secs` well below keeper `archive_visibility_delay_secs` | 1 vs 10 | Keepers learn that a chunk is written from these reports. | Chunks stay on the keepers longer than they need to. |
-| grapher `inactive_story_delay_secs` > keeper `story_chunk_duration_secs` + keeper `acceptance_window_secs` | 300 > 25 | After a story is released, a keeper seals its last chunk that long later; the grapher's pipeline for the story should still be there. | The last chunks arrive after the pipeline retired and are written as reopened windows. |
+| grapher `inactive_story_delay_secs` > keeper `story_chunk_duration_secs` + the time a keeper keeps a released story | 300 > 10 + 35 | A keeper seals a released story's last chunk when the story's pipeline retires: with `reject`, after the larger of `ingest_early_bound_secs` + `ingest_late_bound_secs` and `acceptance_window_secs`; with `off`, after `acceptance_window_secs`. The grapher's pipeline for the story should still be there. | The last chunks arrive after the pipeline retired and are written as reopened windows. |
 
 No rule ties a player's settings to a keeper's: a player finds files through the
 [archive manifest](../architecture/hdf5-archive.md#archive-manifest), which ChronoGrapher appends to

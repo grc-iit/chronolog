@@ -25,11 +25,13 @@ How long (in seconds) a chunk remains open, accumulating events, before it is se
 | ChronoGrapher | `30` |
 | ChronoPlayer | `60` |
 
+On ChronoKeeper with `ingest_window_mode` `reject`, a chunk seals once the [seal bound](../architecture/chronokeeper.md#sealing-follows-the-admission-floor) passes its end, so this key and `ingest_late_bound_secs` set how soon it seals.
+
 **Effect**: shorter durations reduce end-to-end latency from write to persistent storage at the cost of more frequent RPC round-trips. Longer durations improve batching efficiency. The ChronoKeeper value is the most latency-sensitive; the ChronoGrapher/ChronoPlayer values affect how quickly data becomes queryable.
 
 ### `acceptance_window_secs`
 
-Maximum age (in seconds) of an incoming event timestamp, relative to the current wall clock, for the event to be accepted. Events older than this are rejected.
+How long (in seconds) after its end a chunk stays open before it is sealed or written (the decay grace).
 
 | Component | Default |
 |---|---|
@@ -37,7 +39,17 @@ Maximum age (in seconds) of an incoming event timestamp, relative to the current
 | ChronoGrapher | `60` |
 | ChronoPlayer | `300` |
 
-**Effect**: a wider window accommodates clock skew between client hosts and the ChronoKeeper nodes, and allows late-arriving events to be stored correctly. Narrowing the window tightens the ordering guarantee but rejects events from slow or clock-skewed producers.
+**Effect**, by component. The key does not decide which events are accepted: the [ingest window](#ingest-window-settings) does.
+
+- **ChronoGrapher**: how long a merged grapher chunk waits for keeper partial chunks after its end before it is written to the archive. A longer wait lets later ones join the same window and delays the archive.
+- **ChronoPlayer**: applies only to the player's own in-memory story chunks. The grapher writes the archive, so raising it does not delay archival.
+- **ChronoKeeper**: the decay grace with `ingest_window_mode` `off`; with `reject`, the default, only the minimum time a stopped story's pipeline is kept.
+
+### Ingest window settings
+
+`ingest_window_mode`, `ingest_late_bound_secs` and `ingest_early_bound_secs` are ChronoKeeper keys; see [Server Configuration → Ingest window](./server-configuration.md#ingest-window).
+
+**Effect**: a larger `ingest_late_bound_secs` admits events that reach the keeper later, including durable retries and events from a client whose clock is behind, and delays every seal by the same amount. A larger `ingest_early_bound_secs` tolerates a client clock further ahead; it does not delay sealing, but a released story stays longer on its keepers.
 
 ### `inactive_story_delay_secs`
 
@@ -153,8 +165,8 @@ Every RPC has a budget from the component's `RpcPolicy` (see [RPC Deadlines](./n
 
 | Goal                                           | Recommended change                                                                            |
 | ------------------------------------------------| -----------------------------------------------------------------------------------------------|
-| Lower write-to-query latency                   | Reduce `story_chunk_duration_secs` on ChronoKeeper (e.g., `5`) and ChronoGrapher (e.g., `15`), keeping the [timing rules](./server-configuration.md#timing-rules-across-components) |
-| Tolerate high clock skew across nodes          | Increase `acceptance_window_secs` on ChronoKeeper (e.g., `60`), and the grapher's above the keeper's `story_chunk_duration_secs` plus `acceptance_window_secs` |
+| Lower write-to-query latency                   | Reduce `story_chunk_duration_secs` on ChronoKeeper (e.g., `5`) and ChronoGrapher (e.g., `15`), or `ingest_late_bound_secs` on ChronoKeeper at the cost of more refused events, keeping the [timing rules](./server-configuration.md#timing-rules-across-components) |
+| Tolerate high clock skew across nodes          | Synchronize the clocks first. Then raise `ingest_late_bound_secs` (client clocks behind) or `ingest_early_bound_secs` (client clocks ahead) on ChronoKeeper, keeping the [timing rules](./server-configuration.md#timing-rules-across-components) |
 | Reduce memory usage with many stories          | Decrease `inactive_story_delay_secs` on Keeper and Grapher                                    |
 | Minimum timestamp latency on bare-metal HPC    | Set `clocksource_type` to `"TSC"` (verify invariant TSC first)                                |
 | Keepers exit before their last chunks are written | Raise `shutdown_confirm_timeout_secs` on ChronoKeeper above the grapher's write window, and stop graphers after keepers |

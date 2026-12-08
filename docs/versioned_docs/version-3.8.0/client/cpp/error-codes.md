@@ -29,6 +29,8 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_NOT_READER_MODE` | -11 | Client is in WRITER_MODE; read operations unavailable |
 | `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay query or tail-read RPC timed out |
 | `CL_ERR_PROTOCOL_VERSION_MISMATCH` | -13 | Client and server disagree on the wire-protocol version |
+| `CL_ERR_EVENT_TOO_LATE` | -14 | The keeper refused the event: its timestamp is older than the keeper's admission floor (see [Ingest window codes](#ingest-window-codes)) |
+| `CL_ERR_EVENT_TOO_EARLY` | -15 | The keeper refused the event: its timestamp is more than `ingest_early_bound_secs` ahead of the keeper's clock |
 | `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for a tail read, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
 | `CL_ERR_DURABILITY_UNAVAILABLE` | -19 | Durable write: the keeper has no WAL, its WAL failed, it is shutting down, or it lacks the durable RPC. Nothing was stored |
 | `CL_ERR_DURABILITY_FULL` | -20 | Durable write: the keeper's WAL file system is below its reserve, or the keeper holds more unconfirmed data than `durable_cap_mb`. Nothing was stored |
@@ -43,8 +45,60 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 
 :::note Reserved range
-Codes `-14` through `-17` are intentionally unassigned. They are reserved for the ingest acceptance-window and collision-policy work developing in parallel, so that branch and this one never assign the same number to different meanings.
+Codes `-16` and `-17` are reserved and not assigned.
 :::
+
+## Ingest window codes
+
+A keeper admits only events inside its
+[ingest window](../../user-guide/architecture/chronokeeper.md#ingest-window), and answers accepted and
+durable writes alike:
+
+| Code | Meaning | What to do |
+|------|---------|------------|
+| `CL_ERR_EVENT_TOO_LATE` (-14) | The event's timestamp is older than the keeper's admission floor: the keeper's clock minus `ingest_late_bound_secs` (5 s), never decreasing. The event was delayed on its way, or the client's clock is behind the keeper's. | This attempt stored nothing (see [durable retries](#durable-retries-and-the-window)). Writing the record again with a new call gives it a fresh timestamp. If every write gets -14, check the clocks. |
+| `CL_ERR_EVENT_TOO_EARLY` (-15) | The event's timestamp is more than `ingest_early_bound_secs` (30 s) ahead of the keeper's clock. The client's clock is ahead of the keeper's. | This attempt stored nothing (see [durable retries](#durable-retries-and-the-window)). A new call is refused too while the client's clock is more than the early bound ahead: fix the clock. |
+
+The client stops on either reply: it does not send the event again and does not give it a new
+timestamp. The two bounds differ in what a later try could get:
+
+- **Late.** The admission floor never decreases while the keeper runs, so a later try with the same timestamp
+  at that keeper would be too late as well.
+- **Early.** The same timestamp can become admissible as the keeper's clock advances: a timestamp of
+  131 s is too early when the keeper's clock reads 100 s and admissible at 101 s. The client does not
+  wait for that. The caller's next `log_event` call takes a fresh timestamp from the client's clock,
+  which is refused again if that clock is still more than the early bound ahead. A clock that far
+  ahead of the keeper's has to be fixed.
+
+An accepted write is never retried, so for it either code means
+nothing was stored. `append_event` returns the code with `AppendOutcome::Rejected` and the
+refused event's timestamp and index. `log_event(record, options, event_time)` returns the code with
+`event_time` 0. `log_event(record)` returns 0, as for any failure.
+
+### Durable retries and the window
+
+For a durable write that was retried, either code means that the answered attempt stored nothing; an
+earlier unanswered attempt may still be stored.
+
+A durable write keeps its timestamp across its attempts. An attempt that the keeper checks against the
+window gets -14 when that timestamp is below the keeper's admission floor, and the client then returns
+-14, not `CL_ERR_DURABILITY_UNKNOWN`. The floor never decreases while the keeper runs; a restarted
+keeper starts it again at its clock minus the late bound. The keeper answers a retry of an event its
+WAL holds, or one whose first attempt is still in progress, with that attempt's result before it checks
+the window.
+
+A -14 on a retry means nothing was stored **only while the keeper still holds an earlier attempt**.
+The keeper forgets an event once its chunk is confirmed (archived by ChronoGrapher, or extracted by a
+keeper that has no grapher). After that it checks a retry as a new write: the retry can get -14 although an earlier, unanswered
+attempt stored the event, or, if the timestamp is still inside the window, be stored again as a second
+copy, which reads drop. A future-stamped event is an example: a keeper without a grapher can confirm
+it when a stopped story's pipeline retires, while its timestamp is still admissible. So the keeper
+deduplicates retries only while it tracks the identity. A short budget of `attempts × timeout_ms` makes this unlikely. `event_time` is 0
+with -14, so to find out, put an identifier of your own in the record and look for it in a replay.
+
+A -15 on a retry does not rule out an earlier attempt either. One that has not reached the keeper yet
+can arrive later, when the keeper's clock has come within the early bound of the timestamp, and then
+be admitted and stored. `event_time` is 0 with -15 too.
 
 ## Durability error codes
 
@@ -104,7 +158,9 @@ the call is an unanswered attempt and is retried, as is every call after the kee
 answer. A call that fails at once is not retried at once: the client waits until the attempt's
 `timeout_ms` has passed, so the attempts are `timeout_ms` apart and a keeper restarted at the same
 address can answer. If it does not come back in time, the writer gets -21 with the event's
-timestamp.
+timestamp. A restarted keeper answers a retry of an event it recovered from its WAL; a retry of an
+event it never stored gets [-14](#ingest-window-codes) if its timestamp is below the restarted
+keeper's admission floor.
 
 ## Deadline and capacity codes
 

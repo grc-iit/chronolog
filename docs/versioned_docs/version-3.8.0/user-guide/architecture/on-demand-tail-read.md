@@ -32,13 +32,13 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   <rect x="36" y="128" width="428" height="52" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="52" cy="148" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="60" y="152" fill="#c3e04d" fontSize="9" fontWeight="600">storyTimelineMap (Active Timeline)</text>
-  <text x="60" y="164" fill="#9ca3b0" fontSize="7">{"Open, active StoryChunks within [chunk_duration + acceptance_window]"}</text>
+  <text x="60" y="164" fill="#9ca3b0" fontSize="7">{"Open, active StoryChunks not yet sealed"}</text>
   <text x="60" y="174" fill="#4a90a4" fontSize="6.5">ActiveTailSource provides live provisional reads under sequencingMutex</text>
 
   {/* Arrow: Timeline -> KeeperChunkRetentionStore */}
   <line x1="250" y1="180" x2="250" y2="198" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
   <polygon points="250,200 246,194 254,194" fill="#c3e04d" fillOpacity="0.6"/>
-  <text x="256" y="192" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">seal on acceptance window decay</text>
+  <text x="256" y="192" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">seal once the admission floor passes</text>
 
   {/* KeeperChunkRetentionStore (Per-Story Tail Index) */}
   <rect x="36" y="202" width="428" height="56" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
@@ -110,14 +110,14 @@ The interactive CLI exposes this path as `-p <num_events>`, which tail-reads the
 -p 10
 ```
 
-See the [CLI API Reference](../../client/cli/api.md). Remember that an Event is only visible once its chunk seals, so allow ~25–30 s after writing (or enable `live_tail_read`).
+See the [CLI API Reference](../../client/cli/api.md). Remember that an Event is only visible once its chunk seals, which with the template is normally 5–16 s after the Event's timestamp (or enable `live_tail_read`). That is not a limit from write to visibility: an Event stamped 25 s ahead of the keeper's clock can take about 40 s.
 :::
 
 ---
 
 ## 2. In-Memory Retention & Single Payload Model
 
-In ChronoKeeper, when a `StoryChunk` seals (past `chunk_duration + acceptance_window`), `KeeperChunkRetentionStore` takes ownership of it: it indexes the chunk's events for tail reads and sends the chunk to ChronoGrapher at once.
+In ChronoKeeper, when a `StoryChunk` [seals](./chronokeeper.md#sealing-follows-the-admission-floor), `KeeperChunkRetentionStore` takes ownership of it: it indexes the chunk's events for tail reads and sends the chunk to ChronoGrapher at once.
 
 <svg viewBox="0 0 720 260" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="260" rx="10" fill="#1e2330"/>
@@ -326,7 +326,7 @@ Archival no longer waits for the tail: every chunk is sent to ChronoGrapher as s
 1. **Capacity Eviction (`tail_capacity`, default 65536)**:
    When a story's tail index holds more events than `tail_capacity`, the oldest entries leave the index. That only shortens the tail `playback` can return; the chunk itself is freed once it is also persisted and `archive_visibility_delay_secs` has passed (see [Durable Chunk Retention](./durable-retention.md)).
 2. **Release at Retirement**:
-   When a story retires on the keeper (no client has it acquired and its acceptance window has passed), its whole tail index is released and `playback` returns nothing more from this keeper. A low-volume story that never fills `tail_capacity` therefore keeps its last events in memory only while it is recorded.
+   When a story retires on the keeper (no client has it acquired and the keeper's wait for late events has passed), its whole tail index is released and `playback` returns nothing more from this keeper. A low-volume story that never fills `tail_capacity` therefore keeps its last events in memory only while it is recorded.
 3. **After a Keeper Restart**:
    A restarted keeper's tail index starts empty. The durable events it recovers from its [WAL](./keeper-wal.md) are sent to ChronoGrapher and returned by a replay, but `playback` does not return them.
 3. **No Time-Based Age-Out**:
@@ -340,18 +340,18 @@ Archival no longer waits for the tail: every chunk is sent to ChronoGrapher as s
 
 ## 5. Live Tail from Unsealed Chunks (`live_tail_read`)
 
-By default, events become visible in `playback()` once their chunk seals (`chunk_duration + acceptance_window`, ~25–30s). For latency-critical streaming applications, ChronoKeeper provides the optional **`live_tail_read`** setting.
+By default, events become visible in `playback()` once their chunk seals (about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts, so normally 5–16 s after an event's timestamp with the template). For latency-critical streaming applications, ChronoKeeper provides the optional **`live_tail_read`** setting.
 
 - **Mechanism**: `KeeperStoryPipeline` implements the `ActiveTailSource` interface, registering with `KeeperChunkRetentionStore`. When enabled, `getTailSequences` unions the sealed tail with the unsealed active timeline (`storyTimelineMap`), and `getTailEvents` falls back to `findActiveEvent()` under `sequencingMutex`.
-- **Visibility Latency**: Send-to-visible latency drops from ~20 seconds to **~0.5 s on average, bounded by ~1 s**. An event becomes readable only once `collectIngestedEvents()` merges it into `storyTimelineMap`, and that maintenance tick runs once per second, so the tick interval — not the RPC — sets this floor.
-- **Provisional Ordering**: Because events inside the active acceptance window arrive out of order from distributed clients, active window reads are provisional (a late event may sort behind an already-seen event until sealed).
+- **Visibility Latency**: Send-to-visible latency drops from around 10 seconds to **~0.5 s on average, bounded by ~1 s**. An event becomes readable only once `collectIngestedEvents()` merges it into `storyTimelineMap`, and that maintenance tick runs once per second, so the tick interval — not the RPC — sets this floor.
+- **Provisional Ordering**: Because events of an open chunk arrive out of order from distributed clients, active window reads are provisional (a late event may sort behind an already-seen event until sealed).
 
 ---
 
 ## 6. Orphan Event & Chunk Recovery
 
 To prevent data loss when stories are released, retired, or unhooked:
-- **Keeper Orphan Recovery (`sealOrphanedEvents`)**: Late client events arriving after a story pipeline has decayed are rescued from `IngestionQueue`'s orphan queue, sealed into a recovery `StoryChunk` with retained chronicle/story names, and sent for archival.
+- **Keeper Orphan Recovery (`sealOrphanedEvents`)**: Client events that arrive when the story has no pipeline, for example after it retired, and that are inside the [ingest window](./chronokeeper.md#ingest-window) are rescued from `IngestionQueue`'s orphan queue, sealed into a recovery `StoryChunk` with retained chronicle/story names, and sent for archival. A story the keeper has never started has no names to seal with, so its events stay buffered until a start supplies them.
 - **Grapher Orphan Adoption (`adoptOrphanChunks`)**: If ChronoGrapher receives an orphan chunk for an unregistered story, it adopts the chunk, instantiates a temporary pipeline using the chunk's embedded metadata, archives it to HDF5, and schedules graceful retirement.
 
 ---
@@ -361,6 +361,6 @@ To prevent data loss when stories are released, retired, or unhooked:
 | Metric | Persistent Replay (`ReplayStory`) | Sealed Tail Read (`playback`) | Live Tail Read (`live_tail_read = true`) |
 |---|---|---|---|
 | **Query Latency** | ~1000–2500 ms (disk / HDF5) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
-| **Visibility Delay** | After chunk seal (~25–30 s); recent events come from keeper memory | After chunk seal (~25–30 s) | **~0.5 s mean, ~1 s max** (one ingestion tick) |
+| **Visibility Delay** | After chunk seal (normally ~5–16 s); recent events come from keeper memory | After chunk seal (normally ~5–16 s) | **~0.5 s mean, ~1 s max** (one ingestion tick) |
 | **Network Overhead** | Full range transfer via Player | Exactly $N$ payloads | Exactly $N$ payloads |
-| **Consistency** | Strictly ordered / final | Strictly ordered / final | Provisional within acceptance window |
+| **Consistency** | Strictly ordered / final | Strictly ordered / final | Provisional until the chunk seals |

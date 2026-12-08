@@ -183,7 +183,8 @@ uint64_t StoryHandle::log_event(std::string const& event_record);
 - Append a new event with the log record `event_record`, within one `append_ms` budget (5 s by
   default).
 - Returns the `uint64_t` timestamp assigned to the event by the client library once the keeper
-  acknowledged it, and `0` otherwise: the keeper refused it, the budget ran out, no RPC slot was
+  acknowledged it, and `0` otherwise: the keeper refused it (for example because its timestamp is
+  outside the keeper's [ingest window](./error-codes.md#ingest-window-codes)), the budget ran out, no RPC slot was
   free, or the keeper did not answer in time. Up to 3.5.0 it returned the timestamp whatever the
   keeper answered.
 - A `0` does not always mean the event is lost: an append that was sent and not answered may have
@@ -210,7 +211,9 @@ AppendResult StoryHandle::append_event(std::string const& event_record);
 
 - The same write as `log_event(event_record)`, returning why it was or was not acknowledged:
   - `Acknowledged`, `CL_SUCCESS`: the keeper holds the event in memory.
-  - `Rejected`: the keeper answered with an error (`status`), and did not store the event.
+  - `Rejected`: the keeper answered with an error (`status`), and did not store the event. This
+    includes `CL_ERR_EVENT_TOO_LATE` and `CL_ERR_EVENT_TOO_EARLY`
+    (see [Ingest window codes](./error-codes.md#ingest-window-codes)), which are not retried.
   - `NotSubmitted`: nothing was sent. `status` is `CL_ERR_DEADLINE_EXCEEDED`,
     `CL_ERR_RPC_CAPACITY`, `CL_ERR_NOT_ACQUIRED`, `CL_ERR_CLOCK_UNAVAILABLE` or
     `CL_ERR_TIMESTAMP_EXHAUSTED`.
@@ -281,11 +284,17 @@ same address can answer a later attempt. The retry budget is therefore `attempts
 with the defaults, and the call can block that long. Every attempt carries the same identity,
 `(time, client id, index)`. The keeper choice depends only on the timestamp, so a retry reaches the
 same keeper while the story's keeper list is unchanged, and the keeper answers a retry of an event
-it already holds with `CL_SUCCESS` without storing it again, also after a crash and restart. The
-keeper holds the event until the grapher confirms it written, which is at least about a minute after
-the event's timestamp, so the default retry budget always finds it. A budget longer than that can
-send a retry after the confirmation; the keeper then stores the event again, and the copies collapse
-on read as below.
+it already holds with `CL_SUCCESS` without storing it again, also after a crash and restart. This
+deduplication lasts only while the keeper tracks the identity: until the event's chunk is confirmed
+(written by the grapher, or extracted by a keeper that has no grapher), which with a grapher is
+normally at least about a minute after the event's timestamp, so the default retry budget normally
+finds it. After that the keeper checks a retry as a new write. With `ingest_window_mode` `reject` it
+can get `CL_ERR_EVENT_TOO_LATE` although the event was stored, or, if its timestamp is still inside the
+window (for example a future-stamped event that a keeper without a grapher confirmed when a stopped
+story's pipeline retired), be stored again as a second copy. With `off` it is stored again. Copies
+collapse on read as below.
+A retry of an event the keeper never received also gets
+`CL_ERR_EVENT_TOO_LATE` if the event's timestamp is below the keeper's admission floor.
 
 **Storage is at-least-once; reads see each event once.** If a keeper left the story's keeper list
 between attempts, the retry lands on another keeper and both may store the event. Copies with the
@@ -302,6 +311,10 @@ it the same way.
   event larger than its WAL record limit (256 MiB minus 36 bytes).
 - `CL_ERR_NO_KEEPERS` (`-7`): the story has no keepers. Nothing was sent.
 - `CL_ERR_RPC_CAPACITY` (`-24`): no RPC slot was free. Nothing was sent.
+- `CL_ERR_EVENT_TOO_LATE` (`-14`), `CL_ERR_EVENT_TOO_EARLY` (`-15`): the keeper refused the event's
+  timestamp. The client does not retry, and neither code is turned into `CL_ERR_DURABILITY_UNKNOWN`;
+  Accepted writes return them too. See [Ingest window codes](./error-codes.md#ingest-window-codes),
+  including why either code on a retry does not prove that an earlier attempt stored nothing.
 - `CL_ERR_DURABILITY_UNAVAILABLE` (`-19`), `CL_ERR_DURABILITY_FULL` (`-20`),
   `CL_ERR_DURABILITY_UNKNOWN` (`-21`): see [Durability error codes](./error-codes.md#durability-error-codes).
 
@@ -338,7 +351,8 @@ else if(ret == chronolog::CL_ERR_DURABILITY_UNKNOWN)
 }
 else
 {
-    // nothing stored (-19, -2, -7): retrying will not help
+    // -19, -2, -7: nothing stored, retrying will not help.
+    // -14, -15: refused by the keeper's ingest window; see Error Codes
     std::cerr << chronolog::to_string_client(ret) << "\n";
 }
 ```

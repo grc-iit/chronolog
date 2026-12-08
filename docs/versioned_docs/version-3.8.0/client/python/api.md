@@ -190,7 +190,8 @@ StoryHandle.log_event(event_string: str) -> int
   default).
 - Returns the `uint64_t` timestamp (as a Python `int`) assigned to the event by the client library
   once the keeper acknowledged it, and `0` otherwise. Up to 3.5.0 it returned the timestamp whatever
-  the keeper answered. A `0` can also mean the append was sent and not answered in time, so the
+  the keeper answered. A keeper also refuses an event outside its
+  [ingest window](./error-codes.md#ingest-window-codes). A `0` can also mean the append was sent and not answered in time, so the
   event may be stored; the overload below returns the code.
 - A keeper crash before ChronoGrapher writes the event loses it. Use the overload below with
   `Durability.Durable` when the call must not return until the event is on the keeper's disk.
@@ -204,7 +205,8 @@ StoryHandle.log_event(log_string: str, options: LogEventOptions) -> tuple[int, i
   the event's timestamp on success and with `-21`, and `0` with every other status.
 - With `Durability.Accepted` (the default) it takes the same path as `log_event(event_string)` and
   returns the code: the keeper's status when it answered (a keeper that is shutting down returns
-  `-1` and stores nothing), otherwise `-22`, `-24` or, for an append sent but not answered, `-23`.
+  `-1` and stores nothing; `-14` or `-15` means the timestamp is outside the keeper's
+  [ingest window](./error-codes.md#ingest-window-codes)), otherwise `-22`, `-24` or, for an append sent but not answered, `-23`.
   See [Error Codes](./error-codes.md#deadline-and-capacity-codes).
 - With `Durability.Durable` it returns `0` only after the keeper wrote the event to its write-ahead
   log (WAL) and `fdatasync` returned. A keeper that cannot make the event durable answers with an
@@ -219,7 +221,8 @@ StoryHandle.log_event(log_string: str, options: LogEventOptions) -> tuple[int, i
   [the C++ API](../cpp/api.md#storyhandle-class) and [Error Codes](./error-codes.md#durability-error-codes).
   In short, every retry carries the same `(time, client id, index)`, copies collapse on read, so a
   reader sees the event once; `-2` means a bad argument (an empty record, or `attempts` or
-  `timeout_ms` of 0 on a durable write), `-7` no keepers, and `-19`, `-20`, `-21` are the durability
+  `timeout_ms` of 0 on a durable write), `-7` no keepers, `-14` and `-15` a timestamp outside the
+  keeper's [ingest window](./error-codes.md#ingest-window-codes) (not retried; `event_time` is 0), and `-19`, `-20`, `-21` are the durability
   codes.
 
 ```python
@@ -236,7 +239,7 @@ elif status == -21:
                               # event_time is the event's timestamp: replay the story
                               # around it to see whether the event is there
 else:
-    print(f"durable write failed: {status}")   # nothing stored
+    print(f"durable write failed: {status}")   # nothing stored (for -14 or -15 after a retry, see Error Codes)
 ```
 
 A Python subclass of `StoryHandle` that overrides `log_event` serves both forms with one method. To

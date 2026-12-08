@@ -236,7 +236,7 @@ ChronoLog implements a three-tier storage hierarchy that progressively trades la
 | **Cold** | Storage node  | ChronoGrapher                | HDF5 files on POSIX filesystem | Long-term persistent archive                 |
 
 Data moves automatically from hot to cold:
-- **Keepers** retire partial StoryChunks once they exceed the configured chunk duration (default: 30 seconds) or the story stops recording.
+- **Keepers** seal partial StoryChunks (10 seconds long in the template) once no more events of their time range can be admitted (see [Ingest Window](./chronokeeper.md#ingest-window)), or when the story stops recording and its pipeline retires.
 - **Graphers** merge partials from all Keepers into complete StoryChunks and archive them to HDF5 files.
 - **Players** maintain a warm copy of recent chunks for fast read-back while the archive catches up.
 

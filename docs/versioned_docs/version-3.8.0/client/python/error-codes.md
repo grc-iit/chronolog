@@ -25,6 +25,8 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_NOT_READER_MODE` | -11 | Client is in WRITER_MODE; read operations unavailable |
 | `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay query or tail-read RPC timed out |
 | `CL_ERR_PROTOCOL_VERSION_MISMATCH` | -13 | Client and server disagree on the wire-protocol version |
+| `CL_ERR_EVENT_TOO_LATE` | -14 | The keeper refused the event: its timestamp is older than the keeper's admission floor |
+| `CL_ERR_EVENT_TOO_EARLY` | -15 | The keeper refused the event: its timestamp is more than `ingest_early_bound_secs` ahead of the keeper's clock |
 | `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for a tail read, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
 | `CL_ERR_DURABILITY_UNAVAILABLE` | -19 | Durable write: the keeper has no WAL, its WAL failed, it is shutting down, or it lacks the durable RPC. Nothing was stored |
 | `CL_ERR_DURABILITY_FULL` | -20 | Durable write: the keeper's WAL file system is below its reserve, or the keeper holds more unconfirmed data than `durable_cap_mb`. Nothing was stored |
@@ -39,8 +41,32 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 
 :::note Reserved range
-Codes `-14` through `-17` are intentionally unassigned. They are reserved for the ingest acceptance-window and collision-policy work developing in parallel, so that branch and this one never assign the same number to different meanings.
+Codes `-16` and `-17` are reserved and not assigned.
 :::
+
+## Ingest window codes
+
+A keeper admits only events inside its
+[ingest window](../../user-guide/architecture/chronokeeper.md#ingest-window). Both accepted and durable
+writes can get these codes.
+
+| Value | Was the event stored? | What to do |
+|------:|-----------------------|------------|
+| -14 | Not by this attempt (see below for durable retries) | The timestamp is older than the keeper's admission floor: the event was delayed, or the client's clock is behind. A new `log_event` call gets a fresh timestamp. |
+| -15 | Not by this attempt (see below for durable retries) | The timestamp is more than `ingest_early_bound_secs` ahead of the keeper's clock. The client does not retry. A new call takes a fresh timestamp, which is refused too while the client's clock is more than the early bound ahead: fix the clock. |
+
+The client does not retry these codes and does not take a new timestamp.
+`log_event(record, options)` returns `(status, 0)` with the code; the one-argument `log_event(record)`
+returns 0.
+
+An accepted write is never retried, so for it either code means nothing was stored. For a durable write
+that was retried, either code means that the answered attempt stored nothing; an earlier unanswered
+attempt may still be stored. A -14 rules it out only while the keeper still holds that attempt: once
+the event's chunk is confirmed, the keeper checks a retry as a new write: it can get -14 although the
+earlier attempt stored the event, or, if still inside the window, be stored again as a second copy.
+With -15, an earlier attempt that reaches the keeper later can still be admitted and stored.
+The [C++ page](../cpp/error-codes.md#ingest-window-codes) gives
+the details.
 
 ## Durability error codes
 
@@ -84,6 +110,8 @@ ERROR_NAMES = {
     -11: "CL_ERR_NOT_READER_MODE",
     -12: "CL_ERR_QUERY_TIMED_OUT",
     -13: "CL_ERR_PROTOCOL_VERSION_MISMATCH",
+    -14: "CL_ERR_EVENT_TOO_LATE",
+    -15: "CL_ERR_EVENT_TOO_EARLY",
     -18: "CL_ERR_PARTIAL_RESULT",
     -19: "CL_ERR_DURABILITY_UNAVAILABLE",
     -20: "CL_ERR_DURABILITY_FULL",
