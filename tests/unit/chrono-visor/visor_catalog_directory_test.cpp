@@ -10,118 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <InMemoryCatalogStore.h>
-#include <VisorCatalogStore.h>
-
-namespace
-{
-// An InMemoryCatalogStore that logs each change, can be told to fail the next
-// one, and can hold a load until released.
-class RecordingCatalogStore: public VisorCatalogStore
-{
-public:
-    InMemoryCatalogStore inner;
-    std::atomic<bool> failNext{false};
-    std::atomic<bool> holdLoad{false};
-    std::promise<void> loadEntered;
-    std::promise<void> loadReleased;
-    // Runs on each change before it is applied, with its log entry.
-    std::function<void(std::string const&)> onChange;
-
-    int open() override { return inner.open(); }
-    int load(CatalogSnapshot& out) override
-    {
-        if(holdLoad.load())
-        {
-            loadEntered.set_value();
-            loadReleased.get_future().wait();
-        }
-        return inner.load(out);
-    }
-    int insertChronicle(ChronicleId id, std::string const& name) override
-    {
-        return change("insertChronicle " + name, [&] { return inner.insertChronicle(id, name); });
-    }
-    int insertStory(StoryId id, ChronicleId cid, std::string const& chronicle, std::string const& story) override
-    {
-        return change("insertStory " + chronicle + "/" + story,
-                      [&] { return inner.insertStory(id, cid, chronicle, story); });
-    }
-    int deleteStory(StoryId id) override
-    {
-        return change("deleteStory " + std::to_string(id), [&] { return inner.deleteStory(id); });
-    }
-    int deleteChronicle(ChronicleId id) override
-    {
-        return change("deleteChronicle " + std::to_string(id), [&] { return inner.deleteChronicle(id); });
-    }
-    int setStoryDestroyPending(StoryId id, bool pending) override
-    {
-        return change("setStoryDestroyPending " + std::to_string(id) + " " + std::to_string(pending),
-                      [&] { return inner.setStoryDestroyPending(id, pending); });
-    }
-    int setChronicleDestroyPending(ChronicleId id, bool pending) override
-    {
-        return change("setChronicleDestroyPending " + std::to_string(id) + " " + std::to_string(pending),
-                      [&] { return inner.setChronicleDestroyPending(id, pending); });
-    }
-    std::vector<std::string> log()
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return log_;
-    }
-    CatalogSnapshot rows()
-    {
-        CatalogSnapshot snapshot;
-        inner.load(snapshot);
-        return snapshot;
-    }
-
-private:
-    int change(std::string const& entry, std::function<int()> const& apply)
-    {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            log_.push_back(entry);
-        }
-        if(onChange)
-            onChange(entry);
-        if(failNext.exchange(false))
-            return CL_ERR_UNKNOWN;
-        return apply();
-    }
-    std::mutex mutex_;
-    std::vector<std::string> log_;
-};
-
-ChronicleId chronicleId(std::string const& name) { return catalogChronicleIdOf(name); }
-
-CatalogChronicle const* findChronicle(CatalogSnapshot const& rows, std::string const& name)
-{
-    for(auto const& c: rows.chronicles)
-        if(c.name == name)
-            return &c;
-    return nullptr;
-}
-
-CatalogStory const* findStory(CatalogSnapshot const& rows, std::string const& chronicle, std::string const& story)
-{
-    for(auto const& s: rows.stories)
-        if(s.chronicle == chronicle && s.story == story)
-            return &s;
-    return nullptr;
-}
-
-std::size_t indexOf(std::vector<std::string> const& log, std::string const& entry)
-{
-    return std::find(log.begin(), log.end(), entry) - log.begin();
-}
-
-std::size_t count(std::vector<std::string> const& log, std::string const& prefix)
-{
-    return std::count_if(log.begin(), log.end(), [&](std::string const& e) { return e.rfind(prefix, 0) == 0; });
-}
-} // namespace
+#include "recording_catalog_store.h"
 
 class VisorCatalog: public AdminDeadline
 {
@@ -198,14 +87,14 @@ TEST_P(VisorCatalog, FailedCommitLeavesDirectoryUnchanged)
     auto const rows = store->rows();
     auto row = findStory(rows, "chronicle", "story");
     ASSERT_NE(row, nullptr);
-    EXPECT_FALSE(row->destroyPending);
+    EXPECT_EQ(row->destroyPending, DestroyPending::None);
 
     store->failNext = true;
     EXPECT_EQ(portal.DestroyChronicle(100, "chronicle"), CL_ERR_UNKNOWN);
     EXPECT_EQ(chronicleDestroys[0].load(), 0);
     EXPECT_EQ(names(portal), (std::vector<std::string>{"chronicle"}));
     ASSERT_NE(findChronicle(store->rows(), "chronicle"), nullptr);
-    EXPECT_FALSE(findChronicle(store->rows(), "chronicle")->destroyPending);
+    EXPECT_EQ(findChronicle(store->rows(), "chronicle")->destroyPending, DestroyPending::None);
 
     // Nothing is left pending: the next destroy goes through once.
     EXPECT_EQ(portal.DestroyStory(100, "chronicle", "story"), CL_SUCCESS);
@@ -225,7 +114,7 @@ TEST_P(VisorCatalog, FailedFlagWriteOfAHeldStoryReleasesTheHold)
     attach(portal);
     store->onChange = [&](std::string const& entry)
     {
-        if(entry.rfind("set", 0) == 0)
+        if(entry.rfind("destroy", 0) == 0)
             store->failNext = true;
     };
     auto stopsSent = [&]
@@ -244,7 +133,7 @@ TEST_P(VisorCatalog, FailedFlagWriteOfAHeldStoryReleasesTheHold)
     auto const rows = store->rows();
     auto row = findStory(rows, "chronicle", "story");
     ASSERT_NE(row, nullptr);
-    EXPECT_FALSE(row->destroyPending);
+    EXPECT_EQ(row->destroyPending, DestroyPending::None);
     EXPECT_EQ(stories(portal, "chronicle"), (std::vector<std::string>{"story"}));
 
     ASSERT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
@@ -254,9 +143,9 @@ TEST_P(VisorCatalog, FailedFlagWriteOfAHeldStoryReleasesTheHold)
     EXPECT_EQ(chronicleDestroys[0].load(), 0);
     EXPECT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_ERR_NOT_ACQUIRED);
     ASSERT_NE(findChronicle(store->rows(), "chronicle"), nullptr);
-    EXPECT_FALSE(findChronicle(store->rows(), "chronicle")->destroyPending);
+    EXPECT_EQ(findChronicle(store->rows(), "chronicle")->destroyPending, DestroyPending::None);
     ASSERT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
-    EXPECT_FALSE(findStory(store->rows(), "chronicle", "story")->destroyPending);
+    EXPECT_EQ(findStory(store->rows(), "chronicle", "story")->destroyPending, DestroyPending::None);
 
     store->onChange = nullptr;
     EXPECT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
@@ -274,19 +163,20 @@ TEST_P(VisorCatalog, FirstAcquireInsertsStoryLaterAcquireWritesNothing)
     ClientId second = 200;
     uint64_t offset = 0;
     ASSERT_EQ(portal.ClientConnect(0, second, offset), CL_SUCCESS);
-    auto before = store->log().size();
+    auto before = catalogChanges(store->log());
     ASSERT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
-    EXPECT_EQ(store->log().size(), before + 1);
-    EXPECT_EQ(store->log().back(), "insertStory chronicle/story");
+    EXPECT_EQ(catalogChanges(store->log()), before + 1);
+    EXPECT_EQ(count(store->log(), "insertStory chronicle/story"), 1u);
     EXPECT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
     // A second holder, the holder's repeated acquire, a release and an
-    // acquire after it write nothing.
+    // acquire after it write nothing but their acquisition and recording
+    // rows (visor_acquisition_persist_test checks those).
     EXPECT_EQ(portal.AcquireStory(200, "chronicle", "story").getErrorCode(), CL_SUCCESS);
     EXPECT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
     EXPECT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_SUCCESS);
     EXPECT_EQ(portal.ReleaseStory(200, "chronicle", "story"), CL_SUCCESS);
     EXPECT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
-    EXPECT_EQ(store->log().size(), before + 1);
+    EXPECT_EQ(catalogChanges(store->log()), before + 1);
 }
 
 // The acquire is refused before any start is sent (no free slot for them), so
@@ -307,10 +197,11 @@ TEST_P(VisorCatalog, StoryRowStaysWhenStartNotificationFails)
     EXPECT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
     EXPECT_EQ(stories(portal, "chronicle"), (std::vector<std::string>{"story"}));
     EXPECT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_ERR_NOT_ACQUIRED);
-    // The next acquire finds the story and writes nothing.
-    auto before = store->log().size();
+    // The next acquire finds the story and writes nothing but its
+    // acquisition and recording rows.
+    auto before = catalogChanges(store->log());
     EXPECT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
-    EXPECT_EQ(store->log().size(), before);
+    EXPECT_EQ(catalogChanges(store->log()), before);
 }
 
 // The rows of an earlier run come back: they are listed, and a client acquires
@@ -329,11 +220,13 @@ TEST_P(VisorCatalog, DirectoryRebuiltFromSnapshot)
     EXPECT_EQ(stories(portal, "old"), (std::vector<std::string>{"s1", "s2"}));
     EXPECT_TRUE(stories(portal, "empty").empty());
     EXPECT_EQ(portal.CreateChronicle(100, "old"), CL_ERR_CHRONICLE_EXISTS);
-    auto before = store->log().size();
+    auto before = catalogChanges(store->log());
     auto acquired = portal.AcquireStory(100, "old", "s1");
     EXPECT_EQ(acquired.getErrorCode(), CL_SUCCESS);
     EXPECT_EQ(acquired.getStoryId(), storyIdOf("old", "s1"));
-    EXPECT_EQ(store->log().size(), before);
+    // No chronicle or story row, only the acquisition and its roster.
+    EXPECT_EQ(catalogChanges(store->log()), before);
+    EXPECT_EQ(count(store->log(), "insertAcquisition"), 1u);
     EXPECT_EQ(starts[0].load(), 1);
 }
 
@@ -381,7 +274,7 @@ TEST_P(VisorCatalog, DestroyFlagSetBeforeSendAndClearedWithTheRow)
     int destroysAtFlag = -1;
     store->onChange = [&](std::string const& entry)
     {
-        if(entry.rfind("set", 0) == 0)
+        if(entry.rfind("destroy", 0) == 0)
             destroysAtFlag = storyDestroys[0].load() + chronicleDestroys[0].load();
     };
 
@@ -397,7 +290,7 @@ TEST_P(VisorCatalog, DestroyFlagSetBeforeSendAndClearedWithTheRow)
     auto const rows = store->rows();
     auto row = findStory(rows, "chronicle", "unconfirmed");
     ASSERT_NE(row, nullptr);
-    EXPECT_TRUE(row->destroyPending);
+    EXPECT_EQ(row->destroyPending, DestroyPending::Unconfirmed);
     EXPECT_EQ(stories(portal, "chronicle"), (std::vector<std::string>{"unconfirmed"}));
     std::this_thread::sleep_for(400ms);
 
@@ -405,7 +298,7 @@ TEST_P(VisorCatalog, DestroyFlagSetBeforeSendAndClearedWithTheRow)
     EXPECT_EQ(portal.DestroyChronicle(100, "chronicle"), CL_ERR_OUTCOME_UNCONFIRMED);
     EXPECT_EQ(destroysAtFlag, 2);
     ASSERT_NE(findChronicle(store->rows(), "chronicle"), nullptr);
-    EXPECT_TRUE(findChronicle(store->rows(), "chronicle")->destroyPending);
+    EXPECT_EQ(findChronicle(store->rows(), "chronicle")->destroyPending, DestroyPending::Unconfirmed);
     std::this_thread::sleep_for(400ms);
 
     destroyDelays[0] = 0;
@@ -448,7 +341,7 @@ TEST_P(VisorCatalog, PendingDestroyFlagSeedsTheMarker)
     ASSERT_LT(inserted, log.size());
     EXPECT_LT(removed, inserted);
     ASSERT_NE(findStory(store->rows(), "kept", "s"), nullptr);
-    EXPECT_FALSE(findStory(store->rows(), "kept", "s")->destroyPending);
+    EXPECT_EQ(findStory(store->rows(), "kept", "s")->destroyPending, DestroyPending::None);
 
     EXPECT_EQ(portal.CreateChronicle(100, "gone"), CL_SUCCESS);
     EXPECT_EQ(chronicleDestroys[0].load(), 1);
@@ -456,9 +349,36 @@ TEST_P(VisorCatalog, PendingDestroyFlagSeedsTheMarker)
     EXPECT_LT(indexOf(log, "deleteChronicle " + std::to_string(chronicleId("gone"))),
               indexOf(log, "insertChronicle gone"));
     ASSERT_NE(findChronicle(store->rows(), "gone"), nullptr);
-    EXPECT_FALSE(findChronicle(store->rows(), "gone")->destroyPending);
+    EXPECT_EQ(findChronicle(store->rows(), "gone")->destroyPending, DestroyPending::None);
     EXPECT_EQ(findStory(store->rows(), "gone", "s"), nullptr);
     EXPECT_TRUE(stories(portal, "gone").empty());
+}
+
+// A destroy every registered grapher confirmed (destroy_pending 2) is not a
+// marker: load does not seed it and the next create or acquire of the name
+// sends no destroy. Its pending rows block the name.
+TEST_P(VisorCatalog, ConfirmedDestroyFlagDoesNotSeedTheMarker)
+{
+    delays[1] = delays[2] = 0;
+    // Confirmed always has a pending row left, here for group 9.
+    ASSERT_EQ(store->inner.insertRecordingGroup(9), CL_SUCCESS);
+    ASSERT_EQ(store->inner.insertChronicle(chronicleId("gone"), "gone"), CL_SUCCESS);
+    ASSERT_EQ(store->inner.insertStory(storyIdOf("gone", "s"), chronicleId("gone"), "gone", "s"), CL_SUCCESS);
+    ASSERT_EQ(store->inner.destroyChroniclePending(chronicleId("gone"), {9}), CL_SUCCESS);
+    ASSERT_EQ(store->inner.setChronicleDestroyConfirmed(chronicleId("gone")).status, CL_SUCCESS);
+    ASSERT_EQ(store->inner.insertChronicle(chronicleId("kept"), "kept"), CL_SUCCESS);
+    ASSERT_EQ(store->inner.insertStory(storyIdOf("kept", "s"), chronicleId("kept"), "kept", "s"), CL_SUCCESS);
+    ASSERT_EQ(store->inner.destroyStoryPending(storyIdOf("kept", "s"), "kept", "s", {9}), CL_SUCCESS);
+    ASSERT_EQ(store->inner.setDestroyConfirmed(storyIdOf("kept", "s")).status, CL_SUCCESS);
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal);
+
+    EXPECT_EQ(portal.AcquireStory(100, "kept", "s").getErrorCode(), CL_ERR_DESTROY_PENDING);
+    EXPECT_EQ(storyDestroys[0].load(), 0);
+    EXPECT_EQ(portal.CreateChronicle(100, "gone"), CL_ERR_DESTROY_PENDING);
+    EXPECT_EQ(chronicleDestroys[0].load(), 0);
+    EXPECT_EQ(count(store->log(), "delete"), 0u);
 }
 
 // The restored destroy is sent again but no grapher answers in time: the
@@ -482,13 +402,13 @@ TEST_P(VisorCatalog, PendingDestroyFlagResendTimesOut)
     EXPECT_EQ(storyDestroys[0].load(), 1);
     for(auto const& c: starts) EXPECT_EQ(c.load(), 0);
     ASSERT_NE(findStory(store->rows(), "kept", "s"), nullptr);
-    EXPECT_TRUE(findStory(store->rows(), "kept", "s")->destroyPending);
+    EXPECT_EQ(findStory(store->rows(), "kept", "s")->destroyPending, DestroyPending::Unconfirmed);
     std::this_thread::sleep_for(400ms);
 
     EXPECT_EQ(portal.CreateChronicle(100, "gone"), CL_ERR_CHRONICLE_EXISTS);
     EXPECT_EQ(chronicleDestroys[0].load(), 1);
     ASSERT_NE(findChronicle(store->rows(), "gone"), nullptr);
-    EXPECT_TRUE(findChronicle(store->rows(), "gone")->destroyPending);
+    EXPECT_EQ(findChronicle(store->rows(), "gone")->destroyPending, DestroyPending::Unconfirmed);
     EXPECT_NE(findStory(store->rows(), "gone", "s"), nullptr);
     EXPECT_EQ(count(store->log(), "delete"), 0u);
     std::this_thread::sleep_for(400ms);
@@ -512,12 +432,12 @@ TEST_P(VisorCatalog, DestroyAfterARestoredMarkerWritesTheFlagAgain)
     int destroysAtFlag = -1;
     store->onChange = [&](std::string const& entry)
     {
-        if(entry.rfind("set", 0) == 0)
+        if(entry.rfind("destroy", 0) == 0)
             destroysAtFlag = storyDestroys[0].load() + chronicleDestroys[0].load();
     };
 
     EXPECT_EQ(portal.DestroyStory(100, "kept", "s"), CL_SUCCESS);
-    EXPECT_EQ(count(store->log(), "setStoryDestroyPending " + std::to_string(storyIdOf("kept", "s")) + " 1"), 1u);
+    EXPECT_EQ(count(store->log(), "destroyStoryPending kept/s"), 1u);
     EXPECT_EQ(destroysAtFlag, 0);
     EXPECT_EQ(storyDestroys[0].load(), 1);
     EXPECT_EQ(findStory(store->rows(), "kept", "s"), nullptr);
@@ -525,7 +445,7 @@ TEST_P(VisorCatalog, DestroyAfterARestoredMarkerWritesTheFlagAgain)
 
     destroysAtFlag = -1;
     EXPECT_EQ(portal.DestroyChronicle(100, "gone"), CL_SUCCESS);
-    EXPECT_EQ(count(store->log(), "setChronicleDestroyPending " + std::to_string(chronicleId("gone")) + " 1"), 1u);
+    EXPECT_EQ(count(store->log(), "destroyChroniclePending " + std::to_string(chronicleId("gone"))), 1u);
     EXPECT_EQ(destroysAtFlag, 1);
     EXPECT_EQ(chronicleDestroys[0].load(), 1);
     EXPECT_EQ(findChronicle(store->rows(), "gone"), nullptr);
@@ -553,7 +473,7 @@ TEST_P(VisorCatalog, FinishedDestroyRemovesTheNameFromTheStore)
     EXPECT_EQ(count(log, "deleteStory"), 1u);
     EXPECT_EQ(count(log, "insertStory chronicle/story"), 2u);
     ASSERT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
-    EXPECT_FALSE(findStory(store->rows(), "chronicle", "story")->destroyPending);
+    EXPECT_EQ(findStory(store->rows(), "chronicle", "story")->destroyPending, DestroyPending::None);
     ASSERT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_SUCCESS);
 
     destroyDelays[0] = 300;
@@ -563,7 +483,7 @@ TEST_P(VisorCatalog, FinishedDestroyRemovesTheNameFromTheStore)
     EXPECT_EQ(portal.CreateChronicle(100, "chronicle"), CL_SUCCESS);
     EXPECT_EQ(count(store->log(), "deleteChronicle"), 1u);
     ASSERT_NE(findChronicle(store->rows(), "chronicle"), nullptr);
-    EXPECT_FALSE(findChronicle(store->rows(), "chronicle")->destroyPending);
+    EXPECT_EQ(findChronicle(store->rows(), "chronicle")->destroyPending, DestroyPending::None);
     EXPECT_TRUE(store->rows().stories.empty());
 }
 
@@ -585,11 +505,11 @@ TEST_P(VisorCatalog, FailedDeleteAfterAConfirmedDestroyIsFinishedLater)
     EXPECT_EQ(portal.DestroyStory(100, "chronicle", "story"), CL_ERR_OUTCOME_UNCONFIRMED);
     EXPECT_EQ(storyDestroys[0].load(), 1);
     ASSERT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
-    EXPECT_TRUE(findStory(store->rows(), "chronicle", "story")->destroyPending);
+    EXPECT_EQ(findStory(store->rows(), "chronicle", "story")->destroyPending, DestroyPending::Unconfirmed);
     EXPECT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
     EXPECT_EQ(storyDestroys[0].load(), 2);
     ASSERT_NE(findStory(store->rows(), "chronicle", "story"), nullptr);
-    EXPECT_FALSE(findStory(store->rows(), "chronicle", "story")->destroyPending);
+    EXPECT_EQ(findStory(store->rows(), "chronicle", "story")->destroyPending, DestroyPending::None);
 }
 
 TEST(VisorCatalogDirectory, RejectsInvalidSnapshotWithoutKeepingPartialMetadata)

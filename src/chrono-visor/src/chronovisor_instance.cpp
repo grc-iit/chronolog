@@ -1,13 +1,21 @@
 #include <signal.h>
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
+#include <unistd.h>
 #include <cmd_arg_parse.h>
 #include <KeeperRegistry.h>
 #include <VisorClientPortal.h>
 #include <ConfigurationManager.h>
 #include <ChronoVisorConfiguration.h>
 #include <SqliteCatalogStore.h>
+#include <VisorForgetGroups.h>
 #include <WalMountCheck.h>
 #include <private/LifecycleStep.h>
 #include <private/ServiceLifecycle.h>
@@ -27,6 +35,64 @@ void request_stop(int)
 std::string address(chl::RPCProviderConf const& conf)
 {
     return conf.PROTO_CONF + "://" + conf.IP + ":" + std::to_string(conf.BASE_PORT);
+}
+int record_sending_port(chl::VisorConfiguration const& conf, std::string const& sender)
+{
+    unsigned port = 0;
+    auto const colon = sender.rfind(':');
+    if(colon == std::string::npos)
+        return chl::CL_ERR_INVALID_ARG;
+    auto const decoded = std::from_chars(sender.data() + colon + 1, sender.data() + sender.size(), port);
+    if(decoded.ec != std::errc{} || decoded.ptr != sender.data() + sender.size() || port == 0 || port > UINT16_MAX)
+        return chl::CL_ERR_INVALID_ARG;
+
+    // The responder owns the reply retry. Keep at least Mercury's default
+    // because another service may still use it even when the visor uses 10 s.
+    unsigned retryMs = 120000;
+    if(char const* value = std::getenv("NA_OFI_OP_RETRY_TIMEOUT"))
+    {
+        unsigned parsed = 0;
+        auto const end = value + std::strlen(value);
+        auto result = std::from_chars(value, end, parsed);
+        if(result.ec == std::errc{} && result.ptr == end)
+            retryMs = std::max(retryMs, parsed);
+    }
+    auto const retentionSeconds =
+            (uint64_t(retryMs) + std::max(conf.RPC_POLICY.control_ms, conf.RPC_POLICY.shutdown_ms) + 999) / 1000;
+    auto const now =
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+    std::string const path = conf.CATALOG_DB_PATH + ".sender-ports";
+    std::map<unsigned, int64_t> recent;
+    {
+        std::ifstream input(path);
+        unsigned previous;
+        int64_t replacedAt;
+        auto const cutoff = now - static_cast<int64_t>(retentionSeconds);
+        while(input >> previous >> replacedAt)
+            // Zero identifies the last successful bind, even after a long run.
+            if(previous > 0 && previous <= UINT16_MAX && (replacedAt == 0 || replacedAt >= cutoff))
+                recent[previous] = replacedAt == 0 ? now : replacedAt;
+    }
+    if(recent.count(port))
+    {
+        LOG_ERROR("[ChronoVisor] Refusing startup on recent sending port {} in {}; restart the visor", port, path);
+        return chl::CL_ERR_NO_CONNECTION;
+    }
+    recent.emplace(port, 0);
+    auto const temporary = path + "." + std::to_string(getpid()) + ".tmp";
+    std::ofstream output(temporary);
+    for(auto const& [savedPort, replacedAt]: recent) output << savedPort << ' ' << replacedAt << '\n';
+    output.close();
+    std::error_code error;
+    if(output)
+        std::filesystem::rename(temporary, path, error);
+    if(!output || error)
+    {
+        std::filesystem::remove(temporary, error);
+        LOG_WARNING("[ChronoVisor] Cannot update sending port history {}", path);
+    }
+    return chl::CL_SUCCESS;
 }
 // Warns about placing the SQLite catalog on a shared or network file system.
 // The directory may not exist yet, so inspect its nearest existing ancestor.
@@ -54,12 +120,12 @@ void check_catalog_mount(std::string const& catalog_db_path)
 struct VisorData
 {
     chl::VisorConfiguration conf;
-    std::shared_ptr<rpc::NativeProcessGeneration> generation = std::make_shared<rpc::NativeProcessGeneration>(2);
-    std::array<std::unique_ptr<rpc::NativeMidRuntime>, 2> mids;
+    std::shared_ptr<rpc::NativeProcessGeneration> generation = std::make_shared<rpc::NativeProcessGeneration>(3);
+    std::array<std::unique_ptr<rpc::NativeMidRuntime>, 3> mids;
     std::shared_ptr<chl::KeeperRegistry> registry;
     std::shared_ptr<chl::SqliteCatalogStore> catalog;
     chl::VisorClientPortal portal;
-    std::array<std::shared_ptr<rpc::LifecycleStep>, 2> initialized;
+    std::array<std::shared_ptr<rpc::LifecycleStep>, 3> initialized;
     std::shared_ptr<rpc::LifecycleStep> publicFile, finalPermit;
     std::atomic<bool> retirementReady{false}, cleanupComplete{false};
     bool publicSettled = false, publicProved = false, finalProved = false;
@@ -77,8 +143,17 @@ struct VisorData
 } // namespace
 int main(int argc, char** argv)
 {
+    setenv("NA_OFI_OP_RETRY_TIMEOUT", "10000", 0);
+    setenv("FI_TCP_MAX_SAVED", "1024", 0);
     auto startupEntered = rpc::RpcDeadline::Clock::now();
     signal(SIGTERM, request_stop);
+    std::vector<chl::RecordingGroupId> forgottenGroups;
+    std::string forgetError;
+    if(chl::takeForgetRecordingGroups(argc, argv, forgottenGroups, forgetError) != chl::CL_SUCCESS)
+    {
+        std::cerr << "[ChronoVisor] " << forgetError << std::endl;
+        return 1;
+    }
     auto config = parse_conf_path_arg(argc, argv);
     if(config.empty())
         return 1;
@@ -96,11 +171,18 @@ int main(int argc, char** argv)
         return 1;
     check_catalog_mount(conf.CATALOG_DB_PATH);
     // The catalog is opened before any service exists; its rows are loaded
-    // below, before either MID starts, so no request sees a partial catalog.
+    // below, before any service listens, so no request sees a partial catalog.
     auto catalog = std::make_shared<chl::SqliteCatalogStore>(conf.CATALOG_DB_PATH);
     if(catalog->open() != chl::CL_SUCCESS)
     {
         LOG_ERROR("[ChronoVisor] Cannot open the catalog database {}; exiting", conf.CATALOG_DB_PATH);
+        return 1;
+    }
+    // Before the load, so memory is built from what is left. The refusal is
+    // logged there.
+    if(chl::forgetRecordingGroups(*catalog, forgottenGroups) != chl::CL_SUCCESS)
+    {
+        catalog->close();
         return 1;
     }
     auto publisher = rpc::LifecyclePublisher::Create(config);
@@ -109,6 +191,7 @@ int main(int argc, char** argv)
     auto actual = std::make_shared<rpc::RpcRuntime>(conf.RPC_SLOTS);
     auto data = std::make_shared<VisorData>(conf, actual, catalog);
     chl::CatalogSnapshot loaded;
+    data->portal.core()->leaseSecs = static_cast<uint32_t>(conf.ACQUISITION_LEASE_SECS);
     int startupStatus = data->portal.LoadCatalog(loaded);
     // Checked after the load returns: a slow load is not interrupted.
     if(startupStatus == chl::CL_SUCCESS && startup.expired())
@@ -125,29 +208,33 @@ int main(int argc, char** argv)
         actual->drain(rpc::RpcDeadline::after(std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms)));
         return 1;
     }
-    LOG_INFO("[ChronoVisor] Loaded {} chronicles and {} stories from the catalog {}",
+    LOG_INFO("[ChronoVisor] Loaded {} chronicles, {} stories, {} clients and {} acquisitions from the catalog {}",
              loaded.chronicles.size(),
              loaded.stories.size(),
+             loaded.clients.size(),
+             loaded.acquisitions.size(),
              conf.CATALOG_DB_PATH);
     data->registry->restoreUnconfirmedDestructions(loaded);
+    data->registry->restoreHeldRecordings(loaded);
+    data->registry->restorePendingStops(loaded);
+    data->portal.core()->bindRegistry(data->registry);
     actual->retainOwner(data,
                         [data, publisher]
                         {
                             while(!data->retirementReady.load(std::memory_order_acquire) ||
                                   data->portal.core()->incomingRequests.load(std::memory_order_acquire) != 0)
                                 std::this_thread::sleep_for(1ms);
-                            // The actual Margo fences retain providers/metadata through queued
-                            // handlers, copied requests and post-wrapper destruction. Both MIDs
-                            // share this original C32 and the one existing ABI process generation.
-                            // Each thallium object holds a reference on its MID and Margo cleans
-                            // up only when the last one goes, so a MID's services are released
-                            // between its finalization and its cleanup: the client portal on
-                            // MID 1, the registry service and the keepers' admin clients on MID 0.
+                            // Finalize each MID before releasing the Thallium objects it owns.
+                            // Cleanup releases the last reference after those objects are gone.
                             data->mids[1]->finalize();
                             data->portal.core()->releaseOwnedServices();
                             data->mids[1]->awaitApplicationReferences();
                             data->mids[1]->cleanup();
                             data->catalog->close();
+                            data->mids[2]->finalize();
+                            data->registry->releaseOwnedAdminDescriptors();
+                            data->mids[2]->awaitApplicationReferences();
+                            data->mids[2]->cleanup();
                             data->mids[0]->finalize();
                             data->registry->releaseOwnedRegistryService();
                             data->mids[0]->awaitApplicationReferences();
@@ -163,34 +250,41 @@ int main(int argc, char** argv)
                                     data->generation->snapshot(),
                                     data->portal.core()->incomingRequests.load(std::memory_order_acquire)));
                         });
-    auto initialize = [&](unsigned index, chl::RPCProviderConf const& spec, std::function<int()> setup)
+    auto initialize = [&](unsigned index, rpc::NativeMidSpec spec, std::function<int()> setup)
     {
         int result = rpc::startLifecycleStep(*actual,
                                              startup,
                                              data->initialized[index],
                                              data,
-                                             [data, index, spec, setup = std::move(setup)]
+                                             [data, index, spec = std::move(spec), setup = std::move(setup)]() mutable
                                              {
-                                                 int result = data->mids[index]->initialize(
-                                                         {address(spec), MARGO_SERVER_MODE, 2});
+                                                 int result = data->mids[index]->initialize(std::move(spec));
                                                  return result == chl::CL_SUCCESS ? setup() : result;
                                              });
         return result == chl::CL_SUCCESS ? rpc::waitLifecycleStep(data->initialized[index], startup, &stop_requests)
                                          : result;
     };
     if(startupStatus == chl::CL_SUCCESS)
+    {
+        auto const& registry = conf.VISOR_KEEPER_REGISTRY_SERVICE_CONF;
+        startupStatus = initialize(2,
+                                   {registry.PROTO_CONF + "://" + registry.IP, MARGO_CLIENT_MODE, 1},
+                                   [data] { return record_sending_port(data->conf, data->mids[2]->engine()->self()); });
+    }
+    if(startupStatus == chl::CL_SUCCESS)
         startupStatus = initialize(0,
-                                   conf.VISOR_KEEPER_REGISTRY_SERVICE_CONF,
+                                   {address(conf.VISOR_KEEPER_REGISTRY_SERVICE_CONF), MARGO_SERVER_MODE, 2},
                                    [data]
                                    {
                                        return data->registry->InitializeOwnedRegistryService(
                                                data->mids[0]->engine(),
+                                               data->mids[2]->engine(),
                                                data->conf.VISOR_KEEPER_REGISTRY_SERVICE_CONF.SERVICE_PROVIDER_ID,
                                                data->conf.DELAYED_DATA_ADMIN_EXIT_IN_SECS);
                                    });
     if(startupStatus == chl::CL_SUCCESS)
         startupStatus = initialize(1,
-                                   conf.VISOR_CLIENT_PORTAL_SERVICE_CONF,
+                                   {address(conf.VISOR_CLIENT_PORTAL_SERVICE_CONF), MARGO_SERVER_MODE, 2},
                                    [data]
                                    {
                                        return data->portal.core()->StartOwnedServices(
@@ -198,6 +292,10 @@ int main(int argc, char** argv)
                                                data->registry,
                                                data->mids[1]->engine());
                                    });
+    // Leases are checked once clients can renew them. The timer stops with
+    // the portal's ShutdownServices, before any engine is finalized.
+    if(startupStatus == chl::CL_SUCCESS)
+        data->portal.core()->StartLeaseTimer();
     int exitCode = startupStatus == chl::CL_SUCCESS ? 0 : 1;
     if(startupStatus == chl::CL_SUCCESS && !stop_requests)
     {
@@ -219,6 +317,19 @@ int main(int argc, char** argv)
     {
         data->portal.ShutdownServices();
         data->registry->quiescePublic(); // Also closes a provider whose init is still admitted.
+        auto const& sending = data->initialized[2];
+        if(!data->initialized[0] && sending)
+        {
+            rpc::waitLifecycleStep(sending, deadline);
+            if(sending->done.load(std::memory_order_acquire) && sending->begun &&
+               (sending->unsafe || !data->mids[2]->engine()))
+            {
+                // A failed native constructor can leave an unretirable Margo
+                // instance. No listener was opened, so exit with startup failed.
+                std::cerr << "[ChronoVisor] Could not initialize the sending engine: " << sending->status << std::endl;
+                std::_Exit(EXIT_FAILURE);
+            }
+        }
         for(auto const& initialized: data->initialized)
             if(initialized)
             {
@@ -226,6 +337,13 @@ int main(int argc, char** argv)
                 if(!initialized->done.load(std::memory_order_acquire) || initialized->unsafe)
                     return false;
             }
+        // A failed startup before the registry step admitted no dependent
+        // processes. It can retire without the managed stop permits.
+        if(!data->initialized[0] || !data->initialized[0]->begun)
+        {
+            data->retirementReady.store(true, std::memory_order_release);
+            return actual->drain(deadline) == chl::CL_SUCCESS && data->cleanupComplete.load(std::memory_order_acquire);
+        }
         if(!data->publicProved)
         {
             if(!data->publicSettled)
@@ -380,7 +498,7 @@ int main(int argc, char** argv)
                     {
                         if(!reason.empty())
                             LOG_WARNING("[ChronoVisor] {}", reason);
-                        LOG_WARNING("[ChronoVisor] stop attempt {} incomplete; retaining both MIDs and original C32",
+                        LOG_WARNING("[ChronoVisor] stop attempt {} incomplete; retaining the MIDs and original C32",
                                     attempt);
                     }));
             publisher->pump(*actual, deadline, data);

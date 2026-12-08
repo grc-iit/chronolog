@@ -181,8 +181,8 @@ private:
 NativeProcessGeneration::NativeProcessGeneration(std::size_t capacity)
     : capacity_(capacity)
 {
-    if(capacity == 0 || capacity > 3)
-        throw std::invalid_argument("A native process generation owns one fixed MID set (1..3)");
+    if(capacity == 0 || capacity > 4)
+        throw std::invalid_argument("A native process generation owns one fixed MID set (1..4)");
 }
 int NativeProcessGeneration::initialize()
 {

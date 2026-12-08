@@ -147,8 +147,8 @@ class Fixture:
             (self.logs/'startup-incomplete-native.json').write_text(json.dumps(state,indent=2))
             if not 28500<=observed_ms<=33000:raise RuntimeError('actual startup total missed default30s bound')
             proof=state['native_proof']
-            if proof['initialized_mids']!=3 or proof['finalized_mids']!=0 or identity(keeper.pid)!=self.owned[keeper.pid]:
-                raise RuntimeError('startup expiry lost/replaced original native3MID owner')
+            if proof['initialized_mids']!=4 or proof['finalized_mids']!=0 or identity(keeper.pid)!=self.owned[keeper.pid]:
+                raise RuntimeError('startup expiry lost/replaced original native four-MID owner')
             original=self.trace('register_keeper',keeper.pid)
             if len(original)!=1:raise RuntimeError('startup replaced or never dispatched original registration')
             if self.args.case=='startup-dead':

@@ -176,8 +176,71 @@ Since 3.6.0 every call ChronoVisor makes to a keeper, grapher or player has a de
 
 - **Acquire.** When a client acquires a story that no client holds, ChronoVisor sends `start_story_recording` to the recording group's grapher and to every keeper of the group at once. Once the grapher and one keeper have confirmed, it waits up to 200 ms (at most half the time left) for the other keepers, and gives the client the keepers that confirmed by then. A keeper that does not answer is left out of the story. The player is told the confirmed keepers. When the story is released, a keeper whose start got no answer is sent a stop with the others, since its start may have run; stop is idempotent, and a keeper that never had the story ignores it.
 - **Unconfirmed outcomes.** A start or stop whose outcome ChronoVisor could not confirm keeps the story owned instead of forgetting it; the client gets `CL_ERR_OUTCOME_UNCONFIRMED`. The next acquire of a story whose stop was not confirmed sends that stop again before it starts the story anew. The next acquire or release of a story whose start was not confirmed settles it once every start has returned: the story is active, with the keepers the player was told, if every start was confirmed; otherwise ChronoVisor sends a stop to each component whose start succeeded or may have run, and a later acquire starts the story anew. An acquire whose starts were sent keeps the client's acquisition even when it fails, since a start may have run, and returns `CL_ERR_OUTCOME_UNCONFIRMED` rather than a definite error. When that client acquires the story again, ChronoVisor answers with the story's current keepers instead of `CL_ERR_ACQUIRED`, settling the recording first if needed.
-- **A keeper that comes back.** When a keeper registers again, for example after a restart, ChronoVisor starts on it the stories that clients still hold, in waves as admin slots come free, and logs `Started N of M held stories on keeper ...`. Stories for which no slot comes free within `control_ms` are given up with a warning.
-- **An unconfirmed destroy.** A `DestroyStory` or `DestroyChronicle` that a grapher did not confirm, whether it did not answer in time or answered with an error, returns `CL_ERR_OUTCOME_UNCONFIRMED` and leaves the name owned by that destroy, since another grapher may have deleted its files. The next destroy, create or acquire of the name, by any client, sends the destroy to every grapher again; destroy is idempotent on a grapher. A create or acquire gives it half of its own time left, so that it can still answer; a destroy gives it all of it, and is the call that finishes a destroy that a grapher takes longer than that to confirm. The marker is kept as a flag in the visor's catalog and survives a full restart; after a restart nothing is sent until the next destroy, create or acquire of the name. Once all of them confirm, ChronoVisor removes the name from its metadata, and the create or acquire goes on as for a new name. An acquire in a chronicle destroyed this way returns `CL_ERR_NOT_EXIST`, so create the chronicle first. A create while the destroy still cannot be finished returns `CL_ERR_CHRONICLE_EXISTS`: the old chronicle is still there and nothing was created.
+- **A keeper that comes back.** When a keeper registers again, for example after a restart, ChronoVisor starts on it the stories that clients still hold, in bounded waves, and logs `Started N of M held stories on keeper ...`. Stories for which no slot comes free within `control_ms` are given up with a warning.
 - **Order of one client's calls.** A client's create, acquire, release and destroy of one name run in the order ChronoVisor admitted them. A request that waited, for example behind a slow call, until the same client's later request on that name, or its later `Disconnect`, had run, does nothing and answers `CL_ERR_OUTCOME_UNCONFIRMED`. The client gave up on it before it sent the later request, whose answer settles the outcome; without this, an acquire that waited could start a story after the client's retried release had been told the story was not held. An acquire by a client that is not connected, for example one admitted after that client's `Disconnect`, returns `CL_ERR_NO_CONNECTION` and adds nothing.
-- **RPC slots.** ChronoVisor works on at most `rpc_slots` RPCs at once (template `32`), each with a worker thread of its own: each client request takes one while ChronoVisor works on it, and each call ChronoVisor makes to a grapher, keeper or player takes one until it is answered or Mercury gives up on it. An acquire of a story that no client holds takes its own request's slot plus one for the grapher, one for each keeper of the recording group and one for the player, all at once, so a group of K keepers needs K + 3 free slots. A client request that finds no free slot is dropped without a reply, and the client gets `CL_ERR_OUTCOME_UNCONFIRMED` when its `control_ms` runs out. ChronoVisor logs a warning for refused requests and starts, at most once a second, and when a keeper registers in a group whose K + 3 is larger than `rpc_slots`. ChronoVisor admits at most two client requests at once, one per handler thread, and works on one of them at a time; the others wait in the transport's queue without a slot, and their ChronoVisor budget starts only when they are admitted. A destroy, and a create or acquire that sends a pending destroy again, takes its request's slot plus one for each of the G graphers. Set `rpc_slots` to at least the larger of K + 3 and G + 1, plus one for the other admitted request, plus one for each call to a stopped or unreachable component that may still be waiting for Mercury, at most 255. When a keeper registers again, its held stories are started in waves that use every free slot, so client calls can be refused for a moment then.
+- **RPC slots.** ChronoVisor works on at most `rpc_slots` RPCs at once (template `32`), each with a worker thread of its own: each client request takes one while ChronoVisor works on it, and each call ChronoVisor makes to a grapher, keeper or player takes one until it is answered or Mercury gives up on it. An acquire of a story that no client holds takes its own request's slot plus one for the grapher, one for each keeper of the recording group and one for the player, all at once, so a group of K keepers needs K + 3 free slots. A client request that finds no free slot is dropped without a reply, and the client gets `CL_ERR_OUTCOME_UNCONFIRMED` when its `control_ms` runs out. ChronoVisor logs a warning for refused requests and starts, at most once a second, and when a keeper registers in a group whose K + 3 is larger than `rpc_slots`. ChronoVisor admits at most two client requests at once, one per handler thread, and works on one of them at a time; the others wait in the transport's queue without a slot, and their ChronoVisor budget starts only when they are admitted. A lease renewal (`RenewAcquisitions`) takes no slot and does not wait for those handler threads: it runs on a thread of its own and only moves the lease deadlines in memory, so it adds nothing to the rule below. An acquisition whose lease runs out is released as `ReleaseStory` releases it, one at a time, and its stop takes slots as a release's does. A destroy, and a create or acquire that sends a pending destroy again, takes its request's slot plus one for each of the G graphers. Set `rpc_slots` to at least the larger of K + 3 and G + 1, plus one for the other admitted request, plus one for each call to a stopped or unreachable component that may still be waiting for Mercury, at most 255. Set at least K + 5 slots to leave room for new acquires while held starts are running. At K + 4 slots or fewer, ChronoVisor limits recovery to one held start at a time. This limit counts starts, and each start may use more than one slot.
 - **A keeper that leaves.** ChronoVisor keeps the admin client of a keeper that unregistered for `delayed_data_admin_exit_in_secs`, so calls already sent on it can finish; the next acquire after that frees it.
+
+## Leases and visor restart
+
+ChronoVisor stores connected clients, story holds, recording assignments and
+pending stops and destroys in its SQLite catalog. After a visor-only restart,
+connected clients keep their IDs and can continue using their story handles
+while their keepers stay up. Writes with an existing handle go to the keepers
+during the outage. An idle client that connected before the restart can acquire
+a story once its recording group is available again.
+
+A client renews its connection and confirmed holds every third of the lease
+period. The default period is 300 seconds, set by
+`chrono_visor.acquisition_lease_secs`. An acquire that returned
+`CL_ERR_OUTCOME_UNCONFIRMED` is renewed once a repeated acquire confirms the
+hold. At startup, the visor restarts the timers for stored leases. When a hold
+expires, the visor releases it and stops the recording if no clients remain.
+An expired hold is reported as `CL_ERR_NOT_ACQUIRED` when a client uses its old
+handle after renewal detects the expiry. If the visor has removed the connection
+record, an acquire returns `CL_ERR_NO_CONNECTION`. Call `Disconnect`, then
+`Connect`, and acquire the stories again.
+
+The visor starts with an empty registry of live daemons. A keeper, grapher or
+player whose stats report returns `CL_ERR_NOT_REGISTERED` registers again.
+Re-registration restores the saved assignments and lets the visor send pending
+stops before starting held stories again. If a held story has no saved roster,
+a release covers the keepers registered when it computes the stop targets. An
+absent keeper can retain its pipeline.
+
+Use `deploy_local.sh --restart-visor` on a single host, or
+`deploy_cluster.sh --restart-visor` or `single_user_deploy.sh --restart-visor`
+on a cluster. The command reuses the existing configuration and catalog.
+The keepers, graphers and players keep running. A replay can return events
+still held by the keepers as well as events already in the archive, after the
+recording group returns.
+
+Client protocol 4 adds lease information to the Connect and Acquire replies.
+A 3.7.0 visor rejects protocol 3 clients at Connect with
+`CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild applications that use the 3.6.0
+or older client and install the matching Python client when upgrading.
+
+## Pending destroys
+
+A destroy returns `CL_SUCCESS` once all registered graphers confirm and the
+visor has stored pending work for known recording groups whose grapher is
+absent. The missing graphers receive that work as individual story destroys
+when they register. Re-creating or acquiring an affected name returns
+`CL_ERR_DESTROY_PENDING` until the pending work finishes. A grapher that
+accepted the request but could not delete the files leaves the name pending.
+A later registration or another destroy retries the deletion.
+
+If a registered grapher fails to confirm, the destroy returns
+`CL_ERR_OUTCOME_UNCONFIRMED`. A subsequent destroy, create or acquire of the
+name first resends the destroy. A create whose resend is still unconfirmed
+returns `CL_ERR_CHRONICLE_EXISTS`. An acquire whose resend is still unconfirmed
+returns `CL_ERR_OUTCOME_UNCONFIRMED`. If the resend removes the chronicle, create
+the chronicle before acquiring a story in it. These states survive a visor
+restart.
+
+For a recording group that has been permanently removed, start `chrono-visor`
+with `--forget-recording-group ID` and its usual `--config` argument. This
+removes the group's pending work from the catalog. The visor refuses if
+forgetting the group would delete a held story. It warns if it does not know
+the ID. Verify the ID
+and retire the group's old archive before forgetting it.

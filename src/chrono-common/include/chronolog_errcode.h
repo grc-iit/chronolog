@@ -19,7 +19,8 @@ enum ServerErrorCode
     CL_ERR_CHRONICLE_DIR_NOT_EXIST = -109,    // Chronicle directory does not exist
     CL_ERR_STORY_FILE_NOT_EXIST = -110,       // Story file does not exist
     CL_ERR_STORY_CHUNK_DSET_NOT_EXIST = -111, // Story chunk dataset does not exist
-    CL_ERR_STORY_CHUNK_EXTRACTION = -112      // Error in extracting Story chunk in ChronoKeeper
+    CL_ERR_STORY_CHUNK_EXTRACTION = -112,     // Error in extracting Story chunk in ChronoKeeper
+    CL_ERR_NOT_REGISTERED = -113              // The visor does not know this process; register again
 };
 
 // Convert enum value to its name (for logging)
@@ -49,6 +50,8 @@ inline const char* to_string(ServerErrorCode e)
             return "CL_ERR_STORY_CHUNK_DSET_NOT_EXIST";
         case CL_ERR_STORY_CHUNK_EXTRACTION:
             return "CL_ERR_STORY_CHUNK_EXTRACTION";
+        case CL_ERR_NOT_REGISTERED:
+            return "CL_ERR_NOT_REGISTERED";
         default:
             return "UnknownServerErrorCode";
     }
@@ -69,6 +72,7 @@ inline const char* to_string_server(int code)
         case CL_ERR_STORY_FILE_NOT_EXIST:
         case CL_ERR_STORY_CHUNK_DSET_NOT_EXIST:
         case CL_ERR_STORY_CHUNK_EXTRACTION:
+        case CL_ERR_NOT_REGISTERED:
             return to_string(static_cast<chronolog::ServerErrorCode>(code));
         default:
             return "UnknownServerErrorCode";

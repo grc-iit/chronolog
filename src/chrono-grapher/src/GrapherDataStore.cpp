@@ -169,7 +169,8 @@ int chronolog::GrapherDataStore::stopStoryRecording(chronolog::StoryId const& st
 
 int chronolog::GrapherDataStore::destroyStory(chronolog::StoryId const& story_id,
                                               chronolog::ChronicleName const& chronicle,
-                                              chronolog::StoryName const& story)
+                                              chronolog::StoryName const& story,
+                                              std::string const& destroyRequest)
 {
     LOG_INFO("[GrapherDataStore] Destroying story (async): Chronicle={}, Story={}, StoryId={}",
              chronicle,
@@ -178,8 +179,10 @@ int chronolog::GrapherDataStore::destroyStory(chronolog::StoryId const& story_id
 
     DestroyTask task;
     task.kind = DestroyTask::Kind::Story;
+    task.destroyRequest = destroyRequest;
     task.chronicleName = chronicle;
     task.storyName = story;
+    task.storyIds.push_back(story_id);
 
     // Steps 1-3: under dataStoreMutex, unhook the pipeline from both maps,
     // absorb in-flight chunks, and unhook the ingestion handle. All three
@@ -333,6 +336,7 @@ int chronolog::GrapherDataStore::destroyChronicle(chronolog::ChronicleName const
             for(chl::StoryId const& sid: story_ids_to_unhook) { theWatermarkRegistry->dropStory(sid); }
         }
     }
+    task.storyIds = story_ids_to_unhook;
 
     // Finalize outside the lock; each pipeline is already unreachable via
     // any map or ingestion handle, so no other thread can touch it.
@@ -361,7 +365,7 @@ void chronolog::GrapherDataStore::enqueueDestroyTask(DestroyTask&& task)
 
 ////////////////////////
 
-void chronolog::GrapherDataStore::drainExtractionQueueOrTimeout()
+bool chronolog::GrapherDataStore::drainExtractionQueueOrTimeout()
 {
     // Poll the extraction queue until it is idle: nothing waiting and nothing
     // taken off it still being processed. An empty queue is not enough -- a
@@ -377,10 +381,11 @@ void chronolog::GrapherDataStore::drainExtractionQueueOrTimeout()
     {
         if(theExtractionQueue.idle())
         {
-            return;
+            return true;
         }
         std::this_thread::sleep_for(poll_interval);
     }
+    return false;
 }
 
 ////////////////////////
@@ -420,7 +425,7 @@ void chronolog::GrapherDataStore::destroyWorkerTask()
         // ordering primitive: by the time we proceed to delete files, every
         // chunk we stashed (and anything stashed concurrently for other
         // stories) has been written and published, not only picked up.
-        drainExtractionQueueOrTimeout();
+        bool const drained = drainExtractionQueueOrTimeout();
 
         // Persistence-vs-deletion ordering is now safe; delete the on-disk
         // HDF5 artifacts directly via the extraction chain.
@@ -454,8 +459,57 @@ void chronolog::GrapherDataStore::destroyWorkerTask()
         // chain might still hold to their chunks are no longer reachable.
         for(chl::StoryPipeline* p: task.pipelines) { delete p; }
         task.pipelines.clear();
+
+        // Reported to the visor only now: delete_*_files has synced the
+        // manifest DELETE record and removed the files. A failed deletion, or
+        // one that ran before the queue drained, is not reported: the visor
+        // keeps its pending row, and sends the destroy again only when this
+        // grapher registers again (or drops the row when the group is
+        // forgotten).
+        if(drained && delete_rc == chronolog::CL_SUCCESS)
+        {
+            destroyFinished(task.storyIds, task.destroyRequest);
+        }
     }
     LOG_INFO("[GrapherDataStore] Destroy worker thread exiting");
+}
+
+////////////////////////
+
+void chronolog::GrapherDataStore::destroyFinished(std::vector<chronolog::StoryId> const& story_ids,
+                                                  std::string const& request)
+{
+    std::lock_guard<std::mutex> lock(finishedDestroysMutex);
+    for(chl::StoryId const& story_id: story_ids)
+    {
+        finishedDestroyList[{story_id, request}] = ++finishedDestroySequence;
+    }
+}
+
+chronolog::GrapherDataStore::FinishedDestroys chronolog::GrapherDataStore::finishedDestroys() const
+{
+    FinishedDestroys finished;
+    std::lock_guard<std::mutex> lock(finishedDestroysMutex);
+    finished.upTo = finishedDestroySequence;
+    finished.stories.reserve(finishedDestroyList.size());
+    for(auto const& [story_id, sequence]: finishedDestroyList) { finished.stories.push_back(story_id); }
+    return finished;
+}
+
+void chronolog::GrapherDataStore::acknowledgeFinishedDestroys(uint64_t upTo)
+{
+    std::lock_guard<std::mutex> lock(finishedDestroysMutex);
+    for(auto it = finishedDestroyList.begin(); it != finishedDestroyList.end();)
+    {
+        if(it->second <= upTo)
+        {
+            it = finishedDestroyList.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 ////////////////////////
@@ -543,9 +597,13 @@ void chronolog::GrapherDataStore::retireDecayedPipelines()
                 pipeline_iter++;
             }
         }
+        // Stashed before the lock goes: a destroy of the story waits for this
+        // lock, finds no pipeline, and its worker deletes the files once the
+        // extraction queue is idle. Stashed after the lock, a chunk could
+        // reach the queue after that check and its window be written after
+        // the DELETE record, for a replay of the story created again to find.
+        theExtractionQueue.stashStoryChunks(extracted_story_chunks);
     }
-
-    theExtractionQueue.stashStoryChunks(extracted_story_chunks);
 
     LOG_TRACE("[GrapherDataStore] Completed retirement of decayed pipelines. Current state={}, Active "
               "StoryPipelines={}, PipelinesWaitingForExit={}, ThreadID={}",

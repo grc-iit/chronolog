@@ -1,6 +1,20 @@
 #include "admin_test_fixture.h"
 #include <private/LifecycleStep.h>
 #include <algorithm>
+TEST_P(AdminDeadline, StartStopAndDestroyUseTheSameSeparateSendingAddress)
+{
+    delays[1] = delays[2] = 0;
+    VisorClientPortal portal;
+    attach(portal);
+    ASSERT_EQ(portal.AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
+    ASSERT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_SUCCESS);
+    ASSERT_EQ(portal.DestroyStory(100, "chronicle", "story"), CL_SUCCESS);
+    std::lock_guard<std::mutex> lock(rosterMutex);
+    ASSERT_FALSE(grapherAdminSources[0].empty());
+    EXPECT_NE(grapherAdminSources[0], KeeperRegistryTestAccess::address(*registry));
+    EXPECT_EQ(grapherAdminSources[0], grapherAdminSources[1]);
+    EXPECT_EQ(grapherAdminSources[0], grapherAdminSources[2]);
+}
 TEST_P(AdminDeadline, TwoSilentKeepersDoNotHideResponsiveThird)
 {
     std::vector<KeeperIdCard> roster;
@@ -517,7 +531,8 @@ TEST_P(AdminDeadline, UnregisterAndReplaceDescriptorWhileOldSetupCompletes)
 }
 // A keeper that registers again while clients hold more stories than the
 // admin runtime has free slots (12 against the fixture's 8) gets every story
-// started: the first 8 at once, the rest as their slots come free.
+// started. The 8 slots leave none beyond the K + 4 an acquire in the group
+// needs, so the starts go out one at a time, each as the last one returns.
 TEST_P(AdminDeadline, HeldStoriesBeyondTheFreeSlotsAreStartedInWaves)
 {
     delays[1] = delays[2] = 0;

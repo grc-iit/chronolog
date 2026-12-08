@@ -384,7 +384,7 @@ class ManagedStopController(unittest.TestCase):
             self.records.append(record)
             lifecycle.atomic_json(lifecycle.record_path(self.work, record['host'], record['config']), record)
             lifecycle.atomic_json(record['status_file'], record | {'state': 'Running', 'attempt': 0, 'status': 0,
-                'native_proof':{'generation':1,'initialized_mids':2 if role in ('grapher','visor') else 3,'finalized_mids':0}})
+                'native_proof':{'generation':1,'initialized_mids':3 if role in ('grapher','visor') else 4,'finalized_mids':0}})
         self.keeper, self.grapher, self.player, self.visor = self.records
         self.target = 'ofi+sockets://127.0.0.1:7001@1'
         self.ready_bytes = json.dumps(self.keeper | dict(state='Ready', status=0, native_generation=1,
@@ -455,7 +455,7 @@ class ManagedStopController(unittest.TestCase):
         elif role in self.terminated:
             state = 'stopped'
         if state == 'stopped':
-            mids = 2 if role in ('grapher','visor') else 3
+            mids = 3 if role in ('grapher','visor') else 4
             proof = dict(generation=1, complete=True, abt_uninitialized=True, application_handles=0,
                 same_primary=True, primary_releases=1, streams_before_release=1,
                 rpc_streams_created=mids, rpc_streams_retired=mids)
@@ -743,13 +743,13 @@ class FailedStartTerminal(unittest.TestCase):
         lifecycle.fcntl.flock(self.lock,lifecycle.fcntl.LOCK_UN)
         with self.assertRaises(RuntimeError):self.retain()
 
-    def test_normal_three_mid_proof_is_not_reduced_to_two(self):
+    def test_normal_four_mid_proof_is_not_reduced_to_two(self):
         self.terminal['startup_succeeded']=True
         self.save()
         with self.assertRaises(RuntimeError):self.retain()
         for key in ('initialized_mids','finalized_mids','finalize_calls','finalize_returns',
                     'constructor_units_created','constructor_units_retired','pools_created','pools_retired'):
-            self.terminal['native_proof'][key]=3
+            self.terminal['native_proof'][key]=4
         self.save()
         self.assertNotIn('failed_start',self.retain())
 
@@ -908,6 +908,162 @@ class KeeperRestart(unittest.TestCase):
         result, output = self.restart()
         self.assertEqual(result, 0, output)
         self.assertEqual(self.calls, ['inventory', 'launch'])
+
+
+class VisorRestart(unittest.TestCase):
+    """restart-visor signals the recorded visor, then replaces only its record."""
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='chronolog-visor-restart-')
+        self.addCleanup(self.temporary.cleanup)
+        self.work = Path(self.temporary.name)
+        (self.work/'conf').mkdir()
+        self.config = self.work/'conf/chrono-visor-conf.json'
+        self.config.write_text('{}')
+        self.visor = dict(host='host-A', pid=100, uid=1000, executable='/test/chrono-visor',
+                          config=str(self.config.resolve()), component='visor',
+                          start_ticks='7', boot_id='boot-A', deployment_id='run-A')
+        self.keeper = self.visor | dict(pid=123, executable='/test/chrono-keeper', component='keeper',
+                                        config=str(self.work/'conf/chrono-keeper-conf-1.json'))
+        self.manifest = self.work/'monitor/lifecycle/deployment.json'
+        self.save(state='running')
+        self.calls = []
+        self.clock = 0.0
+        # states the visor shows to successive inventories; the last one repeats
+        self.states = [{'state':'alive'}, {'state':'stopped', 'gone':True}]
+        self.exits_on = 'term'
+        self.launch_error = None
+
+    def save(self, **fields):
+        lifecycle.atomic_json(self.manifest, dict(id='run-A', records=[self.visor, self.keeper],
+                                                  keepers=[self.keeper], hosts=['local']) | fields)
+
+    def now(self):
+        return self.clock
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    def worker(self, host, work, action, deadline, record=None):
+        if action == 'inventory':
+            state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+            self.calls.append((action, round(self.clock, 2)))
+            return {'host':'host-A', 'records':[self.visor | state, self.keeper | {'state':'alive'}]}
+        self.calls.append((action, round(self.clock, 2)))
+        if action in ('term', 'kill'):
+            if action == self.exits_on:
+                self.states = [{'state':'stopped', 'gone':True}]
+            return {}
+        manifest = json.loads(self.manifest.read_text())
+        self.assertEqual(manifest['state'], 'starting')
+        self.assertEqual(manifest['pending_launch']['specification'], record)
+        self.launched = record
+        if self.launch_error:
+            raise self.launch_error
+        replacement = self.visor | dict(pid=456, start_ticks='9')
+        manifest.pop('pending_launch')
+        manifest['records'].append(replacement)
+        lifecycle.atomic_json(self.manifest, manifest)
+        return replacement
+
+    def restart(self, grace_ms=3000):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = lifecycle.restart_visor(self.work, 'local', 60000, '/test/chrono-visor',
+                                             str(self.config), str(self.work/'monitor/visor.launch.log'),
+                                             grace_ms=grace_ms, worker=self.worker, now=self.now,
+                                             sleep=self.sleep)
+        return result, output.getvalue()
+
+    def actions(self):
+        return [call[0] for call in self.calls if call[0] != 'inventory']
+
+    def pids(self):
+        return [r['pid'] for r in json.loads(self.manifest.read_text())['records']]
+
+    def test_visor_that_ignores_sigterm_is_killed_after_the_grace(self):
+        self.exits_on = 'kill'
+        self.states = [{'state':'alive'}]
+        result, output = self.restart(grace_ms=1000)
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.actions(), ['term', 'kill', 'launch'])
+        times = dict((action, at) for action, at in self.calls if action in ('term', 'kill'))
+        self.assertGreaterEqual(times['kill']-times['term'], 1.0)
+        self.assertEqual(self.launched['config'], str(self.config.resolve()))
+        self.assertTrue(self.launched['append_output'])
+        manifest = json.loads(self.manifest.read_text())
+        self.assertEqual(manifest['state'], 'running')
+        self.assertNotIn('pending_launch', manifest)
+
+    def test_visor_that_exits_on_sigterm_is_not_killed(self):
+        result, output = self.restart()
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.actions(), ['term', 'launch'])
+
+    def test_dead_visor_is_relaunched_without_signals(self):
+        self.states = [{'state':'stopped', 'gone':True}]
+        result, output = self.restart()
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.actions(), ['launch'])
+
+    def test_visor_not_proved_gone_is_refused_and_the_manifest_is_unchanged(self):
+        self.states = [{'state':'unknown'}]
+        before = self.manifest.read_bytes()
+        result, output = self.restart()
+        self.assertEqual(result, 27)
+        self.assertIn('neither running nor proved gone', output)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(before, self.manifest.read_bytes())
+
+    def test_exit_that_is_not_proved_is_refused_and_the_manifest_is_unchanged(self):
+        self.states = [{'state':'alive'}, {'state':'unknown'}]
+        self.exits_on = None
+        before = self.manifest.read_bytes()
+        result, output = self.restart()
+        self.assertEqual(result, 27)
+        self.assertEqual(self.actions(), ['term'])
+        self.assertEqual(before, self.manifest.read_bytes())
+
+    def test_restart_is_refused_outside_a_running_deployment(self):
+        for fields in (dict(state='stopping', keeper_launches_closed=True), dict(state='starting'),
+                       dict(state='running', pending_launch={'route':'local'})):
+            with self.subTest(fields=fields):
+                self.save(**fields)
+                self.calls.clear()
+                result, output = self.restart()
+                self.assertEqual(result, 27)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(json.loads(self.manifest.read_text())['state'], fields['state'])
+
+    def test_stale_quiesce_proof_and_permit_are_removed_before_the_launch(self):
+        stale = [Path(str(self.config.resolve())+suffix)
+                 for suffix in ('.public-quiesced.json', '.retirement-permit.json')]
+        for path in stale:
+            path.write_text('{"pid":100}')
+        present = []
+        worker = self.worker
+        def watching(host, work, action, deadline, record=None):
+            if action == 'launch':
+                present.extend(path.exists() for path in stale)
+            return worker(host, work, action, deadline, record)
+        self.worker = watching
+        result, output = self.restart()
+        self.assertEqual(result, 0, output)
+        self.assertEqual(present, [False, False])
+
+    def test_only_the_visor_record_is_replaced(self):
+        result, output = self.restart()
+        self.assertEqual(result, 0, output)
+        manifest = json.loads(self.manifest.read_text())
+        self.assertEqual(self.pids(), [123, 456])
+        self.assertEqual([r['pid'] for r in manifest['keepers']], [123])
+        self.assertEqual([r['component'] for r in manifest['records']], ['keeper', 'visor'])
+
+    def test_unknown_launch_outcome_keeps_the_pending_launch(self):
+        self.launch_error = TimeoutError('SSH outcome is unknown')
+        result, output = self.restart()
+        self.assertEqual(result, 27)
+        manifest = json.loads(self.manifest.read_text())
+        self.assertEqual(manifest['state'], 'starting')
+        self.assertIn('pending_launch', manifest)
 
 
 if __name__ == '__main__':

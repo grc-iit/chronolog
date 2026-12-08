@@ -36,6 +36,7 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_TIMESTAMP_EXHAUSTED` | -26 | No timestamp larger than the client's last one can be assigned. Nothing was sent |
 | `CL_ERR_SHUTDOWN_INCOMPLETE` | -27 | A stop ran out of its budget while work it owns was still running |
 | `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` | -28 | `Connect`: Argobots or Margo was already initialized in this process. Permanent for the process; nothing was sent |
+| `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 
 :::note Reserved range
 Codes `-14` through `-17` are intentionally unassigned. They are reserved for the ingest acceptance-window and collision-policy work developing in parallel, so that branch and this one never assign the same number to different meanings.
@@ -56,6 +57,10 @@ The [C++ error codes page](../cpp/error-codes.md#durability-error-codes) gives t
 ## Deadline and capacity codes
 
 Since 3.6.0 every call has a budget from the client's `RpcPolicy`. -22, -24, -25 and -26 mean nothing was sent, and retrying is safe; -24 after a short backoff. -23 means the request was sent and may have taken effect. After an `AcquireStory` or `ReleaseStory` with -23, call it again: ChronoVisor's answer settles it. Any other change to that story or chronicle returns -23 until then (see [Unconfirmed metadata changes](../cpp/error-codes.md#unconfirmed-metadata-changes)). An accepted `log_event` with -23 may have stored the event. The one-argument `log_event(record)` returns 0 for every failure; `log_event(record, options)` with `Durability.Accepted` returns `(status, event_time)` with the code. With -23 its `event_time` is 0: the Python binding has no `append_event`, which in C++ keeps the timestamp of an unconfirmed event. The [C++ page](../cpp/error-codes.md#deadline-and-capacity-codes) explains each one.
+
+### Service registration
+
+`CL_ERR_NOT_REGISTERED` (-113) is a reply to a daemon's stats request. The visor has no registration for that process, so the daemon registers again.
 
 ## Error Handling
 
@@ -90,6 +95,7 @@ ERROR_NAMES = {
     -26: "CL_ERR_TIMESTAMP_EXHAUSTED",
     -27: "CL_ERR_SHUTDOWN_INCOMPLETE",
     -28: "CL_ERR_NATIVE_RUNTIME_UNSUPPORTED",
+    -30: "CL_ERR_DESTROY_PENDING",
 }
 
 

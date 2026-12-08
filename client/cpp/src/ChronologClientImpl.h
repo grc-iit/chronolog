@@ -71,6 +71,7 @@ private:
         std::vector<std::string> names;
         ClientId id = 0;
         std::shared_ptr<AcquireStoryResponseMsg> acquisition{};
+        uint32_t leaseSecs = 0; // the Visor's lease, from a Connect reply
     };
     class Work;
     ChronologClientImpl(std::shared_ptr<ClientRpcContext>, std::shared_ptr<rpc::RpcRuntime>, bool);

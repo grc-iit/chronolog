@@ -1,3 +1,5 @@
+#include <cstdint>
+
 #include <chronolog_errcode.h>
 #include <ConfigurationBlocks.h>
 
@@ -115,6 +117,18 @@ int chronolog::VisorConfiguration::parseJsonConf(json_object* json_conf)
                 return chl::CL_ERR_INVALID_CONF;
             }
             CATALOG_DB_PATH = json_object_get_string(val);
+        }
+        else if(strcmp(key, "acquisition_lease_secs") == 0)
+        {
+            int64_t secs = json_object_is_type(val, json_type_int) ? json_object_get_int64(val) : 0;
+            // The lease goes to clients as a uint32_t.
+            if(secs < 3 || secs > static_cast<int64_t>(UINT32_MAX))
+            {
+                std::cerr << "[VisorConfiguration] Invalid 'acquisition_lease_secs': expected an integer from 3 to "
+                          << UINT32_MAX << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            ACQUISITION_LEASE_SECS = static_cast<size_t>(secs);
         }
         else
         {

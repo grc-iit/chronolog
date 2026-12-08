@@ -20,6 +20,7 @@
 #include "ChronologTimer.h"
 #include "RpcPolicyContext.h"
 #include "ClientRpcContext.h"
+#include "LeaseRenewal.h"
 
 namespace chronolog
 {
@@ -76,6 +77,21 @@ public:
 
     void removeAcquiredStoryHandle(ChronicleName const&, StoryName const&);
     void clearAcquiredStoryHandles();
+    // The stories whose acquire the Visor confirmed and that it has not said
+    // this client no longer holds: the ones the renewal thread renews.
+    std::vector<HeldStory> heldStories();
+    // The Visor answered that this client no longer holds these stories. A
+    // handle that is still the one listed is marked: its writes get
+    // CL_ERR_NOT_ACQUIRED, and it stays in place until released.
+    void markNotHeld(std::vector<HeldStory> const&);
+    // Removes the story's handle from the map if it is marked not held, and
+    // says whether it did; it is invalidated, so its writes get
+    // CL_ERR_NOT_ACQUIRED. For a release (released) it is freed with any
+    // parked handle of the story: the release has nothing to ask the Visor.
+    // For a new acquire, which is sent to the Visor, it is parked: the
+    // application may still hold its pointer, so it stays allocated until a
+    // confirmed release of the story or a confirmed Disconnect.
+    bool removeNotHeldStoryHandle(ChronicleName const&, StoryName const&, bool released);
     size_t retainedHandleCount();
     void quiesceNativeEntries();
     std::weak_ptr<ClientRpcContext> context() const noexcept { return context_; }
@@ -112,7 +128,10 @@ private:
     std::map<std::pair<uint32_t, uint16_t>, KeeperRecordingClient*> recordingClientMap;
     std::map<std::pair<std::string, std::string>, StoryHandle*> acquiredStoryHandles;
     std::vector<std::unique_ptr<StoryHandle>> ownedHandles_;
+    uint64_t nextGeneration_ = 0; // under acquiredStoryMapMutex
     void reapRetiredHandles();
+    // Lets the parked handles of this story be freed. Under acquiredStoryMapMutex.
+    void unparkStory(ChronicleName const&, StoryName const&);
 };
 
 
@@ -126,13 +145,15 @@ public:
     StoryHandleImpl(StorytellerClient& client,
                     ChronicleName const& a_chronicle,
                     StoryName const& a_story,
-                    StoryId const& story_id)
+                    StoryId const& story_id,
+                    uint64_t generation = 0)
         : theClient(client)
         , context_(client.context())
         , retainedContext_(!context_.expired())
         , chronicle(a_chronicle)
         , story(a_story)
         , storyId(story_id)
+        , generation_(generation)
         , keeperChoicePolicy(new KeeperChoicePolicy)
     //   , playbackQueryClient(nullptr)
     {
@@ -195,6 +216,19 @@ public:
         return std::nullopt;
     }
     void removeRecordingClient(ServiceId const&);
+    StoryId getStoryId() const noexcept { return storyId; }
+    uint64_t generation() const noexcept { return generation_; }
+    // The Visor holds no acquisition of this story for the client any more
+    // (a renewal answer): writes are refused with CL_ERR_NOT_ACQUIRED.
+    void markNotHeld() noexcept { notHeld_.store(true, std::memory_order_release); }
+    bool notHeld() const noexcept { return notHeld_.load(std::memory_order_acquire); }
+    // A parked handle is retired but not freed (StorytellerClient). Under
+    // the StorytellerClient's acquiredStoryMapMutex.
+    void park() noexcept { parked_ = true; }
+    void unpark() noexcept { parked_ = false; }
+    bool parked() const noexcept { return parked_; }
+    ChronicleName const& chronicleName() const noexcept { return chronicle; }
+    StoryName const& storyName() const noexcept { return story; }
 
 private:
     friend struct StoryHandleTestAccess;
@@ -215,6 +249,9 @@ private:
     ChronicleName chronicle;
     StoryName story;
     StoryId storyId;
+    uint64_t generation_;
+    std::atomic<bool> notHeld_{false};
+    bool parked_ = false;
     KeeperChoicePolicy* keeperChoicePolicy;
     std::vector<KeeperRecordingClient*> storyKeepers;
 };

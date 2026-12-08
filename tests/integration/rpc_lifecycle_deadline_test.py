@@ -321,8 +321,8 @@ def run(args):
                         raise RuntimeError('direct Player TERM did not retain required ingestion dependencies')
                     time.sleep(.02)
                 proof = state.get('native_proof',{})
-                if proof.get('initialized_mids') != 3 or proof.get('finalized_mids') != 0:
-                    raise RuntimeError('direct Player TERM lacks actual retained3MID proof')
+                if proof.get('initialized_mids') != 4 or proof.get('finalized_mids') != 0:
+                    raise RuntimeError('direct Player TERM lacks actual retained four-MID proof')
                 (logs/'prequiesced-player.json').write_text(json.dumps(state,indent=2))
             if args.prequiesce_player and not args.archive_recovery:
                 prequiesce_player()
@@ -506,7 +506,7 @@ def run(args):
                     continue  # Historical partial fixture against the old main.
                 state = json.loads(Path(record['status_file']).read_text())
                 proof = state.get('native_proof', {})
-                mids = 2 if kind in ('grapher', 'visor') else 3
+                mids = 3 if kind in ('grapher', 'visor') else 4
                 status = exits.get(record['pid'])
                 if not (state.get('state') == 'Stopped' and state.get('status') == 0
                         and status == 0 and proof.get('initialized_mids') == proof.get('finalized_mids') == mids
@@ -584,11 +584,11 @@ def run(args):
                         and state.get('state') == 'Stopped' and state.get('status') == 0):
                     raise RuntimeError(kind+' exit lacks matching normal-code Stopped evidence')
                 physical = state.get('native_proof', {})
-                if not (physical.get('initialized_mids') == 3 and physical.get('finalize_calls') == 3
-                        and physical.get('finalize_returns') == 3 and physical.get('finalized_mids') == 3
-                        and physical.get('constructor_units_created') == physical.get('constructor_units_retired') == 3
+                if not (physical.get('initialized_mids') == 4 and physical.get('finalize_calls') == 4
+                        and physical.get('finalize_returns') == 4 and physical.get('finalized_mids') == 4
+                        and physical.get('constructor_units_created') == physical.get('constructor_units_retired') == 4
                         and physical.get('rpc_streams_created') == physical.get('rpc_streams_retired')
-                        and physical.get('pools_created') == physical.get('pools_retired') == 3
+                        and physical.get('pools_created') == physical.get('pools_retired') == 4
                         and physical.get('application_handles') == 0 and physical.get('primary_releases') == 1
                         and physical.get('streams_before_release') == 1 and physical.get('same_primary') is True
                         and physical.get('abt_uninitialized') is True and physical.get('complete') is True):

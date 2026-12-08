@@ -1,8 +1,10 @@
 #include <signal.h>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <GrapherRecordingService.h>
 #include <GrapherRegClient.h>
+#include <RegistrationBackoff.h>
 #include <GrapherDataStore.h>
 #include <DataStoreAdminService.h>
 #include <ConfigurationManager.h>
@@ -39,7 +41,7 @@ struct GrapherData
     chl::GrapherDataStore store;
     std::shared_ptr<chl::WatermarkReportPublisher> publisher;
     std::unique_ptr<chl::GrapherRegistryClient> registry;
-    std::array<std::shared_ptr<rpc::LifecycleStep>, 2> initialized;
+    std::array<std::shared_ptr<rpc::LifecycleStep>, 3> initialized;
     std::shared_ptr<rpc::LifecycleStep> start, stopCollection, stopExtraction, parkPoll, terminalRead;
     rpc::StopDependencyEvidence terminal;
     bool started = false, extractionReady = false, unregistered = false;
@@ -68,6 +70,8 @@ struct GrapherData
 } // namespace
 int main(int argc, char** argv)
 {
+    setenv("NA_OFI_OP_RETRY_TIMEOUT", "10000", 0);
+    setenv("FI_TCP_MAX_SAVED", "1024", 0);
     auto startupEntered = rpc::RpcDeadline::Clock::now();
     signal(SIGTERM, request_stop);
     auto config = parse_conf_path_arg(argc, argv);
@@ -89,7 +93,8 @@ int main(int argc, char** argv)
     rpc::LifecycleRecord lifecycle;
     auto startup = rpc::RpcDeadline::fromStart(startupEntered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
     auto data = std::make_shared<GrapherData>(conf);
-    auto generation = std::make_shared<rpc::NativeProcessGeneration>(2);
+    auto generation = std::make_shared<rpc::NativeProcessGeneration>(3);
+    auto sending = std::make_shared<rpc::NativeMidRuntime>(generation);
     std::vector<std::shared_ptr<rpc::RpcRuntime>> runtimes;
     std::vector<std::shared_ptr<rpc::RpcBulkOwner>> owners;
     for(int i = 0; i != 2; ++i)
@@ -105,7 +110,7 @@ int main(int argc, char** argv)
     }
     {
         // retireServices drains the recording runtime last, so this callback
-        // runs after both MIDs are finalized and every status step on the
+        // runs after all MIDs are finalized and every status step on the
         // admin runtime has settled.
         std::weak_ptr<GrapherData> weak = data;
         owners[1]->afterCleanup = [publisher, generation, weak]
@@ -169,6 +174,17 @@ int main(int argc, char** argv)
         if(startupStatus == chl::CL_SUCCESS)
             startupStatus = rpc::waitLifecycleStep(data->start, startup, &stop_requests);
     }
+    // Start the sender before the final listener so a stop during that
+    // listener's startup can still prove retirement of every engine.
+    if(startupStatus == chl::CL_SUCCESS)
+        startupStatus = rpc::initializeRegistrySender(owners[0],
+                                                      *runtimes[0],
+                                                      sending,
+                                                      conf.DATA_STORE_ADMIN_SERVICE_CONF.PROTO_CONF + "://" +
+                                                              conf.DATA_STORE_ADMIN_SERVICE_CONF.IP,
+                                                      startup,
+                                                      data->initialized[2],
+                                                      &stop_requests);
     if(startupStatus == chl::CL_SUCCESS)
         startupStatus = rpc::initializeService(
                 owners[1],
@@ -200,7 +216,8 @@ int main(int argc, char** argv)
                 chl::GrapherRegistryClient::CreateRegistryClient(owners[0],
                                                                  address(conf.VISOR_REGISTRY_SERVICE_CONF),
                                                                  conf.VISOR_REGISTRY_SERVICE_CONF.SERVICE_PROVIDER_ID,
-                                                                 startup));
+                                                                 startup,
+                                                                 sending->engine()));
         startupStatus = data->registry ? chl::CL_ERR_UNKNOWN : chl::CL_ERR_SHUTDOWN_INCOMPLETE;
         while(data->registry && !startup.expired() && !stop_requests)
         {
@@ -254,16 +271,21 @@ int main(int argc, char** argv)
                                                            generation->snapshot(),
                                                            data->store.nativeHandleCount() +
                                                                    data->extraction.nativeHandleCount()));
-        auto nextStats = rpc::RpcDeadline::Clock::now();
+        // Stats every 10 s, with the destroys finished since the visor last
+        // took them; registers again with a visor that no longer knows this
+        // grapher. Ends with the managed stop.
+        chl::RegistrationMonitor registration(chl::RegistrationMonitor::Clock::now());
+        chl::GrapherStatsReporter<chl::GrapherRegistryClient, chl::GrapherDataStore> reporter(*data->registry,
+                                                                                              data->store);
         while(!stop_requests)
         {
             publisher->pump(*runtimes[0], startup, data);
             pollPark();
-            if(rpc::RpcDeadline::Clock::now() >= nextStats)
-            {
-                data->registry->send_stats_msg(chl::GrapherStatsMsg(data->id));
-                nextStats = rpc::RpcDeadline::Clock::now() + 10s;
-            }
+            chl::pumpRegistration(registration,
+                                  reporter,
+                                  chl::GrapherStatsMsg(data->id),
+                                  chl::GrapherRegistrationMsg(data->id, data->admin),
+                                  "ChronoGrapher");
             std::this_thread::sleep_for(100ms);
         }
     }
@@ -375,9 +397,8 @@ int main(int argc, char** argv)
             if(deadline.expired())
                 return false;
             data->unregistered = true;
-            // The registry client's procedures reference the admin MID, which
-            // is finalized only once nothing does. Main is its only user, and
-            // the stats loop ended with the stop request.
+            // The admin runtime drops the registry session before it
+            // retires the sending engine.
             data->registry.reset();
             // Both runtimes are idle (above), so no report work uses it.
             if(data->publisher)

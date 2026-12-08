@@ -34,6 +34,9 @@ public:
     std::string addr_;
     uint16_t port_;
     std::unordered_map<uint64_t, Story*> acquiredStoryList_;
+    // Rebuilt from the catalog at startup: only the client id is known until
+    // the client connects again.
+    bool loaded_ = false;
 };
 
 std::ostream& operator<<(std::ostream& out, const ClientInfo& r);

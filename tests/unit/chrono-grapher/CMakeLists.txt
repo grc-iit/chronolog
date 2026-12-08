@@ -187,6 +187,38 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(grapher_destroy_test DESTINATION tests)
 endif()
 
+# Destroy reports (GTest): the grapher lists a destroyed story for the visor
+# only once its DELETE record is synced and its files removed, and keeps the
+# list until a stats reply of CL_SUCCESS
+add_executable(grapher_destroy_report_test
+    grapher_destroy_report_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-grapher/src/WatermarkReportPublisher.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-grapher/src/GrapherDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-grapher/src/HDF5FileChunkExtractor.cpp
+)
+
+target_include_directories(grapher_destroy_report_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-grapher/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+    ${HDF5_INCLUDE_DIRS}
+)
+
+target_link_directories(grapher_destroy_report_test PRIVATE ${HDF5_LIBRARY_DIRS})
+target_link_libraries(grapher_destroy_report_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+    ${HDF5_LIBRARIES}
+)
+
+set_target_properties(grapher_destroy_report_test PROPERTIES OUTPUT_NAME chronolog-test-grapher-destroy-report)
+gtest_discover_tests(grapher_destroy_report_test TEST_PREFIX "Unit_ChronoGrapher_" PROPERTIES TIMEOUT 60)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(grapher_destroy_report_test DESTINATION tests)
+endif()
+
 # Grapher configuration (GTest): the extraction chain must include the HDF5
 # extractor, which is what advances W and settles the keepers' receipts
 add_executable(grapher_configuration_test
