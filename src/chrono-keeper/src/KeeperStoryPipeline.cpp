@@ -331,8 +331,11 @@ void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_
 
         {
             // lock the TimelineMap & check that the decayed storychunk is still there
+            // with the loop's own test: a stricter one here would leave a
+            // chunk ending exactly current_time - acceptanceWindow in place
+            // and the loop would never end
             std::lock_guard<std::mutex> lock(sequencingMutex);
-            if(current_time > acceptanceWindow + (*storyTimelineMap.begin()).second->getEndTime())
+            if(current_time >= acceptanceWindow + (*storyTimelineMap.begin()).second->getEndTime())
             {
                 extractedChunk = (*storyTimelineMap.begin()).second;
                 storyTimelineMap.erase(storyTimelineMap.begin());

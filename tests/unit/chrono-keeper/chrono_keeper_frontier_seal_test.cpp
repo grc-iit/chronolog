@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <vector>
@@ -435,5 +437,37 @@ TEST_F(KeeperFrontierSeal, OffRaisesTheFloorOnIdlePassesAsRejectDoes)
     now = start + 200 * second;
     offStore.retireDecayedPipelines();
     EXPECT_FALSE(queue.hasStoryIngestionHandle(offStory));
+}
+
+// Off seals by decay time. A pass at exactly a chunk's end plus the grace
+// must seal it and return: the loop tested >= while the locked check tested
+// >, so such a pass spun forever holding dataStoreMutex.
+TEST_F(KeeperFrontierSeal, OffPassAtExactDecayTimeSealsTheHeadChunkAndReturns)
+{
+    constexpr uint32_t graceSeconds = 15;
+    chl::KeeperStoryPipeline pipeline(extraction,
+                                      tail,
+                                      "chronicle",
+                                      "story",
+                                      story,
+                                      start,
+                                      chunkSeconds,
+                                      graceSeconds,
+                                      chl::IngestMode::Off,
+                                      {},
+                                      &queue.ingestCounters());
+    std::deque<chl::LogEvent> events{{story, start + 1, 1, 0, "event"}};
+    pipeline.mergeEvents(events);
+
+    auto pass = std::async(std::launch::async,
+                           [&] { pipeline.extractDecayedStoryChunks(start + chunkDuration + graceSeconds * second); });
+    if(pass.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        std::fprintf(stderr, "extractDecayedStoryChunks did not return at the exact decay time\n");
+        std::_Exit(1);
+    }
+    pass.get();
+    expectChunk(start, start + chunkDuration, {start + 1, 1, 0});
+    EXPECT_TRUE(extraction.empty());
 }
 } // namespace
