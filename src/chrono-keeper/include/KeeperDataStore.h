@@ -1,6 +1,7 @@
 #ifndef KEEPER_DATA_STORE_H
 #define KEEPER_DATA_STORE_H
 
+#include <algorithm>
 #include <vector>
 #include <list>
 #include <map>
@@ -12,6 +13,7 @@
 #include <thallium.hpp>
 #include <LifecycleRecord.h>
 
+#include <AdmissionWindow.h>
 #include <ChunkReceipt.h>
 #include <StoryChunk.h>
 #include "IngestionQueue.h"
@@ -49,11 +51,13 @@ public:
                     uint32_t story_chunk_duration_secs = 30,
                     uint32_t acceptance_window_secs = 60,
                     uint32_t inactive_pipeline_delay_secs = 300,
-                    uint32_t watermark_resend_timeout_secs = 300)
+                    uint32_t watermark_resend_timeout_secs = 300,
+                    AdmissionWindow* admission_window = nullptr)
         : state(UNKNOWN)
         , theIngestionQueue(ingestion_queue)
         , theExtractionQueue(extraction_queue)
         , theTailStore(tail_store)
+        , admissionWindow(admission_window)
         , story_chunk_size(max_chunk_size)
         , story_chunk_duration_secs(story_chunk_duration_secs)
         , acceptance_window_secs(acceptance_window_secs)
@@ -94,6 +98,21 @@ public:
     int stopStoryRecording(StoryId const&);
 
     void collectIngestedEvents();
+
+    // Zero means no bound with the window unset or Off. When sealing a
+    // pipeline, hold dataStoreMutex to keep its handle attached.
+    uint64_t sealBound(StoryId story_id)
+    {
+        if(admissionWindow == nullptr || admissionWindow->mode() == IngestMode::Off)
+            return 0;
+
+        // A03 orders the floor raise before the registration scan. If the
+        // scan misses a released ticket, read the queues after its enqueue.
+        auto floor = admissionWindow->raiseToClock();
+        auto registered = admissionWindow->lowestRegistered();
+        auto pending = theIngestionQueue.oldestPendingTime(story_id);
+        return std::min({floor, registered, pending});
+    }
 
     void extractDecayedStoryChunks();
 
@@ -145,6 +164,7 @@ private:
     IngestionQueue& theIngestionQueue;
     StoryChunkExtractionQueue& theExtractionQueue;
     KeeperChunkRetentionStore& theTailStore;
+    AdmissionWindow* const admissionWindow; // The owner keeps the window alive through collection.
 
     uint32_t story_chunk_size;
     uint32_t story_chunk_duration_secs;

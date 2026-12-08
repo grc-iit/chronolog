@@ -19,6 +19,19 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_admission_window_test DESTINATION tests)
 endif()
 
+add_executable(keeper_pending_events_test
+    pending_events_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_pending_events_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_pending_events_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+gtest_discover_tests(keeper_pending_events_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 30)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_pending_events_test DESTINATION tests)
+endif()
+
 # KeeperChunkRetentionStore (GTest) — header-only store, no network needed
 add_executable(keeper_retention_store_test
     chrono_keeper_retention_store_test.cpp

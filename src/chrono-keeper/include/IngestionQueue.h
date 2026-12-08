@@ -1,7 +1,10 @@
 #ifndef INGESTION_QUEUE_H
 #define INGESTION_QUEUE_H
 
+#include <algorithm>
+#include <atomic>
 #include <deque>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -25,6 +28,8 @@ typedef std::deque<LogEvent> EventDeque;
 
 class IngestionQueue
 {
+    static constexpr auto noPending = std::numeric_limits<uint64_t>::max();
+
 public:
     IngestionQueue() {}
 
@@ -101,6 +106,25 @@ public:
         LOG_WARNING("[IngestionQueue] Orphan event for story {}. Storing for later processing.", event.storyId);
         std::lock_guard<std::mutex> orphan_lock(orphanQueueMutex);
         orphanEventQueue.push_back(event);
+        if(event.time() < queuedOrphanMin)
+        {
+            queuedOrphanMin = event.time();
+            publishOrphanMin();
+        }
+    }
+
+    uint64_t oldestOrphanTime() const { return orphanMin.load(std::memory_order_seq_cst); }
+
+    uint64_t oldestPendingTime(StoryId const& story_id) const
+    {
+        // Drain publishes the event in its handle before raising the orphan
+        // minimum. Read the source first so the scan cannot miss both.
+        auto oldest = oldestOrphanTime();
+        std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
+        auto handle = storyIngestionHandles.find(story_id);
+        if(handle != storyIngestionHandles.end())
+            oldest = std::min(oldest, handle->second->oldestPendingTime());
+        return oldest;
     }
 
     // Lock ordering when both mutexes are needed: orphanQueueMutex first,
@@ -115,6 +139,7 @@ public:
             return;
         }
         std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
+        auto remaining = noPending;
         for(EventDeque::iterator iter = orphanEventQueue.begin(); iter != orphanEventQueue.end();)
         {
             auto ingestionHandle_iter = storyIngestionHandles.find((*iter).storyId);
@@ -127,9 +152,12 @@ public:
             }
             else
             {
+                remaining = std::min(remaining, iter->time());
                 ++iter;
             }
         }
+        queuedOrphanMin = remaining;
+        publishOrphanMin();
         LOG_DEBUG("[IngestionQueue] Drained {} orphan events into known handles.", orphanEventQueue.size());
     }
 
@@ -152,25 +180,45 @@ public:
         return ids;
     }
 
-    // Remove and return all orphaned events for a single story (used by the
-    // DataStore right before it seals them into a recovery StoryChunk).
-    std::deque<LogEvent> extractOrphansForStory(StoryId const& story_id)
+    // The data store serializes rescues through finishOrphanRescue(). A
+    // rescue batch remains pending until the retention store takes it.
+    std::deque<LogEvent> extractOrphansForStory(StoryId const& story_id, bool keep_pending = false)
     {
         std::deque<LogEvent> extracted;
         std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
-        for(auto iter = orphanEventQueue.begin(); iter != orphanEventQueue.end();)
+        auto remaining = noPending;
+        auto extractedMin = noPending;
+        for(auto const& event: orphanEventQueue)
         {
-            if((*iter).storyId == story_id)
+            if(event.storyId == story_id)
             {
-                extracted.push_back(*iter);
-                iter = orphanEventQueue.erase(iter);
+                extracted.push_back(event);
+                extractedMin = std::min(extractedMin, event.time());
             }
             else
             {
-                ++iter;
+                remaining = std::min(remaining, event.time());
             }
         }
+        if(!extracted.empty())
+        {
+            auto end = std::remove_if(orphanEventQueue.begin(),
+                                      orphanEventQueue.end(),
+                                      [story_id](LogEvent const& event) { return event.storyId == story_id; });
+            orphanEventQueue.erase(end, orphanEventQueue.end());
+            queuedOrphanMin = remaining;
+            if(keep_pending)
+                rescuingOrphanMin = extractedMin;
+            publishOrphanMin();
+        }
         return extracted;
+    }
+
+    void finishOrphanRescue()
+    {
+        std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
+        rescuingOrphanMin = noPending;
+        publishOrphanMin();
     }
 
     void shutDown()
@@ -223,6 +271,15 @@ private:
 
     IngestionQueue& operator=(IngestionQueue const&) = delete;
 
+    // Caller holds orphanQueueMutex. Publish the queue and rescues in one
+    // snapshot so extraction cannot create a gap in the seal bound.
+    void publishOrphanMin()
+    {
+        auto oldest = std::min(queuedOrphanMin, rescuingOrphanMin);
+        if(orphanMin.load(std::memory_order_relaxed) != oldest)
+            orphanMin.store(oldest, std::memory_order_seq_cst);
+    }
+
     // handleMapMutex is shared/exclusive: ingestLogEvent and drainOrphanEvents
     // take shared locks (concurrent map lookups); add/remove take exclusive.
     // mutable so const observers (is_empty) can take a shared lock.
@@ -233,6 +290,9 @@ private:
     // in orphanEventQueue that we'll periodically try to drain into the DataStore
     mutable std::mutex orphanQueueMutex;
     std::deque<LogEvent> orphanEventQueue;
+    uint64_t queuedOrphanMin = noPending;
+    uint64_t rescuingOrphanMin = noPending;
+    std::atomic<uint64_t> orphanMin{noPending};
 
     //Timer to triger periodic attempt to drain orphanEventQueue and collect/log statistics
 };

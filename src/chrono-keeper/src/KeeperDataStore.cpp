@@ -315,7 +315,7 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
             continue;
         }
 
-        std::deque<chl::LogEvent> orphans = theIngestionQueue.extractOrphansForStory(story_id);
+        std::deque<chl::LogEvent> orphans = theIngestionQueue.extractOrphansForStory(story_id, /*keep_pending=*/true);
         if(orphans.empty())
         {
             continue;
@@ -355,6 +355,7 @@ void chronolog::KeeperDataStore::sealOrphanedEvents()
             // release the recovery chunk would never be freed
             theTailStore.releaseStoryTail(story_id);
         }
+        theIngestionQueue.finishOrphanRescue();
     }
 }
 

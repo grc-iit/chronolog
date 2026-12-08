@@ -227,6 +227,7 @@ void chronolog::KeeperStoryPipeline::collectIngestedEvents()
     if(!activeIngestionHandle->getPassiveDeque().empty())
     {
         mergeEvents(activeIngestionHandle->getPassiveDeque());
+        activeIngestionHandle->finishPassiveMerge();
     }
     LOG_TRACE("[KeeperStoryPipeline] Collected ingested events for StoryID={}", storyId);
 }
