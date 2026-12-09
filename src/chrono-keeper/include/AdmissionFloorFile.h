@@ -20,8 +20,8 @@ public:
     using Clock = std::chrono::steady_clock;
 
     AdmissionFloorFile(bool wal_enabled, Clock::time_point gate_until)
-        : walEnabled(wal_enabled)
-        , gateUntil(gate_until)
+        : theWalEnabled(wal_enabled)
+        , theGateUntil(gate_until)
     {}
     ~AdmissionFloorFile();
 
@@ -40,13 +40,13 @@ public:
     uint64_t ceiling(Clock::time_point now) const;
 
 private:
-    bool const walEnabled;
-    Clock::time_point gateUntil;
-    std::atomic<uint64_t> reservedFloor{0};
-    std::mutex writerMutex;
-    std::condition_variable writerWake;
-    bool stopping = false;
-    std::thread writer;
+    bool const theWalEnabled;
+    Clock::time_point theGateUntil;
+    std::atomic<uint64_t> theReservedFloor{0};
+    std::mutex theWriterMutex;
+    std::condition_variable theWriterWake;
+    bool theStopping = false;
+    std::thread theWriter;
 };
 } // namespace chronolog
 
