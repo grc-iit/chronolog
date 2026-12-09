@@ -13,14 +13,18 @@ namespace chronolog
 
 // Why a story_range_fetch reply's final_below holds its value. One byte on the
 // wire. Only CLAIM makes a claim, and a final_below above 0 always comes with
-// it; every other state comes with final_below = 0.
+// it; every other state comes with final_below = 0. CLAIM can come with 0 too.
 enum class FrontierState : uint8_t
 {
     // No claim. The zero value, so a default-constructed reply never claims: a
     // keeper without a frontier source sends it, and the player fills it in
-    // for a keeper that did not answer (answered is false).
+    // for a keeper that did not answer (answered is false). Reserved for
+    // those two cases.
     NONE = 0,
-    // final_below is the keeper's sealed frontier; see HotRangeResponse.
+    // The keeper answered and final_below is its sealed frontier; see
+    // HotRangeResponse. The frontier can be 0, a claim that covers nothing:
+    // a keeper whose clock reads at most ingest_late_bound_secs past the
+    // epoch, as a test clock can, has an admission floor of 0.
     CLAIM = 1,
     // The keeper's ingest_window_mode is off.
     MODE_OFF = 2,
@@ -68,21 +72,26 @@ struct SealedFrontier
 //
 // final_below is the keeper's sealed frontier for the story, sampled before
 // the keeper took the snapshot the reply holds. With frontier_state CLAIM:
-// for every event of the story in [start, end) below final_below that this
-// keeper holds or will hold, the reply has it, or it is already visible in
-// the archive (fetchRange leaves out archive-visible events below known_W,
-// and the keeper frees a chunk only after that). The exception is a story
-// the grapher destroyed, where dropStory frees chunks that were never
-// written. It says nothing about events outside [start, end).
+// for every event of the story in [start, end) with a timestamp strictly
+// below final_below that this keeper holds or will hold, the reply has it,
+// or it is already visible in the archive (fetchRange leaves out
+// archive-visible events below known_W, and the keeper frees a chunk only
+// after that). The exception is a story the grapher destroyed, where
+// dropStory frees chunks that were never written. It says nothing about
+// events outside [start, end). A final_below of 0 with CLAIM claims nothing.
 //
-// A truncated reply carries the sampled value too. It holds a prefix of the
-// keeper's events in EventSequence order, so its claim covers the events up
-// to and including the last one it served: the later of the last elements of
-// events and unconfirmed_events, or, with none served, nothing at or above
-// start. A reader takes the lower of that event and final_below.
+// A truncated reply carries the sampled value and state too. fetchRange
+// walks the retained events of [start, end) in EventSequence order, leaves
+// out the archive-visible ones below known_W, and sends the rest until
+// max_events, so the reply holds a prefix of the events it could send, not
+// of every event held. Its claim: every event of the story in [start, end)
+// with a timestamp strictly below final_below and an EventSequence key at
+// most the last served key (the larger of the last keys of events and
+// unconfirmed_events) is in the reply or already visible in the archive.
+// With none served it claims nothing at or above start.
 //
-// With any other frontier_state, final_below is 0 and the reply makes no
-// claim; FrontierState says why.
+// With MODE_OFF, RESTART_GATE or NONE, final_below is 0 and the reply makes
+// no claim; FrontierState says why.
 struct HotRangeResponse
 {
     std::vector<LogEvent> events;                       // ascending EventSequence order
@@ -90,7 +99,7 @@ struct HotRangeResponse
     uint64_t hot_floor = UINT64_MAX;                    // oldest retained tick; UINT64_MAX if none retained
     uint64_t known_W = 0;                               // keeper's last-seen persisted watermark (0 if none)
     bool truncated = false;                             // max_events cap hit; caller may re-request with a higher start
-    uint64_t final_below = 0;                           // keeper's sealed frontier for the story; 0 means no claim
+    uint64_t final_below = 0;                           // keeper's sealed frontier for the story; 0 claims nothing
     FrontierState frontier_state = FrontierState::NONE; // whether final_below is a claim, and if not, why
     // Set by the player, not the keeper, and so not serialized: false means the
     // keeper never answered (timeout, RPC error, or no client for it). Its

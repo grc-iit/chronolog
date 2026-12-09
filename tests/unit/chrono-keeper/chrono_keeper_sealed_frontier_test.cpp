@@ -225,6 +225,36 @@ TEST_F(KeeperSealedFrontier, OffReturnsNoClaim)
     EXPECT_EQ(windowlessFrontier.state, chl::FrontierState::MODE_OFF);
 }
 
+// A keeper clock at most the late bound past the epoch gives an admission
+// floor of 0, so with the gate open the computed frontier is 0. It is still
+// a claim, of nothing: NONE stays for a missing frontier source and for the
+// player's stand-in for a keeper that did not answer.
+TEST_F(KeeperSealedFrontier, ComputedZeroIsAClaim)
+{
+    std::atomic<uint64_t> nearEpoch{late};
+    chl::AdmissionWindow nearEpochWindow(chl::IngestWindowMode::Reject,
+                                         late,
+                                         early,
+                                         [&nearEpoch] { return nearEpoch.load(); });
+    chl::KeeperDataStore nearEpochStore(queue,
+                                        extraction,
+                                        tail,
+                                        4096,
+                                        10,
+                                        0,
+                                        300,
+                                        300,
+                                        &nearEpochWindow,
+                                        [&nearEpoch] { return nearEpoch.load(); });
+    for(uint64_t clock: {late, late - 1, uint64_t{0}})
+    {
+        nearEpoch = clock;
+        const auto frontier = nearEpochStore.sealedFrontier(story);
+        EXPECT_EQ(frontier.value, 0u) << "clock " << clock;
+        EXPECT_EQ(frontier.state, chl::FrontierState::CLAIM) << "clock " << clock;
+    }
+}
+
 TEST_F(KeeperSealedFrontier, CeilingCapsClaimsAndZeroSkipsTheBoundRead)
 {
     startRecording();

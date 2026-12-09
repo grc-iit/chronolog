@@ -243,8 +243,9 @@ public:
         // a chunk sealed between the snapshot and the read.
         SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
         HotRangeResponse response = theTailStore.fetchRange(story_id, start_time, end_time, (std::size_t)max_events);
-        // A truncated reply keeps the sample: fetchRange served a prefix in
-        // EventSequence order, so the claim holds up to its last served event.
+        // A truncated reply keeps the sample: fetchRange sent a prefix, in
+        // EventSequence order, of the events it could send, so the claim
+        // holds up to the last served key (see HotRangeResponse.h).
         response.final_below = frontier.value;
         response.frontier_state = frontier.state;
         LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} -> {} event(s), hot_floor={}, "

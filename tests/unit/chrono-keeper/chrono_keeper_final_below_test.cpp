@@ -10,9 +10,10 @@
 //   - ingest mode Off and a closed restart gate (ceiling 0) report
 //     final_below = 0 with MODE_OFF and RESTART_GATE, truncated or not, and
 //     an empty frontier callback reports 0 with NONE;
-//   - concurrent sealing and retirement through story_range_fetch never claims
-//     an unreturned event: below final_below for a full reply, and below
-//     final_below and up to the last served event for a truncated one;
+//   - sealing and retirement on another thread while story_range_fetch runs
+//     never claim an unreturned event: below final_below for a full reply,
+//     and below final_below and up to the last served key for a truncated
+//     one, and an uncapped fetch after retirement returns every event;
 //   - a late chunk below known_W and final_below is in unconfirmed_events until
 //     the grapher has written it and the archive visibility delay has passed.
 
@@ -416,8 +417,9 @@ TEST_P(KeeperFinalBelow, SampledBeforeRetentionSnapshot)
 }
 
 // A reply cut short by max_events still carries the sampled final_below with
-// CLAIM: it holds the first events in EventSequence order, so its claim covers
-// the events up to and including the last one it served.
+// CLAIM: it holds a prefix, in EventSequence order, of the events the keeper
+// could send, so its claim covers the events below final_below up to the last
+// served key. No chunk here is visible in the archive, so every event counts.
 TEST_P(KeeperFinalBelow, TruncatedReplyCarriesTheSampledClaim)
 {
     FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
@@ -534,13 +536,15 @@ TEST_P(KeeperFinalBelow, ClosedRestartGateAndEmptyFrontierReportZero)
     EXPECT_EQ(no_source_truncated.frontier_state, chl::FrontierState::NONE);
 }
 
-// Concurrent sealing and retirement while story_range_fetch runs over RPC:
-// every full reply must include every held event below final_below, every
-// truncated reply every held event below final_below up to and including the
-// last event it served, and final_below must never decrease. The fetches
-// cycle through caps that cut most replies short. Each seal step waits until
-// a cycle of fetches has been issued since the previous one, so the step runs
-// while a fetch is in flight and every cap sees every stage.
+// A sealer thread seals the story's chunks one step at a time, then stops
+// and retires the story, while this thread fetches over RPC, cycling through
+// caps that cut most replies short. Every reply must hold each held event
+// with a timestamp below its final_below (a truncated one only up to its last
+// served key), and final_below must never decrease. The sealer ends each
+// stage only once a full cycle of fetches sent after the stage began has
+// completed, so every cap sees every stage; nothing makes a seal step
+// coincide with a fetch. A last uncapped fetch after retirement must return
+// every event.
 TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
 {
     FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam(), {}, /*tail_capacity=*/1);
@@ -558,26 +562,66 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
         expected_times.push_back(t);
     }
 
-    constexpr uint64_t kCaps[] = {4096, 0, 1, 7, 45, 90};
-    std::atomic<bool> done{false}, fetcher_left{false};
-    std::atomic<std::size_t> issued{0};
-    auto const wait_for_fetches = [&](std::size_t n)
+    // The first expected event the reply claims but does not hold. A
+    // truncated reply claims up to the larger of the last keys of events and
+    // unconfirmed_events; with none served it claims nothing at or above the
+    // fetch's start (0 here). No chunk is visible in the archive here.
+    auto const unreturned = [&](chl::HotRangeResponse const& reply) -> std::optional<uint64_t>
     {
+        std::set<uint64_t> returned;
+        std::optional<chl::EventSequence> last_served;
+        for(auto const* part: {&reply.events, &reply.unconfirmed_events})
+        {
+            for(auto const& ev: *part) returned.insert(ev.time());
+            if(!part->empty())
+            {
+                auto const& ev = part->back();
+                chl::EventSequence const key{ev.time(), ev.getClientId(), ev.index()};
+                if(!last_served || *last_served < key)
+                    last_served = key;
+            }
+        }
+        for(uint32_t i = 0; i < kEvents; ++i)
+        {
+            uint64_t const t = expected_times[i];
+            if(t >= reply.final_below)
+                break;
+            if(reply.truncated && (!last_served || chl::EventSequence{t, 1, i} > *last_served))
+                break;
+            if(returned.count(t) != 1u)
+                return t;
+        }
+        return std::nullopt;
+    };
+
+    constexpr uint64_t kCaps[] = {4096, 0, 1, 7, 45, 90};
+    // Before the first seal step, and after each of the four.
+    constexpr std::size_t kStages = 5;
+    std::atomic<bool> done{false}, fetcher_left{false};
+    std::atomic<std::size_t> completed{0};
+    std::vector<std::size_t> stage_fetches; // written by the sealer only
+    // The fetch in flight when a stage begins may have sampled the stage
+    // before, so the stage waits for that one and a full cycle after it.
+    auto const finish_stage = [&]
+    {
+        std::size_t const begun = completed.load();
+        std::size_t const target = begun + 1 + std::size(kCaps);
         auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while(issued.load() < n && !fetcher_left.load() && std::chrono::steady_clock::now() < give_up)
+        while(completed.load() < target && !fetcher_left.load() && std::chrono::steady_clock::now() < give_up)
             std::this_thread::yield();
+        stage_fetches.push_back(completed.load() - begun);
     };
     std::thread sealer(
             [&]
             {
                 keeper.store.collectIngestedEvents();
+                finish_stage();
                 for(uint64_t step = 1; step <= 4; ++step)
                 {
-                    wait_for_fetches(step * std::size(kCaps));
                     keeper.now = kStart + step * kChunk + kLate;
                     keeper.store.extractDecayedStoryChunks();
+                    finish_stage();
                 }
-                wait_for_fetches(5 * std::size(kCaps));
                 keeper.store.stopStoryRecording(kStory);
                 keeper.now = kStart + 20 * kChunk + kLate + kEarly;
                 keeper.store.collectIngestedEvents();
@@ -592,62 +636,49 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
     while(!done.load() || previous_frontier <= expected_times.back())
     {
         uint64_t const cap = kCaps[fetches % std::size(kCaps)];
-        issued.fetch_add(1);
         chl::HotRangeResponse reply = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), cap);
         ++fetches;
         if(reply.frontier_state != chl::FrontierState::CLAIM)
             ++not_claims;
         EXPECT_GE(reply.final_below, previous_frontier);
         previous_frontier = std::max(previous_frontier, reply.final_below);
-
-        // The claim of a truncated reply stops at the later of the last
-        // elements of events and unconfirmed_events, inclusive; with none
-        // served it covers nothing at or above the fetch's start (0 here).
-        std::set<uint64_t> returned;
-        std::optional<chl::EventSequence> last_served;
-        for(auto const* part: {&reply.events, &reply.unconfirmed_events})
-        {
-            for(auto const& ev: *part) returned.insert(ev.time());
-            if(!part->empty())
-            {
-                auto const& ev = part->back();
-                chl::EventSequence const key{ev.time(), ev.getClientId(), ev.index()};
-                if(!last_served || *last_served < key)
-                    last_served = key;
-            }
-        }
         if(reply.final_below > 0)
             ++(reply.truncated ? truncated_claims : full_claims);
-        for(uint32_t i = 0; i < kEvents; ++i)
-        {
-            uint64_t const t = expected_times[i];
-            if(t >= reply.final_below)
-                break;
-            if(reply.truncated && (!last_served || chl::EventSequence{t, 1, i} > *last_served))
-                break;
-            if(returned.count(t) != 1u)
-            {
-                missing_time = t;
-                missing_frontier = reply.final_below;
-                missing_cap = cap;
-                break;
-            }
-        }
+        missing_time = unreturned(reply);
+        completed.fetch_add(1);
         if(missing_time)
+        {
+            missing_frontier = reply.final_below;
+            missing_cap = cap;
             break;
+        }
         if(done.load() && previous_frontier > expected_times.back())
             break;
     }
     fetcher_left.store(true);
-
     sealer.join();
+
     EXPECT_FALSE(missing_time.has_value()) << "missing event at " << missing_time.value_or(0)
                                            << " below final_below=" << missing_frontier << " with cap " << missing_cap;
-    EXPECT_GE(fetches, 5 * std::size(kCaps));
+    ASSERT_EQ(stage_fetches.size(), kStages);
+    for(std::size_t stage = 0; stage < kStages; ++stage)
+        EXPECT_GE(stage_fetches[stage], 1 + std::size(kCaps)) << "stage " << stage;
     EXPECT_EQ(not_claims, 0u);
     EXPECT_GT(full_claims, 0u);
     EXPECT_GT(truncated_claims, 0u);
     EXPECT_GT(previous_frontier, expected_times.back());
+
+    // After retirement, an uncapped fetch returns every event under a claim
+    // above all of them.
+    chl::HotRangeResponse const last =
+            keeper.fetch(0, std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max());
+    EXPECT_FALSE(last.truncated);
+    EXPECT_EQ(last.frontier_state, chl::FrontierState::CLAIM);
+    EXPECT_GE(last.final_below, previous_frontier);
+    EXPECT_GT(last.final_below, expected_times.back());
+    EXPECT_EQ(last.events.size() + last.unconfirmed_events.size(), std::size_t{kEvents});
+    auto const last_missing = unreturned(last);
+    EXPECT_FALSE(last_missing.has_value()) << "missing event at " << last_missing.value_or(0);
 }
 
 // A late chunk: the keeper seals and ships it after the grapher's W, moved by

@@ -21,7 +21,7 @@
 #   PAIR_WINDOW_MS of each other, and F of the pair is the smaller of the two
 #   final_below values. The probe fetches with a cap of 1,000,000 events, so
 #   no reply should be truncated. Checks 2 and 3 read each claim without the
-#   bound of the reply's last served event, so a truncated reply fails both.
+#   bound of the reply's last served key, so a truncated reply fails both.
 #   1. Sender codes: every probe exited 0 and each s4 probe sent its event;
 #      s1 and s2 events are all admitted; every refused event is
 #      CL_ERR_EVENT_TOO_LATE; an s4 event that waited more than the late bound
@@ -35,10 +35,12 @@
 #   3. The same per reply: every event of a keeper below that reply's own
 #      final_below is in the reply or below its keeper's known_W.
 #   4. Each keeper's final_below never decreases apart from 0, over every
-#      answer of steps 1 and 2, and it rose during step 1. frontier_state is
-#      claim exactly when final_below is above 0. Every watcher ran to its
-#      end: the step 1 watchers exited 0 after fetching until their end
-#      time, the step 2 watchers were still running when stopped.
+#      answer of steps 1 and 2, and it rose during step 1. A final_below
+#      above 0 comes with frontier_state claim, and mode_off or restart_gate
+#      with final_below 0 (a claim of 0 is allowed: it claims nothing). Every
+#      watcher ran to its end: the step 1 watchers exited 0 after fetching
+#      until their end time, the step 2 watchers were still running when
+#      stopped.
 #   5. A replay returns exactly the admitted events, each once; no refused
 #      event is in it or in any fetch.
 # Step 2, release and re-acquire:
@@ -77,8 +79,8 @@
 #   12. The restart watcher exited 0 after fetching until its end time;
 #       every final_below the restarted keeper answers, 0 included, is at
 #       least max(P, the largest value it reported before the kill), with
-#       frontier_state claim (a valid floor file means no restart gate); one
-#       answer exceeds P by the deadline below.
+#       frontier_state claim (a valid floor file means no restart gate), and
+#       no answer is truncated; one answer exceeds P by the deadline below.
 #   13. None of the refused events of step 3 is in any fetch.
 #
 # Timing assumptions (the template's values, pinned by the patch): keeper
@@ -913,7 +915,7 @@ def missing(reply_of, bound):
         out.append(i)
     return out
 
-# A truncated reply claims only up to its last served event, which checks 2
+# A truncated reply claims only up to its last served key, which checks 2
 # and 3 do not read; with the probe cap of 1,000,000 events none is expected.
 truncated = [(k, r["sent"]) for k in rep for r in rep[k] if r["n"] >= 0 and r["truncated"]]
 truncated_msg = ("; %d truncated replies, first keeper %d at %s" % (len(truncated), truncated[0][0], secs(truncated[0][1]))
@@ -982,8 +984,9 @@ for k in rep:
     answered = [r for r in rep[k] if r["n"] >= 0]
     zeros = sum(1 for r in answered if r["fb"] == 0)
     zero_states = sorted({r["state"] for r in answered if r["fb"] == 0})
-    # claim exactly when final_below > 0
-    mismatched = [r for r in answered if (r["fb"] > 0) != (r["state"] == "claim")]
+    # final_below > 0 needs claim; mode_off and restart_gate need final_below 0
+    mismatched = [r for r in answered if (r["fb"] > 0 and r["state"] != "claim") or
+                  (r["state"] in ("mode_off", "restart_gate") and r["fb"] != 0)]
     best, drops = 0, []
     for r in answered:
         if r["fb"] == 0:
@@ -1005,7 +1008,7 @@ for k in rep:
         len(drops), (" (first at %s: %s after %s)" % (secs(drops[0][0]), secs(drops[0][2]), secs(drops[0][1]))) if drops else "",
         len(mismatched), (" (first at %s: %s with %s)" % (secs(mismatched[0]["sent"]), secs(mismatched[0]["fb"]), mismatched[0]["state"])) if mismatched else "",
         secs(rise), w1_status, secs(step1_until - last_sent), w2_status))
-print(("ok" if good else "bad") + " steps 1-2: final_below never decreases apart from 0, and frontier_state is claim exactly when it is above 0: " + "; ".join(msgs))
+print(("ok" if good else "bad") + " steps 1-2: final_below never decreases apart from 0, a value above 0 comes with claim, and mode_off or restart_gate with 0: " + "; ".join(msgs))
 
 # 5. replay and refused events
 admitted = {ident for k, s, m, code, ident, sent in all_sends if code == "CL_SUCCESS"}
@@ -1254,14 +1257,17 @@ answered = [r for r in rs if r["n"] >= 0]
 need = max(P, before)
 low = [r for r in answered if r["fb"] < need]
 not_claim = [r for r in answered if r["state"] != "claim"]
+# the probe cap of 1,000,000 events should never be hit
+cut = [r for r in answered if r["truncated"]]
 above = [r for r in answered if r["fb"] > P]
 last_sent = rs[-1]["sent"] if rs else 0
 ran = watch_status == "0" and last_sent >= until - interval - 3 * NS // 2
-good = ran and bool(answered) and not low and not not_claim and bool(above) and above[0]["answered"] <= deadline
-print(("ok" if good else "bad") + " step 3: watcher exit %s, last fetch %s s before its end; %d answers after the restart (%d unanswered), %d below max(P, largest before the kill)%s, %d without frontier_state claim%s; the first, %s s after the kill, is %s; first above P %s, deadline %s s after the kill" % (
+good = ran and bool(answered) and not low and not not_claim and not cut and bool(above) and above[0]["answered"] <= deadline
+print(("ok" if good else "bad") + " step 3: watcher exit %s, last fetch %s s before its end; %d answers after the restart (%d unanswered), %d below max(P, largest before the kill)%s, %d without frontier_state claim%s, %d truncated%s; the first, %s s after the kill, is %s; first above P %s, deadline %s s after the kill" % (
     watch_status, secs(until - last_sent) if rs else "?", len(answered), len(rs) - len(answered), len(low),
     (" (first %s at %s s after the kill)" % (secs(low[0]["fb"]), secs(low[0]["answered"] - kill))) if low else "",
     len(not_claim), (" (first %s at %s s after the kill)" % (not_claim[0]["state"], secs(not_claim[0]["answered"] - kill))) if not_claim else "",
+    len(cut), (" (first at %s s after the kill)" % secs(cut[0]["answered"] - kill)) if cut else "",
     secs(answered[0]["answered"] - kill) if answered else "?",
     ("P + %s s" % secs(answered[0]["fb"] - P)) if answered else "none",
     ("%s s after the kill (P + %s s)" % (secs(above[0]["answered"] - kill), secs(above[0]["fb"] - P))) if above else "never",

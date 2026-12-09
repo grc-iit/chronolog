@@ -111,7 +111,8 @@ public:
     // Sample before fetching retained chunks. Never call while holding tailMutex.
     // The state says which case gave the value: MODE_OFF without a window or
     // under Off, RESTART_GATE while the ceiling is 0 (both with value 0), and
-    // CLAIM otherwise.
+    // CLAIM otherwise, also when the computed frontier is 0 (a clock at most
+    // the late bound past the epoch), which claims nothing.
     SealedFrontier sealedFrontier(StoryId story_id);
     void setFrontierCeiling(uint64_t ceiling); // 0: no claim (restart gate closed)
 
