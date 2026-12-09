@@ -80,15 +80,18 @@ struct SealedFrontier
 // dropStory frees chunks that were never written. It says nothing about
 // events outside [start, end). A final_below of 0 with CLAIM claims nothing.
 //
-// A truncated reply carries the sampled value and state too. fetchRange
-// walks the retained events of [start, end) in EventSequence order, leaves
-// out the archive-visible ones below known_W, and sends the rest until
-// max_events, so the reply holds a prefix of the events it could send, not
-// of every event held. Its claim: every event of the story in [start, end)
-// with a timestamp strictly below final_below and an EventSequence key at
-// most the last served key (the larger of the last keys of events and
-// unconfirmed_events) is in the reply or already visible in the archive.
-// With none served it claims nothing at or above start.
+// A truncated reply carries the sampled value and state too, and narrows
+// that promise, which covers only this keeper's events, by its last served
+// key. fetchRange walks the retained events of [start, end) in EventSequence
+// order, leaves out the archive-visible ones below known_W, and sends the
+// rest until max_events, so the reply holds a prefix of the events it could
+// send, not of every event held. Its claim: for every event of the story in
+// [start, end) with a timestamp strictly below final_below and an
+// EventSequence key at most the last served key (the larger of the last keys
+// of events and unconfirmed_events) that this keeper holds or will hold, the
+// reply has it, or it is already visible in the archive, with the same
+// exception for a destroyed story. With none served it claims nothing at or
+// above start.
 //
 // With MODE_OFF, RESTART_GATE or NONE, final_below is 0 and the reply makes
 // no claim; FrontierState says why.

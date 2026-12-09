@@ -543,8 +543,9 @@ TEST_P(KeeperFinalBelow, ClosedRestartGateAndEmptyFrontierReportZero)
 // served key), and final_below must never decrease. The sealer ends each
 // stage only once a full cycle of fetches sent after the stage began has
 // completed, so every cap sees every stage; nothing makes a seal step
-// coincide with a fetch. A last uncapped fetch after retirement must return
-// every event.
+// coincide with a fetch. Fetching stops once the sealer is done, and a last
+// uncapped fetch after retirement must return every event under a frontier
+// above all of them.
 TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
 {
     FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam(), {}, /*tail_capacity=*/1);
@@ -633,7 +634,7 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
     std::size_t fetches = 0, full_claims = 0, truncated_claims = 0, not_claims = 0;
     std::optional<uint64_t> missing_time;
     uint64_t missing_frontier = 0, missing_cap = 0;
-    while(!done.load() || previous_frontier <= expected_times.back())
+    while(!done.load())
     {
         uint64_t const cap = kCaps[fetches % std::size(kCaps)];
         chl::HotRangeResponse reply = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), cap);
@@ -652,8 +653,6 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
             missing_cap = cap;
             break;
         }
-        if(done.load() && previous_frontier > expected_times.back())
-            break;
     }
     fetcher_left.store(true);
     sealer.join();
@@ -666,7 +665,6 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
     EXPECT_EQ(not_claims, 0u);
     EXPECT_GT(full_claims, 0u);
     EXPECT_GT(truncated_claims, 0u);
-    EXPECT_GT(previous_frontier, expected_times.back());
 
     // After retirement, an uncapped fetch returns every event under a claim
     // above all of them.
