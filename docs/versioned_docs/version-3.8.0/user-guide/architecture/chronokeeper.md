@@ -303,6 +303,7 @@ wait.
 The settings are the keeper's
 [`DataStoreInternals`](../configuration/server-configuration.md#ingest-window) keys, and the clocks
 of client and keeper hosts have to be [synchronized](../deployment/multi-node.md#clock-synchronization).
+[Ingest Window Terms](./ingest-window-terms.md) lists the terms of this section and the next.
 
 ### Sealing follows the admission floor
 

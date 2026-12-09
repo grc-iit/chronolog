@@ -147,8 +147,9 @@ must be exactly the string `reject` or `off`, and a bound must be a positive int
 32-bit signed integer; with any other value the keeper prints an error and does not start.
 
 A larger late bound admits events that took longer to arrive and delays sealing by the same amount.
-See [ChronoKeeper → Ingest Window](../architecture/chronokeeper.md#ingest-window) and
-[Clock synchronization](../deployment/multi-node.md#clock-synchronization).
+See [ChronoKeeper → Ingest Window](../architecture/chronokeeper.md#ingest-window),
+[Clock synchronization](../deployment/multi-node.md#clock-synchronization) and the
+[ingest window terms](../architecture/ingest-window-terms.md).
 
 ### Timing rules across components
 

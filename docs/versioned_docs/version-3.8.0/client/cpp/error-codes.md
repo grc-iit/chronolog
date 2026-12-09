@@ -52,7 +52,7 @@ Codes `-16` and `-17` are reserved and not assigned.
 
 A keeper admits only events inside its
 [ingest window](../../user-guide/architecture/chronokeeper.md#ingest-window), and answers accepted and
-durable writes alike:
+durable writes alike (see also the [ingest window terms](../../user-guide/architecture/ingest-window-terms.md)):
 
 | Code | Meaning | What to do |
 |------|---------|------------|
@@ -82,8 +82,10 @@ earlier unanswered attempt may still be stored.
 
 A durable write keeps its timestamp across its attempts. An attempt that the keeper checks against the
 window gets -14 when that timestamp is below the keeper's admission floor, and the client then returns
--14, not `CL_ERR_DURABILITY_UNKNOWN`. The floor never decreases while the keeper runs; a restarted
-keeper starts it again at its clock minus the late bound. The keeper answers a retry of an event its
+-14, not `CL_ERR_DURABILITY_UNKNOWN`. The floor never decreases while the keeper runs. A restarted
+keeper starts it at its clock minus the late bound or, with the WAL on in `reject` mode and a valid
+[floor reservation](../../user-guide/architecture/keeper-wal.md#floor-reservation), at no less than
+that reservation. The keeper answers a retry of an event its
 WAL holds, or one whose first attempt is still in progress, with that attempt's result before it checks
 the window.
 

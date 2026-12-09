@@ -48,7 +48,8 @@ Codes `-16` and `-17` are reserved and not assigned.
 
 A keeper admits only events inside its
 [ingest window](../../user-guide/architecture/chronokeeper.md#ingest-window). Both accepted and durable
-writes can get these codes.
+writes can get these codes. See also the
+[ingest window terms](../../user-guide/architecture/ingest-window-terms.md).
 
 | Value | Was the event stored? | What to do |
 |------:|-----------------------|------------|
