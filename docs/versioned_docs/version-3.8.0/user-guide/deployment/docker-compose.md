@@ -17,7 +17,7 @@ title: "Docker Compose"
 
 ## Docker Image
 
-All containers use `ghcr.io/grc-iit/chronolog:v3.6.0` (or `ghcr.io/grc-iit/chronolog:latest`). The image provides:
+All containers use `ghcr.io/grc-iit/chronolog:v3.7.0` (or `ghcr.io/grc-iit/chronolog:latest`). The image provides:
 
 - Ubuntu 24.04 base
 - Spack package manager with pre-installed dependencies (MPICH, Mochi/Thallium, etc.)
@@ -91,7 +91,16 @@ Bring down the containers:
 docker compose -f docker/dynamic-compose.yaml down
 ```
 
-To also remove the `shared_home` volume (required when upgrading to a new ChronoLog image version):
+The default deployment stores the archive (`output/`) and ChronoVisor catalog
+(`visor/catalog.sqlite`) under the ChronoLog install directory in `shared_home`.
+Removing that volume deletes both. Before replacing it for an image upgrade,
+stop the ChronoLog services with `deploy_cluster.sh --stop` and save the archive
+directory and the visor catalog directory outside the volume. Restore those
+directories to the new install before starting the services on the new image.
+A 3.6.0 deployment only has an archive to save. See the
+[3.6.0 upgrade instructions](../../../version-3.7.0/release-notes.md#upgrading-from-360).
+
+Use this command when you are ready to delete the volume.
 
 ```bash
 docker compose -f docker/dynamic-compose.yaml down -v

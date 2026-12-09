@@ -20,9 +20,9 @@ static constexpr uint32_t chronolog::CLIENT_PROTOCOL_VERSION;
 The wire-protocol version exchanged on `Connect()`. The Visor returns `CL_ERR_PROTOCOL_VERSION_MISMATCH` if a connecting client's version doesn't match the server's expected version. The constant is bumped whenever the wire format between the client and any ChronoLog server component changes in an incompatible way.
 
 :::warning
-A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.6.0, and run the visor, keepers, graphers and players at the same version.
+A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.7.0, and run the visor, keepers, graphers and players at the same version.
 
-3.6.0 keeps `CLIENT_PROTOCOL_VERSION` at 3, but its components and clients are not tested against 3.5.0 ones: a keeper's chunk send to the grapher, for one, carries a checksum that 3.5.0 does not send. Mixed versions are not supported; run every component and client at 3.6.0.
+3.7.0 raises `CLIENT_PROTOCOL_VERSION` to 4: the Connect and Acquire replies carry the client's lease. A 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported; run every component and client at 3.7.0.
 :::
 
 ---
@@ -87,12 +87,13 @@ int Client::CreateChronicle(std::string const& chronicle_name);
 
 - Create a new chronicle named `chronicle_name`.
 - Returns `CL_SUCCESS` on success, `CL_ERR_CHRONICLE_EXISTS` if a chronicle with that name already exists, or another error code on failure. `CL_ERR_CHRONICLE_EXISTS` also comes back while an earlier destroy of the chronicle that a grapher did not confirm cannot be finished yet (see [ChronoVisor](../../user-guide/architecture/chronovisor.md#starting-and-stopping-a-story)); a later create tries again.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle name.
 
 ```cpp
 int Client::DestroyChronicle(std::string const& chronicle_name);
 ```
 
-- Permanently delete the chronicle, including all of its stories and any persisted archive data.
+- Request deletion of the chronicle and all its stories, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
 - Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if any story within the chronicle is currently acquired (by any client), or another error code on failure.
 
 ```cpp
@@ -113,6 +114,8 @@ std::pair<int, StoryHandle*> Client::AcquireStory(
 - Returns a pair `{return_code, handle}`. On success, `return_code` is `CL_SUCCESS` and `handle` is a valid pointer; on failure, `handle` is `nullptr`.
 - The `StoryHandle` is owned by the `Client` and must not be deleted by the caller.
 - Returns `CL_ERR_NOT_EXIST` if the chronicle does not exist.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle or story name.
+- If the connection lease expired and the visor returns `CL_ERR_NO_CONNECTION`, call `Disconnect()`, then `Connect()` and acquire the stories again. See [Leases and visor restart](../../user-guide/architecture/chronovisor.md#leases-and-visor-restart).
 
 ```cpp
 int Client::ReleaseStory(std::string const& chronicle_name,
@@ -127,7 +130,7 @@ int Client::DestroyStory(std::string const& chronicle_name,
                          std::string const& story_name);
 ```
 
-- Permanently delete the story, including any persisted archive data.
+- Request deletion of the story, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
 - Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if the story is currently acquired (by any client), or another error code on failure.
 
 ```cpp

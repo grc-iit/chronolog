@@ -5,7 +5,7 @@ title: "Single Node Deployment"
 
 # Single Node Deployment
 
-`deploy_local.sh` deploys ChronoLog on a single machine from an already-installed ChronoLog tree. It handles starting, stopping, and cleaning only — it does not build or install. The script is located at `tools/deploy/deploy_local.sh` in the repository, and is also copied into the installed tree at `<work-dir>/deploy/deploy_local.sh`.
+`deploy_local.sh` starts, stops, restarts and cleans a single-machine deployment. The script is at `tools/deploy/deploy_local.sh` in the repository and at `<work-dir>/tools/deploy/deploy_local.sh` in the install.
 
 ## Prerequisites
 
@@ -57,6 +57,7 @@ Exactly one mode must be specified per invocation:
 | `--stop` | Stop all ChronoLog processes: keepers first, then the players, graphers and the visor, each with SIGTERM only, within one budget of the keeper's `shutdown_confirm_timeout_secs` plus 180 s (330 s with the template). A process still running when the budget ends is not killed: the stop exits with status 27 (`CL_ERR_SHUTDOWN_INCOMPLETE`) and leaves the processes and their records in place; run `--stop` again. With the keeper WAL on, it then reads each keeper's `exit-summary` and reports durable events still pending in a WAL |
 | `--clean` | Remove generated config files and logs, and the archive in the output directory: the files its manifest names, their story directories if empty, then `%manifest`. Other files in the output directory stay. It also removes the visor's catalog (`<work-dir>/visor/catalog.sqlite` and its `-wal` and `-shm` files), so the next start has no chronicles or stories; without `--clean` a restart keeps them. Requires all processes to be stopped first. A keeper WAL directory is removed only when its `exit-summary` shows no pending events; one with pending events or no summary is reported and nothing is removed, unless `--force` is given |
 | `--restart-keeper <n>` | Start keeper `n` again with the configuration `--start` generated for it, so it reuses the same ports and WAL directory. Refused while the keeper it recorded still runs. Exits with status 3 if the new keeper exits during startup (a WAL it cannot recover, for one), leaving the rest of the deployment running |
+| `--restart-visor` | Relaunch only ChronoVisor in a running deployment, using its generated configuration and existing catalog. Pass the same work directory and `-f` path used at start. The command returns when the visor is running. Other daemons may still be registering again. See [Leases and visor restart](../architecture/chronovisor.md#leases-and-visor-restart). |
 
 ## Options
 
@@ -73,7 +74,7 @@ Exactly one mode must be specified per invocation:
 | `-a, --player-bin <path>` | `<work-dir>/bin/chrono-player` | Path to the ChronoPlayer binary |
 | `--wal` | off | Turn the keeper WAL on, with each keeper's WAL in `<work-dir>/wal/keeper-<n>` (`WAL_ENABLED=1` does the same). Needed for durable writes; see [Keeper WAL](../architecture/keeper-wal.md) |
 | `--force` | off | With `--clean`, also remove keeper WAL directories that hold unconfirmed events |
-| `-f, --conf-file <path>` | `<work-dir>/conf/default-chrono-conf.json` | Main configuration template. The generated per-component confs go in its directory, also with `--work-dir`; give `--stop`, `--restart-keeper` and `--clean` the same `-f` |
+| `-f, --conf-file <path>` | `<work-dir>/conf/default-chrono-conf.json` | Main configuration template. The generated per-component confs go in its directory, also with `--work-dir`; give `--stop`, `--restart-keeper`, `--restart-visor` and `--clean` the same `-f` |
 | `-n, --client-conf-file <path>` | `<work-dir>/conf/default-chrono-client-conf.json` | Client configuration template |
 
 ## Process Startup Order
@@ -124,4 +125,10 @@ Start with the keeper WAL on, so durable writes are accepted, and restart keeper
 ```bash
 ./deploy_local.sh --start --wal
 ./deploy_local.sh --restart-keeper 1
+```
+
+Restart only ChronoVisor in the running deployment.
+
+```bash
+./deploy_local.sh --restart-visor
 ```

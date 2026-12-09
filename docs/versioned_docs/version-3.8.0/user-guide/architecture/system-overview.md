@@ -32,88 +32,50 @@ A **Recording Group** is a logical grouping of recording processes that work tog
 
 ### Write path
 
-<svg viewBox="0 0 800 130" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
-  <rect x="0" y="0" width="800" height="130" rx="10" fill="#1e2330"/>
-
-  {/* Title */}
-  <text x="400" y="20" textAnchor="middle" fill="#c3e04d" fontSize="10" fontWeight="600">WRITE PATH</text>
-
-  {/* Client Application */}
-  <rect x="16" y="36" width="108" height="80" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
-  <circle cx="32" cy="52" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="40" y="56" fill="#c3e04d" fontSize="8" fontWeight="600">Client App</text>
-  <text x="24" y="72" fill="#9ca3b0" fontSize="6">log_event(record)</text>
-
-  {/* Arrow — App → Client Library */}
-  <line x1="124" y1="76" x2="136" y2="76" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="138,76 132,72 132,80" fill="#c3e04d" fillOpacity="0.5"/>
-
-  {/* Client Library */}
-  <rect x="142" y="36" width="98" height="80" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
-  <circle cx="158" cy="52" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="166" y="56" fill="#c3e04d" fontSize="8" fontWeight="600">Client Library</text>
-  <text x="150" y="81" fill="#9ca3b0" fontSize="6">Timestamps record,</text>
-  <text x="150" y="90" fill="#9ca3b0" fontSize="6">calls RPC to send</text>
-  <text x="150" y="99" fill="#9ca3b0" fontSize="6">event to ChronoVisor</text>
-
-  {/* Arrow — Client Library → ChronoVisor */}
-  <line x1="240" y1="76" x2="252" y2="76" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="254,76 248,72 248,80" fill="#c3e04d" fillOpacity="0.5"/>
-
-  {/* ChronoVisor */}
-  <rect x="258" y="36" width="115" height="80" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
-  <circle cx="274" cy="52" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="282" y="56" fill="#c3e04d" fontSize="8" fontWeight="600">ChronoVisor</text>
-  <text x="268" y="72" fill="#9ca3b0" fontSize="6">{"AcquireStory → assigns"}</text>
-  <text x="268" y="81" fill="#9ca3b0" fontSize="6">story to Recording Group.</text>
-  <text x="268" y="90" fill="#9ca3b0" fontSize="6">Notifies Keepers/Grapher</text>
-  <text x="268" y="99" fill="#9ca3b0" fontSize="6">via DataStoreAdmin RPCs</text>
-
-  {/* Arrow — ChronoVisor → ChronoKeeper */}
-  <line x1="373" y1="76" x2="385" y2="76" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="387,76 381,72 381,80" fill="#c3e04d" fillOpacity="0.5"/>
-
-  {/* ChronoKeeper */}
-  <rect x="393" y="36" width="125" height="80" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
-  <circle cx="409" cy="52" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="417" y="56" fill="#c3e04d" fontSize="8" fontWeight="600">ChronoKeeper</text>
-  <text x="403" y="72" fill="#9ca3b0" fontSize="6">{"Ingestion Queue → Story"}</text>
-  <text x="403" y="81" fill="#9ca3b0" fontSize="6">Pipeline (in-memory). Events</text>
-  <text x="403" y="90" fill="#9ca3b0" fontSize="6">grouped into partial StoryChunks.</text>
-  <text x="403" y="99" fill="#9ca3b0" fontSize="6">Retired chunks extracted</text>
-
-  {/* Arrow — ChronoKeeper → ChronoGrapher */}
-  <line x1="518" y1="76" x2="530" y2="76" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="532,76 526,72 526,80" fill="#c3e04d" fillOpacity="0.5"/>
-
-  {/* ChronoGrapher */}
-  <rect x="540" y="36" width="125" height="80" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
-  <circle cx="556" cy="52" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="564" y="56" fill="#c3e04d" fontSize="8" fontWeight="600">ChronoGrapher</text>
-  <text x="550" y="72" fill="#9ca3b0" fontSize="6">Receives partial StoryChunks</text>
-  <text x="550" y="81" fill="#9ca3b0" fontSize="6">from all Keepers. Merges into</text>
-  <text x="550" y="90" fill="#9ca3b0" fontSize="6">complete chunks. Archives to</text>
-  <text x="550" y="99" fill="#9ca3b0" fontSize="6">persistent storage</text>
-
-  {/* Arrow — ChronoGrapher → HDF5 */}
-  <line x1="665" y1="76" x2="677" y2="76" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="679,76 673,72 673,80" fill="#c3e04d" fillOpacity="0.5"/>
-
-  {/* HDF5 Archives */}
-  <rect x="685" y="36" width="99" height="80" rx="6" fill="#252b3b" stroke="#3a4050" strokeWidth="0.75"/>
-  <circle cx="701" cy="52" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="709" y="56" fill="#e4e7ed" fontSize="8" fontWeight="600">HDF5 Archives</text>
-  <text x="695" y="72" fill="#9ca3b0" fontSize="6">POSIX filesystem</text>
-  <text x="695" y="81" fill="#9ca3b0" fontSize="6">on storage node</text>
-
+<svg viewBox="0 0 720 200" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif" role="img" aria-labelledby="write-path-title write-path-desc">
+  <title id="write-path-title">Story acquisition and event writes</title>
+  <desc id="write-path-desc">The client library acquires a story from ChronoVisor, which assigns a recording group and returns the keeper addresses. With the story handle, the client sends events directly to a keeper. The keeper sends sealed chunks to the grapher, which writes them to the HDF5 archive.</desc>
+  <rect width="720" height="200" rx="10" fill="#1e2330"/>
+  <g stroke="#c3e04d" strokeWidth="1.5" fill="none">
+    <path d="M90 115 V50 H219 M214 45 L219 50 L214 55"/>
+    <path d="M332 76 V99 H110 V115 M105 110 L110 115 L115 110"/>
+    <path d="M166 149 H195 M190 144 L195 149 L190 154"/>
+    <path d="M344 149 H373 M368 144 L373 149 L368 154"/>
+    <path d="M522 149 H551 M546 144 L551 149 L546 154"/>
+  </g>
+  <g fill="#252b3b" stroke="#4a90a4">
+    <rect x="220" y="22" width="276" height="54" rx="6"/>
+    <rect x="18" y="115" width="148" height="66" rx="6"/>
+    <rect x="196" y="115" width="148" height="66" rx="6"/>
+    <rect x="374" y="115" width="148" height="66" rx="6"/>
+    <rect x="552" y="115" width="148" height="66" rx="6"/>
+  </g>
+  <g fill="#c3e04d" fontSize="14" fontWeight="600" textAnchor="middle">
+    <text x="358" y="44">ChronoVisor</text>
+    <text x="92" y="139">Client library</text>
+    <text x="270" y="139">ChronoKeeper</text>
+    <text x="448" y="139">ChronoGrapher</text>
+    <text x="626" y="139">HDF5 archive</text>
+  </g>
+  <g fill="#e4e7ed" fontSize="11" textAnchor="middle">
+    <text x="155" y="43">AcquireStory</text>
+    <text x="215" y="92">Keeper addresses and lease</text>
+    <text x="358" y="62">Assigns a recording group and saves the hold</text>
+    <text x="92" y="160">Sends events from</text>
+    <text x="92" y="173">log_event()</text>
+    <text x="270" y="160">Seals keeper partial</text>
+    <text x="270" y="173">chunks of the story</text>
+    <text x="448" y="160">Merges and writes</text>
+    <text x="448" y="173">grapher chunks</text>
+    <text x="626" y="160">Stores archived events</text>
+  </g>
 </svg>
 
-1. Client app calls `log_event()` with payload → passes to Client library
-2. Client library timestamps the Event → sends to ChronoVisor
-3. ChronoVisor assigns the Story to a Recording Group → notifies all group processes
-4. ChronoKeeper ingests Events into in-memory Story Pipeline → groups into partial StoryChunks. A durable write (`LogEventOptions{Durability::Durable}`) is first written to the keeper's write-ahead log and synced, and only then answered `CL_SUCCESS` (see [Keeper WAL](./keeper-wal.md))
-5. Sealed chunks are sent via RDMA bulk transfer to ChronoGrapher; each keeper keeps a chunk until ChronoGrapher reports it written (see [Durable Chunk Retention](./durable-retention.md))
-6. ChronoGrapher merges partials from all Keepers → archives complete StoryChunks to HDF5 archive files
+1. The client calls `AcquireStory()`. ChronoVisor assigns the story to a recording group, starts recording as needed, saves the acquisition and returns keeper addresses and the lease.
+2. The client calls `log_event()` on the story handle. The library timestamps the event and sends it directly to a keeper. Writes on an existing handle can continue during a [visor-only restart](./chronovisor.md#leases-and-visor-restart).
+3. ChronoKeeper groups events into keeper partial chunks of the story. For a durable write (`LogEventOptions{Durability::Durable}`), it writes and syncs the event to the [keeper WAL](./keeper-wal.md) before returning `CL_SUCCESS`.
+4. The keeper sends sealed partial chunks to ChronoGrapher and [keeps them until the grapher confirms the archive write](./durable-retention.md).
+5. ChronoGrapher merges the partial chunks and writes the merged chunks to the HDF5 archive.
 
 ### Read path
 
