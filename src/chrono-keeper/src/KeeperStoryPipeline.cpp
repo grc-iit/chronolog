@@ -31,7 +31,7 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
                                                     uint64_t story_start_time,
                                                     uint32_t chunk_granularity,
                                                     uint32_t acceptance_window,
-                                                    IngestMode ingest_mode,
+                                                    IngestWindowMode ingest_mode,
                                                     AdmissionWindow::Clock arrival_clock,
                                                     KeeperIngestCounters* ingest_counters)
     : theExtractionQueue(extractionQueue)
@@ -484,7 +484,7 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                 discardEvent(event);
             }
         }
-        else if(ingestMode == IngestMode::Reject)
+        else if(ingestMode == IngestWindowMode::Reject)
         {
             LOG_ERROR("[KeeperStoryPipeline] StoryID={} late_merge: discarding event {} before timeline start {}",
                       storyId,

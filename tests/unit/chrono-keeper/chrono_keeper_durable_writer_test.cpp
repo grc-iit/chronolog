@@ -106,7 +106,7 @@ struct Keeper
 
     // the template's window on the system clock: every event a test stamps
     // with now() is admitted
-    chl::AdmissionWindow window{chl::IngestMode::Reject, kLateNs, kEarlyNs};
+    chl::AdmissionWindow window{chl::IngestWindowMode::Reject, kLateNs, kEarlyNs};
     chl::IngestionQueue ingestion_queue;
     chl::StoryChunkExtractionQueue extraction_queue;
     chl::KeeperChunkRetentionStore retention_store{extraction_queue, kTailCapacity, 0, /*live_tail_read=*/true};
@@ -746,7 +746,7 @@ TEST(KeeperDurableWriter, RecordEventDurableAnswersWithTheWalOff)
                                     keeper.data_store,
                                     keeper.window,
                                     kNoCap);
-    chl::AdmissionWindow window(chl::IngestMode::Off, 0, 0);
+    chl::AdmissionWindow window(chl::IngestWindowMode::Off, 0, 0);
     tl::engine keeper_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     tl::engine client_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     chl::KeeperRecordingService::CreateKeeperRecordingService(
@@ -896,7 +896,7 @@ TEST(KeeperDurableWriter, LateEventIsRefusedAndNothingAppended)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -912,7 +912,7 @@ TEST(KeeperDurableWriter, LateEventIsRefusedAndNothingAppended)
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_FALSE(wal.isDurable(kStory, identityOf(late)));
     EXPECT_EQ(keeper.ingested(kStory), 0u);
-    EXPECT_EQ(window.counts().too_late, 2u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 2u);
     EXPECT_EQ(window.lowestRegistered(), UINT64_MAX);
 
     EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - kLateNs, 1)), chl::CL_SUCCESS);
@@ -926,7 +926,7 @@ TEST(KeeperDurableWriter, EarlyEventIsRefusedAndNothingAppended)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -939,7 +939,7 @@ TEST(KeeperDurableWriter, EarlyEventIsRefusedAndNothingAppended)
     EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_EVENT_TOO_EARLY}));
     EXPECT_TRUE(wal.appended.empty());
     EXPECT_EQ(keeper.ingested(kStory), 0u);
-    EXPECT_EQ(window.counts().too_early, 1u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_early, 1u);
 
     EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart + kEarlyNs, 1)), chl::CL_SUCCESS);
     EXPECT_EQ(wal.appended.size(), 1u);
@@ -956,7 +956,18 @@ TEST(KeeperDurableWriter, RetryOfAStoredEventBelowTheFloorGetsItsStoredAnswer)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    // Counts every read of the window's clock. Nothing else reads it: only
+    // AdmissionWindow::check() and raiseToClock() do, and this writer's data
+    // store has no window.
+    std::atomic<unsigned> clockReads{0};
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject,
+                                kLateNs,
+                                kEarlyNs,
+                                [&clock, &clockReads]()
+                                {
+                                    ++clockReads;
+                                    return clock.load();
+                                });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -970,9 +981,11 @@ TEST(KeeperDurableWriter, RetryOfAStoredEventBelowTheFloorGetsItsStoredAnswer)
     clock = kClockStart + 100 * kSecond;
     ASSERT_GT(window.raiseToClock(), event.time());
     wal.calls.clear();
+    unsigned const reads_before_retry = clockReads.load();
     EXPECT_EQ(writer.write("chron", "story", event), chl::CL_SUCCESS);
     EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim"}));
-    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_EQ(clockReads.load(), reads_before_retry); // the retry never called check()
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 0u);
     EXPECT_EQ(wal.appended.size(), 1u);
     EXPECT_EQ(keeper.ingested(kStory), 1u);
 
@@ -997,7 +1010,7 @@ TEST(KeeperDurableWriter, RegistrationIsHeldThroughTheAppendUntilTheEventIsQueue
 
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -1053,7 +1066,18 @@ TEST(KeeperDurableWriter, RetryJoinsAnAttemptHeldBetweenItsCheckAndItsAppend)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    // Counts every read of the window's clock. Nothing else reads it: only
+    // AdmissionWindow::check() and raiseToClock() do, and this writer's data
+    // store has no window.
+    std::atomic<unsigned> clockReads{0};
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject,
+                                kLateNs,
+                                kEarlyNs,
+                                [&clock, &clockReads]()
+                                {
+                                    ++clockReads;
+                                    return clock.load();
+                                });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -1078,6 +1102,7 @@ TEST(KeeperDurableWriter, RetryJoinsAnAttemptHeldBetweenItsCheckAndItsAppend)
 
     clock = kClockStart + 100 * kSecond;
     EXPECT_GT(window.raiseToClock(), event.time());
+    unsigned const reads_before_retry = clockReads.load();
     std::thread retry_attempt(
             [&]()
             {
@@ -1087,7 +1112,7 @@ TEST(KeeperDurableWriter, RetryJoinsAnAttemptHeldBetweenItsCheckAndItsAppend)
     // not ASSERT: the threads must still be joined
     EXPECT_TRUE(waitUntil([&]() { return wal.joinedCount() == 1; }));
     EXPECT_FALSE(retry_done.load());
-    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 0u);
 
     leave_append.open();
     first_attempt.join();
@@ -1095,8 +1120,9 @@ TEST(KeeperDurableWriter, RetryJoinsAnAttemptHeldBetweenItsCheckAndItsAppend)
     EXPECT_EQ(first.load(), chl::CL_SUCCESS);
     EXPECT_EQ(retry.load(), chl::CL_SUCCESS);
     EXPECT_EQ(wal.callList(), (std::vector<std::string>{"claim", "admit", "append", "claim"}));
-    EXPECT_EQ(window.counts().too_late, 0u);
-    EXPECT_EQ(window.counts().admitted, 1u);
+    EXPECT_EQ(clockReads.load(), reads_before_retry); // the joined retry never called check()
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 0u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).admitted, 1u);
     EXPECT_EQ(wal.appended.size(), 1u);
     EXPECT_EQ(keeper.ingested(kStory), 1u);
 }
@@ -1111,7 +1137,7 @@ TEST(KeeperDurableWriter, RetryJoinedToAFailedAttemptGetsItsAnswer)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -1161,7 +1187,7 @@ TEST(KeeperDurableWriter, OffAdmitsEverything)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Off, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::AdmissionWindow window(chl::IngestWindowMode::Off, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -1179,10 +1205,6 @@ TEST(KeeperDurableWriter, OffAdmitsEverything)
     EXPECT_TRUE(wal.released.empty());
     EXPECT_EQ(keeper.ingested(kStory), 3u);
     EXPECT_EQ(registered_during_append, (std::vector<uint64_t>{UINT64_MAX, UINT64_MAX, UINT64_MAX}));
-    chl::AdmissionWindow::Counts const counts = window.counts();
-    EXPECT_EQ(counts.admitted, 3u);
-    EXPECT_EQ(counts.too_late, 1u);
-    EXPECT_EQ(counts.too_early, 1u);
     auto const story_counts = keeper.ingestion_queue.ingestCounters().counts(kStory);
     EXPECT_EQ(story_counts.admitted, 3u);
     EXPECT_EQ(story_counts.too_late, 1u);
@@ -1199,7 +1221,18 @@ TEST(KeeperDurableWriter, FailedWalAnswersBeforeTheWindow)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    // Counts every read of the window's clock. Nothing else reads it: only
+    // AdmissionWindow::check() and raiseToClock() do, and this writer's data
+    // store has no window.
+    std::atomic<unsigned> clockReads{0};
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject,
+                                kLateNs,
+                                kEarlyNs,
+                                [&clock, &clockReads]()
+                                {
+                                    ++clockReads;
+                                    return clock.load();
+                                });
     chl::KeeperDurableWriter writer(&wal,
                                     keeper.ingestion_queue,
                                     keeper.retention_store,
@@ -1208,10 +1241,12 @@ TEST(KeeperDurableWriter, FailedWalAnswersBeforeTheWindow)
                                     kNoCap);
 
     wal.admitAnswer = chl::WalAdmit::Unavailable;
+    unsigned const reads_before_write = clockReads.load();
     EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - kLateNs - 1)), chl::CL_ERR_DURABILITY_UNAVAILABLE);
+    EXPECT_EQ(clockReads.load(), reads_before_write); // an unavailable WAL never reaches check()
     EXPECT_EQ(wal.calls, (std::vector<std::string>{"claim", "admit", "release"}));
     EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_DURABILITY_UNAVAILABLE}));
-    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 0u);
     EXPECT_TRUE(wal.appended.empty());
 }
 
@@ -1225,7 +1260,7 @@ TEST(KeeperDurableWriter, FullWalOrCapRefusesAfterTheWindow)
     Keeper keeper;
     FakeDurableLog wal;
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window(chl::IngestMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
+    chl::AdmissionWindow window(chl::IngestWindowMode::Reject, kLateNs, kEarlyNs, [&clock]() { return clock.load(); });
 
     // the disk reserve
     chl::KeeperDurableWriter writer(&wal,
@@ -1236,7 +1271,7 @@ TEST(KeeperDurableWriter, FullWalOrCapRefusesAfterTheWindow)
                                     kNoCap);
     wal.admitAnswer = chl::WalAdmit::Full;
     EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart - kLateNs - 1, 0)), chl::CL_ERR_EVENT_TOO_LATE);
-    EXPECT_EQ(window.counts().too_late, 1u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 1u);
     EXPECT_EQ(writer.write("chron", "story", eventAt(kClockStart, 1)), chl::CL_ERR_DURABILITY_FULL);
     EXPECT_EQ(wal.released, (std::vector<int>{chl::CL_ERR_EVENT_TOO_LATE, chl::CL_ERR_DURABILITY_FULL}));
 
@@ -1252,7 +1287,7 @@ TEST(KeeperDurableWriter, FullWalOrCapRefusesAfterTheWindow)
                                     window,
                                     retained - 1);
     EXPECT_EQ(capped.write("chron", "story", eventAt(kClockStart - kLateNs - 1, 2)), chl::CL_ERR_EVENT_TOO_LATE);
-    EXPECT_EQ(window.counts().too_late, 2u);
+    EXPECT_EQ(keeper.ingestion_queue.ingestCounters().counts(kStory).too_late, 2u);
     EXPECT_EQ(capped.write("chron", "story", eventAt(kClockStart, 3)), chl::CL_ERR_DURABILITY_FULL);
 
     EXPECT_TRUE(wal.appended.empty());

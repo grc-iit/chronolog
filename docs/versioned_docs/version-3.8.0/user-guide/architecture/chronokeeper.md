@@ -287,6 +287,17 @@ durable retry of an event the keeper's WAL already holds is answered from the WA
 checked. Events read back from the WAL after a restart are not checked again. The floor is kept in
 memory, so a restarted keeper takes it from its clock again.
 
+The keeper logs its admission counts at INFO, every minute while they or `slot_waits` change and once
+at exit, in the line that starts `Ingest counts`. The line ends with `slot_waits=<n>`: the number of
+admission checks whose scan of the 64 admission slots found none it could claim and that then waited,
+yielding and scanning again until it claimed one. A check counts once, however many scans it takes.
+The scan tries the slots one at a time, so a check can wait while fewer than 64 slots are held at any
+one instant. A refused write releases its slot inside the check. An admitted accepted write releases
+it when its event is queued. A durable write releases it when the request returns, which can include
+pipeline setup, the enqueue and the WAL `fdatasync`; a durable retry answered from the WAL takes no
+slot. Under `off` the slot is released before the check returns, though a concurrent check can still
+wait.
+
 The settings are the keeper's
 [`DataStoreInternals`](../configuration/server-configuration.md#ingest-window) keys, and the clocks
 of client and keeper hosts have to be [synchronized](../deployment/multi-node.md#clock-synchronization).

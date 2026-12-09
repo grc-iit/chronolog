@@ -98,14 +98,9 @@ int chronolog::KeeperDurableWriter::write(ChronicleName const& chronicle, StoryN
     auto [admission, registration] = theAdmissionWindow.check(event.time(), &classification);
     // Count admission to the window even if a later capacity check returns DURABILITY_FULL.
     theIngestionQueue.ingestCounters().recordAdmission(story_id, admission, classification);
-    switch(admission)
+    if(admission != Admission::Admitted)
     {
-        case Admission::Admitted:
-            break;
-        case Admission::TooLate:
-            return refuse(chl::CL_ERR_EVENT_TOO_LATE);
-        case Admission::TooEarly:
-            return refuse(chl::CL_ERR_EVENT_TOO_EARLY);
+        return refuse(admissionStatus(admission));
     }
 
     if(wal_admit == WalAdmit::Full)

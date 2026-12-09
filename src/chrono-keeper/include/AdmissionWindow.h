@@ -8,20 +8,33 @@
 #include <limits>
 #include <utility>
 
+#include <ConfigurationBlocks.h>
+#include <chronolog_errcode.h>
+
 namespace chronolog
 {
 
-enum class IngestMode : uint8_t
-{
-    Off,
-    Reject
-};
 enum class Admission : uint8_t
 {
     Admitted,
     TooLate,
     TooEarly
 };
+
+// The status a keeper answers a write with for an admission decision.
+inline int admissionStatus(Admission admission)
+{
+    switch(admission)
+    {
+        case Admission::TooLate:
+            return CL_ERR_EVENT_TOO_LATE;
+        case Admission::TooEarly:
+            return CL_ERR_EVENT_TOO_EARLY;
+        case Admission::Admitted:
+            break;
+    }
+    return CL_SUCCESS;
+}
 
 class AdmissionWindow
 {
@@ -37,7 +50,7 @@ class AdmissionWindow
 public:
     // Unix nanoseconds. An injected clock must support concurrent calls.
     using Clock = std::function<uint64_t()>;
-    AdmissionWindow(IngestMode, uint64_t late_ns, uint64_t early_ns, Clock = {});
+    AdmissionWindow(IngestWindowMode, uint64_t late_ns, uint64_t early_ns, Clock = {});
 
     class Ticket
     {
@@ -71,12 +84,11 @@ public:
     uint64_t lowestRegistered() const;
     uint64_t floor() const;
     void raiseFloor(uint64_t at_least);
-    IngestMode mode() const { return ingestMode; }
+    IngestWindowMode mode() const { return ingestMode; }
     uint64_t earlyBound() const { return earlyNs; }
 
     struct Counts
     {
-        uint64_t admitted, too_late, too_early;
         uint64_t slot_waits; // Checks that had to yield for a slot, counted once each.
     };
     Counts counts() const;
@@ -86,15 +98,12 @@ private:
     uint64_t clockFloor(uint64_t now) const;
     uint64_t raiseFloorAtLeast(uint64_t observed, uint64_t at_least);
 
-    IngestMode const ingestMode;
+    IngestWindowMode const ingestMode;
     uint64_t const lateNs;
     uint64_t const earlyNs;
     Clock const clock;
     std::atomic<uint64_t> admissionFloor;
     std::array<Slot, 64> slots{};
-    std::atomic<uint64_t> admitted{0};
-    std::atomic<uint64_t> tooLate{0};
-    std::atomic<uint64_t> tooEarly{0};
     std::atomic<uint64_t> slotWaits{0};
 };
 

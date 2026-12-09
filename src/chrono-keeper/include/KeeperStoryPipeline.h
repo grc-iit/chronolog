@@ -40,7 +40,7 @@ public:
                         uint64_t start_time,
                         uint32_t chunk_granularity = 15, // seconds
                         uint32_t acceptance_window = 30, // seconds
-                        IngestMode ingest_mode = IngestMode::Off,
+                        IngestWindowMode ingest_mode = IngestWindowMode::Off,
                         AdmissionWindow::Clock arrival_clock = {},
                         KeeperIngestCounters* ingest_counters = nullptr);
 
@@ -100,7 +100,7 @@ private:
     uint64_t chunkGranularity;
     uint64_t acceptanceWindow;
     uint64_t revisionTime; //time of the most recent merge
-    IngestMode const ingestMode;
+    IngestWindowMode const ingestMode;
     AdmissionWindow::Clock const arrivalClock;
     std::atomic<uint64_t> lastArrival{0};
     KeeperIngestCounters* const ingestCounters;

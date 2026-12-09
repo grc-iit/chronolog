@@ -334,7 +334,17 @@ protected:
     std::unique_ptr<chl::KeeperWal> wal;
 
     std::atomic<uint64_t> clock{kClockStart};
-    chl::AdmissionWindow window{chl::IngestMode::Reject, kLateNs, kEarlyNs, [this]() { return clock.load(); }};
+    // Counts every read of the window's clock. Nothing else reads it: only
+    // AdmissionWindow::check() and raiseToClock() do, and data_store has no window.
+    std::atomic<unsigned> clockReads{0};
+    chl::AdmissionWindow window{chl::IngestWindowMode::Reject,
+                                kLateNs,
+                                kEarlyNs,
+                                [this]()
+                                {
+                                    ++clockReads;
+                                    return clock.load();
+                                }};
     chl::IngestionQueue ingestion_queue;
     chl::StoryChunkExtractionQueue extraction_queue;
     chl::KeeperChunkRetentionStore retention_store{extraction_queue, 1024, 0, /*live_tail_read=*/true};
@@ -572,6 +582,7 @@ TEST_F(KeeperDurableWriterWalTest, RetryToAFailedWalIsNotRefusedAsTooLate)
 
     clock = kClockStart + 100 * kSecond;
     ASSERT_GT(window.raiseToClock(), event.time());
+    unsigned const reads_before_retry = clockReads.load();
     Answer retry;
     {
         UltPool pool;
@@ -584,7 +595,8 @@ TEST_F(KeeperDurableWriterWalTest, RetryToAFailedWalIsNotRefusedAsTooLate)
     }
     EXPECT_NE(retry.status, std::optional<int>(chl::CL_ERR_EVENT_TOO_LATE));
     EXPECT_EQ(retry.status, std::optional<int>(chl::CL_ERR_DURABILITY_UNAVAILABLE));
-    EXPECT_EQ(window.counts().too_late, 0u);
+    EXPECT_EQ(ingestion_queue.ingestCounters().counts(kStory).too_late, 0u);
+    EXPECT_EQ(clockReads.load(), reads_before_retry); // the retry never called check()
 }
 
 // A claimed append that throws (here an allocation fails, at each allocation

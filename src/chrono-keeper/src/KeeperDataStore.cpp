@@ -80,10 +80,10 @@ chronolog::KeeperStoryPipeline* chronolog::KeeperDataStore::addStoryPipeline(std
                                                                              chronolog::StoryId const& story_id,
                                                                              uint64_t start_time)
 {
-    IngestMode mode = IngestMode::Off;
+    IngestWindowMode mode = IngestWindowMode::Off;
     if(usesAdmissionWindow())
     {
-        mode = IngestMode::Reject;
+        mode = IngestWindowMode::Reject;
         // A check that publishes after the scan passes its slot uses at least
         // this floor. A released ticket already queued its event for the orphan read.
         auto floor = admissionWindow->floor();
