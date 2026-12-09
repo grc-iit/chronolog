@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 1660 CTest entries: 1373 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 1804 CTest entries: 1517 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -109,8 +109,8 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoKeeper_KeeperPendingEvents` | 8 | `chrono_keeper_pending_events_test.cpp` | Admitted events hold the seal bound while they are registered, queued, being merged, orphaned or being rescued |
 | `Unit_ChronoKeeper_KeeperFrontierSeal`, `..._KeeperDurableFrontierSeal` | 14 | `chrono_keeper_frontier_seal_test.cpp` | Chunks seal by the seal bound, where a new pipeline starts, when a stopped or durably started pipeline retires, the discard and count of a late merge, and the time-based seal of `off` |
 | `Unit_ChronoKeeper_KeeperSealedFrontier` | 17 | `chrono_keeper_sealed_frontier_test.cpp` | The sealed frontier of recorded, retired, rescued, recovered and never-recorded stories: it does not drop on a new acquire, honours its ceiling and never runs ahead of the retention store |
-| `Unit_ChronoKeeper_Transports/KeeperFinalBelow`, `..._HotRangeResponseSerialization` | 14 | `chrono_keeper_final_below_test.cpp` | `final_below` on the wire and over both transports: sampled before the fetch snapshot, and 0 for a truncated reply, `off` mode and a closed restart gate |
-| `Unit_ChronoKeeper_AdmissionFloorFileTest`, `..._KeeperClockOffsetTest` | 19 | `chrono_keeper_admission_floor_file_test.cpp` | The floor reservation file: restore after a backward clock step, corrupt files, failed writes and syncs, the restart gate, and the test clock offset |
+| `Unit_ChronoKeeper_Transports/KeeperFinalBelow`, `..._HotRangeResponseSerialization` | 16 | `chrono_keeper_final_below_test.cpp` | `final_below` on the wire and over both transports: sampled before the fetch snapshot, 0 for a truncated reply, `off` mode and a closed restart gate, and a late chunk below `known_W` returned as unconfirmed until it is visible in the archive |
+| `Unit_ChronoKeeper_AdmissionFloorFileTest`, `..._KeeperClockOffsetTest` | 20 | `chrono_keeper_admission_floor_file_test.cpp` | The floor reservation file: restore after a backward clock step, repeated restarts at one clock reading, corrupt files, failed writes and syncs, the restart gate, and the test clock offset |
 | `Unit_ChronoKeeper_WalFormat` | 14 | `chrono_keeper_wal_format_test.cpp` | The record frames: length, CRC32C, segment header and group record, and how a cut or flipped frame is read |
 | `Unit_ChronoKeeper_KeeperWalConf` | 12 | `chrono_keeper_wal_conf_test.cpp` | Parsing and validating the `WAL` configuration block |
 | `Unit_ChronoKeeper_WalMountCheck` | 13 | `chrono_keeper_wal_mount_check_test.cpp` | The startup warnings about the WAL directory: NFS, tmpfs, overlay, the root device and low space, and the nearest existing directory of a path not yet created, which the visor's catalog check also uses |
