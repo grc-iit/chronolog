@@ -124,8 +124,9 @@ host clock has stepped back. The WAL directory holds `admission_floor`: a reserv
 nanoseconds (8 bytes, little-endian) followed by its CRC32C (4 bytes).
 
 - **Writing.** A thread of its own, not an RPC thread, checks about once a second and sets the
-  reservation to the live floor plus 2 s whenever that is higher than the saved one, which is every pass
-  while the keeper's clock runs forward. It writes `admission_floor.partial`, syncs it, renames it into place and syncs
+  reservation to the floor its clock gives (the clock minus `ingest_late_bound_secs`) plus 2 s whenever
+  that is higher than the saved one, which is every pass while the keeper's clock runs forward. It
+  writes `admission_floor.partial`, syncs it, renames it into place and syncs
   the directory. The keeper uses the new value only after all of that succeeded. A failure is logged as
   an ERROR, at most every 30 s, and the previous reservation stays in force.
 - **Limit on the frontier.** The keeper never reports a
@@ -133,7 +134,10 @@ nanoseconds (8 bytes, little-endian) followed by its CRC32C (4 bytes).
 - **Restart.** With a valid file, the keeper raises its floor to the reservation before it takes
   requests, so it admits nothing below any value it reported before. It logs `Restored admission floor
   reservation`, and warns when the reservation is more than 2 s ahead of the floor its clock gives.
-  Until the clock catches up, events below the reservation are refused as too late.
+  Until the clock catches up, events below the reservation are refused as too late, and the saved
+  reservation stays as it is: it moves again once the floor its clock gives plus 2 s passes it. So
+  restarts less than 2 s apart, or after a backward clock step, do not push the floor further ahead of
+  the clock.
 - **Missing file.** The keeper starts, takes its floor from its clock and reports no frontier for the
   first `ingest_late_bound_secs`.
 - **Corrupt file** (wrong length or CRC). The keeper logs an ERROR, renames it to

@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -56,6 +57,17 @@ protected:
     {
         AdmissionWindow window(IngestMode::Reject, 0, 0, [floor] { return floor; });
         return file.reserve(writer, window);
+    }
+
+    // The reservation the file holds, without checking its CRC32C.
+    uint64_t savedReservation()
+    {
+        auto const bytes = readRaw(path);
+        EXPECT_EQ(bytes.size(), 12u);
+        uint64_t value = 0;
+        for(std::size_t i = 0; i < 8 && i < bytes.size(); ++i)
+            value |= static_cast<uint64_t>(static_cast<unsigned char>(bytes[i])) << (8 * i);
+        return value;
     }
 
     char pathTemplate[64] = "/tmp/chronolog-admission-floor.XXXXXX";
@@ -161,6 +173,49 @@ TEST_F(AdmissionFloorFileTest, ReservationMovesAheadOfTheFloorWithoutRaisingIt)
     EXPECT_EQ(writer.ceiling(gateEnd + 1s), 49 * second);
     EXPECT_EQ(window.floor(), 47 * second);
     EXPECT_EQ(window.check(47 * second).first, Admission::Admitted);
+}
+
+// A restart makes the saved reservation its floor. Reserving 2 s ahead of that
+// floor, rather than of the clock-based one, saved 97, 99, 101 and 103 s on
+// restarts at one clock reading of 100 s, and a write stamped 100 s was
+// refused as too late from the third restart on.
+TEST_F(AdmissionFloorFileTest, RepeatedRestartsAtOneClockKeepTheReservation)
+{
+    uint64_t now = 100 * second;
+    AdmissionWindow first(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+    AdmissionFloorFile fresh(true, gateEnd);
+    ASSERT_TRUE(fresh.restore(*sink, first));
+    ASSERT_EQ(fresh.reserve(*sink, first), 0);
+    ASSERT_EQ(savedReservation(), 97 * second);
+    uint64_t highestCeiling = fresh.ceiling(gateEnd);
+    ASSERT_EQ(highestCeiling, 97 * second);
+
+    for(int restart = 1; restart <= 4; ++restart)
+    {
+        SCOPED_TRACE(restart);
+        AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+        AdmissionFloorFile file(true, gateEnd);
+        ASSERT_TRUE(file.restore(*sink, window));
+        EXPECT_GE(file.ceiling(start), highestCeiling);
+        // The writer's first pass after start().
+        ASSERT_EQ(file.reserve(*sink, window), 0);
+        EXPECT_EQ(savedReservation(), 97 * second);
+        EXPECT_GE(file.ceiling(start), highestCeiling);
+        highestCeiling = std::max(highestCeiling, file.ceiling(start));
+        EXPECT_EQ(window.floor(), 97 * second);
+        EXPECT_EQ(window.check(now).first, Admission::Admitted);
+    }
+
+    // The reservation moves again once the clock-based floor plus 2 s passes it.
+    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+    AdmissionFloorFile file(true, gateEnd);
+    ASSERT_TRUE(file.restore(*sink, window));
+    now = 101 * second;
+    ASSERT_EQ(file.reserve(*sink, window), 0);
+    EXPECT_EQ(savedReservation(), 98 * second);
+    EXPECT_EQ(file.ceiling(start), 98 * second);
+    EXPECT_EQ(window.check(97 * second - 1).first, Admission::TooLate);
+    EXPECT_EQ(window.check(97 * second).first, Admission::Admitted);
 }
 
 TEST_F(AdmissionFloorFileTest, DirectorySyncFailureKeepsThePreviousCeiling)

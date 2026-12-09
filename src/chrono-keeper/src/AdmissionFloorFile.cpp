@@ -160,8 +160,13 @@ int AdmissionFloorFile::reserve(WalFileSink& sink, AdmissionWindow& window)
     if(!walEnabled || window.mode() == IngestMode::Off)
         return 0;
 
-    uint64_t const floor = window.raiseToClock();
-    uint64_t const next = floor + std::min(reserveAheadNs, std::numeric_limits<uint64_t>::max() - floor);
+    // Reserve ahead of the clock-based floor, not the admission floor. After a
+    // restore the admission floor is the saved reservation, and reserving
+    // ahead of it would save 2 s more on every restart until the floor passed
+    // the clock. The saved value stays until the clock catches up with it.
+    uint64_t const clockFloor = window.clockFloor();
+    window.raiseFloor(clockFloor);
+    uint64_t const next = clockFloor + std::min(reserveAheadNs, std::numeric_limits<uint64_t>::max() - clockFloor);
     if(next <= reservedFloor.load())
         return 0;
 
