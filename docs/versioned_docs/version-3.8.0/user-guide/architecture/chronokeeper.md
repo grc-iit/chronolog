@@ -353,16 +353,24 @@ now refused with an error, and chunks seal about 10 s sooner.
 ## Sealed Frontier
 
 With each reply to a replay range fetch (`story_range_fetch`), a keeper returns `final_below`, its
-**sealed frontier** for the story: a time up to which the keeper's answer is final. ChronoPlayer
-receives the value and does not use it yet.
+**sealed frontier** for the story: a time up to which the keeper's answer is final. With it comes
+`frontier_state`, which says whether the value is a claim and, when it is not, why. ChronoPlayer
+receives both and does not use them yet.
 
 ### What it promises
 
-Take a reply to a fetch of `[start, end)` with a non-zero `final_below`. Every event of the story in
-`[start, end)` with a timestamp below `final_below`, that this keeper holds or will ever hold, is in
+Take a reply to a fetch of `[start, end)` whose `frontier_state` is `claim`. Every event of the story
+in `[start, end)` with a timestamp below `final_below`, that this keeper holds or will ever hold, is in
 that reply or is already visible in the archive. The keeper leaves out of a reply the events that are
 visible in the archive below its last known [persisted watermark](./durable-retention.md) (`known_W`),
 and it frees a chunk only after that. The reply says nothing about events outside `[start, end)`.
+
+A reply cut short by the fetch's event limit (`truncated`) carries the same value. The keeper returns
+the range's events in event order (timestamp, then client id, then event index) and stops at the limit,
+so a truncated reply holds every event up to and including the last one it served: the later of the
+last event in `events` and the last in `unconfirmed_events`. Its claim stops there. A reader takes the
+lower of that event and `final_below`. A truncated reply that served no event claims nothing at or
+above `start`.
 
 The keeper samples the value **before** it takes the snapshot of its retained chunks for the reply.
 So a chunk that seals between the two is in the reply or above `final_below`, never below it and
@@ -372,25 +380,35 @@ missing.
 0. A reader that wants a value that survives keeper restarts keeps the largest one it has seen.
 
 A value covers one keeper. A story is spread over the keepers of its recording group, so a statement
-about the whole story needs the smallest `final_below` over all of them, and no claim if any of them
-does not answer or answers 0.
+about the whole story needs the smallest bound over all of them (for a truncated reply, its last served
+event when that is lower), and no claim if any of them does not answer or answers without a claim.
 
 ### When it is 0
 
-0 means **no claim**. It is not a time, and a reader must not compare event timestamps with it. A
-keeper reports 0:
+0 means **no claim**. It is not a time, and a reader must not compare event timestamps with it.
+`frontier_state` says why. It is one byte, `chronolog::FrontierState` in `HotRangeResponse.h`:
 
-- with `ingest_window_mode` `off`;
-- in a reply cut short by the fetch's event limit (`truncated`);
-- during the restart gate. A keeper that starts without a floor reservation (WAL off, or no valid
-  `admission_floor` file) reports 0 for the first `ingest_late_bound_secs` after it starts. With the
-  WAL on it also reports 0 until it has saved its first reservation, so a WAL drive that refuses the
-  write leaves the keeper without a claim. A keeper that restores a valid file has no gate.
+| `frontier_state` | Value | `final_below` | Meaning |
+|---|---:|---|---|
+| `claim` | 1 | the sealed frontier | The promise above holds. A value above 0 always comes with `claim`. |
+| `mode_off` | 2 | 0 | The keeper runs with `ingest_window_mode` `off`. |
+| `restart_gate` | 3 | 0 | The keeper has not passed its restart gate (below). |
+| `none` | 0 | 0 | No claim: the keeper has no frontier source, or ChronoPlayer filled in the reply for a keeper that did not answer. |
 
-For a keeper that did not answer a fetch, the player fills in 0 as well.
+The restart gate: a keeper that starts without a floor reservation (WAL off, or no valid
+`admission_floor` file) reports 0 for the first `ingest_late_bound_secs` after it starts. With the
+WAL on it also reports 0 until it has saved its first reservation, so a WAL drive that refuses the
+write leaves the keeper without a claim. A keeper that restores a valid file has no gate.
 
-The field is added to the end of the `story_range_fetch` reply, so keepers and players have to run the
-same version.
+For a keeper that did not answer a fetch, ChronoPlayer fills in 0 with `none`. Its `answered` field,
+which ChronoPlayer sets and the keeper does not send, is the only sign that the keeper did not answer.
+`none` is the zero value, so a reply that sets neither field makes no claim.
+
+Truncation is not a reason for 0: a truncated reply carries the sampled value and state like any
+other, and a `claim` in it stops at its last served event (see above).
+
+The two fields are added to the end of the `story_range_fetch` reply, `final_below` after `truncated`
+and `frontier_state` after `final_below`, so keepers and players have to run the same version.
 
 ### What bounds it
 
