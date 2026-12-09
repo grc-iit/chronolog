@@ -96,7 +96,9 @@ Client.Connect() -> int
 - Returns `0` (`CL_SUCCESS`) on success, `-13` (`CL_ERR_PROTOCOL_VERSION_MISMATCH`) if the server rejects the client's protocol version, or another error code on failure.
 
 :::warning
-A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.6.0, and run the visor, keepers, graphers and players at the same version.
+A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.7.0, and run the visor, keepers, graphers and players at the same version.
+
+3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Install the Python client built with the servers.
 :::
 
 ```python
@@ -114,12 +116,13 @@ Client.CreateChronicle(chronicle_name: str) -> int
 
 - Create a new chronicle named `chronicle_name`.
 - Returns `0` (`CL_SUCCESS`) on success, `-6` (`CL_ERR_CHRONICLE_EXISTS`) if a chronicle with that name already exists, or another error code on failure.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle name.
 
 ```python
 Client.DestroyChronicle(chronicle_name: str) -> int
 ```
 
-- Permanently delete the chronicle, including all of its stories and any persisted archive data.
+- Request deletion of the chronicle and all its stories, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
 - Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if any story within the chronicle is currently acquired (by any client), or another error code on failure.
 
 ```python
@@ -138,6 +141,8 @@ Client.AcquireStory(chronicle_name: str,
 - Open the story `story_name` inside `chronicle_name` for data access. If the story does not exist it is created.
 - Returns a tuple `(return_code, handle)`. On success, `return_code` is `0` and `handle` is a valid `StoryHandle`; on failure, `handle` is `None`.
 - Returns `-3` (`CL_ERR_NOT_EXIST`) if the chronicle does not exist.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle or story name.
+- If the connection lease expired and the visor returns `CL_ERR_NO_CONNECTION`, call `Disconnect()`, then `Connect()` and acquire the stories again. See [Leases and visor restart](../../user-guide/architecture/chronovisor.md#leases-and-visor-restart).
 
 ```python
 Client.ReleaseStory(chronicle_name: str,
@@ -152,7 +157,7 @@ Client.DestroyStory(chronicle_name: str,
                     story_name: str) -> int
 ```
 
-- Permanently delete the story, including any persisted archive data.
+- Request deletion of the story, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
 - Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if the story is currently acquired (by any client), or another error code on failure.
 
 ```python

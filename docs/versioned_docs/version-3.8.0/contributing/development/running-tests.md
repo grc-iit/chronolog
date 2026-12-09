@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 1407 CTest entries: 1125 unit tests, 8 functional tests (5 disabled), 181 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 1660 CTest entries: 1373 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -158,6 +158,12 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoVisor_VisorConfig` | 3 | `visor_config_catalog_test.cpp` | `catalog_db_path`: parsed, the default `visor/catalog.sqlite` when missing, and an empty value refused |
 | `Unit_ChronoVisor_CatalogStore`, `..._SqliteCatalogStore` | 17 | `visor_catalog_store_test.cpp` | The catalog store, run over the SQLite and in-memory stores: changes survive a reopen, a chronicle's delete takes its stories, a duplicate insert changes nothing, the destroy flag; for SQLite also the WAL journal with `synchronous=FULL`, a second open refused, a newer schema refused and an unwritable directory refused |
 | `Unit_ChronoVisor_Native/VisorCatalog` | 26 | `visor_catalog_directory_test.cpp` | The directory written through to the store, over both transports: commit before the memory change, a failed commit changes nothing, the first acquire inserts the story, the directory rebuilt from the store before the ports open, and the destroy flag set before the send, restored after a restart and cleared with the row |
+| `Unit_ChronoVisor_Native/VisorAcquisitions`, `..._Native/VisorClients` | 24 | `visor_acquisition_persist_test.cpp` | Stores client connections, acquisitions and keeper rosters, then restores them after restart |
+| `Unit_ChronoVisor_Reregistration` | 10 | `reregistration_test.cpp` | Registers again after `CL_ERR_NOT_REGISTERED`, with backoff on failure |
+| `Unit_ChronoVisor_Native/VisorLeases` | 38 | `visor_lease_test.cpp` | Renews and expires leases, restores lease timers after restart and retries failed expiry commits |
+| `Unit_ChronoVisor_Native/HeldStoryGroups`, `..._Native/HeldStoryRoster`, `..._Native/HeldStoryWaves` | 28 | `held_story_groups_test.cpp` | Restarts held stories on their saved groups and limits concurrent starts so acquires can proceed |
+| `Unit_ChronoVisor_Native/PendingDestroys` | 34 | `pending_destroys_test.cpp` | Retries pending destroys after a grapher returns and blocks reuse of a name until the deletion finishes |
+| `Unit_ChronoVisor_Native/PendingStops` | 24 | `pending_stops_test.cpp` | Keeps unconfirmed stops in the catalog and sends them again before new starts |
 
 ### Client library (`tests/unit/chronolog-client/`)
 
@@ -416,7 +422,7 @@ tools/deploy/local_single_user_deploy.sh -i -t Debug -B ~/chronolog-build/Asan -
 ASAN_OPTIONS=detect_leaks=1 ctest --test-dir ~/chronolog-build/Asan/Debug -R 'Unit_' --output-on-failure
 ```
 
-Keep ASan and normal objects in separate build trees. The unit suite passes clean under ASan with `detect_leaks=1`, so any failure is new. A checkout of 3.5.0 or older still has 27 failures, none an AddressSanitizer error: the StoryPipeline tests, the plugins' configuration tests and `Unit_PyClient_DurableBinding`.
+Keep ASan and normal objects in separate build trees. With `detect_leaks=1`, the v3.6.0 baseline reports two 72-byte receiver leaks in `RDMATransferAgentLifetime.DeletingOneAgentLeavesTheOtherWorking`. Compare failures against the base commit. A checkout of 3.5.0 or older still has 27 failures, none an AddressSanitizer error: the StoryPipeline tests, the plugins' configuration tests and `Unit_PyClient_DurableBinding`.
 
 ---
 
