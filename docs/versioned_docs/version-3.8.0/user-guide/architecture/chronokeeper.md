@@ -395,15 +395,15 @@ trails the keeper's clock by about 5 to 16 s; `story_chunk_duration_secs` and
 For a story the keeper does not record (its pipeline retired, or the keeper never had one since it
 started), the frontier is the seal bound itself.
 
-With the WAL on, a keeper never reports a value above the floor reservation it last saved and synced.
-If saving fails, the frontier stops rising at the last saved value. With the WAL off there is no such
-limit once the restart gate is past.
-
 A keeper therefore keeps reporting the seal bound after it stops recording a story, and the value
 keeps rising after the writers have released it. Acquiring the story again does not lower it: the
 keeper keeps a high-water mark for each story it has had a pipeline for, and seeds it with the seal
 bound when it creates the pipeline. A new pipeline can start its timeline at an earlier chunk boundary
 than a value already reported; the keeper reports the higher value.
+
+With the WAL on, a keeper never reports a value above the floor reservation it last saved and synced.
+If saving fails, the frontier stops rising at the last saved value. With the WAL off there is no such
+limit once the restart gate is past.
 
 ### What it does not promise
 
@@ -413,8 +413,9 @@ than a value already reported; the keeper reports the higher value.
   crashes loses the accepted events of its unconfirmed chunks, including events below a `final_below`
   it reported. Durable events come back from the [WAL](./keeper-wal.md).
 - A destroyed story's chunks are freed without being written.
-- After a keeper restart with the WAL off, there is no reservation. A keeper clock that stepped back
-  across the restart can then admit events below a value the old process reported.
+- A restart without a reservation (the WAL off, or the WAL on with `admission_floor` missing or
+  corrupt) only brings the restart gate. A keeper clock that stepped back across such a restart can
+  then admit events below a value the old process reported.
 - An acknowledged write that would be merged below the start of its story's timeline is discarded, not
   added below the frontier. With `reject` this can happen only after a keeper clock steps backward. The
   keeper logs an ERROR with `late_merge` and counts it as `late_merges` in its periodic and exit

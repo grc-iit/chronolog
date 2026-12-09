@@ -93,8 +93,8 @@ Each keeper owns one directory:
 - `lock`, held with `flock` for the life of the process, so two keepers cannot share a directory;
 - numbered segments, `00000000000000000001.wal` and on, each `segment_bytes` long (64 MiB);
 - `<n>.wal.partial`, a segment being prepared, removed at startup;
-- `admission_floor`, the [floor reservation](#floor-reservation), and `admission_floor.corrupt`, a
-  copy that failed its check at a startup;
+- `admission_floor`, the [floor reservation](#floor-reservation), and `admission_floor.corrupt`, the
+  file moved aside after it failed its check at a startup;
 - `exit-summary`, written as the keeper exits, with the number of durable events the grapher had not
   yet confirmed;
 - `dropped-unlogged`, present only after a story was destroyed while the WAL was failed, or after
@@ -143,9 +143,13 @@ nanoseconds (8 bytes, little-endian) followed by its CRC32C (4 bytes).
 
 The reservation can fall behind the floor when writes stall or fail. A crash followed by a backward
 clock step could then admit an event between the reservation and the old floor. That event is above
-every frontier the keeper reported, because none exceeded the reservation. Deleting the file loses the
-protection. With the WAL off there is no file, and with `ingest_window_mode` `off` the keeper neither
-reads nor writes it.
+every frontier the keeper reported, because none exceeded the reservation.
+
+A keeper that restarts without a valid reservation has no such protection: the WAL off, or the WAL on
+with the file missing (for example deleted) or corrupt. It only holds back its frontier for the first
+`ingest_late_bound_secs`, so a clock that stepped back across the restart can let it admit events below
+a value it reported before. With `ingest_window_mode` `off` the keeper neither reads nor writes the
+file.
 
 ---
 
