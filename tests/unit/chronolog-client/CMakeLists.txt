@@ -28,6 +28,25 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_identity_test DESTINATION tests)
 endif()
 
+# EventOrderPoint (a point in event order) and HoldingBack; header-only
+add_executable(chronolog_client_event_order_test
+    event_order_test.cpp
+)
+
+target_include_directories(chronolog_client_event_order_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(chronolog_client_event_order_test PRIVATE
+    GTest::gtest_main
+)
+
+set_target_properties(chronolog_client_event_order_test PROPERTIES OUTPUT_NAME chronolog-test-client-event-order)
+gtest_discover_tests(chronolog_client_event_order_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_event_order_test DESTINATION tests)
+endif()
+
 # Address a reader-mode client's query service listens on
 add_executable(chronolog_client_query_service_address_test
     query_service_address_test.cpp
