@@ -336,22 +336,17 @@ void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_
     for(;;)
     {
         std::lock_guard lock(sequencingMutex);
-        auto head = storyTimelineMap.begin();
-        if(current_time < acceptanceWindow + head->second->getEndTime())
+        auto const* head = storyTimelineMap.begin()->second;
+        if(current_time < acceptanceWindow + head->getEndTime())
             break;
-
-        auto* chunk = head->second;
-        storyTimelineMap.erase(head);
-        if(storyTimelineMap.size() < 2)
-            appendStoryChunk();
 
 #ifdef TRACE_CHUNK_EXTRACTION
         LOG_TRACE("[KeeperStoryPipeline] StoryID: {} - Extracted chunk with start time {} is empty: {}",
                   storyId,
-                  chunk->getStartTime(),
-                  chunk->empty() ? "Yes" : "No");
+                  head->getStartTime(),
+                  head->empty() ? "Yes" : "No");
 #endif
-        theTailStore.ingestSealedChunk(storyId, chunk);
+        sealHeadChunkLocked();
     }
 #ifdef TRACE_CHUNK_EXTRACTION
     LOG_TRACE("[KeeperStoryPipeline] Extracting decayed chunks for StoryID={}. Queue size: {}",
@@ -364,19 +359,21 @@ void chronolog::KeeperStoryPipeline::sealStoryChunksThrough(uint64_t bound)
 {
     for(;;)
     {
-        // TimelineStart takes this lock, so the erased chunk must reach
-        // retention before a reader can see the next chunk's start.
         std::lock_guard lock(sequencingMutex);
-        auto head = storyTimelineMap.begin();
-        if(head->second->getEndTime() > bound)
+        if(storyTimelineMap.begin()->second->getEndTime() > bound)
             return;
-
-        auto* chunk = head->second;
-        storyTimelineMap.erase(head);
-        if(storyTimelineMap.size() < 2)
-            appendStoryChunk();
-        theTailStore.ingestSealedChunk(storyId, chunk);
+        sealHeadChunkLocked();
     }
+}
+
+void chronolog::KeeperStoryPipeline::sealHeadChunkLocked()
+{
+    auto head = storyTimelineMap.begin();
+    auto* chunk = head->second;
+    storyTimelineMap.erase(head);
+    if(storyTimelineMap.size() < 2)
+        appendStoryChunk();
+    theTailStore.ingestSealedChunk(storyId, chunk);
 }
 
 ////////////////////
