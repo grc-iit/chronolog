@@ -75,7 +75,7 @@ constexpr chl::StoryId kStory = 77;
 
 struct FetchKeeper
 {
-    FetchKeeper(chl::IngestMode mode,
+    FetchKeeper(chl::IngestWindowMode mode,
                 std::string const& transport,
                 chl::SealedFrontierFunction custom_frontier = {},
                 std::size_t tail_capacity = 1024,
@@ -312,7 +312,7 @@ TEST(HotRangeResponseSerialization, RoundTripPreservesFinalBelowAfterTruncated)
 
 TEST_P(KeeperFinalBelow, RoundTripReturnsSealedFrontierAndEvents)
 {
-    FetchKeeper keeper(chl::IngestMode::Reject, GetParam());
+    FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     keeper.startRecording();
     keeper.admit(kStart + 1 * kSecond, 0);
     keeper.store.collectIngestedEvents();
@@ -348,7 +348,7 @@ TEST_P(KeeperFinalBelow, SampledBeforeRetentionSnapshot)
 {
     std::atomic<bool> seal_on_next_frontier{false};
     FetchKeeper* keeper_ptr = nullptr;
-    FetchKeeper keeper(chl::IngestMode::Reject,
+    FetchKeeper keeper(chl::IngestWindowMode::Reject,
                        GetParam(),
                        [&](chl::StoryId id) -> uint64_t
                        {
@@ -380,7 +380,7 @@ TEST_P(KeeperFinalBelow, SampledBeforeRetentionSnapshot)
 
 TEST_P(KeeperFinalBelow, TruncatedReplyReportsZero)
 {
-    FetchKeeper keeper(chl::IngestMode::Reject, GetParam());
+    FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     keeper.startRecording();
     keeper.admit(kStart + 1 * kSecond, 0);
     keeper.admit(kStart + 2 * kSecond, 1);
@@ -413,7 +413,7 @@ TEST_P(KeeperFinalBelow, TruncatedReplyReportsZero)
 
 TEST_P(KeeperFinalBelow, ModeOffReportsZero)
 {
-    FetchKeeper keeper(chl::IngestMode::Off, GetParam());
+    FetchKeeper keeper(chl::IngestWindowMode::Off, GetParam());
     keeper.startRecording();
     keeper.admit(kStart + 5 * kSecond, 0);
     keeper.store.collectIngestedEvents();
@@ -429,7 +429,7 @@ TEST_P(KeeperFinalBelow, ModeOffReportsZero)
 
 TEST_P(KeeperFinalBelow, ClosedRestartGateAndEmptyFrontierReportZero)
 {
-    FetchKeeper keeper(chl::IngestMode::Reject, GetParam());
+    FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     keeper.startRecording();
     keeper.admit(kStart + 5 * kSecond, 0);
     keeper.store.collectIngestedEvents();
@@ -463,7 +463,7 @@ TEST_P(KeeperFinalBelow, ClosedRestartGateAndEmptyFrontierReportZero)
 // and final_below must never decrease.
 TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
 {
-    FetchKeeper keeper(chl::IngestMode::Reject, GetParam(), {}, /*tail_capacity=*/1);
+    FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam(), {}, /*tail_capacity=*/1);
     keeper.startRecording();
 
     // Admit 120 events across three chunks [100s, 130s) while now stays at
@@ -552,7 +552,7 @@ TEST_P(KeeperFinalBelow, LateChunkBelowWatermarkIsServedUntilVisibleInTheArchive
 {
     {
         SCOPED_TRACE("60 s archive visibility delay");
-        FetchKeeper keeper(chl::IngestMode::Reject, GetParam(), {}, 1024, std::chrono::seconds(60));
+        FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam(), {}, 1024, std::chrono::seconds(60));
         ASSERT_NO_FATAL_FAILURE(shipLateChunk(keeper));
         {
             SCOPED_TRACE("receipt not written");
@@ -566,7 +566,7 @@ TEST_P(KeeperFinalBelow, LateChunkBelowWatermarkIsServedUntilVisibleInTheArchive
     }
     {
         SCOPED_TRACE("no archive visibility delay");
-        FetchKeeper keeper(chl::IngestMode::Reject, GetParam());
+        FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
         ASSERT_NO_FATAL_FAILURE(shipLateChunk(keeper));
         {
             SCOPED_TRACE("receipt not written");

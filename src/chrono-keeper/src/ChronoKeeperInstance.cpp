@@ -38,6 +38,7 @@ using namespace std::chrono_literals;
 
 static void log_ingest_summary(char const* reason,
                                chl::KeeperIngestCounters::Snapshot const& snapshot,
+                               uint64_t slot_waits,
                                chl::KeeperIngestCounters::Snapshot const* previous = nullptr)
 {
     auto const selected = snapshot.summaryStories(previous);
@@ -52,7 +53,7 @@ static void log_ingest_summary(char const* reason,
     auto const& other = snapshot.other_stories;
     LOG_INFO("[ChronoKeeper] Ingest counts ({}) admitted={} too_late={} too_early={} late_merges={} discards={} "
              "affected_stories={} omitted_stories={}{} "
-             "other_stories={admitted:{} too_late:{} too_early:{} late_merges:{} discards:{}}",
+             "other_stories={admitted:{} too_late:{} too_early:{} late_merges:{} discards:{}} slot_waits={}",
              reason,
              totals.admitted,
              totals.too_late,
@@ -66,7 +67,8 @@ static void log_ingest_summary(char const* reason,
              other.too_late,
              other.too_early,
              other.late_merges,
-             other.discards);
+             other.discards,
+             slot_waits);
 }
 
 // The file a keeper with the WAL on leaves in its WAL directory when it exits:
@@ -197,7 +199,7 @@ static std::unique_ptr<chl::KeeperWal> start_keeper_wal(chl::WalConf const& wal_
                 file->stop();
         }
     } floorWriter;
-    if(admission.mode() == chl::IngestMode::Reject)
+    if(admission.mode() == chl::IngestWindowMode::Reject)
     {
         if(!floor_file.restore(wal->fileSink(), admission))
             return nullptr;
@@ -311,17 +313,6 @@ void request_stop(int)
     if(stop_requests < SIG_ATOMIC_MAX)
         ++stop_requests;
 }
-chl::IngestMode ingestModeOf(chl::IngestWindowMode mode)
-{
-    switch(mode)
-    {
-        case chl::IngestWindowMode::Off:
-            return chl::IngestMode::Off;
-        case chl::IngestWindowMode::Reject:
-        default:
-            return chl::IngestMode::Reject;
-    }
-}
 uint64_t nanosecondsOf(int secs)
 {
     return static_cast<uint64_t>(
@@ -363,7 +354,7 @@ struct KeeperData
                 c.DATA_STORE_ADMIN_SERVICE_CONF.IP,
                 c.DATA_STORE_ADMIN_SERVICE_CONF.BASE_PORT,
                 c.DATA_STORE_ADMIN_SERVICE_CONF.SERVICE_PROVIDER_ID)
-        , admission(ingestModeOf(c.DATA_STORE_CONF.ingest_window_mode),
+        , admission(c.DATA_STORE_CONF.ingest_window_mode,
                     nanosecondsOf(c.DATA_STORE_CONF.ingest_late_bound_secs),
                     nanosecondsOf(c.DATA_STORE_CONF.ingest_early_bound_secs))
         , admissionFloorFile(c.WAL_CONF.enabled,
@@ -432,7 +423,7 @@ int main(int argc, char** argv)
              conf.DATA_STORE_CONF.ingest_late_bound_secs,
              conf.DATA_STORE_CONF.ingest_early_bound_secs,
              data->admission.floor());
-    if(data->admission.mode() == chl::IngestMode::Reject)
+    if(data->admission.mode() == chl::IngestWindowMode::Reject)
         LOG_INFO("[ChronoKeeperInstance] Keeper chunk sealing follows the admission floor. "
                  "acceptance_window_secs is unused for sealing.");
     auto generation = std::make_shared<rpc::NativeProcessGeneration>(4);
@@ -638,6 +629,7 @@ int main(int argc, char** argv)
         auto nextStats = rpc::RpcDeadline::Clock::now();
         auto nextIngestSummary = nextStats + 1min;
         chl::KeeperIngestCounters::Snapshot lastIngestSummary;
+        uint64_t lastSlotWaits = 0;
         while(!stop_requests)
         {
             publisher->pump(*runtimes[1], startup, data);
@@ -668,10 +660,12 @@ int main(int argc, char** argv)
             if(now >= nextIngestSummary)
             {
                 auto snapshot = data->ingestion.ingestCounters().snapshot();
-                if(!(snapshot.totals == lastIngestSummary.totals))
+                auto const slot_waits = data->admission.counts().slot_waits;
+                if(!(snapshot.totals == lastIngestSummary.totals) || slot_waits != lastSlotWaits)
                 {
-                    log_ingest_summary("periodic", snapshot, &lastIngestSummary);
+                    log_ingest_summary("periodic", snapshot, slot_waits, &lastIngestSummary);
                     lastIngestSummary = std::move(snapshot);
+                    lastSlotWaits = slot_waits;
                 }
                 nextIngestSummary = now + 1min;
             }
@@ -913,7 +907,9 @@ int main(int argc, char** argv)
         {
             lifecycle.stopped();
             data->ingestion.shutDown();
-            log_ingest_summary("exit", data->ingestion.ingestCounters().snapshot());
+            log_ingest_summary("exit",
+                               data->ingestion.ingestCounters().snapshot(),
+                               data->admission.counts().slot_waits);
             return exitCode;
         }
         lifecycle.draining();

@@ -75,7 +75,7 @@ uint64_t keeperWallTimeNs()
     return now + static_cast<uint64_t>(offset) * nsPerSecond;
 }
 
-AdmissionWindow::AdmissionWindow(IngestMode mode, uint64_t late_ns, uint64_t early_ns, Clock clock_source)
+AdmissionWindow::AdmissionWindow(IngestWindowMode mode, uint64_t late_ns, uint64_t early_ns, Clock clock_source)
     : ingestMode(mode)
     , lateNs(late_ns)
     , earlyNs(early_ns)
@@ -152,22 +152,18 @@ std::pair<Admission, AdmissionWindow::Ticket> AdmissionWindow::check(uint64_t ev
     auto result = Admission::Admitted;
     if(event_time < lower)
     {
-        tooLate.fetch_add(1, std::memory_order_relaxed);
         result = Admission::TooLate;
     }
     else if(event_time > upper)
     {
-        tooEarly.fetch_add(1, std::memory_order_relaxed);
         result = Admission::TooEarly;
     }
 
     if(classification)
         *classification = result;
-    if(ingestMode == IngestMode::Off)
+    if(ingestMode == IngestWindowMode::Off)
         result = Admission::Admitted;
-    if(result == Admission::Admitted)
-        admitted.fetch_add(1, std::memory_order_relaxed);
-    if(ingestMode == IngestMode::Off || result != Admission::Admitted)
+    if(ingestMode == IngestWindowMode::Off || result != Admission::Admitted)
         ticket.release();
     return {result, std::move(ticket)};
 }
@@ -205,12 +201,6 @@ uint64_t AdmissionWindow::raiseFloorAtLeast(uint64_t observed, uint64_t at_least
     return observed;
 }
 
-AdmissionWindow::Counts AdmissionWindow::counts() const
-{
-    return {admitted.load(std::memory_order_relaxed),
-            tooLate.load(std::memory_order_relaxed),
-            tooEarly.load(std::memory_order_relaxed),
-            slotWaits.load(std::memory_order_relaxed)};
-}
+AdmissionWindow::Counts AdmissionWindow::counts() const { return {slotWaits.load(std::memory_order_relaxed)}; }
 
 } // namespace chronolog

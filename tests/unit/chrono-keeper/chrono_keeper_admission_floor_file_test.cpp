@@ -54,7 +54,7 @@ protected:
 
     int reserveAt(AdmissionFloorFile& file, WalFileSink& writer, uint64_t floor)
     {
-        AdmissionWindow window(IngestMode::Reject, 0, 0, [floor] { return floor; });
+        AdmissionWindow window(IngestWindowMode::Reject, 0, 0, [floor] { return floor; });
         return file.reserve(writer, window);
     }
 
@@ -82,7 +82,7 @@ TEST_F(AdmissionFloorFileTest, WritesAndReadsBackReservation)
     EXPECT_EQ(readRaw(path).size(), 12u);
     EXPECT_FALSE(std::filesystem::exists(directory / "admission_floor.partial"));
 
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 104 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 104 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     ASSERT_TRUE(restart.restore(*sink, window));
     EXPECT_EQ(window.floor(), reservedFloor);
@@ -95,7 +95,7 @@ TEST_F(AdmissionFloorFileTest, RestartRejectsBelowReservationAfterClockMovesBack
     ASSERT_EQ(reserveAt(writer, *sink, 98 * second), 0);
 
     uint64_t now = 43 * second; // The pre-restart clock was 103 s.
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&] { return now; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [&] { return now; });
     AdmissionFloorFile restart(true, gateEnd);
     ASSERT_TRUE(restart.restore(*sink, window));
     EXPECT_EQ(restart.ceiling(start), reservedFloor);
@@ -114,7 +114,7 @@ TEST_F(AdmissionFloorFileTest, BadCrcIsMovedAsideAndFreshReservationWaitsForGate
     bytes.back() ^= 1;
     std::ofstream(path, std::ios::binary).write(bytes.data(), bytes.size());
 
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     ASSERT_TRUE(restart.restore(*sink, window));
     EXPECT_FALSE(std::filesystem::exists(path));
@@ -129,7 +129,7 @@ TEST_F(AdmissionFloorFileTest, BadCrcIsMovedAsideAndFreshReservationWaitsForGate
 TEST_F(AdmissionFloorFileTest, ShortFileIsMovedAsideAndGateWaitsForReservation)
 {
     std::ofstream(path) << "short";
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     ASSERT_TRUE(restart.restore(*sink, window));
     EXPECT_FALSE(std::filesystem::exists(path));
@@ -139,7 +139,7 @@ TEST_F(AdmissionFloorFileTest, ShortFileIsMovedAsideAndGateWaitsForReservation)
 
 TEST_F(AdmissionFloorFileTest, MissingFileKeepsGateClosedForLateBound)
 {
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile fresh(true, gateEnd);
     ASSERT_TRUE(fresh.restore(*sink, window));
     EXPECT_EQ(window.floor(), 45 * second);
@@ -161,7 +161,7 @@ TEST_F(AdmissionFloorFileTest, WalOffOpensGateWithoutAFile)
 TEST_F(AdmissionFloorFileTest, ReservationMovesAheadOfTheFloorWithoutRaisingIt)
 {
     uint64_t now = 51 * second;
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&] { return now; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [&] { return now; });
     AdmissionFloorFile writer(true, gateEnd);
     ASSERT_EQ(writer.reserve(*sink, window), 0);
     EXPECT_EQ(writer.ceiling(gateEnd), 48 * second);
@@ -181,7 +181,7 @@ TEST_F(AdmissionFloorFileTest, ReservationMovesAheadOfTheFloorWithoutRaisingIt)
 TEST_F(AdmissionFloorFileTest, RepeatedRestartsAtOneClockKeepTheReservation)
 {
     uint64_t now = 100 * second;
-    AdmissionWindow first(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+    AdmissionWindow first(IngestWindowMode::Reject, 5 * second, 30 * second, [&now] { return now; });
     AdmissionFloorFile fresh(true, gateEnd);
     ASSERT_TRUE(fresh.restore(*sink, first));
     ASSERT_EQ(fresh.reserve(*sink, first), 0);
@@ -193,7 +193,7 @@ TEST_F(AdmissionFloorFileTest, RepeatedRestartsAtOneClockKeepTheReservation)
     for(int restart = 1; restart <= 4; ++restart)
     {
         SCOPED_TRACE(restart);
-        AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+        AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [&now] { return now; });
         AdmissionFloorFile file(true, gateEnd);
         ASSERT_TRUE(file.restore(*sink, window));
         EXPECT_EQ(file.ceiling(start), 97 * second);
@@ -206,7 +206,7 @@ TEST_F(AdmissionFloorFileTest, RepeatedRestartsAtOneClockKeepTheReservation)
     }
 
     // The reservation moves again once the clock-based floor plus 2 s passes it.
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [&now] { return now; });
     AdmissionFloorFile file(true, gateEnd);
     ASSERT_TRUE(file.restore(*sink, window));
     EXPECT_EQ(file.ceiling(start), 97 * second);
@@ -242,7 +242,7 @@ TEST_F(AdmissionFloorFileTest, RestoreRefusesAReadError)
         int readFile(std::string const&, std::string&) override { return EACCES; }
     };
     UnreadableFloorFile fault(std::move(sink));
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     EXPECT_FALSE(restart.restore(fault, window));
     EXPECT_EQ(window.floor(), 45 * second);
@@ -253,7 +253,7 @@ TEST_F(AdmissionFloorFileTest, RestoreRefusesWhenCorruptFileCannotMoveAside)
 {
     ASSERT_TRUE(std::filesystem::create_directory(directory / "admission_floor.corrupt"));
     std::ofstream(path) << "short";
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     EXPECT_FALSE(restart.restore(*sink, window));
     EXPECT_EQ(readRaw(path), "short");
@@ -269,7 +269,7 @@ TEST_F(AdmissionFloorFileTest, RestoreRefusesWhenDirectorySyncFailsAfterARename)
     fault.failDirectorySyncsWith(EIO);
     ASSERT_EQ(reserveAt(writer, fault, 101 * second), EIO);
 
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     EXPECT_FALSE(restart.restore(fault, window));
     EXPECT_EQ(window.floor(), 45 * second);
@@ -311,7 +311,7 @@ TEST_F(AdmissionFloorFileTest, NativeWriterKeepsOldCeilingWhileFileSyncIsHeld)
     FaultInjectingWalFileSink fault(std::move(sink));
     AdmissionFloorFile writer(true, gateEnd);
     ASSERT_EQ(reserveAt(writer, fault, 98 * second), 0);
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [] { return 106 * second; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [] { return 106 * second; });
     ASSERT_TRUE(writer.restore(fault, window));
     ASSERT_EQ(writer.ceiling(start), reservedFloor);
 
@@ -346,7 +346,7 @@ TEST_F(AdmissionFloorFileTest, IngestModeOffSkipsFloorFile)
     ASSERT_EQ(reserveAt(writer, *sink, 98 * second), 0);
     auto const bytes = readRaw(path);
 
-    AdmissionWindow window(IngestMode::Off, 5 * second, 30 * second, [] { return 50 * second; });
+    AdmissionWindow window(IngestWindowMode::Off, 5 * second, 30 * second, [] { return 50 * second; });
     AdmissionFloorFile restart(true, gateEnd);
     ASSERT_TRUE(restart.restore(*sink, window));
     EXPECT_EQ(window.floor(), 45 * second);
@@ -367,7 +367,7 @@ TEST_F(AdmissionFloorFileTest, SealedFrontierUsesTheRestoredCeilingAndRestartGat
 
     thallium::abt argobots;
     uint64_t now = 104 * second;
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second, [&now] { return now; });
     IngestionQueue ingress;
     StoryChunkExtractionQueue extraction;
     KeeperChunkRetentionStore retention(extraction, 1);
@@ -423,7 +423,7 @@ TEST_F(KeeperClockOffsetTest, StartupReadsOffsetOnceAndDefaultWindowUsesIt)
     ASSERT_TRUE(configureKeeperTestClockOffset(offset));
     ASSERT_EQ(offset, -60);
     ASSERT_EQ(::setenv("CHRONOLOG_KEEPER_TEST_CLOCK_OFFSET_SECS", "+45", 1), 0);
-    AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second);
+    AdmissionWindow window(IngestWindowMode::Reject, 5 * second, 30 * second);
     auto after = std::chrono::system_clock::now();
     auto ns = [](auto time)
     {

@@ -594,7 +594,7 @@ stop_phase() {
 # keeper wrote none
 summary_totals() {
     grep -h 'Ingest counts (exit) ' "$PHASE_DIR/logs/chrono-keeper-$1.log" 2> /dev/null | tail -1 |
-        sed -n 's/.*Ingest counts (exit) admitted=\([0-9]*\) too_late=\([0-9]*\) too_early=\([0-9]*\) late_merges=\([0-9]*\).*/\1 \2 \3 \4/p'
+        sed -n 's/.*Ingest counts (exit) admitted=\([0-9]*\) too_late=\([0-9]*\) too_early=\([0-9]*\) late_merges=\([0-9]*\).* slot_waits=[0-9][0-9]*$/\1 \2 \3 \4/p'
 }
 
 keeper_sent() { # <keeper> <code>: sends to that keeper, either mode, answered <code>

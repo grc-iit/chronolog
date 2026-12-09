@@ -125,8 +125,8 @@ public:
                   log_event.index(),
                   log_event.getRecord());
         // The window decides before anything is queued, so a refused event is
-        // never stored; the window counts refusals, and nothing is logged per
-        // event. An admitted event's ticket keeps its registration, which a
+        // never stored; the handler records each decision in KeeperIngestCounters,
+        // and nothing is logged per event. An admitted event's ticket keeps its registration, which a
         // seal pass reads, until ingestLogEvent has queued the event on its
         // story's handle or as an orphan; it is released before the answer.
         // Under Off the check admits every event and the ticket is already
@@ -145,8 +145,7 @@ public:
                 theIngestionQueue.ingestLogEvent(log_event);
             }
             else
-                answer = admission == Admission::TooLate ? chronolog::CL_ERR_EVENT_TOO_LATE
-                                                         : chronolog::CL_ERR_EVENT_TOO_EARLY;
+                answer = admissionStatus(admission);
         }
         rpc::respond(request, answer);
     }

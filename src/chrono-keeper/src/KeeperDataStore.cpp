@@ -131,9 +131,9 @@ chronolog::KeeperStoryPipeline* chronolog::KeeperDataStore::addStoryPipeline(std
     std::unique_ptr<chl::KeeperStoryPipeline> pipeline;
     try
     {
-        const auto mode = usesAdmissionWindow() ? IngestMode::Reject : IngestMode::Off;
+        const auto mode = usesAdmissionWindow() ? IngestWindowMode::Reject : IngestWindowMode::Off;
         uint64_t initialFrontier = 0;
-        if(mode == IngestMode::Reject)
+        if(mode == IngestWindowMode::Reject)
         {
             // Preserve claims made before this pipeline existed, even if its
             // timeline starts earlier.

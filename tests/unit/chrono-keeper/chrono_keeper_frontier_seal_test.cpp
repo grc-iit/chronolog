@@ -75,7 +75,7 @@ protected:
 
     thallium::abt argobots;
     std::atomic<uint64_t> now{start};
-    chl::AdmissionWindow window{chl::IngestMode::Reject, late, early, [this] { return now.load(); }};
+    chl::AdmissionWindow window{chl::IngestWindowMode::Reject, late, early, [this] { return now.load(); }};
     chl::IngestionQueue queue;
     chl::StoryChunkExtractionQueue extraction;
     chl::KeeperChunkRetentionStore tail{extraction, 32, 0, true};
@@ -359,7 +359,7 @@ TEST_F(KeeperFrontierSeal, RejectDiscardsBeforeTimelineStartAndCountsTheEvent)
                                       start,
                                       chunkSeconds,
                                       60,
-                                      chl::IngestMode::Reject,
+                                      chl::IngestWindowMode::Reject,
                                       {},
                                       &queue.ingestCounters());
     std::deque<chl::LogEvent> events{{story, start - 1, 1, 0, "late"}};
@@ -382,7 +382,7 @@ TEST_F(KeeperFrontierSeal, RejectDiscardsBeforeTimelineStartAndCountsTheEvent)
 
 TEST_F(KeeperFrontierSeal, OffStillPrependsWidensAndRetires)
 {
-    chl::AdmissionWindow off(chl::IngestMode::Off, late, early, [this] { return now.load(); });
+    chl::AdmissionWindow off(chl::IngestWindowMode::Off, late, early, [this] { return now.load(); });
     chl::KeeperDataStore offStore{queue, extraction, tail, 4096, chunkSeconds, 0, 300, 300, &off, [this] {
                                       return now.load();
                                   }};
@@ -409,7 +409,7 @@ TEST_F(KeeperFrontierSeal, OffStillPrependsWidensAndRetires)
 // event stamped before that minute. Off must count that event as too late.
 TEST_F(KeeperFrontierSeal, OffRaisesTheFloorOnIdlePassesAsRejectDoes)
 {
-    chl::AdmissionWindow off(chl::IngestMode::Off, late, early, [this] { return now.load(); });
+    chl::AdmissionWindow off(chl::IngestWindowMode::Off, late, early, [this] { return now.load(); });
     chl::KeeperDataStore offStore{queue, extraction, tail, 4096, chunkSeconds, 15, 300, 300, &off, [this] {
                                       return now.load();
                                   }};
@@ -453,7 +453,7 @@ TEST_F(KeeperFrontierSeal, OffPassAtExactDecayTimeSealsTheHeadChunkAndReturns)
                                       start,
                                       chunkSeconds,
                                       graceSeconds,
-                                      chl::IngestMode::Off,
+                                      chl::IngestWindowMode::Off,
                                       {},
                                       &queue.ingestCounters());
     std::deque<chl::LogEvent> events{{story, start + 1, 1, 0, "event"}};

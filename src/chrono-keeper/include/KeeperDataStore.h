@@ -156,7 +156,7 @@ private:
 
     bool usesAdmissionWindow() const
     {
-        return admissionWindow != nullptr && admissionWindow->mode() == IngestMode::Reject;
+        return admissionWindow != nullptr && admissionWindow->mode() == IngestWindowMode::Reject;
     }
     uint64_t wallTimeNs() const;
     uint64_t retirementCutoff(uint64_t stop_time) const;

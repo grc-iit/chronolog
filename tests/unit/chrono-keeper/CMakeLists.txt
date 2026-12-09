@@ -13,7 +13,7 @@ add_executable(keeper_admission_window_test
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
 )
 target_include_directories(keeper_admission_window_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
-target_link_libraries(keeper_admission_window_test PRIVATE GTest::gtest_main thallium)
+target_link_libraries(keeper_admission_window_test PRIVATE GTest::gtest_main chrono_common thallium)
 set_target_properties(keeper_admission_window_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-admission-window)
 gtest_discover_tests(keeper_admission_window_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 20)
 if(CHRONOLOG_INSTALL_TESTS)

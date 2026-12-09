@@ -113,7 +113,7 @@ private:
 // One keeper recording service and the client engine that calls it.
 struct RecordingKeeper
 {
-    RecordingKeeper(chl::IngestMode mode, std::string const& transport)
+    RecordingKeeper(chl::IngestWindowMode mode, std::string const& transport)
         : window(mode, kLate, kEarly, [] { return kNow; })
     {
         ensureLogger();
@@ -225,24 +225,25 @@ class KeeperRecordingServiceWindow: public ::testing::TestWithParam<char const*>
 // One nanosecond below the admission floor is refused and nothing is queued.
 TEST_P(KeeperRecordingServiceWindow, LateEventIsRefusedAndNotQueued)
 {
-    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     EXPECT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 0)), chl::CL_ERR_EVENT_TOO_LATE);
     EXPECT_EQ(keeper.record(eventAt(kStory, 1, 1)), chl::CL_ERR_EVENT_TOO_LATE);
     EXPECT_EQ(keeper.queued(), 0u);
     EXPECT_TRUE(keeper.registrationsSeenAtEnqueue().empty());
-    EXPECT_EQ(keeper.window.counts().too_late, 2u);
-    EXPECT_EQ(keeper.window.counts().admitted, 0u);
+    auto const counts = keeper.queue.ingestCounters().counts(kStory);
+    EXPECT_EQ(counts.too_late, 2u);
+    EXPECT_EQ(counts.admitted, 0u);
     EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
 }
 
 // One nanosecond beyond now + early bound is refused and nothing is queued.
 TEST_P(KeeperRecordingServiceWindow, EarlyEventIsRefusedAndNotQueued)
 {
-    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     EXPECT_EQ(keeper.record(eventAt(kStory, kNow + kEarly + 1, 0)), chl::CL_ERR_EVENT_TOO_EARLY);
     EXPECT_EQ(keeper.queued(), 0u);
     EXPECT_TRUE(keeper.registrationsSeenAtEnqueue().empty());
-    EXPECT_EQ(keeper.window.counts().too_early, 1u);
+    EXPECT_EQ(keeper.queue.ingestCounters().counts(kStory).too_early, 1u);
     EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
 }
 
@@ -251,7 +252,7 @@ TEST_P(KeeperRecordingServiceWindow, EarlyEventIsRefusedAndNotQueued)
 // in between change nothing.
 TEST_P(KeeperRecordingServiceWindow, EventsInsideTheWindowAreQueued)
 {
-    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     EXPECT_EQ(keeper.record(eventAt(kStory, kFloor, 0)), chl::CL_SUCCESS);
     EXPECT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 1)), chl::CL_ERR_EVENT_TOO_LATE);
     EXPECT_EQ(keeper.record(eventAt(kStory, kNow, 2)), chl::CL_SUCCESS);
@@ -262,7 +263,7 @@ TEST_P(KeeperRecordingServiceWindow, EventsInsideTheWindowAreQueued)
     EXPECT_EQ(keeper.active[1].time(), kNow);
     EXPECT_EQ(keeper.active[2].time(), kNow + kEarly);
     EXPECT_EQ(keeper.registrationsSeenAtEnqueue(), std::vector<uint64_t>(3, kFloor));
-    EXPECT_EQ(keeper.window.counts().admitted, 3u);
+    EXPECT_EQ(keeper.queue.ingestCounters().counts(kStory).admitted, 3u);
     EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
 }
 
@@ -272,7 +273,7 @@ TEST_P(KeeperRecordingServiceWindow, EventsInsideTheWindowAreQueued)
 // the answer reaches the client.
 TEST_P(KeeperRecordingServiceWindow, RegistrationIsLiveUntilTheEventIsQueued)
 {
-    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     RecordingKeeper::HeldRecord held(keeper, eventAt(kStory, kNow, 0));
     ASSERT_TRUE(keeper.gate.enteredWithin(std::chrono::seconds(10)));
     EXPECT_EQ(keeper.window.lowestRegistered(), kFloor);
@@ -288,7 +289,7 @@ TEST_P(KeeperRecordingServiceWindow, RegistrationIsLiveUntilTheEventIsQueued)
 // orphan queue only if the window admits it, with its registration live.
 TEST_P(KeeperRecordingServiceWindow, OrphanEventsAreChecked)
 {
-    RecordingKeeper keeper(chl::IngestMode::Reject, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     EXPECT_EQ(keeper.record(eventAt(kOrphanStory, kFloor - 1, 0)), chl::CL_ERR_EVENT_TOO_LATE);
     EXPECT_EQ(keeper.record(eventAt(kOrphanStory, kNow + kEarly + 1, 1)), chl::CL_ERR_EVENT_TOO_EARLY);
     EXPECT_TRUE(keeper.queue.orphanStoryIds().empty());
@@ -296,9 +297,6 @@ TEST_P(KeeperRecordingServiceWindow, OrphanEventsAreChecked)
     EXPECT_EQ(keeper.orphans(kOrphanStory), 1u);
     EXPECT_EQ(keeper.queued(), 0u);
     EXPECT_EQ(keeper.registrationsSeenAtEnqueue(), std::vector<uint64_t>(1, kFloor));
-    EXPECT_EQ(keeper.window.counts().too_late, 1u);
-    EXPECT_EQ(keeper.window.counts().too_early, 1u);
-    EXPECT_EQ(keeper.window.counts().admitted, 1u);
     auto const story_counts = keeper.queue.ingestCounters().counts(kOrphanStory);
     EXPECT_EQ(story_counts.admitted, 1u);
     EXPECT_EQ(story_counts.too_late, 1u);
@@ -309,7 +307,7 @@ TEST_P(KeeperRecordingServiceWindow, OrphanEventsAreChecked)
 // registration before the enqueue, and counts what Reject would have refused.
 TEST_P(KeeperRecordingServiceWindow, OffAdmitsEverything)
 {
-    RecordingKeeper keeper(chl::IngestMode::Off, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Off, GetParam());
     EXPECT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 0)), chl::CL_SUCCESS);
     EXPECT_EQ(keeper.record(eventAt(kStory, 1, 1)), chl::CL_SUCCESS);
     EXPECT_EQ(keeper.record(eventAt(kStory, kNow, 2)), chl::CL_SUCCESS);
@@ -318,14 +316,16 @@ TEST_P(KeeperRecordingServiceWindow, OffAdmitsEverything)
     EXPECT_EQ(keeper.queued(), 4u);
     EXPECT_EQ(keeper.orphans(kOrphanStory), 1u);
     EXPECT_EQ(keeper.registrationsSeenAtEnqueue(), std::vector<uint64_t>(5, kNoRegistration));
-    EXPECT_EQ(keeper.window.counts().admitted, 5u);
-    EXPECT_EQ(keeper.window.counts().too_late, 3u);
-    EXPECT_EQ(keeper.window.counts().too_early, 1u);
+    auto const story = keeper.queue.ingestCounters().counts(kStory);
+    auto const orphan = keeper.queue.ingestCounters().counts(kOrphanStory);
+    EXPECT_EQ(story.admitted + orphan.admitted, 5u);
+    EXPECT_EQ(story.too_late + orphan.too_late, 3u);
+    EXPECT_EQ(story.too_early + orphan.too_early, 1u);
 }
 
 TEST_P(KeeperRecordingServiceWindow, AggregatesWouldBeRefusalsAndDiscardsByStory)
 {
-    RecordingKeeper keeper(chl::IngestMode::Off, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Off, GetParam());
     ASSERT_EQ(keeper.record(eventAt(kStory, kFloor - 1, 0)), chl::CL_SUCCESS);
     ASSERT_EQ(keeper.record(eventAt(kStory, kNow, 1)), chl::CL_SUCCESS);
     ASSERT_EQ(keeper.record(eventAt(kOrphanStory, kNow + kEarly + 1, 2)), chl::CL_SUCCESS);
@@ -445,7 +445,7 @@ TEST(KeeperIngestCounters, PeriodicSummaryRanksNewProblemsAndExitRanksCumulative
 // handler held right before the enqueue holds no registration.
 TEST_P(KeeperRecordingServiceWindow, OffHoldsNoRegistrationWhileQueueing)
 {
-    RecordingKeeper keeper(chl::IngestMode::Off, GetParam());
+    RecordingKeeper keeper(chl::IngestWindowMode::Off, GetParam());
     RecordingKeeper::HeldRecord held(keeper, eventAt(kStory, kFloor - 1, 0));
     ASSERT_TRUE(keeper.gate.enteredWithin(std::chrono::seconds(10)));
     EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);

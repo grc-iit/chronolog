@@ -202,7 +202,7 @@ protected:
     }
 
     // these tests record no events
-    chl::AdmissionWindow admissionWindow{chl::IngestMode::Off, 0, 0};
+    chl::AdmissionWindow admissionWindow{chl::IngestWindowMode::Off, 0, 0};
     chl::IngestionQueue ingestionQueue;
     chl::StoryChunkExtractionQueue extractionQueue;
     chl::KeeperChunkRetentionStore retentionStore{extractionQueue, 0};

@@ -79,7 +79,7 @@ protected:
 
     thallium::abt argobots;
     std::atomic<uint64_t> now{start + late};
-    chl::AdmissionWindow window{chl::IngestMode::Reject, late, early, [this] { return now.load(); }};
+    chl::AdmissionWindow window{chl::IngestWindowMode::Reject, late, early, [this] { return now.load(); }};
     chl::IngestionQueue queue;
     chl::StoryChunkExtractionQueue extraction;
     chl::KeeperChunkRetentionStore tail{extraction, 1};
@@ -211,7 +211,7 @@ TEST_F(KeeperSealedFrontier, DestroyDropsRetainedEventsAndKeepsReportedBound)
 
 TEST_F(KeeperSealedFrontier, OffReturnsNoClaim)
 {
-    chl::AdmissionWindow off(chl::IngestMode::Off, late, early, [this] { return now.load(); });
+    chl::AdmissionWindow off(chl::IngestWindowMode::Off, late, early, [this] { return now.load(); });
     chl::KeeperDataStore offStore(queue, extraction, tail, 4096, 10, 0, 300, 300, &off, [this] { return now.load(); });
     EXPECT_EQ(offStore.sealedFrontier(story), 0u);
 }
@@ -257,7 +257,7 @@ struct SealBoundProbe
                    chl::IngestionQueue& queue,
                    chl::StoryChunkExtractionQueue& extraction,
                    chl::KeeperChunkRetentionStore& tail)
-        : window(chl::IngestMode::Reject,
+        : window(chl::IngestWindowMode::Reject,
                  late,
                  early,
                  [&]

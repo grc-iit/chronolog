@@ -40,7 +40,7 @@ uint64_t readLittleEndian(unsigned char const* bytes, std::size_t size)
 
 bool AdmissionFloorFile::restore(WalFileSink& sink, AdmissionWindow& window)
 {
-    if(!theWalEnabled || window.mode() == IngestMode::Off)
+    if(!theWalEnabled || window.mode() == IngestWindowMode::Off)
         return true;
 
     std::string bytes;
@@ -94,7 +94,7 @@ AdmissionFloorFile::~AdmissionFloorFile() { stop(); }
 
 void AdmissionFloorFile::start(WalFileSink& sink, AdmissionWindow& window, std::string directory)
 {
-    if(!theWalEnabled || window.mode() == IngestMode::Off)
+    if(!theWalEnabled || window.mode() == IngestWindowMode::Off)
         return;
 
     theStopping = false;
@@ -157,7 +157,7 @@ void AdmissionFloorFile::stop()
 
 int AdmissionFloorFile::reserve(WalFileSink& sink, AdmissionWindow& window)
 {
-    if(!theWalEnabled || window.mode() == IngestMode::Off)
+    if(!theWalEnabled || window.mode() == IngestWindowMode::Off)
         return 0;
 
     // Reserve ahead of the clock-based floor, not the admission floor. After a
