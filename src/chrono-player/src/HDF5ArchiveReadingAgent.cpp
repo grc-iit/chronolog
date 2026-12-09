@@ -418,13 +418,16 @@ int chronolog::HDF5ArchiveReadingAgent::initialize()
     return CL_SUCCESS;
 }
 
-int chronolog::HDF5ArchiveReadingAgent::readArchivedStory(const ChronicleName& chronicleName,
-                                                          const StoryName& storyName,
-                                                          uint64_t startTime,
-                                                          uint64_t endTime,
-                                                          std::list<StoryChunk*>& listOfChunks)
+chronolog::HDF5ArchiveReadingAgent::BoundedReadResult
+chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chronicleName,
+                                                       const StoryName& storyName,
+                                                       uint64_t startTime,
+                                                       uint64_t endTime,
+                                                       std::list<StoryChunk*>& listOfChunks,
+                                                       std::optional<std::size_t> maxEvents,
+                                                       EventPredicate const* predicate)
 {
-    std::vector<std::string> files_to_read;
+    std::vector<PlannedRange> ranges_to_read;
     // a manifest that could not be read in full may hide files of the range
     bool index_complete = true;
     {
@@ -434,7 +437,7 @@ int chronolog::HDF5ArchiveReadingAgent::readArchivedStory(const ChronicleName& c
         {
             // the player cannot tell what is archived, so "nothing" would be a guess
             LOG_ERROR("[HDF5ArchiveReadingAgent] The archive directory {} does not exist", archive_path_);
-            return CL_ERR_UNKNOWN;
+            return BoundedReadResult{CL_ERR_UNKNOWN, startTime};
         }
         index_complete = refreshFromManifest();
 
@@ -452,16 +455,28 @@ int chronolog::HDF5ArchiveReadingAgent::readArchivedStory(const ChronicleName& c
                 {
                     break;
                 }
-                if(range.end > startTime)
+                if(range.end > startTime && !range.files.empty())
                 {
-                    for(RecordedFile const& file: range.files) { files_to_read.push_back(file.path); }
+                    PlannedRange planned;
+                    planned.start = start;
+                    planned.files.reserve(range.files.size());
+                    for(RecordedFile const& file: range.files) { planned.files.push_back(file.path); }
+                    ranges_to_read.push_back(std::move(planned));
                 }
             }
         }
     }
 
+    if(maxEvents.has_value() && !index_complete)
+    {
+        return BoundedReadResult{CL_ERR_UNKNOWN, startTime};
+    }
+
+    std::size_t total_files = 0;
+    for(PlannedRange const& range: ranges_to_read) { total_files += range.files.size(); }
+
     LOG_DEBUG("[HDF5ArchiveReadingAgent] Reading {} archive file(s) for story {}-{} range {}-{}",
-              files_to_read.size(),
+              total_files,
               chronicleName,
               storyName,
               formatWithCommas(startTime),
@@ -470,23 +485,91 @@ int chronolog::HDF5ArchiveReadingAgent::readArchivedStory(const ChronicleName& c
     // a file that cannot be read leaves its events out of the replay, so the
     // range comes back as an error even though the readable files are returned
     int read_status = index_complete ? CL_SUCCESS : CL_ERR_UNKNOWN;
-    for(std::string const& file: files_to_read)
+    uint64_t stop_point = endTime;
+    std::size_t accepted_events = 0;
+
+    for(PlannedRange const& range: ranges_to_read)
     {
-        std::error_code ec;
-        if(!fs::exists(file, ec) && !ec)
+        // Stop only once every range starting at or below startTime has been
+        // read, so a bounded read never returns stop_point <= startTime.
+        if(maxEvents.has_value() && range.start > startTime && accepted_events >= *maxEvents)
         {
-            // Deleted with its story, and the deletion's record is not in yet.
-            // Kept in the index all the same: the deletion's record, which
-            // can arrive after the files are gone, removes it.
-            LOG_DEBUG("[HDF5ArchiveReadingAgent] {} no longer exists; skipping it", file);
-            continue;
+            stop_point = range.start;
+            break;
         }
-        if(readStoryChunkFile(chronicleName, storyName, startTime, endTime, listOfChunks, file) < 0)
+
+        for(std::string const& file: range.files)
         {
-            read_status = CL_ERR_UNKNOWN;
+            std::error_code ec;
+            if(!fs::exists(file, ec) && !ec)
+            {
+                // Deleted with its story, and the deletion's record is not in yet.
+                // Kept in the index all the same: the deletion's record, which
+                // can arrive after the files are gone, removes it.
+                LOG_DEBUG("[HDF5ArchiveReadingAgent] {} no longer exists; skipping it", file);
+                continue;
+            }
+            std::size_t const chunks_before = listOfChunks.size();
+            if(readStoryChunkFile(chronicleName, storyName, startTime, endTime, listOfChunks, file) < 0)
+            {
+                read_status = CL_ERR_UNKNOWN;
+                if(maxEvents.has_value())
+                {
+                    return BoundedReadResult{CL_ERR_UNKNOWN, startTime};
+                }
+                continue;
+            }
+            if(maxEvents.has_value() && listOfChunks.size() > chunks_before)
+            {
+                StoryChunk const* const chunk = listOfChunks.back();
+                if(predicate == nullptr || !(*predicate))
+                {
+                    accepted_events += static_cast<std::size_t>(chunk->getEventCount());
+                }
+                else
+                {
+                    for(auto it = chunk->begin(); it != chunk->end(); ++it)
+                    {
+                        if((*predicate)(it->second))
+                        {
+                            ++accepted_events;
+                        }
+                    }
+                }
+            }
         }
     }
-    return read_status;
+
+    if(read_status != CL_SUCCESS)
+    {
+        stop_point = startTime;
+    }
+    return BoundedReadResult{read_status, stop_point};
+}
+
+int chronolog::HDF5ArchiveReadingAgent::readArchivedStory(const ChronicleName& chronicleName,
+                                                          const StoryName& storyName,
+                                                          uint64_t startTime,
+                                                          uint64_t endTime,
+                                                          std::list<StoryChunk*>& listOfChunks)
+{
+    return readArchivedRanges(chronicleName, storyName, startTime, endTime, listOfChunks, std::nullopt, nullptr).status;
+}
+
+chronolog::HDF5ArchiveReadingAgent::BoundedReadResult
+chronolog::HDF5ArchiveReadingAgent::readArchivedStoryBounded(const ChronicleName& chronicleName,
+                                                             const StoryName& storyName,
+                                                             uint64_t startTime,
+                                                             uint64_t endTime,
+                                                             std::list<StoryChunk*>& listOfChunks,
+                                                             std::size_t maxEvents,
+                                                             EventPredicate const& predicate)
+{
+    if(startTime >= endTime)
+    {
+        return BoundedReadResult{CL_ERR_INVALID_ARG, startTime};
+    }
+    return readArchivedRanges(chronicleName, storyName, startTime, endTime, listOfChunks, maxEvents, &predicate);
 }
 
 } // namespace chronolog

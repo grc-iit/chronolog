@@ -1,18 +1,22 @@
 #ifndef CHRONOLOG_HDF5ARCHIVEREADINGAGENT_H
 #define CHRONOLOG_HDF5ARCHIVEREADINGAGENT_H
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <ArchiveManifest.h>
 #include <chrono_monitor.h>
+#include <chronolog_errcode.h>
 #include <StoryChunk.h>
 
 namespace fs = std::filesystem;
@@ -58,6 +62,50 @@ public:
     // skipped and not an error.
     int readArchivedStory(const ChronicleName&, const StoryName&, uint64_t, uint64_t, std::list<StoryChunk*>&);
 
+    using EventPredicate = std::function<bool(LogEvent const&)>;
+
+    struct BoundedReadResult
+    {
+        int status = CL_SUCCESS;
+        uint64_t stop_point = 0;
+    };
+
+    // Bounded variant of readArchivedStory for [startTime, endTime).
+    //
+    // When startTime >= endTime, returns {CL_ERR_INVALID_ARG, startTime} at
+    // once without touching the manifest index or reading any file.
+    //
+    // Finds the same recorded ranges as readArchivedStory (with its max_span
+    // look-back before startTime and skipping ranges ending at or below
+    // startTime), and reads them in ascending start-time order, reading all
+    // files sharing a start time together, each whole up to endTime. A read
+    // file whose own range extends past stop_point may therefore contribute
+    // events in [stop_point, endTime) to listOfChunks; the caller clips at
+    // stop_point.
+    //
+    // After each start time, counts the events read so far in
+    // [startTime, endTime) that predicate accepts (an empty predicate accepts
+    // all events in the range), and stops once that count reaches maxEvents --
+    // but never before every range whose start time is at or below startTime
+    // has been read, so a successful read with startTime < endTime always
+    // gives stop_point > startTime.
+    //
+    // The caller owns every StoryChunk appended to listOfChunks, on success
+    // and on error. On CL_SUCCESS, stop_point is the start time of the first
+    // recorded range not read, or endTime when every range was read (including
+    // when there are none). On a file read error, an incomplete manifest read,
+    // or a missing archive directory, returns the error with
+    // stop_point = startTime; listOfChunks holds whatever the readable files
+    // gave before the failure, while stop_point = startTime claims none of it.
+    // A file removed since it was recorded is skipped and is not an error.
+    BoundedReadResult readArchivedStoryBounded(const ChronicleName& chronicleName,
+                                               const StoryName& storyName,
+                                               uint64_t startTime,
+                                               uint64_t endTime,
+                                               std::list<StoryChunk*>& listOfChunks,
+                                               std::size_t maxEvents,
+                                               EventPredicate const& predicate = {});
+
 private:
     // One file the manifest recorded: where it is, and the logs that recorded
     // it (ids into manifest_tails_). Graphers never publish the same name (see
@@ -86,6 +134,20 @@ private:
     };
 
     using StoryKey = std::pair<ChronicleName, StoryName>;
+
+    struct PlannedRange
+    {
+        uint64_t start = 0;
+        std::vector<std::string> files;
+    };
+
+    BoundedReadResult readArchivedRanges(const ChronicleName& chronicleName,
+                                         const StoryName& storyName,
+                                         uint64_t startTime,
+                                         uint64_t endTime,
+                                         std::list<StoryChunk*>& listOfChunks,
+                                         std::optional<std::size_t> maxEvents,
+                                         EventPredicate const* predicate);
 
     fs::path expandTilde(fs::path path)
     {
