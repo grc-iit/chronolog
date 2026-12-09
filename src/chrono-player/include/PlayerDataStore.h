@@ -76,16 +76,33 @@ public:
                                 std::vector<Event>& events);
 
     // Keeper roster for the story (recording-service identities), delivered
-    // by the visor with every story start and replaced wholesale each time.
-    // The playback service fans replay hot fetches out over it. Mid-story
-    // keeper membership changes do not refresh the roster until the next
-    // story start — documented limitation; a missing keeper only shrinks the
-    // hot set (the archive covers everything below the remaining keepers'
-    // floors).
+    // by the visor with every story start. Each call adds keepers that are
+    // not already in the list, in the order they first appear, and never
+    // removes one. A keeper dropped from a later roster may still hold the
+    // story's chunks and still answers, so a replay keeps fetching from it.
+    // A keeper that left the group never answers. The player cannot tell a
+    // dropped keeper that still answers from one that left, so the list
+    // never shrinks.
     void setStoryKeepers(StoryId const& story_id, std::vector<ServiceId> const& keeper_services)
     {
         std::lock_guard<std::mutex> lock(storyKeeperMutex);
-        storyKeepers[story_id] = keeper_services;
+        auto& roster = storyKeepers[story_id];
+        for(auto const& keeper: keeper_services)
+        {
+            bool present = false;
+            for(auto const& stored: roster)
+            {
+                if(stored == keeper)
+                {
+                    present = true;
+                    break;
+                }
+            }
+            if(!present)
+            {
+                roster.push_back(keeper);
+            }
+        }
     }
 
     std::vector<ServiceId> getStoryKeepers(StoryId const& story_id) const
