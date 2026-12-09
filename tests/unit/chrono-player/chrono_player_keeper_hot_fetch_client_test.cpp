@@ -59,6 +59,7 @@ TEST(HotFetchUnanswered, ReportsZeroFinalBelow)
     chl::HotRangeResponse const response = chl::KeeperHotFetchClient::unansweredResponse();
     EXPECT_FALSE(response.answered);
     EXPECT_EQ(response.final_below, 0u);
+    EXPECT_EQ(response.frontier_state, chl::FrontierState::NONE);
 }
 
 namespace
@@ -105,7 +106,8 @@ void ensureArgobots()
 }
 
 // A keeper that holds every story_range_fetch for kHang (or until released)
-// before answering with a floor that would win the minimum if it were used.
+// before answering with a floor that would win the minimum if it were used,
+// and with a claim the player must not keep for a fetch it gave up on.
 class HungKeeper: public tl::provider<HungKeeper>
 {
 public:
@@ -126,6 +128,7 @@ public:
         chl::HotRangeResponse response;
         response.hot_floor = 0;
         response.final_below = 500;
+        response.frontier_state = chl::FrontierState::CLAIM;
         request.respond(response);
         replies++;
         active--;
@@ -167,7 +170,7 @@ protected:
                 [](chl::ChronicleName const&, chl::StoryName const&, chl::LogEvent const&)
                 { return chl::CL_ERR_DURABILITY_UNAVAILABLE; },
                 {},
-                [this](chl::StoryId) { return liveFrontier.load(); });
+                [this](chl::StoryId) { return chl::SealedFrontier{liveFrontier.load(), chl::FrontierState::CLAIM}; });
         hungKeeper = std::make_unique<HungKeeper>(*keeperEngine, kHungKeeperProvider);
     }
 
@@ -231,6 +234,15 @@ TEST_P(KeeperHotFetch, LiveKeeperReturnsItsRetainedRange)
     EXPECT_EQ(response.unconfirmed_events.front().time(), 150u);
     EXPECT_EQ(response.hot_floor, 150u);
     EXPECT_EQ(response.final_below, 200u);
+    EXPECT_EQ(response.frontier_state, chl::FrontierState::CLAIM);
+
+    // a reply cut short keeps the keeper's claim; the player passes it through
+    chl::HotRangeResponse truncated = liveClient->fetchRange(kStory, 0, 1000, 0);
+    EXPECT_TRUE(truncated.answered);
+    EXPECT_TRUE(truncated.truncated);
+    EXPECT_TRUE(truncated.unconfirmed_events.empty());
+    EXPECT_EQ(truncated.final_below, 200u);
+    EXPECT_EQ(truncated.frontier_state, chl::FrontierState::CLAIM);
 }
 
 // Two replays can race to create the client of one keeper; the player keeps one
@@ -277,6 +289,10 @@ TEST_P(KeeperHotFetch, FetchesIssuedTogetherCostOneDeadlineNotTwo)
 
     EXPECT_FALSE(first_response.answered);
     EXPECT_FALSE(second_response.answered);
+    EXPECT_EQ(first_response.final_below, 0u);
+    EXPECT_EQ(first_response.frontier_state, chl::FrontierState::NONE);
+    EXPECT_EQ(second_response.final_below, 0u);
+    EXPECT_EQ(second_response.frontier_state, chl::FrontierState::NONE);
     // cappedAttempt floors remaining time to positive whole milliseconds.
     // Its earliest native timeout is strictly less than 1 ms before expiry.
     auto const earliest = deadline.expiresAt() - started - std::chrono::milliseconds(1);
@@ -310,6 +326,7 @@ TEST_P(KeeperHotFetch, HungKeeperCostsTheDeadlineAndDropsOutOfTheMin)
     // keeper's watermark is unknown, and what it has already freed with it
     EXPECT_FALSE(response.answered);
     EXPECT_EQ(response.final_below, 0u);
+    EXPECT_EQ(response.frontier_state, chl::FrontierState::NONE);
 }
 
 // The keeper holds the fetch without answering. The timed forward is

@@ -38,11 +38,14 @@ using DurableWriteFunction = std::function<int(ChronicleName const&, StoryName c
 // It must not throw: the handler would then send no answer.
 using BeforeEnqueueObserver = std::function<void(LogEvent const&)>;
 
-// Samples the keeper's sealed frontier for a story:
-// KeeperDataStore::sealedFrontier in the keeper. Passed as a function so this
-// header, and a test that runs the service, need not pull in the data store.
-// Empty: story_range_fetch reports final_below = 0 (no claim).
-using SealedFrontierFunction = std::function<uint64_t(StoryId)>;
+// Samples the keeper's sealed frontier for a story and says which case gave
+// it: KeeperDataStore::sealedFrontier in the keeper. Passed as a function so
+// this header, and a test that runs the service, need not pull in the data
+// store. story_range_fetch sends the value as final_below and the case as
+// frontier_state, whether or not the reply is truncated; HotRangeResponse.h
+// says what each claims. Empty: final_below = 0 with FrontierState::NONE (no
+// claim).
+using SealedFrontierFunction = std::function<SealedFrontier(StoryId)>;
 
 class KeeperRecordingService: public tl::provider<KeeperRecordingService>
 {
@@ -218,7 +221,8 @@ public:
     }
 
     // Replay hot fetch: every retained event in [start, end) plus this
-    // keeper's hot floor, last-seen persisted watermark, and sealed frontier.
+    // keeper's hot floor, last-seen persisted watermark, and sealed frontier
+    // with its state.
     // The player fans this out over the story's keeper roster and splits the
     // replay with splitHotRange.
     void story_range_fetch(tl::request const& request,
@@ -237,11 +241,14 @@ public:
         // already in retention or already visible in the archive (except after
         // dropStory on destroy), whereas sampling after fetchRange could claim
         // a chunk sealed between the snapshot and the read.
-        uint64_t const frontier = theSealedFrontier ? theSealedFrontier(story_id) : 0;
+        SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
         HotRangeResponse response = theTailStore.fetchRange(story_id, start_time, end_time, (std::size_t)max_events);
-        response.final_below = response.truncated ? 0 : frontier;
+        // A truncated reply keeps the sample: fetchRange served a prefix in
+        // EventSequence order, so the claim holds up to its last served event.
+        response.final_below = frontier.value;
+        response.frontier_state = frontier.state;
         LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} -> {} event(s), hot_floor={}, "
-                  "known_W={}, truncated={}, final_below={}",
+                  "known_W={}, truncated={}, final_below={}, frontier_state={}",
                   story_id,
                   start_time,
                   end_time,
@@ -249,7 +256,8 @@ public:
                   response.hot_floor,
                   response.known_W,
                   response.truncated,
-                  response.final_below);
+                  response.final_below,
+                  frontierStateName(response.frontier_state));
         rpc::respond(request, response);
     }
 

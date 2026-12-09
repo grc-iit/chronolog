@@ -76,12 +76,15 @@
 //       every --interval-ms (default 200, at most 60000; the last sleep ends
 //       at <until>) until the wall clock reaches
 //       <until> (at most a day ahead), and prints
-//       "FETCH <sent ns> <answered ns> <events> <ids> <final_below> <known_W>"
-//       per call: events counts confirmed and unconfirmed ones (-1 when the
-//       keeper did not answer within 2 s), ids lists them as
-//       "<time>:<client id>:<index>" joined by commas in byte order ("-" for
-//       none), and final_below and known_W are the reply's fields (both -1
-//       when the keeper did not answer). Then FETCH_DONE <calls>.
+//       "FETCH <sent ns> <answered ns> <events> <ids> <final_below> <known_W>
+//       <frontier_state> <truncated>" per call: events counts confirmed and
+//       unconfirmed ones (-1 when the keeper did not answer within 2 s), ids
+//       lists them as "<time>:<client id>:<index>" joined by commas in byte
+//       order ("-" for none), final_below and known_W are the reply's
+//       fields, frontier_state is its name (none, claim, mode_off,
+//       restart_gate), and truncated is 1 when the reply was cut at the
+//       probe's cap of 1,000,000 events, else 0 (all four -1 when the keeper
+//       did not answer). Then FETCH_DONE <calls>.
 //
 // Usage: durable_probe --config <client conf> --chronicle <name> --story <name>
 //                      (--write <n> --mode durable|accepted [--bytes <n>] |
@@ -484,6 +487,8 @@ int fetch_watch(std::string const& chronicle,
         long events = -1;
         long long final_below = -1;
         long long known_w = -1;
+        std::string frontier_state = "-1";
+        int truncated = -1;
         std::vector<std::string> identities;
         try
         {
@@ -500,6 +505,8 @@ int fetch_watch(std::string const& chronicle,
             events = static_cast<long>(identities.size());
             final_below = static_cast<long long>(response.final_below);
             known_w = static_cast<long long>(response.known_W);
+            frontier_state = chronolog::frontierStateName(response.frontier_state);
+            truncated = response.truncated ? 1 : 0;
         }
         catch(tl::timeout const&)
         {
@@ -516,7 +523,7 @@ int fetch_watch(std::string const& chronicle,
         std::string joined;
         for(auto const& identity: identities) { joined += (joined.empty() ? "" : ",") + identity; }
         std::cout << "FETCH " << sent << " " << answered << " " << events << " " << (joined.empty() ? "-" : joined)
-                  << " " << final_below << " " << known_w << std::endl;
+                  << " " << final_below << " " << known_w << " " << frontier_state << " " << truncated << std::endl;
         // never sleep past until_ns
         uint64_t const now = wall_clock_ns();
         if(now >= until_ns)

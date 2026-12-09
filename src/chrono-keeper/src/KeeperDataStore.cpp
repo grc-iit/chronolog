@@ -48,26 +48,26 @@ uint64_t chronolog::KeeperDataStore::sealBound(StoryId story_id)
     return std::min(std::max(previous, observed), pending);
 }
 
-uint64_t chronolog::KeeperDataStore::sealedFrontier(StoryId story_id)
+chronolog::SealedFrontier chronolog::KeeperDataStore::sealedFrontier(StoryId story_id)
 {
     if(!usesAdmissionWindow())
-        return 0;
+        return {0, FrontierState::MODE_OFF};
 
     std::lock_guard frontierLock(frontierMutex);
     const auto ceiling = frontierCeiling.load();
     if(ceiling == 0)
-        return 0;
+        return {0, FrontierState::RESTART_GATE};
 
     auto pipeline = theMapOfStoryPipelines.find(story_id);
     const auto frontier =
             pipeline != theMapOfStoryPipelines.end() ? pipeline->second->TimelineStart() : sealBound(story_id);
     auto highWater = sealedFrontierHighWater.find(story_id);
     if(highWater == sealedFrontierHighWater.end())
-        return std::min(frontier, ceiling);
+        return {std::min(frontier, ceiling), FrontierState::CLAIM};
 
     const auto result = std::min(std::max(frontier, highWater->second), ceiling);
     highWater->second = std::max(highWater->second, result);
-    return result;
+    return {result, FrontierState::CLAIM};
 }
 
 void chronolog::KeeperDataStore::setFrontierCeiling(uint64_t ceiling) { frontierCeiling.store(ceiling); }

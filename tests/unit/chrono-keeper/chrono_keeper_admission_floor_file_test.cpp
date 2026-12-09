@@ -381,8 +381,9 @@ TEST_F(AdmissionFloorFileTest, SealedFrontierUsesTheRestoredCeilingAndRestartGat
     ASSERT_EQ(store.startStoryRecording("chronicle", "story", story, reservedFloor), CL_SUCCESS);
     now = 145 * second;
     store.extractDecayedStoryChunks();
-    EXPECT_EQ(store.sealedFrontier(story), reservedFloor);
-    EXPECT_EQ(store.sealedFrontier(neverRecorded), reservedFloor);
+    EXPECT_EQ(store.sealedFrontier(story).value, reservedFloor);
+    EXPECT_EQ(store.sealedFrontier(story).state, FrontierState::CLAIM);
+    EXPECT_EQ(store.sealedFrontier(neverRecorded).value, reservedFloor);
 
     ASSERT_EQ(store.stopStoryRecording(story), CL_SUCCESS);
     now = 181 * second;
@@ -393,15 +394,17 @@ TEST_F(AdmissionFloorFileTest, SealedFrontierUsesTheRestoredCeilingAndRestartGat
     AdmissionFloorFile walOff(false, gateEnd);
     store.setFrontierCeiling(walOff.ceiling(gateEnd - 1ns));
     now = 200 * second;
-    EXPECT_EQ(store.sealedFrontier(story), 0u);
-    EXPECT_EQ(store.sealedFrontier(neverRecorded), 0u);
+    EXPECT_EQ(store.sealedFrontier(story).value, 0u);
+    EXPECT_EQ(store.sealedFrontier(story).state, FrontierState::RESTART_GATE);
+    EXPECT_EQ(store.sealedFrontier(neverRecorded).value, 0u);
+    EXPECT_EQ(store.sealedFrontier(neverRecorded).state, FrontierState::RESTART_GATE);
     EXPECT_EQ(window.floor(), 176 * second);
 
     // An unreported bound from the closed gate must not survive this rollback.
     now = 181 * second;
     store.setFrontierCeiling(walOff.ceiling(gateEnd));
-    EXPECT_EQ(store.sealedFrontier(story), 176 * second);
-    EXPECT_EQ(store.sealedFrontier(neverRecorded), 176 * second);
+    EXPECT_EQ(store.sealedFrontier(story).value, 176 * second);
+    EXPECT_EQ(store.sealedFrontier(neverRecorded).value, 176 * second);
 }
 
 class KeeperClockOffsetTest: public testing::Test

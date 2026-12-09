@@ -78,9 +78,10 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_sealed_frontier_test DESTINATION tests)
 endif()
 
-# HotRangeResponse::final_below and KeeperRecordingService::story_range_fetch
-# (GTest) — wire serialization round trip, sampling before the retention
-# snapshot, truncation, mode Off, restart gate, and concurrent sealing/retirement.
+# HotRangeResponse::final_below and frontier_state, and
+# KeeperRecordingService::story_range_fetch (GTest) — wire serialization round
+# trip, sampling before the retention snapshot, truncation, mode Off, restart
+# gate, and concurrent sealing/retirement.
 add_executable(keeper_final_below_test
     chrono_keeper_final_below_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp

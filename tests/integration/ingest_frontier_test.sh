@@ -19,7 +19,9 @@
 #   keepers are fetched every WATCH_INTERVAL_MS for the story's whole range.
 #   A pair of fetches is one reply from each keeper sent within
 #   PAIR_WINDOW_MS of each other, and F of the pair is the smaller of the two
-#   final_below values.
+#   final_below values. The probe fetches with a cap of 1,000,000 events, so
+#   no reply should be truncated. Checks 2 and 3 read each claim without the
+#   bound of the reply's last served event, so a truncated reply fails both.
 #   1. Sender codes: every probe exited 0 and each s4 probe sent its event;
 #      s1 and s2 events are all admitted; every refused event is
 #      CL_ERR_EVENT_TOO_LATE; an s4 event that waited more than the late bound
@@ -33,9 +35,10 @@
 #   3. The same per reply: every event of a keeper below that reply's own
 #      final_below is in the reply or below its keeper's known_W.
 #   4. Each keeper's final_below never decreases apart from 0, over every
-#      answer of steps 1 and 2, and it rose during step 1. Every watcher ran
-#      to its end: the step 1 watchers exited 0 after fetching until their
-#      end time, the step 2 watchers were still running when stopped.
+#      answer of steps 1 and 2, and it rose during step 1. frontier_state is
+#      claim exactly when final_below is above 0. Every watcher ran to its
+#      end: the step 1 watchers exited 0 after fetching until their end
+#      time, the step 2 watchers were still running when stopped.
 #   5. A replay returns exactly the admitted events, each once; no refused
 #      event is in it or in any fetch.
 # Step 2, release and re-acquire:
@@ -73,7 +76,8 @@
 #       exactly those batches. Without the reservation they would be admitted.
 #   12. The restart watcher exited 0 after fetching until its end time;
 #       every final_below the restarted keeper answers, 0 included, is at
-#       least max(P, the largest value it reported before the kill); one
+#       least max(P, the largest value it reported before the kill), with
+#       frontier_state claim (a valid floor file means no restart gate); one
 #       answer exceeds P by the deadline below.
 #   13. None of the refused events of step 3 is in any fetch.
 #
@@ -503,7 +507,7 @@ stop_watch() {
 # last_frontier <watch file>: "<answered ns> <final_below>" of the last reply
 # with a final_below above 0 (fields kept as strings: awk numbers are doubles)
 last_frontier() {
-    tail -n 50 "$1" 2> /dev/null | awk '$1 == "FETCH" && NF == 7 && $6 != "0" && $6 != "-1" { a = $3; f = $6 }
+    tail -n 50 "$1" 2> /dev/null | awk '$1 == "FETCH" && NF == 9 && $6 != "0" && $6 != "-1" { a = $3; f = $6 }
         END { if (f != "") print a, f }'
 }
 
@@ -551,7 +555,7 @@ def replies(path):
         return out
     for line in lines:
         f = line.split(' ')
-        if len(f) != 7 or f[0] != 'FETCH':
+        if len(f) != 9 or f[0] != 'FETCH':
             continue
         sent, answered, n, fb, kw = int(f[1]), int(f[2]), int(f[3]), int(f[5]), int(f[6])
         ids = set()
@@ -559,7 +563,8 @@ def replies(path):
             for i in f[4].split(','):
                 t, c, x = i.split(':')
                 ids.add((int(t), int(c), int(x)))
-        out.append({'sent': sent, 'answered': answered, 'n': n, 'ids': ids, 'fb': fb, 'kw': kw})
+        out.append({'sent': sent, 'answered': answered, 'n': n, 'ids': ids, 'fb': fb, 'kw': kw,
+                    'state': f[7], 'truncated': f[8] == '1'})
     out.sort(key=lambda r: r['sent'])
     return out
 
@@ -908,6 +913,12 @@ def missing(reply_of, bound):
         out.append(i)
     return out
 
+# A truncated reply claims only up to its last served event, which checks 2
+# and 3 do not read; with the probe cap of 1,000,000 events none is expected.
+truncated = [(k, r["sent"]) for k in rep for r in rep[k] if r["n"] >= 0 and r["truncated"]]
+truncated_msg = ("; %d truncated replies, first keeper %d at %s" % (len(truncated), truncated[0][0], secs(truncated[0][1]))
+                 if truncated else "; no truncated reply")
+
 # 2. pairs
 pairs = checked = 0
 bad_pairs = []
@@ -934,12 +945,13 @@ for r1 in others[1]:
     m = missing(reply_of, F)
     if m:
         bad_pairs.append((r1["sent"], F, m))
-good = pairs > 0 and checked > 0 and not bad_pairs
+good = pairs > 0 and checked > 0 and not bad_pairs and not truncated
 msg = "%d pairs with F > 0, %d (pair, event) checks below F, %d events found in all" % (pairs, checked, len(universe))
 if bad_pairs:
     s, F, m = bad_pairs[0]
     msg += "; %d pairs miss events, first at %s with F %s: %s" % (
         len(bad_pairs), secs(s), secs(F), ",".join("%d:%d:%d" % i for i in m[:5]))
+msg += truncated_msg
 print(("ok" if good else "bad") + " step 1: every event below F of a pair of fetches was in the pair or below its keeper W: " + msg)
 
 # 3. each reply
@@ -955,12 +967,13 @@ for k in rep:
         m = [i for i in below if i not in r["ids"] and i[0] >= r["kwmax"]]
         if m:
             bad_replies.append((k, r["sent"], r["fb"], m))
-good = replies_checked > 0 and checked > 0 and not bad_replies
+good = replies_checked > 0 and checked > 0 and not bad_replies and not truncated
 msg = "%d replies with final_below > 0, %d (reply, event) checks" % (replies_checked, checked)
 if bad_replies:
     k, s, fb, m = bad_replies[0]
     msg += "; %d replies miss events, first keeper %d at %s with final_below %s: %s" % (
         len(bad_replies), k, secs(s), secs(fb), ",".join("%d:%d:%d" % i for i in m[:5]))
+msg += truncated_msg
 print(("ok" if good else "bad") + " step 1: every event of a keeper below its reply final_below was in the reply or below its W: " + msg)
 
 # 4. never decreases apart from 0, rose during step 1, every watcher ran to its end
@@ -968,6 +981,9 @@ good, msgs = True, []
 for k in rep:
     answered = [r for r in rep[k] if r["n"] >= 0]
     zeros = sum(1 for r in answered if r["fb"] == 0)
+    zero_states = sorted({r["state"] for r in answered if r["fb"] == 0})
+    # claim exactly when final_below > 0
+    mismatched = [r for r in answered if (r["fb"] > 0) != (r["state"] == "claim")]
     best, drops = 0, []
     for r in answered:
         if r["fb"] == 0:
@@ -983,12 +999,13 @@ for k in rep:
     w2_status = next(iter(w2.values()), "missing")
     last_sent = step1[k][-1]["sent"] if step1[k] else 0
     ran = w1_status == "0" and last_sent >= step1_until - interval - 3 * NS // 2 and w2_status == "alive"
-    good &= not drops and len(answered) > 0 and rise >= (watch_secs - 20) * NS and ran
-    msgs.append("keeper %d: %d answers (%d unanswered), %d zero, %d drops%s, rose %s s in step 1; step 1 watcher exit %s, last fetch %s s before its end, step 2 watcher %s" % (
-        k, len(answered), len(rep[k]) - len(answered), zeros, len(drops),
-        (" (first at %s: %s after %s)" % (secs(drops[0][0]), secs(drops[0][2]), secs(drops[0][1]))) if drops else "",
+    good &= not drops and not mismatched and len(answered) > 0 and rise >= (watch_secs - 20) * NS and ran
+    msgs.append("keeper %d: %d answers (%d unanswered), %d zero%s, %d drops%s, %d with a frontier_state that does not match%s, rose %s s in step 1; step 1 watcher exit %s, last fetch %s s before its end, step 2 watcher %s" % (
+        k, len(answered), len(rep[k]) - len(answered), zeros, (" (" + ",".join(zero_states) + ")") if zero_states else "",
+        len(drops), (" (first at %s: %s after %s)" % (secs(drops[0][0]), secs(drops[0][2]), secs(drops[0][1]))) if drops else "",
+        len(mismatched), (" (first at %s: %s with %s)" % (secs(mismatched[0]["sent"]), secs(mismatched[0]["fb"]), mismatched[0]["state"])) if mismatched else "",
         secs(rise), w1_status, secs(step1_until - last_sent), w2_status))
-print(("ok" if good else "bad") + " steps 1-2: final_below never decreases apart from 0: " + "; ".join(msgs))
+print(("ok" if good else "bad") + " steps 1-2: final_below never decreases apart from 0, and frontier_state is claim exactly when it is above 0: " + "; ".join(msgs))
 
 # 5. replay and refused events
 admitted = {ident for k, s, m, code, ident, sent in all_sends if code == "CL_SUCCESS"}
@@ -1090,7 +1107,7 @@ else:
     print(int.from_bytes(data[:8], "little"), int(crc32c(data[:8]) == int.from_bytes(data[8:], "little")))
 ' "$floor_file" 2> /dev/null)"
     # sort -n compares the digits exactly; awk would round nanoseconds to a double
-    MAX_BEFORE=$(cat "$RUN_DIR"/watch_*_$K.out | awk '$1 == "FETCH" && NF == 7 { print $6 }' | sort -n | tail -1)
+    MAX_BEFORE=$(cat "$RUN_DIR"/watch_*_$K.out | awk '$1 == "FETCH" && NF == 9 { print $6 }' | sort -n | tail -1)
     MAX_BEFORE=${MAX_BEFORE:-0}
     if [ "${CRC_OK:-}" = "1" ] && [ "${P:-0}" -gt 0 ] && [ "$P" -ge "$MAX_BEFORE" ]; then
         ok "step 3: $floor_file holds P = $P with a valid CRC32C, $(((KILL_NS - P) / 1000000)) ms behind the kill and $(((P - MAX_BEFORE) / 1000000)) ms above the largest final_below keeper $K reported ($MAX_BEFORE)"
@@ -1236,13 +1253,15 @@ rs = replies(watch_path)
 answered = [r for r in rs if r["n"] >= 0]
 need = max(P, before)
 low = [r for r in answered if r["fb"] < need]
+not_claim = [r for r in answered if r["state"] != "claim"]
 above = [r for r in answered if r["fb"] > P]
 last_sent = rs[-1]["sent"] if rs else 0
 ran = watch_status == "0" and last_sent >= until - interval - 3 * NS // 2
-good = ran and bool(answered) and not low and bool(above) and above[0]["answered"] <= deadline
-print(("ok" if good else "bad") + " step 3: watcher exit %s, last fetch %s s before its end; %d answers after the restart (%d unanswered), %d below max(P, largest before the kill)%s; the first, %s s after the kill, is %s; first above P %s, deadline %s s after the kill" % (
+good = ran and bool(answered) and not low and not not_claim and bool(above) and above[0]["answered"] <= deadline
+print(("ok" if good else "bad") + " step 3: watcher exit %s, last fetch %s s before its end; %d answers after the restart (%d unanswered), %d below max(P, largest before the kill)%s, %d without frontier_state claim%s; the first, %s s after the kill, is %s; first above P %s, deadline %s s after the kill" % (
     watch_status, secs(until - last_sent) if rs else "?", len(answered), len(rs) - len(answered), len(low),
     (" (first %s at %s s after the kill)" % (secs(low[0]["fb"]), secs(low[0]["answered"] - kill))) if low else "",
+    len(not_claim), (" (first %s at %s s after the kill)" % (not_claim[0]["state"], secs(not_claim[0]["answered"] - kill))) if not_claim else "",
     secs(answered[0]["answered"] - kill) if answered else "?",
     ("P + %s s" % secs(answered[0]["fb"] - P)) if answered else "none",
     ("%s s after the kill (P + %s s)" % (secs(above[0]["answered"] - kill), secs(above[0]["fb"] - P))) if above else "never",

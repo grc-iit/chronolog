@@ -17,6 +17,7 @@
 
 #include <AdmissionWindow.h>
 #include <ChunkReceipt.h>
+#include <HotRangeResponse.h>
 #include <StoryChunk.h>
 #include "IngestionQueue.h"
 #include "KeeperStoryPipeline.h"
@@ -108,7 +109,10 @@ public:
     uint64_t sealBound(StoryId story_id);
 
     // Sample before fetching retained chunks. Never call while holding tailMutex.
-    uint64_t sealedFrontier(StoryId story_id);
+    // The state says which case gave the value: MODE_OFF without a window or
+    // under Off, RESTART_GATE while the ceiling is 0 (both with value 0), and
+    // CLAIM otherwise.
+    SealedFrontier sealedFrontier(StoryId story_id);
     void setFrontierCeiling(uint64_t ceiling); // 0: no claim (restart gate closed)
 
     void extractDecayedStoryChunks();

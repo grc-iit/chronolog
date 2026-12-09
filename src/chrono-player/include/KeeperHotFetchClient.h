@@ -63,6 +63,9 @@ public:
         return result.reply ? std::move(*result.reply) : unansweredResponse();
     }
     ServiceId const& getKeeperServiceId() const { return route_; }
+    // The reply for a keeper that did not answer. answered = false is the
+    // only signal for that; final_below stays 0 and frontier_state NONE, so
+    // the reply makes no claim.
     static HotRangeResponse unansweredResponse()
     {
         HotRangeResponse value;

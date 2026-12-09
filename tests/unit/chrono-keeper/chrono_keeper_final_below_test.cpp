@@ -1,14 +1,18 @@
-// Unit tests for HotRangeResponse::final_below and KeeperRecordingService's
-// story_range_fetch sampling order:
-//   - wire serialization round trip with final_below serialized after truncated
-//     (and answered left off the wire);
+// Unit tests for HotRangeResponse::final_below and frontier_state and
+// KeeperRecordingService's story_range_fetch sampling order:
+//   - a default-constructed reply makes no claim (frontier_state NONE);
+//   - wire serialization round trip with final_below serialized after
+//     truncated, frontier_state (one byte) after final_below, and answered
+//     left off the wire;
 //   - sealedFrontier sampled before the retention snapshot is taken (a test
 //     that fails if the order is reversed);
-//   - truncated replies report final_below = 0;
-//   - ingest mode Off, a closed restart gate (ceiling 0), and an empty frontier
-//     callback report final_below = 0;
+//   - a truncated reply carries the sampled final_below with CLAIM;
+//   - ingest mode Off and a closed restart gate (ceiling 0) report
+//     final_below = 0 with MODE_OFF and RESTART_GATE, truncated or not, and
+//     an empty frontier callback reports 0 with NONE;
 //   - concurrent sealing and retirement through story_range_fetch never claims
-//     final_below above an unreturned event;
+//     an unreturned event: below final_below for a full reply, and below
+//     final_below and up to the last served event for a truncated one;
 //   - a late chunk below known_W and final_below is in unconfirmed_events until
 //     the grapher has written it and the archive visibility delay has passed.
 
@@ -242,26 +246,30 @@ void expectLateChunkReply(FetchKeeper& keeper, std::size_t unconfirmed)
 
 } // namespace
 
-TEST(HotRangeResponseSerialization, DefaultHasZeroFinalBelow)
+TEST(HotRangeResponseSerialization, DefaultMakesNoClaim)
 {
     chl::HotRangeResponse response;
     EXPECT_EQ(response.final_below, 0u);
+    EXPECT_EQ(response.frontier_state, chl::FrontierState::NONE);
+    EXPECT_EQ(static_cast<uint8_t>(chl::FrontierState::NONE), 0u);
     EXPECT_FALSE(response.truncated);
     EXPECT_TRUE(response.answered);
 }
 
 // Serialize HotRangeResponse through cereal binary archives, checking that
-// final_below survives the round trip, sits on the wire immediately after
-// truncated, and that answered is not serialized.
-TEST(HotRangeResponseSerialization, RoundTripPreservesFinalBelowAfterTruncated)
+// final_below and frontier_state survive the round trip, that final_below sits
+// on the wire immediately after truncated and frontier_state, one byte, after
+// final_below, and that answered is not serialized.
+TEST(HotRangeResponseSerialization, RoundTripPreservesFinalBelowAndFrontierStateInWireOrder)
 {
     chl::HotRangeResponse original;
     original.events.emplace_back(kStory, kStart + 1, 2, 10, "confirmed");
     original.unconfirmed_events.emplace_back(kStory, kStart + 2, 3, 11, "unconfirmed");
     original.hot_floor = kStart + 1;
     original.known_W = kStart + 10;
-    original.truncated = false;
+    original.truncated = true;
     original.final_below = 1234567890123456789ull;
+    original.frontier_state = chl::FrontierState::RESTART_GATE;
     original.answered = false; // player-only field, never written on the wire
 
     std::ostringstream out(std::ios::binary);
@@ -287,27 +295,54 @@ TEST(HotRangeResponseSerialization, RoundTripPreservesFinalBelowAfterTruncated)
     EXPECT_EQ(decoded.unconfirmed_events.front().getRecord(), "unconfirmed");
     EXPECT_EQ(decoded.hot_floor, kStart + 1);
     EXPECT_EQ(decoded.known_W, kStart + 10);
-    EXPECT_FALSE(decoded.truncated);
+    EXPECT_TRUE(decoded.truncated);
     EXPECT_EQ(decoded.final_below, 1234567890123456789ull);
+    EXPECT_EQ(decoded.frontier_state, chl::FrontierState::RESTART_GATE);
     EXPECT_TRUE(decoded.answered);
 
     // Deserialize field-by-field in the wire order to assert final_below
-    // immediately follows truncated with no trailing fields.
+    // immediately follows truncated, and frontier_state, one byte, follows
+    // final_below with no trailing fields.
     std::vector<chl::LogEvent> events, unconfirmed;
     uint64_t hot_floor = 0, known_w = 0, final_below = 0;
-    bool truncated = true;
+    bool truncated = false;
+    uint8_t frontier_state = 0;
     {
         std::istringstream in(bytes, std::ios::binary);
         cereal::BinaryInputArchive archive(in);
-        archive(events, unconfirmed, hot_floor, known_w, truncated, final_below);
+        archive(events, unconfirmed, hot_floor, known_w, truncated, final_below, frontier_state);
         EXPECT_EQ(in.peek(), std::char_traits<char>::eof());
     }
     EXPECT_EQ(events.size(), 1u);
     EXPECT_EQ(unconfirmed.size(), 1u);
     EXPECT_EQ(hot_floor, kStart + 1);
     EXPECT_EQ(known_w, kStart + 10);
-    EXPECT_FALSE(truncated);
+    EXPECT_TRUE(truncated);
     EXPECT_EQ(final_below, 1234567890123456789ull);
+    EXPECT_EQ(frontier_state, static_cast<uint8_t>(chl::FrontierState::RESTART_GATE));
+
+    // Every state survives the round trip.
+    for(auto state: {chl::FrontierState::NONE,
+                     chl::FrontierState::CLAIM,
+                     chl::FrontierState::MODE_OFF,
+                     chl::FrontierState::RESTART_GATE})
+    {
+        chl::HotRangeResponse one;
+        one.frontier_state = state;
+        std::ostringstream state_out(std::ios::binary);
+        {
+            cereal::BinaryOutputArchive archive(state_out);
+            archive(one);
+        }
+        chl::HotRangeResponse back;
+        back.frontier_state = state == chl::FrontierState::CLAIM ? chl::FrontierState::NONE : chl::FrontierState::CLAIM;
+        std::istringstream state_in(state_out.str(), std::ios::binary);
+        {
+            cereal::BinaryInputArchive archive(state_in);
+            archive(back);
+        }
+        EXPECT_EQ(back.frontier_state, state) << chl::frontierStateName(state);
+    }
 }
 
 TEST_P(KeeperFinalBelow, RoundTripReturnsSealedFrontierAndEvents)
@@ -323,6 +358,7 @@ TEST_P(KeeperFinalBelow, RoundTripReturnsSealedFrontierAndEvents)
     EXPECT_FALSE(open_reply.truncated);
     EXPECT_TRUE(open_reply.unconfirmed_events.empty());
     EXPECT_EQ(open_reply.final_below, kStart);
+    EXPECT_EQ(open_reply.frontier_state, chl::FrontierState::CLAIM);
 
     // Advance past the chunk end + late bound and seal it into retention.
     keeper.now = kStart + kChunk + kLate;
@@ -334,6 +370,7 @@ TEST_P(KeeperFinalBelow, RoundTripReturnsSealedFrontierAndEvents)
     ASSERT_EQ(sealed_reply.unconfirmed_events.size(), 1u);
     EXPECT_EQ(sealed_reply.unconfirmed_events.front().time(), kStart + 1 * kSecond);
     EXPECT_EQ(sealed_reply.final_below, kStart + kChunk);
+    EXPECT_EQ(sealed_reply.frontier_state, chl::FrontierState::CLAIM);
 }
 
 // Samples sealedFrontier before fetchRange snapshots the retention store.
@@ -350,9 +387,9 @@ TEST_P(KeeperFinalBelow, SampledBeforeRetentionSnapshot)
     FetchKeeper* keeper_ptr = nullptr;
     FetchKeeper keeper(chl::IngestWindowMode::Reject,
                        GetParam(),
-                       [&](chl::StoryId id) -> uint64_t
+                       [&](chl::StoryId id) -> chl::SealedFrontier
                        {
-                           uint64_t const sampled = keeper_ptr->store.sealedFrontier(id);
+                           chl::SealedFrontier const sampled = keeper_ptr->store.sealedFrontier(id);
                            if(seal_on_next_frontier.exchange(false))
                            {
                                keeper_ptr->now = kStart + kChunk + kLate;
@@ -366,7 +403,7 @@ TEST_P(KeeperFinalBelow, SampledBeforeRetentionSnapshot)
     keeper.admit(kStart + 5 * kSecond, 0);
     keeper.store.collectIngestedEvents();
     ASSERT_EQ(keeper.retained.retainedChunkCount(kStory), 0u);
-    ASSERT_EQ(keeper.store.sealedFrontier(kStory), kStart);
+    ASSERT_EQ(keeper.store.sealedFrontier(kStory).value, kStart);
 
     seal_on_next_frontier.store(true);
     chl::HotRangeResponse reply = keeper.fetch();
@@ -375,10 +412,13 @@ TEST_P(KeeperFinalBelow, SampledBeforeRetentionSnapshot)
     EXPECT_EQ(reply.final_below, kStart);
     ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
     EXPECT_EQ(reply.unconfirmed_events.front().time(), kStart + 5 * kSecond);
-    EXPECT_EQ(keeper.store.sealedFrontier(kStory), kStart + kChunk);
+    EXPECT_EQ(keeper.store.sealedFrontier(kStory).value, kStart + kChunk);
 }
 
-TEST_P(KeeperFinalBelow, TruncatedReplyReportsZero)
+// A reply cut short by max_events still carries the sampled final_below with
+// CLAIM: it holds the first events in EventSequence order, so its claim covers
+// the events up to and including the last one it served.
+TEST_P(KeeperFinalBelow, TruncatedReplyCarriesTheSampledClaim)
 {
     FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     keeper.startRecording();
@@ -388,27 +428,42 @@ TEST_P(KeeperFinalBelow, TruncatedReplyReportsZero)
     keeper.store.collectIngestedEvents();
     keeper.now = kStart + kChunk + kLate;
     keeper.store.extractDecayedStoryChunks();
-    ASSERT_EQ(keeper.store.sealedFrontier(kStory), kStart + kChunk);
+    ASSERT_EQ(keeper.store.sealedFrontier(kStory).value, kStart + kChunk);
 
     chl::HotRangeResponse truncated = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), 2);
     EXPECT_TRUE(truncated.truncated);
-    EXPECT_EQ(truncated.unconfirmed_events.size(), 2u);
-    EXPECT_EQ(truncated.final_below, 0u);
+    ASSERT_EQ(truncated.unconfirmed_events.size(), 2u);
+    EXPECT_EQ(truncated.unconfirmed_events[0].time(), kStart + 1 * kSecond);
+    EXPECT_EQ(truncated.unconfirmed_events[1].time(), kStart + 2 * kSecond);
+    EXPECT_EQ(truncated.final_below, kStart + kChunk);
+    EXPECT_EQ(truncated.frontier_state, chl::FrontierState::CLAIM);
 
+    // A later start serves the rest under the same claim.
+    chl::HotRangeResponse rest = keeper.fetch(kStart + 2 * kSecond + 1, std::numeric_limits<uint64_t>::max(), 2);
+    EXPECT_FALSE(rest.truncated);
+    ASSERT_EQ(rest.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(rest.unconfirmed_events[0].time(), kStart + 3 * kSecond);
+    EXPECT_EQ(rest.final_below, kStart + kChunk);
+    EXPECT_EQ(rest.frontier_state, chl::FrontierState::CLAIM);
+
+    // Nothing served: the claim covers nothing at or above the fetch's start.
     chl::HotRangeResponse zero_cap_nonempty = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), 0);
     EXPECT_TRUE(zero_cap_nonempty.truncated);
     EXPECT_TRUE(zero_cap_nonempty.unconfirmed_events.empty());
-    EXPECT_EQ(zero_cap_nonempty.final_below, 0u);
+    EXPECT_EQ(zero_cap_nonempty.final_below, kStart + kChunk);
+    EXPECT_EQ(zero_cap_nonempty.frontier_state, chl::FrontierState::CLAIM);
 
     chl::HotRangeResponse exact = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), 3);
     EXPECT_FALSE(exact.truncated);
     EXPECT_EQ(exact.unconfirmed_events.size(), 3u);
     EXPECT_EQ(exact.final_below, kStart + kChunk);
+    EXPECT_EQ(exact.frontier_state, chl::FrontierState::CLAIM);
 
     chl::HotRangeResponse zero_cap_empty = keeper.fetch(kStart + 5 * kChunk, kStart + 6 * kChunk, 0);
     EXPECT_FALSE(zero_cap_empty.truncated);
     EXPECT_TRUE(zero_cap_empty.unconfirmed_events.empty());
     EXPECT_EQ(zero_cap_empty.final_below, kStart + kChunk);
+    EXPECT_EQ(zero_cap_empty.frontier_state, chl::FrontierState::CLAIM);
 }
 
 TEST_P(KeeperFinalBelow, ModeOffReportsZero)
@@ -425,6 +480,12 @@ TEST_P(KeeperFinalBelow, ModeOffReportsZero)
     ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
     EXPECT_EQ(reply.unconfirmed_events.front().time(), kStart + 5 * kSecond);
     EXPECT_EQ(reply.final_below, 0u);
+    EXPECT_EQ(reply.frontier_state, chl::FrontierState::MODE_OFF);
+
+    chl::HotRangeResponse truncated = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), 0);
+    EXPECT_TRUE(truncated.truncated);
+    EXPECT_EQ(truncated.final_below, 0u);
+    EXPECT_EQ(truncated.frontier_state, chl::FrontierState::MODE_OFF);
 }
 
 TEST_P(KeeperFinalBelow, ClosedRestartGateAndEmptyFrontierReportZero)
@@ -441,26 +502,45 @@ TEST_P(KeeperFinalBelow, ClosedRestartGateAndEmptyFrontierReportZero)
     EXPECT_FALSE(gated.truncated);
     EXPECT_EQ(gated.unconfirmed_events.size(), 1u);
     EXPECT_EQ(gated.final_below, 0u);
+    EXPECT_EQ(gated.frontier_state, chl::FrontierState::RESTART_GATE);
+
+    chl::HotRangeResponse gated_truncated = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), 0);
+    EXPECT_TRUE(gated_truncated.truncated);
+    EXPECT_EQ(gated_truncated.final_below, 0u);
+    EXPECT_EQ(gated_truncated.frontier_state, chl::FrontierState::RESTART_GATE);
 
     keeper.store.setFrontierCeiling(kStart + 5 * kSecond);
     chl::HotRangeResponse capped = keeper.fetch();
     EXPECT_FALSE(capped.truncated);
     EXPECT_EQ(capped.final_below, kStart + 5 * kSecond);
+    EXPECT_EQ(capped.frontier_state, chl::FrontierState::CLAIM);
 
     keeper.store.setFrontierCeiling(std::numeric_limits<uint64_t>::max());
     chl::HotRangeResponse open = keeper.fetch();
     EXPECT_FALSE(open.truncated);
     EXPECT_EQ(open.final_below, kStart + kChunk);
+    EXPECT_EQ(open.frontier_state, chl::FrontierState::CLAIM);
 
     chl::HotRangeResponse no_source = keeper.fetchFromEmptyFrontierService();
     EXPECT_FALSE(no_source.truncated);
     EXPECT_EQ(no_source.unconfirmed_events.size(), 1u);
     EXPECT_EQ(no_source.final_below, 0u);
+    EXPECT_EQ(no_source.frontier_state, chl::FrontierState::NONE);
+
+    chl::HotRangeResponse no_source_truncated =
+            keeper.fetchFromEmptyFrontierService(0, std::numeric_limits<uint64_t>::max(), 0);
+    EXPECT_TRUE(no_source_truncated.truncated);
+    EXPECT_EQ(no_source_truncated.final_below, 0u);
+    EXPECT_EQ(no_source_truncated.frontier_state, chl::FrontierState::NONE);
 }
 
 // Concurrent sealing and retirement while story_range_fetch runs over RPC:
-// every non-truncated reply must include every held event below final_below,
-// and final_below must never decrease.
+// every full reply must include every held event below final_below, every
+// truncated reply every held event below final_below up to and including the
+// last event it served, and final_below must never decrease. The fetches
+// cycle through caps that cut most replies short. Each seal step waits until
+// a cycle of fetches has been issued since the previous one, so the step runs
+// while a fetch is in flight and every cap sees every stage.
 TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
 {
     FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam(), {}, /*tail_capacity=*/1);
@@ -478,17 +558,26 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
         expected_times.push_back(t);
     }
 
-    std::atomic<bool> done{false};
+    constexpr uint64_t kCaps[] = {4096, 0, 1, 7, 45, 90};
+    std::atomic<bool> done{false}, fetcher_left{false};
+    std::atomic<std::size_t> issued{0};
+    auto const wait_for_fetches = [&](std::size_t n)
+    {
+        auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while(issued.load() < n && !fetcher_left.load() && std::chrono::steady_clock::now() < give_up)
+            std::this_thread::yield();
+    };
     std::thread sealer(
             [&]
             {
                 keeper.store.collectIngestedEvents();
                 for(uint64_t step = 1; step <= 4; ++step)
                 {
+                    wait_for_fetches(step * std::size(kCaps));
                     keeper.now = kStart + step * kChunk + kLate;
                     keeper.store.extractDecayedStoryChunks();
-                    std::this_thread::yield();
                 }
+                wait_for_fetches(5 * std::size(kCaps));
                 keeper.store.stopStoryRecording(kStory);
                 keeper.now = kStart + 20 * kChunk + kLate + kEarly;
                 keeper.store.collectIngestedEvents();
@@ -497,44 +586,67 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
             });
 
     uint64_t previous_frontier = 0;
-    std::size_t fetches = 0;
-    bool truncated = false;
+    std::size_t fetches = 0, full_claims = 0, truncated_claims = 0, not_claims = 0;
     std::optional<uint64_t> missing_time;
-    uint64_t missing_frontier = 0;
+    uint64_t missing_frontier = 0, missing_cap = 0;
     while(!done.load() || previous_frontier <= expected_times.back())
     {
-        chl::HotRangeResponse reply = keeper.fetch();
-        if(reply.truncated)
-        {
-            truncated = true;
-            break;
-        }
+        uint64_t const cap = kCaps[fetches % std::size(kCaps)];
+        issued.fetch_add(1);
+        chl::HotRangeResponse reply = keeper.fetch(0, std::numeric_limits<uint64_t>::max(), cap);
+        ++fetches;
+        if(reply.frontier_state != chl::FrontierState::CLAIM)
+            ++not_claims;
         EXPECT_GE(reply.final_below, previous_frontier);
-        previous_frontier = reply.final_below;
+        previous_frontier = std::max(previous_frontier, reply.final_below);
 
+        // The claim of a truncated reply stops at the later of the last
+        // elements of events and unconfirmed_events, inclusive; with none
+        // served it covers nothing at or above the fetch's start (0 here).
         std::set<uint64_t> returned;
-        for(auto const& ev: reply.unconfirmed_events) returned.insert(ev.time());
-        for(uint64_t t: expected_times)
+        std::optional<chl::EventSequence> last_served;
+        for(auto const* part: {&reply.events, &reply.unconfirmed_events})
         {
-            if(t < reply.final_below && returned.count(t) != 1u)
+            for(auto const& ev: *part) returned.insert(ev.time());
+            if(!part->empty())
+            {
+                auto const& ev = part->back();
+                chl::EventSequence const key{ev.time(), ev.getClientId(), ev.index()};
+                if(!last_served || *last_served < key)
+                    last_served = key;
+            }
+        }
+        if(reply.final_below > 0)
+            ++(reply.truncated ? truncated_claims : full_claims);
+        for(uint32_t i = 0; i < kEvents; ++i)
+        {
+            uint64_t const t = expected_times[i];
+            if(t >= reply.final_below)
+                break;
+            if(reply.truncated && (!last_served || chl::EventSequence{t, 1, i} > *last_served))
+                break;
+            if(returned.count(t) != 1u)
             {
                 missing_time = t;
                 missing_frontier = reply.final_below;
+                missing_cap = cap;
                 break;
             }
         }
         if(missing_time)
             break;
-        ++fetches;
         if(done.load() && previous_frontier > expected_times.back())
             break;
     }
+    fetcher_left.store(true);
 
     sealer.join();
-    EXPECT_FALSE(truncated);
-    EXPECT_FALSE(missing_time.has_value())
-            << "missing event at " << missing_time.value_or(0) << " below final_below=" << missing_frontier;
-    EXPECT_GT(fetches, 0u);
+    EXPECT_FALSE(missing_time.has_value()) << "missing event at " << missing_time.value_or(0)
+                                           << " below final_below=" << missing_frontier << " with cap " << missing_cap;
+    EXPECT_GE(fetches, 5 * std::size(kCaps));
+    EXPECT_EQ(not_claims, 0u);
+    EXPECT_GT(full_claims, 0u);
+    EXPECT_GT(truncated_claims, 0u);
     EXPECT_GT(previous_frontier, expected_times.back());
 }
 

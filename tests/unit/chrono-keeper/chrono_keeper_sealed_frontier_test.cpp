@@ -94,19 +94,20 @@ TEST_F(KeeperSealedFrontier, RegistrationAndQueuedWriteHoldRecordedFrontier)
 
     now = start + chunk + late;
     store.extractDecayedStoryChunks();
-    EXPECT_EQ(store.sealedFrontier(story), start);
-    EXPECT_EQ(store.sealedFrontier(otherStory), start);
+    EXPECT_EQ(store.sealedFrontier(story).value, start);
+    EXPECT_EQ(store.sealedFrontier(otherStory).value, start);
     EXPECT_TRUE(fetch().unconfirmed_events.empty());
 
     queue.ingestLogEvent({story, start + 1, 1, 0, "event"});
     ticket.release();
     store.extractDecayedStoryChunks();
-    EXPECT_EQ(store.sealedFrontier(story), start);
-    EXPECT_EQ(store.sealedFrontier(otherStory), start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start);
+    EXPECT_EQ(store.sealedFrontier(otherStory).value, start + chunk);
 
     store.collectIngestedEvents();
     store.extractDecayedStoryChunks();
-    EXPECT_EQ(store.sealedFrontier(story), start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).state, chl::FrontierState::CLAIM);
     auto events = fetch().unconfirmed_events;
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events.front().time(), start + 1);
@@ -116,21 +117,21 @@ TEST_F(KeeperSealedFrontier, UnknownStoryUsesItsOldestOrphanOrTheSealBound)
 {
     admit(start + 1);
     now = start + chunk + late;
-    EXPECT_EQ(store.sealedFrontier(story), start + 1);
-    EXPECT_EQ(store.sealedFrontier(otherStory), start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + 1);
+    EXPECT_EQ(store.sealedFrontier(otherStory).value, start + chunk);
 
     now = start;
-    EXPECT_EQ(store.sealedFrontier(story), start + 1);
-    EXPECT_EQ(store.sealedFrontier(otherStory), start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + 1);
+    EXPECT_EQ(store.sealedFrontier(otherStory).value, start + chunk);
 }
 
 TEST_F(KeeperSealedFrontier, FirstAcquirePreservesPreviouslyReportedBound)
 {
     now = start + late + 5 * second;
-    ASSERT_EQ(store.sealedFrontier(story), start + 5 * second);
+    ASSERT_EQ(store.sealedFrontier(story).value, start + 5 * second);
 
     startRecording();
-    EXPECT_EQ(store.sealedFrontier(story), start + 5 * second);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + 5 * second);
     EXPECT_EQ(window.check(start + 5 * second - 1).first, chl::Admission::TooLate);
     EXPECT_EQ(window.check(start + 5 * second).first, chl::Admission::Admitted);
 }
@@ -145,11 +146,11 @@ TEST_F(KeeperSealedFrontier, RetiredStoryUsesSealBoundAndKeepsItOnReacquire)
     store.retireDecayedPipelines();
     ASSERT_FALSE(queue.hasStoryIngestionHandle(story));
     auto bound = start + early + chunk + 1;
-    EXPECT_EQ(store.sealedFrontier(story), bound);
+    EXPECT_EQ(store.sealedFrontier(story).value, bound);
     ASSERT_EQ(fetch().unconfirmed_events.size(), 1u);
 
     startRecording();
-    EXPECT_EQ(store.sealedFrontier(story), bound);
+    EXPECT_EQ(store.sealedFrontier(story).value, bound);
     EXPECT_EQ(window.check(bound - 1).first, chl::Admission::TooLate);
 }
 
@@ -164,11 +165,11 @@ TEST_F(KeeperSealedFrontier, RetiredOrphanHoldsBoundUntilRescued)
     const auto orphanTime = start + early + chunk + 1;
     admit(orphanTime);
     now += chunk;
-    EXPECT_EQ(store.sealedFrontier(story), orphanTime);
+    EXPECT_EQ(store.sealedFrontier(story).value, orphanTime);
     EXPECT_TRUE(fetch().unconfirmed_events.empty());
 
     store.sealOrphanedEvents();
-    EXPECT_EQ(store.sealedFrontier(story), start + early + 2 * chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + early + 2 * chunk);
     auto events = fetch().unconfirmed_events;
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events.front().time(), orphanTime);
@@ -187,7 +188,7 @@ TEST_F(KeeperSealedFrontier, StartupReplayIsFetchableWithoutAPipeline)
     auto id = chl::recoveredStoryId(recoveredStory);
     ASSERT_EQ(store.replayRecoveredEvents(recovered), 1u);
     EXPECT_FALSE(queue.hasStoryIngestionHandle(id));
-    EXPECT_EQ(store.sealedFrontier(id), start);
+    EXPECT_EQ(store.sealedFrontier(id).value, start);
     auto events = fetch(id).unconfirmed_events;
     ASSERT_EQ(events.size(), 1u);
     EXPECT_EQ(events.front().time(), start - 1);
@@ -200,12 +201,12 @@ TEST_F(KeeperSealedFrontier, DestroyDropsRetainedEventsAndKeepsReportedBound)
     store.collectIngestedEvents();
     now = start + chunk + late;
     store.extractDecayedStoryChunks();
-    ASSERT_EQ(store.sealedFrontier(story), start + chunk);
+    ASSERT_EQ(store.sealedFrontier(story).value, start + chunk);
     ASSERT_EQ(fetch().unconfirmed_events.size(), 1u);
 
     store.applyWatermarkReport(story, chl::kStoryDroppedWatermark);
     EXPECT_TRUE(fetch().unconfirmed_events.empty());
-    EXPECT_EQ(store.sealedFrontier(story), start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + chunk);
     EXPECT_TRUE(queue.hasStoryIngestionHandle(story));
 }
 
@@ -213,42 +214,59 @@ TEST_F(KeeperSealedFrontier, OffReturnsNoClaim)
 {
     chl::AdmissionWindow off(chl::IngestWindowMode::Off, late, early, [this] { return now.load(); });
     chl::KeeperDataStore offStore(queue, extraction, tail, 4096, 10, 0, 300, 300, &off, [this] { return now.load(); });
-    EXPECT_EQ(offStore.sealedFrontier(story), 0u);
+    const auto frontier = offStore.sealedFrontier(story);
+    EXPECT_EQ(frontier.value, 0u);
+    EXPECT_EQ(frontier.state, chl::FrontierState::MODE_OFF);
+
+    // A store without an admission window admits as Off does.
+    chl::KeeperDataStore windowless(queue, extraction, tail, 4096, 10, 0, 300, 300);
+    const auto windowlessFrontier = windowless.sealedFrontier(story);
+    EXPECT_EQ(windowlessFrontier.value, 0u);
+    EXPECT_EQ(windowlessFrontier.state, chl::FrontierState::MODE_OFF);
 }
 
 TEST_F(KeeperSealedFrontier, CeilingCapsClaimsAndZeroSkipsTheBoundRead)
 {
     startRecording();
     store.setFrontierCeiling(start - 1);
-    EXPECT_EQ(store.sealedFrontier(story), start - 1);
+    EXPECT_EQ(store.sealedFrontier(story).value, start - 1);
+    EXPECT_EQ(store.sealedFrontier(story).state, chl::FrontierState::CLAIM);
     store.setFrontierCeiling(start);
-    EXPECT_EQ(store.sealedFrontier(story), start);
+    EXPECT_EQ(store.sealedFrontier(story).value, start);
 
     store.setFrontierCeiling(0);
     now = start + chunk + late;
-    EXPECT_EQ(store.sealedFrontier(story), 0u);
-    EXPECT_EQ(store.sealedFrontier(otherStory), 0u);
+    for(auto id: {story, otherStory})
+    {
+        const auto gated = store.sealedFrontier(id);
+        EXPECT_EQ(gated.value, 0u);
+        EXPECT_EQ(gated.state, chl::FrontierState::RESTART_GATE);
+    }
     EXPECT_EQ(window.floor(), start);
 
     store.extractDecayedStoryChunks();
     store.setFrontierCeiling(start + chunk);
-    EXPECT_EQ(store.sealedFrontier(story), start + chunk);
-    EXPECT_EQ(store.sealedFrontier(otherStory), start + chunk);
+    for(auto id: {story, otherStory})
+    {
+        const auto open = store.sealedFrontier(id);
+        EXPECT_EQ(open.value, start + chunk);
+        EXPECT_EQ(open.state, chl::FrontierState::CLAIM);
+    }
 }
 
 TEST_F(KeeperSealedFrontier, RegistrationAcrossFloorRaiseDoesNotLowerUnknownClaim)
 {
-    ASSERT_EQ(store.sealedFrontier(story), start);
+    ASSERT_EQ(store.sealedFrontier(story).value, start);
     auto [decision, ticket] = window.check(start + 1);
     ASSERT_EQ(decision, chl::Admission::Admitted);
     now = start + chunk + late;
-    EXPECT_EQ(store.sealedFrontier(story), start);
+    EXPECT_EQ(store.sealedFrontier(story).value, start);
     EXPECT_EQ(window.floor(), start + chunk);
 
     queue.ingestLogEvent({story, start + 1, 1, 0, "event"});
     ticket.release();
-    EXPECT_EQ(store.sealedFrontier(story), start + 1);
-    EXPECT_EQ(store.sealedFrontier(otherStory), start + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + 1);
+    EXPECT_EQ(store.sealedFrontier(otherStory).value, start + chunk);
 }
 
 struct SealBoundProbe
@@ -280,7 +298,7 @@ TEST_F(KeeperSealedFrontier, StaleInitialRegistrationDoesNotLowerUnknownFrontier
     SealBoundProbe probe(now, queue, extraction, tail);
     const auto staleFloor = probe.window.floor();
     now = start + chunk + late;
-    ASSERT_EQ(probe.store.sealedFrontier(story), start + chunk);
+    ASSERT_EQ(probe.store.sealedFrontier(story).value, start + chunk);
 
     probe.onNextClockRead = [&]
     {
@@ -288,7 +306,7 @@ TEST_F(KeeperSealedFrontier, StaleInitialRegistrationDoesNotLowerUnknownFrontier
         // above scanned it, and has yet to read its authoritative floor.
         ASSERT_TRUE(chl::AdmissionWindowTestPeer::overwriteProvisionalFloor(probe.window, staleFloor));
         EXPECT_EQ(probe.window.lowestRegistered(), staleFloor);
-        EXPECT_EQ(probe.store.sealedFrontier(story), start + chunk);
+        EXPECT_EQ(probe.store.sealedFrontier(story).value, start + chunk);
     };
     EXPECT_EQ(probe.window.check(start + chunk + 1).first, chl::Admission::Admitted);
     EXPECT_FALSE(probe.onNextClockRead);
@@ -307,7 +325,7 @@ TEST_F(KeeperSealedFrontier, ScansAdmissionsAfterRaisingTheFloor)
         inFlight.emplace(std::move(ticket));
         now = start + chunk + late;
     };
-    EXPECT_EQ(probe.store.sealedFrontier(story), start);
+    EXPECT_EQ(probe.store.sealedFrontier(story).value, start);
     EXPECT_EQ(probe.window.floor(), start + chunk);
 }
 
@@ -323,7 +341,7 @@ TEST_F(KeeperSealedFrontier, ReadsPendingAfterTheFloorRaise)
         queue.ingestLogEvent({story, stamp, 1, 0, "event"});
         ticket.release();
     };
-    EXPECT_EQ(probe.store.sealedFrontier(story), stamp);
+    EXPECT_EQ(probe.store.sealedFrontier(story).value, stamp);
     EXPECT_EQ(probe.window.floor(), start + chunk);
 }
 
@@ -375,7 +393,7 @@ TEST_F(KeeperSealedFrontier, ReadsWhileCollectionMergesAnotherStory)
     EXPECT_EQ(status, std::future_status::ready);
     if(status == std::future_status::ready)
     {
-        auto reader = std::async(std::launch::async, [&] { return store.sealedFrontier(story); });
+        auto reader = std::async(std::launch::async, [&] { return store.sealedFrontier(story).value; });
         EXPECT_EQ(reader.wait_for(1s), std::future_status::ready);
         pause.resume.set_value();
         EXPECT_EQ(reader.get(), start);
@@ -432,7 +450,7 @@ TEST_F(KeeperSealedFrontier, FrontierWaitsForTheRetiringPipelineHandoff)
     startRecording();
     admit(start + 1);
     store.collectIngestedEvents();
-    ASSERT_EQ(store.sealedFrontier(story), start);
+    ASSERT_EQ(store.sealedFrontier(story).value, start);
     ASSERT_EQ(store.stopStoryRecording(story), chl::CL_SUCCESS);
     now = start + late + early + chunk;
     tail.confirmPersisted(story, chl::kStoryDroppedWatermark);
@@ -452,7 +470,7 @@ TEST_F(KeeperSealedFrontier, FrontierWaitsForTheRetiringPipelineHandoff)
                                  [&]
                                  {
                                      reading.set_value();
-                                     return store.sealedFrontier(story);
+                                     return store.sealedFrontier(story).value;
                                  });
         reading.get_future().wait();
         EXPECT_EQ(reader.wait_for(20ms), std::future_status::timeout);
@@ -488,7 +506,7 @@ TEST_F(KeeperSealedFrontier, ConcurrentSealAndRetireKeepSampledFrontierFetchable
                 uint64_t previous = 0;
                 bool first = true;
                 do {
-                    const auto frontier = store.sealedFrontier(story);
+                    const auto frontier = store.sealedFrontier(story).value;
                     const auto response = fetch();
                     EXPECT_GE(frontier, previous);
                     EXPECT_FALSE(response.truncated);
@@ -513,7 +531,7 @@ TEST_F(KeeperSealedFrontier, ConcurrentSealAndRetireKeepSampledFrontierFetchable
     reader.join();
 
     EXPECT_FALSE(queue.hasStoryIngestionHandle(story));
-    EXPECT_EQ(store.sealedFrontier(story), start + early + chunk);
+    EXPECT_EQ(store.sealedFrontier(story).value, start + early + chunk);
     EXPECT_EQ(fetch().unconfirmed_events.size(), times.size());
 }
 } // namespace
