@@ -6,6 +6,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -14,6 +15,23 @@
 #include <WalObserver.h>
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
+
+namespace chronolog
+{
+struct AdmissionWindowTestPeer
+{
+    static bool overwriteProvisionalFloor(AdmissionWindow& window, uint64_t floor)
+    {
+        auto slot = std::find_if(window.slots.begin(),
+                                 window.slots.end(),
+                                 [](auto const& registration) { return registration.claimed.load(); });
+        if(slot == window.slots.end())
+            return false;
+        slot->floorSeen.store(floor);
+        return true;
+    }
+};
+} // namespace chronolog
 
 namespace
 {
@@ -37,13 +55,12 @@ protected:
 
     void TearDown() override
     {
-        if(queue.hasStoryIngestionHandle(story))
-        {
-            store.stopStoryRecording(story);
-            now += 100 * second;
-            store.collectIngestedEvents();
-            store.retireDecayedPipelines();
-        }
+        for(auto id: {story, otherStory})
+            if(queue.hasStoryIngestionHandle(id))
+                store.stopStoryRecording(id);
+        now += 100 * second;
+        store.collectIngestedEvents();
+        store.retireDecayedPipelines();
     }
 
     void startRecording() { ASSERT_EQ(store.startStoryRecording("chronicle", "story", story, start), chl::CL_SUCCESS); }
@@ -234,26 +251,80 @@ TEST_F(KeeperSealedFrontier, RegistrationAcrossFloorRaiseDoesNotLowerUnknownClai
     EXPECT_EQ(store.sealedFrontier(otherStory), start + chunk);
 }
 
-TEST_F(KeeperSealedFrontier, SamplesUnknownClaimDuringInitialRegistration)
+struct SealBoundProbe
 {
-    std::function<void()> duringCheck;
-    chl::AdmissionWindow probeWindow(chl::IngestMode::Reject,
-                                     late,
-                                     early,
-                                     [&]
-                                     {
-                                         auto probe = std::exchange(duringCheck, {});
-                                         if(probe)
-                                             probe();
-                                         return now.load();
-                                     });
-    chl::KeeperDataStore probeStore(queue, extraction, tail, 4096, 10, 0, 300, 300, &probeWindow);
-    now = start + chunk + late;
-    ASSERT_EQ(probeStore.sealedFrontier(story), start + chunk);
+    SealBoundProbe(std::atomic<uint64_t>& now,
+                   chl::IngestionQueue& queue,
+                   chl::StoryChunkExtractionQueue& extraction,
+                   chl::KeeperChunkRetentionStore& tail)
+        : window(chl::IngestMode::Reject,
+                 late,
+                 early,
+                 [&]
+                 {
+                     auto callback = std::exchange(onNextClockRead, {});
+                     if(callback)
+                         callback();
+                     return now.load();
+                 })
+        , store(queue, extraction, tail, 4096, 10, 0, 300, 300, &window)
+    {}
 
-    duringCheck = [&] { EXPECT_EQ(probeStore.sealedFrontier(story), start + chunk); };
-    EXPECT_EQ(probeWindow.check(start + chunk + 1).first, chl::Admission::Admitted);
-    EXPECT_FALSE(duringCheck);
+    std::function<void()> onNextClockRead;
+    chl::AdmissionWindow window;
+    chl::KeeperDataStore store;
+};
+
+TEST_F(KeeperSealedFrontier, StaleInitialRegistrationDoesNotLowerUnknownFrontier)
+{
+    SealBoundProbe probe(now, queue, extraction, tail);
+    const auto staleFloor = probe.window.floor();
+    now = start + chunk + late;
+    ASSERT_EQ(probe.store.sealedFrontier(story), start + chunk);
+
+    probe.onNextClockRead = [&]
+    {
+        // Model a slot that loaded the old floor, published after the fetch
+        // above scanned it, and has yet to read its authoritative floor.
+        ASSERT_TRUE(chl::AdmissionWindowTestPeer::overwriteProvisionalFloor(probe.window, staleFloor));
+        EXPECT_EQ(probe.window.lowestRegistered(), staleFloor);
+        EXPECT_EQ(probe.store.sealedFrontier(story), start + chunk);
+    };
+    EXPECT_EQ(probe.window.check(start + chunk + 1).first, chl::Admission::Admitted);
+    EXPECT_FALSE(probe.onNextClockRead);
+}
+
+TEST_F(KeeperSealedFrontier, ScansAdmissionsAfterRaisingTheFloor)
+{
+    SealBoundProbe probe(now, queue, extraction, tail);
+    std::optional<chl::AdmissionWindow::Ticket> inFlight;
+    // Admit just before raiseToClock raises the floor. The ticket must be
+    // seen by the ensuing scan, while its event is still outside the queue.
+    probe.onNextClockRead = [&]
+    {
+        auto [decision, ticket] = probe.window.check(start + 1);
+        EXPECT_EQ(decision, chl::Admission::Admitted);
+        inFlight.emplace(std::move(ticket));
+        now = start + chunk + late;
+    };
+    EXPECT_EQ(probe.store.sealedFrontier(story), start);
+    EXPECT_EQ(probe.window.floor(), start + chunk);
+}
+
+TEST_F(KeeperSealedFrontier, ReadsPendingAfterTheFloorRaise)
+{
+    SealBoundProbe probe(now, queue, extraction, tail);
+    const auto stamp = start + 1;
+    auto [decision, ticket] = probe.window.check(stamp);
+    ASSERT_EQ(decision, chl::Admission::Admitted);
+    now = start + chunk + late;
+    probe.onNextClockRead = [&]
+    {
+        queue.ingestLogEvent({story, stamp, 1, 0, "event"});
+        ticket.release();
+    };
+    EXPECT_EQ(probe.store.sealedFrontier(story), stamp);
+    EXPECT_EQ(probe.window.floor(), start + chunk);
 }
 
 class PausedChunkDiscard: public chl::WalObserver
@@ -271,6 +342,51 @@ public:
     std::promise<void> entered;
     std::promise<void> resume;
 };
+
+class PausedEventDiscard: public chl::WalObserver
+{
+public:
+    void chunkWritten(chl::StoryId, chl::StoryChunk const&) override {}
+    void storyDropped(chl::StoryId) override {}
+    void chunkDiscarded(chl::StoryId, chl::StoryChunk const&) override {}
+    void eventDiscarded(chl::StoryId, chl::EventSequence const&) override
+    {
+        entered.set_value();
+        resume.get_future().wait();
+    }
+
+    std::promise<void> entered;
+    std::promise<void> resume;
+};
+
+TEST_F(KeeperSealedFrontier, ReadsWhileCollectionMergesAnotherStory)
+{
+    using namespace std::chrono_literals;
+    startRecording();
+    ASSERT_EQ(store.startStoryRecording("chronicle", "other", otherStory, start), chl::CL_SUCCESS);
+    // The empty record forces a discard callback during the other story's merge.
+    queue.ingestLogEvent({otherStory, start + 1, 1, 0, ""});
+
+    PausedEventDiscard pause;
+    tail.setWalObserver(&pause);
+    auto entered = pause.entered.get_future();
+    std::thread collector([&] { store.collectIngestedEvents(); });
+    const auto status = entered.wait_for(5s);
+    EXPECT_EQ(status, std::future_status::ready);
+    if(status == std::future_status::ready)
+    {
+        auto reader = std::async(std::launch::async, [&] { return store.sealedFrontier(story); });
+        EXPECT_EQ(reader.wait_for(1s), std::future_status::ready);
+        pause.resume.set_value();
+        EXPECT_EQ(reader.get(), start);
+    }
+    else
+    {
+        pause.resume.set_value();
+    }
+    collector.join();
+    tail.setWalObserver(nullptr);
+}
 
 TEST_F(KeeperSealedFrontier, TimelineStartWaitsForSealedChunkHandoff)
 {
@@ -307,6 +423,47 @@ TEST_F(KeeperSealedFrontier, TimelineStartWaitsForSealedChunkHandoff)
         pause.resume.set_value();
     }
     sealer.join();
+    tail.setWalObserver(nullptr);
+}
+
+TEST_F(KeeperSealedFrontier, FrontierWaitsForTheRetiringPipelineHandoff)
+{
+    using namespace std::chrono_literals;
+    startRecording();
+    admit(start + 1);
+    store.collectIngestedEvents();
+    ASSERT_EQ(store.sealedFrontier(story), start);
+    ASSERT_EQ(store.stopStoryRecording(story), chl::CL_SUCCESS);
+    now = start + late + early + chunk;
+    tail.confirmPersisted(story, chl::kStoryDroppedWatermark);
+
+    // The retention callback pauses finalize after the pipeline has left the
+    // map and before it has finished handing off the open chunk.
+    PausedChunkDiscard pause;
+    tail.setWalObserver(&pause);
+    auto entered = pause.entered.get_future();
+    std::thread retiree([&] { store.retireDecayedPipelines(); });
+    const auto status = entered.wait_for(5s);
+    EXPECT_EQ(status, std::future_status::ready);
+    if(status == std::future_status::ready)
+    {
+        std::promise<void> reading;
+        auto reader = std::async(std::launch::async,
+                                 [&]
+                                 {
+                                     reading.set_value();
+                                     return store.sealedFrontier(story);
+                                 });
+        reading.get_future().wait();
+        EXPECT_EQ(reader.wait_for(20ms), std::future_status::timeout);
+        pause.resume.set_value();
+        EXPECT_EQ(reader.get(), start + early + chunk);
+    }
+    else
+    {
+        pause.resume.set_value();
+    }
+    retiree.join();
     tail.setWalObserver(nullptr);
 }
 

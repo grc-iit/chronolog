@@ -53,8 +53,7 @@ uint64_t chronolog::KeeperDataStore::sealedFrontier(StoryId story_id)
     if(!usesAdmissionWindow())
         return 0;
 
-    // Retirement erases the pipeline and finalizes its chunks under this lock.
-    std::lock_guard storeLock(dataStoreMutex);
+    std::lock_guard frontierLock(frontierMutex);
     const auto ceiling = frontierCeiling.load();
     if(ceiling == 0)
         return 0;
@@ -117,48 +116,52 @@ chronolog::KeeperStoryPipeline* chronolog::KeeperDataStore::addStoryPipeline(std
                                                                              chronolog::StoryId const& story_id,
                                                                              uint64_t start_time)
 {
-    IngestMode mode = IngestMode::Off;
-    uint64_t initialFrontier = 0;
-    if(usesAdmissionWindow())
-    {
-        mode = IngestMode::Reject;
-        // A fetch may already have seen this story's bound before it had a
-        // pipeline. Preserve that claim if the new timeline starts earlier.
-        initialFrontier = sealBound(story_id);
-        // A check that publishes after the scan passes its slot uses at least
-        // this floor. A released ticket already queued its event for the orphan read.
-        auto floor = admissionWindow->floor();
-        auto registered = admissionWindow->lowestRegistered();
-        auto oldest_orphan = theIngestionQueue.oldestOrphanTime(story_id);
-        start_time = std::min({start_time, floor, registered, oldest_orphan});
-    }
-    auto pipeline = std::make_unique<chl::KeeperStoryPipeline>(
-            theExtractionQueue,
-            theTailStore,
-            chronicle,
-            story,
-            story_id,
-            start_time,
-            story_chunk_duration_secs,
-            acceptance_window_secs,
-            mode,
-            [this] { return wallTimeNs(); },
-            &theIngestionQueue.ingestCounters());
-    auto [entry, inserted] = theMapOfStoryPipelines.emplace(story_id, pipeline.get());
+    std::lock_guard frontierLock(frontierMutex);
+    // Check for a duplicate before constructing a pipeline. Its constructor
+    // registers the active tail source for this story.
+    auto [entry, inserted] = theMapOfStoryPipelines.try_emplace(story_id, nullptr);
     if(!inserted)
     {
-        LOG_ERROR("[KeeperDataStore] Failed to create KeeperStoryPipeline for StoryID: {}. Possible memory or resource "
-                  "issue.",
-                  story_id);
+        LOG_ERROR("[KeeperDataStore] Cannot add a second KeeperStoryPipeline for StoryID: {}.", story_id);
         return nullptr;
     }
+
     auto highWater = sealedFrontierHighWater.end();
     bool insertedHighWater = false;
+    std::unique_ptr<chl::KeeperStoryPipeline> pipeline;
     try
     {
+        const auto mode = usesAdmissionWindow() ? IngestMode::Reject : IngestMode::Off;
+        uint64_t initialFrontier = 0;
         if(mode == IngestMode::Reject)
+        {
+            // Preserve claims made before this pipeline existed, even if its
+            // timeline starts earlier.
+            initialFrontier = sealBound(story_id);
             std::tie(highWater, insertedHighWater) = sealedFrontierHighWater.try_emplace(story_id, initialFrontier);
+            // A check that publishes after the scan uses at least this floor.
+            // A released ticket already queued its event for the orphan read.
+            const auto floor = admissionWindow->floor();
+            const auto registered = admissionWindow->lowestRegistered();
+            const auto oldestOrphan = theIngestionQueue.oldestOrphanTime(story_id);
+            start_time = std::min({start_time, floor, registered, oldestOrphan});
+        }
+
+        pipeline = std::make_unique<chl::KeeperStoryPipeline>(
+                theExtractionQueue,
+                theTailStore,
+                chronicle,
+                story,
+                story_id,
+                start_time,
+                story_chunk_duration_secs,
+                acceptance_window_secs,
+                mode,
+                [this] { return wallTimeNs(); },
+                &theIngestionQueue.ingestCounters());
         theIngestionQueue.addStoryIngestionHandle(story_id, pipeline->getActiveIngestionHandle());
+        if(highWater != sealedFrontierHighWater.end())
+            highWater->second = std::max(highWater->second, initialFrontier);
     }
     catch(...)
     {
@@ -167,11 +170,9 @@ chronolog::KeeperStoryPipeline* chronolog::KeeperDataStore::addStoryPipeline(std
             sealedFrontierHighWater.erase(highWater);
         throw;
     }
-    if(highWater != sealedFrontierHighWater.end())
-        highWater->second = std::max(highWater->second, initialFrontier);
-    auto* added = pipeline.release();
+    entry->second = pipeline.release();
     LOG_INFO("[KeeperDataStore] New KeeperStoryPipeline created successfully. StoryID: {}", story_id);
-    return added;
+    return entry->second;
 }
 
 ////////////////////////
@@ -364,10 +365,13 @@ void chronolog::KeeperDataStore::retireDecayedPipelines()
 
             startedByDurableWrite.erase(story_id);
             retiredStoryNames[story_id] = std::make_pair(pipeline->getChronicleName(), pipeline->getStoryName());
-            theMapOfStoryPipelines.erase(story_id);
-            theIngestionQueue.removeIngestionHandle(story_id);
             pipeline_iter = pipelinesWaitingForExit.erase(pipeline_iter);
-            delete pipeline;
+            {
+                std::lock_guard frontierLock(frontierMutex);
+                theMapOfStoryPipelines.erase(story_id);
+                theIngestionQueue.removeIngestionHandle(story_id);
+                delete pipeline;
+            }
             theTailStore.releaseStoryTail(story_id);
         }
     }

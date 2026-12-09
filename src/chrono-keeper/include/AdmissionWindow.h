@@ -31,6 +31,7 @@ enum class Admission : uint8_t
 
 class AdmissionWindow
 {
+    friend struct AdmissionWindowTestPeer;
     static constexpr auto noRegistration = std::numeric_limits<uint64_t>::max();
 
     struct Slot

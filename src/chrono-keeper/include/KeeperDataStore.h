@@ -107,7 +107,7 @@ public:
     // pipeline, hold dataStoreMutex to keep its handle attached.
     uint64_t sealBound(StoryId story_id);
 
-    // Sample before fetching retained chunks, with the retention lock released.
+    // Sample before fetching retained chunks. Never call while holding tailMutex.
     uint64_t sealedFrontier(StoryId story_id);
     void setFrontierCeiling(uint64_t ceiling); // 0: no claim (restart gate closed)
 
@@ -150,8 +150,8 @@ private:
     KeeperDataStore& operator=(KeeperDataStore const&) = delete;
 
     // Creates the story's pipeline and engages it with the ingestion queue.
-    // Caller holds dataStoreMutex and has checked the story has none. Returns
-    // the pipeline, or nullptr when it could not be added.
+    // Caller holds dataStoreMutex. Returns nullptr if the story already has a
+    // pipeline.
     KeeperStoryPipeline* addStoryPipeline(ChronicleName const&, StoryName const&, StoryId const&, uint64_t start_time);
 
     bool usesAdmissionWindow() const
@@ -183,6 +183,18 @@ private:
     std::vector<thallium::managed<thallium::thread>> dataStoreThreads;
 
     std::mutex dataStoreMutex;
+    // Pipeline map writes take dataStoreMutex then frontierMutex. Readers
+    // need either lock. Frontier RPCs take only frontierMutex, then either
+    // the pipeline's sequencingMutex or the queue's orphan and handle locks.
+    // sealedFrontier holds frontierMutex while TimelineStart waits for that
+    // story's sequencingMutex. On separate RPC streams, a fetch can queue
+    // behind a fetch waiting for another story's merge. The sequencing lock
+    // covers only that story's merge in the collection pass.
+    // Pipeline handoff may take tailMutex after sequencingMutex. No caller
+    // may take frontierMutex while holding a pipeline or retention lock.
+    // Hold frontierMutex across detaching and finalizing one pipeline, so
+    // the RPC cannot use sealBound before the remaining chunks are retained.
+    std::mutex frontierMutex;
     // false once shutdownDataCollection starts: ensureStoryPipeline then adds
     // no pipeline (guarded by dataStoreMutex)
     bool acceptingPipelines = true;
@@ -204,7 +216,7 @@ private:
     // named recovery chunk. Grows with the number of distinct retired stories;
     // a bounded cache is a possible future refinement.
     std::unordered_map<StoryId, std::pair<ChronicleName, StoryName>> retiredStoryNames;
-    // Guarded by dataStoreMutex. Created with a pipeline and kept after
+    // Guarded by frontierMutex. Created with a pipeline and kept after
     // retirement and destroy because the same names reuse the same story id.
     std::unordered_map<StoryId, uint64_t> sealedFrontierHighWater;
 };
