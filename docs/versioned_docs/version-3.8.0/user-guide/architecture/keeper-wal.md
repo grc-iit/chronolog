@@ -125,9 +125,8 @@ nanoseconds (8 bytes, little-endian) followed by its CRC32C (4 bytes).
 
 - **Writing.** A thread of its own, not an RPC thread, checks about once a second and sets the
   reservation to the floor its clock gives (the clock minus `ingest_late_bound_secs`) plus 2 s whenever
-  that is higher than the saved one, which is every pass while the keeper's clock runs forward. It
-  writes `admission_floor.partial`, syncs it, renames it into place and syncs
-  the directory. The keeper uses the new value only after all of that succeeded. A failure is logged as
+  that is higher than the saved one. It writes `admission_floor.partial`, syncs it, renames it into
+  place and syncs the directory. The keeper uses the new value only after all of that succeeded. A failure is logged as
   an ERROR, at most every 30 s, and the previous reservation stays in force.
 - **Limit on the frontier.** The keeper never reports a
   [sealed frontier](./chronokeeper.md#sealed-frontier) above the saved reservation.

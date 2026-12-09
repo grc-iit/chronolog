@@ -6,7 +6,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -187,21 +186,21 @@ TEST_F(AdmissionFloorFileTest, RepeatedRestartsAtOneClockKeepTheReservation)
     ASSERT_TRUE(fresh.restore(*sink, first));
     ASSERT_EQ(fresh.reserve(*sink, first), 0);
     ASSERT_EQ(savedReservation(), 97 * second);
-    uint64_t highestCeiling = fresh.ceiling(gateEnd);
-    ASSERT_EQ(highestCeiling, 97 * second);
+    ASSERT_EQ(fresh.ceiling(gateEnd), 97 * second);
 
+    // The ceiling must equal the synced file: below it the frontier drops, above
+    // it the keeper could report a value a restart does not protect.
     for(int restart = 1; restart <= 4; ++restart)
     {
         SCOPED_TRACE(restart);
         AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
         AdmissionFloorFile file(true, gateEnd);
         ASSERT_TRUE(file.restore(*sink, window));
-        EXPECT_GE(file.ceiling(start), highestCeiling);
+        EXPECT_EQ(file.ceiling(start), 97 * second);
         // The writer's first pass after start().
         ASSERT_EQ(file.reserve(*sink, window), 0);
         EXPECT_EQ(savedReservation(), 97 * second);
-        EXPECT_GE(file.ceiling(start), highestCeiling);
-        highestCeiling = std::max(highestCeiling, file.ceiling(start));
+        EXPECT_EQ(file.ceiling(start), 97 * second);
         EXPECT_EQ(window.floor(), 97 * second);
         EXPECT_EQ(window.check(now).first, Admission::Admitted);
     }
@@ -210,6 +209,7 @@ TEST_F(AdmissionFloorFileTest, RepeatedRestartsAtOneClockKeepTheReservation)
     AdmissionWindow window(IngestMode::Reject, 5 * second, 30 * second, [&now] { return now; });
     AdmissionFloorFile file(true, gateEnd);
     ASSERT_TRUE(file.restore(*sink, window));
+    EXPECT_EQ(file.ceiling(start), 97 * second);
     now = 101 * second;
     ASSERT_EQ(file.reserve(*sink, window), 0);
     EXPECT_EQ(savedReservation(), 98 * second);

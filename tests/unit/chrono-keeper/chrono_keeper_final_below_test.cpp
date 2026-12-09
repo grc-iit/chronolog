@@ -196,6 +196,50 @@ watermarkReport(uint64_t w, uint64_t instance, uint64_t highest_receipt, std::ve
     return report;
 }
 
+constexpr uint64_t kLateGrapher = 9;
+constexpr uint64_t kLateWatermark = kStart + 3 * kChunk;
+constexpr uint64_t kLateEventTime = kStart + 1 * kSecond;
+
+// The grapher's W, moved by other keepers, is already past [kStart, kStart +
+// kChunk) when this keeper seals that chunk with one event and ships it under
+// receipt 5, which the grapher reports as not written yet.
+void shipLateChunk(FetchKeeper& keeper)
+{
+    keeper.startRecording();
+    keeper.retained.applyReport(kStory, watermarkReport(kLateWatermark, kLateGrapher, 4));
+    keeper.admit(kLateEventTime, 0);
+    keeper.store.collectIngestedEvents();
+    keeper.now = kStart + kChunk + kLate;
+    keeper.store.extractDecayedStoryChunks();
+
+    chl::StoryChunk* chunk = keeper.extraction.ejectStoryChunk();
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_EQ(chunk->getEndTime(), kStart + kChunk);
+    chunk->setGrapherReceipt(kLateGrapher, 5);
+    keeper.retained.markShipped(chunk);
+    keeper.retained.applyReport(kStory, watermarkReport(kLateWatermark, kLateGrapher, 5, {5}));
+}
+
+// The grapher reports receipt 5 written.
+void settleLateChunk(FetchKeeper& keeper)
+{
+    keeper.retained.applyReport(kStory, watermarkReport(kLateWatermark, kLateGrapher, 5));
+}
+
+// A reply whose final_below and known_W are above the late event, with the
+// event in unconfirmed_events (unconfirmed 1) or in neither list (0).
+void expectLateChunkReply(FetchKeeper& keeper, std::size_t unconfirmed)
+{
+    chl::HotRangeResponse reply = keeper.fetch();
+    EXPECT_FALSE(reply.truncated);
+    EXPECT_EQ(reply.known_W, kLateWatermark);
+    EXPECT_EQ(reply.final_below, kStart + kChunk);
+    EXPECT_TRUE(reply.events.empty());
+    ASSERT_EQ(reply.unconfirmed_events.size(), unconfirmed);
+    if(unconfirmed != 0)
+        EXPECT_EQ(reply.unconfirmed_events.front().time(), kLateEventTime);
+}
+
 } // namespace
 
 TEST(HotRangeResponseSerialization, DefaultHasZeroFinalBelow)
@@ -499,54 +543,41 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
 // reply's final_below, but the archive cannot serve it until the grapher has
 // written the chunk and the archive visibility delay has passed, so until then
 // the reply carries it in unconfirmed_events. Afterwards fetchRange leaves it
-// to the archive. ingest_frontier_test.sh treats every event below its
-// keeper's W as archived, so only this test checks the rule for final_below.
+// to the archive. The fetch inside the delay uses a keeper with a 60 s delay,
+// longer than any stall of the test, and the fetch after it a keeper with no
+// delay, so no check depends on timing. ingest_frontier_test.sh treats every
+// event below its keeper's W as archived, so only this test checks the rule
+// for final_below.
 TEST_P(KeeperFinalBelow, LateChunkBelowWatermarkIsServedUntilVisibleInTheArchive)
 {
-    constexpr auto kVisibilityDelay = std::chrono::milliseconds(1000);
-    constexpr uint64_t kGrapher = 9;
-    constexpr uint64_t kWatermark = kStart + 3 * kChunk;
-    constexpr uint64_t kEventTime = kStart + 1 * kSecond;
-    FetchKeeper keeper(chl::IngestMode::Reject, GetParam(), {}, 1024, kVisibilityDelay);
-    keeper.startRecording();
-    keeper.retained.applyReport(kStory, watermarkReport(kWatermark, kGrapher, 4));
-    keeper.admit(kEventTime, 0);
-    keeper.store.collectIngestedEvents();
-    keeper.now = kStart + kChunk + kLate;
-    keeper.store.extractDecayedStoryChunks();
-
-    // Shipped under receipt 5, which the grapher reports not yet written.
-    chl::StoryChunk* chunk = keeper.extraction.ejectStoryChunk();
-    ASSERT_NE(chunk, nullptr);
-    ASSERT_EQ(chunk->getEndTime(), kStart + kChunk);
-    chunk->setGrapherReceipt(kGrapher, 5);
-    keeper.retained.markShipped(chunk);
-    keeper.retained.applyReport(kStory, watermarkReport(kWatermark, kGrapher, 5, {5}));
-
-    auto expectServedUnconfirmed = [&](char const* when)
     {
-        SCOPED_TRACE(when);
-        chl::HotRangeResponse reply = keeper.fetch();
-        EXPECT_FALSE(reply.truncated);
-        EXPECT_EQ(reply.known_W, kWatermark);
-        EXPECT_EQ(reply.final_below, kStart + kChunk);
-        EXPECT_TRUE(reply.events.empty());
-        ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
-        EXPECT_EQ(reply.unconfirmed_events.front().time(), kEventTime);
-    };
-    expectServedUnconfirmed("receipt not written");
-
-    // Written now, but a player may not see the archive file yet.
-    keeper.retained.applyReport(kStory, watermarkReport(kWatermark, kGrapher, 5));
-    expectServedUnconfirmed("inside the archive visibility delay");
-
-    std::this_thread::sleep_for(kVisibilityDelay + std::chrono::milliseconds(100));
-    chl::HotRangeResponse visible = keeper.fetch();
-    EXPECT_FALSE(visible.truncated);
-    EXPECT_EQ(visible.known_W, kWatermark);
-    EXPECT_EQ(visible.final_below, kStart + kChunk);
-    EXPECT_TRUE(visible.events.empty());
-    EXPECT_TRUE(visible.unconfirmed_events.empty());
+        SCOPED_TRACE("60 s archive visibility delay");
+        FetchKeeper keeper(chl::IngestMode::Reject, GetParam(), {}, 1024, std::chrono::seconds(60));
+        ASSERT_NO_FATAL_FAILURE(shipLateChunk(keeper));
+        {
+            SCOPED_TRACE("receipt not written");
+            expectLateChunkReply(keeper, 1);
+        }
+        settleLateChunk(keeper);
+        {
+            SCOPED_TRACE("written, inside the visibility delay");
+            expectLateChunkReply(keeper, 1);
+        }
+    }
+    {
+        SCOPED_TRACE("no archive visibility delay");
+        FetchKeeper keeper(chl::IngestMode::Reject, GetParam());
+        ASSERT_NO_FATAL_FAILURE(shipLateChunk(keeper));
+        {
+            SCOPED_TRACE("receipt not written");
+            expectLateChunkReply(keeper, 1);
+        }
+        settleLateChunk(keeper);
+        {
+            SCOPED_TRACE("written and visible");
+            expectLateChunkReply(keeper, 0);
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperFinalBelow, ::testing::Values("ofi+sockets", "ofi+tcp"));
