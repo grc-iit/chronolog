@@ -7,6 +7,7 @@
 #include <thallium/serialization/stl/vector.hpp>
 
 #include <chronolog_client.h>
+#include <HoldingBack.h>
 
 namespace chronolog
 {
@@ -28,6 +29,12 @@ struct PlaybackQueryResponse
     // did not answer, a keeper's answer hit its event cap, or an archive file
     // in the range could not be read. The client reports CL_ERR_PARTIAL_RESULT.
     bool complete = true;
+    // The time below which the reply holds every event of the range that will
+    // ever be readable, and the keepers holding it there; the player fills
+    // them in from the keepers' hot fetch replies (ReplayCoverage.h). Not on
+    // the wire yet: CLIENT_PROTOCOL_VERSION 5 sends them after complete.
+    uint64_t complete_through = 0;
+    std::vector<HoldingBack> holding_back;
 
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)

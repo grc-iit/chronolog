@@ -69,6 +69,32 @@ endif()
 
 #------------------------------------------------------------------------------
 
+# ReplayCoverage (GTest) — each keeper's bound in event order, the story bound,
+# complete_through and the keepers holding it back; header-only, no network
+add_executable(replay_coverage_test
+    chrono_player_replay_coverage_test.cpp
+)
+
+target_include_directories(replay_coverage_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(replay_coverage_test PRIVATE
+    GTest::gtest_main
+    chronolog_client
+    thallium
+)
+
+set_target_properties(replay_coverage_test PROPERTIES OUTPUT_NAME chronolog-test-player-replay-coverage)
+gtest_discover_tests(replay_coverage_test TEST_PREFIX "Unit_ChronoPlayer_" PROPERTIES TIMEOUT 120)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(replay_coverage_test DESTINATION tests)
+endif()
+
+#------------------------------------------------------------------------------
+
 # KeeperHotFetchClient (GTest) — the hot fetch against the keeper's real
 # recording service and against a keeper that never answers, over
 # ofi+sockets on 127.0.0.1

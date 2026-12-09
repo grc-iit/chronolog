@@ -28,8 +28,11 @@
 #include <KeeperChunkRetentionStore.h>
 #include <KeeperRecordingService.h>
 
+#include <HoldingBack.h>
 #include <KeeperHotFetchClient.h>
+#include <PlaybackQueryResponse.h>
 #include <PlaybackService.h>
+#include <QueryResponseTransferAgent.h>
 
 namespace chl = chronolog;
 namespace tl = thallium;
@@ -41,6 +44,20 @@ struct KeeperHotFetchClientTestAccess
     deadline(rpc::RpcDeadline const& replay, rpc::RpcDeadline::Clock::time_point started, std::chrono::milliseconds cap)
     {
         return KeeperHotFetchClient::fanoutDeadline(replay, started, cap);
+    }
+};
+struct PlaybackServiceTestAccess
+{
+    static QueryResponseAgent* prepareQuery(PlaybackService& service,
+                                            ServiceId const& receiver,
+                                            uint32_t query,
+                                            StoryId story,
+                                            chrono_time start,
+                                            chrono_time end,
+                                            rpc::RpcDeadline const& deadline,
+                                            std::shared_ptr<PlaybackQueryResponse>& response)
+    {
+        return service.prepareQuery(receiver, query, story, "chron", "story", start, end, deadline, response);
     }
 };
 } // namespace chronolog
@@ -442,5 +459,159 @@ TEST_P(KeeperHotFetchC6, ActivationAfterClosureAndActualCallbackStartNoQueryOrHo
     EXPECT_EQ(playerOwner->hotPermits.used(), 0u);
     EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100))));
 }
+// PlaybackService::prepareQuery keeps the replay's coverage with the query:
+// complete_through and the keepers holding it back, each named by its
+// recording service address ("protocol://ip:port") and listed in roster
+// order. The archive read is not run; what complete means is unchanged.
+class PlaybackCoverage: public KeeperHotFetch
+{
+protected:
+    struct Data
+    {
+        chl::StoryChunkIngestionQueue ingestion;
+        chl::PlayerDataStore store{ingestion};
+        chl::ArchiveReadingRequestQueue requests;
+    };
+
+    void SetUp() override
+    {
+        KeeperHotFetch::SetUp();
+        data = std::make_shared<Data>();
+        playerOwner->dependencies = data;
+        service = chl::PlaybackService::CreatePlaybackService(playerOwner, 91, data->store, data->requests);
+    }
+
+    void TearDown() override
+    {
+        if(silentKeeper)
+        {
+            silentKeeper->released = true;
+            while(silentKeeper->active > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+        }
+        KeeperHotFetch::TearDown();
+        silentKeeper.reset();
+        if(silentEngine)
+        {
+            silentEngine->finalize();
+        }
+    }
+
+    // A keeper process of its own that holds every fetch, so it never answers
+    // within the replay's deadline.
+    chl::ServiceId startSilentKeeper()
+    {
+        silentEngine =
+                std::make_unique<tl::engine>(std::string(GetParam()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 2);
+        silentKeeper = std::make_unique<HungKeeper>(*silentEngine, kHungKeeperProvider);
+        return chl::ServiceId(GetParam(), "127.0.0.1", portOf(*silentEngine), kHungKeeperProvider);
+    }
+
+    static uint16_t portOf(tl::engine& engine)
+    {
+        std::string const self = engine.self();
+        return static_cast<uint16_t>(std::stoul(self.substr(self.rfind(':') + 1)));
+    }
+
+    std::string addressAt(uint16_t port) const
+    {
+        return std::string(GetParam()) + "://127.0.0.1:" + std::to_string(port);
+    }
+
+    std::shared_ptr<chl::PlaybackQueryResponse> prepare(uint32_t query, uint64_t start, uint64_t end)
+    {
+        std::shared_ptr<chl::PlaybackQueryResponse> response;
+        auto* agent = chl::PlaybackServiceTestAccess::prepareQuery(*service,
+                                                                   keeperServiceId(kLiveKeeperProvider),
+                                                                   query,
+                                                                   kStory,
+                                                                   start,
+                                                                   end,
+                                                                   chl::rpc::RpcDeadline::after(kDeadline),
+                                                                   response);
+        EXPECT_NE(agent, nullptr);
+        while(auto* request = data->requests.popReadingRequest()) { delete request; }
+        return response;
+    }
+
+    std::shared_ptr<Data> data;
+    chl::PlaybackService* service = nullptr;
+    std::unique_ptr<tl::engine> silentEngine;
+    std::unique_ptr<HungKeeper> silentKeeper;
+};
+
+TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
+{
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(response->complete_through, 200u); // the live keeper's final_below
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*keeperEngine)));
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+    ASSERT_EQ(response->events.size(), 1u);
+    EXPECT_EQ(response->events[0].time(), 150u);
+
+    // clamped to the range's end
+    response = prepare(2, 1, 180);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->complete_through, 180u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+}
+
+TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
+{
+    chl::ServiceId const silent = startSilentKeeper();
+    data->store.setStoryKeepers(kStory, {silent, keeperServiceId(kLiveKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(silentKeeper->active.load(), 1); // the fetch reached it
+    EXPECT_FALSE(response->complete);
+    EXPECT_EQ(response->complete_through, 0u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*silentEngine)));
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
+    // the live keeper's event is in the reply all the same
+    ASSERT_EQ(response->events.size(), 1u);
+    EXPECT_EQ(response->events[0].time(), 150u);
+}
+
+// With no hot permit to be had before the deadline, the wave loop stops
+// before fetching any keeper: each is listed as not answering.
+TEST_P(PlaybackCoverage, KeepersTheFanOutNeverReachedAreListedAsNoAnswer)
+{
+    chl::ServiceId const unreached(GetParam(), "127.0.0.1", 1, kLiveKeeperProvider);
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), unreached});
+    auto first = playerOwner->hotPermits.acquire();
+    auto second = playerOwner->hotPermits.acquire();
+    ASSERT_TRUE(first && second);
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_FALSE(response->complete);
+    EXPECT_EQ(response->complete_through, 0u);
+    ASSERT_EQ(response->holding_back.size(), 2u);
+    EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*keeperEngine)));
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
+    EXPECT_EQ(response->holding_back[1].keeper, addressAt(1));
+    EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::NO_ANSWER);
+    EXPECT_TRUE(response->events.empty());
+}
+
+TEST_P(PlaybackCoverage, StoryWithNoRosterClaimsNothing)
+{
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(response->complete); // as before: no keeper failed to answer
+    EXPECT_EQ(response->complete_through, 0u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, "");
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ROSTER);
+}
+
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchC6, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetch, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackCoverage, ::testing::Values("ofi+sockets", "ofi+tcp"));

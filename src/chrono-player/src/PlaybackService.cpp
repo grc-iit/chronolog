@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -11,6 +12,7 @@
 #include <PlaybackService.h>
 #include <PlayerDataStore.h>
 #include <QueryResponseTransferAgent.h>
+#include <ReplayCoverage.h>
 
 namespace tl = thallium;
 namespace chl = chronolog;
@@ -333,6 +335,10 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     // its fetches together. A keeper not fetched before the deadline makes the
     // reply partial, as one that does not answer does.
     std::vector<HotRangeResponse> hot;
+    // hot[replyOf[k]] is the reply of keepers[k]; kNotFetched for a keeper the
+    // loop never reached or had no client for
+    constexpr size_t kNotFetched = SIZE_MAX;
+    std::vector<size_t> replyOf(keepers.size(), kNotFetched);
     bool allAnswered = true, anyTruncated = false;
     for(size_t next = 0; next < keepers.size();)
     {
@@ -373,11 +379,15 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
             break;
         }
         std::vector<KeeperHotFetchClient*> clients;
+        std::vector<size_t> fetched; // the roster index of each client
         for(size_t i = 0; i < want; ++i)
         {
             auto* client = getHotFetchClient(keepers[next + i]);
             if(client)
+            {
                 clients.push_back(client);
+                fetched.push_back(next + i);
+            }
             else
                 allAnswered = false;
         }
@@ -393,26 +403,46 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
                                                 262144,
                                                 barrier,
                                                 std::optional<rpc::BulkPermits::Permit>(std::move(hotPermits[i]))));
-        for(auto& child: pending)
+        for(size_t i = 0; i < pending.size(); ++i)
         {
-            hot.push_back(child.first->waitForRange(child.second));
+            replyOf[fetched[i]] = hot.size();
+            hot.push_back(pending[i].first->waitForRange(pending[i].second));
             allAnswered &= hot.back().answered;
             anyTruncated |= hot.back().truncated;
         }
         next += want;
     }
+    // The coverage reads the replies' last events, which splitHotRange moves
+    // out of them, so it comes first.
+    StoryCoverage coverage;
+    {
+        std::vector<KeeperReply> roster;
+        roster.reserve(keepers.size());
+        for(size_t k = 0; k < keepers.size(); ++k)
+        {
+            std::string address;
+            keepers[k].get_service_as_string(address);
+            roster.push_back(KeeperReply{address, (replyOf[k] == kNotFetched) ? nullptr : &hot[replyOf[k]]});
+        }
+        coverage = storyCoverage(roster, start, end);
+    }
     auto split = splitHotRange(hot, start, end);
-    LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {}",
+    LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {} "
+              "complete_through {} holding_back {}",
               query,
               story,
               start,
               end,
               keepers.size(),
               split.boundary,
-              split.hotEvents.size());
+              split.hotEvents.size(),
+              coverage.complete_through,
+              coverage.holding_back.size());
     auto plan = planReplay(split, start, end, allAnswered, anyTruncated);
     response = std::make_shared<PlaybackQueryResponse>(query);
     response->complete = plan.complete;
+    response->complete_through = coverage.complete_through;
+    response->holding_back = std::move(coverage.holding_back);
     for(auto const& event: split.hotEvents)
         response->events.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
     LOG_DEBUG("[PlaybackService] query {} for story_id {} got {} hot events from {} keeper(s)",
