@@ -75,11 +75,12 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronoCommon_StoryChunk_` | 52 | `chrono_common_story_chunk_test.cpp` | Inserting, merging, erasing and extracting events in a StoryChunk, including window boundaries and duplicates |
-| `Unit_ChronoCommon_StoryPipeline_` | 38 | `chrono_common_story_pipeline_test.cpp` | The story pipeline's timeline: chunk allocation, ingestion, decay, prepend/append, finalize, receipts and incarnation numbers |
+| `Unit_ChronoCommon_StoryPipeline_` | 39 | `chrono_common_story_pipeline_test.cpp` | The story pipeline's timeline: chunk allocation, ingestion, decay, prepend/append, finalize, receipts and incarnation numbers |
 | `Unit_ChronoCommon_ArchiveManifest` | 34 | `chrono_common_archive_manifest_test.cpp` | Manifest records, the writer's appends and the reader's tail, including a log replaced on the same inode |
 | `Unit_ChronoCommon_ChunkWriter`, `Unit_ChronoCommon_ArchiveLayout`, `Unit_ChronoCommon_FileSync` | 23 | `chrono_common_story_chunk_writer_test.cpp` | Writing a window through a temporary name into its story directory; name encoding and file names |
 | `Unit_ChronoCommon_ConfTemplate` | 7 | `chrono_common_conf_template_test.cpp` | The shipped configuration template keeps the timing rules between components |
 | `Unit_ChronoCommon_DataStoreConf` | 6 | `chrono_common_data_store_conf_test.cpp` | Validation of the DataStoreInternals settings |
+| `Unit_ChronoCommon_IngestWindowConfig` | 4 | `chrono_common_ingest_window_config_test.cpp` | Parsing the keeper's ingest window mode and bounds: defaults, and a bad mode or a bound that is not positive refused |
 | `Unit_ChronoCommon_ExtractionModule` | 5 | `chrono_common_extraction_module_test.cpp` | The drain loop shared by the keeper and the grapher |
 | `Unit_ChronoCommon_LogEventCodec` | 5 | `chrono_common_log_event_codec_test.cpp` | The byte layout of a keeper WAL event, and how a cut, oversized or newer-version encoding is refused |
 | `Unit_ChronoCommon_ChunkSenderAnswer` | 6 | `chrono_common_chunk_sender_answer_test.cpp` | The answer an RPC handler gives its caller: a thallium error from it does not leave the handler, and the grapher's, the player's and the keeper's handlers answer only through it |
@@ -101,7 +102,15 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoKeeper_WalRecoveryTest` | 37 | `chrono_keeper_wal_recovery_test.cpp` | Reading a WAL at startup: log order, torn tails, bad records in the last group and in earlier ones, the copy of a zeroed tail, unknown versions, dropped stories and `dropped-unlogged` |
 | `Unit_ChronoKeeper_WalFileSinkTest` | 22 | `chrono_keeper_wal_file_sink_test.cpp` | The WAL's file layer and its fault-injecting test sink: `flock`, zeroed files, `writev`, renames, directory sync, held and failed syncs |
 | `Unit_ChronoKeeper_WalSegmentManagerTest` | 17 | `chrono_keeper_wal_segment_manager_test.cpp` | Segment headers, the spare prepared ahead on its own stream, adopting a header-only segment, and an idle preparer that does not spin |
-| `Unit_ChronoKeeper_KeeperDurableWriter` | 19 | `chrono_keeper_durable_writer_test.cpp` | The durable write path: its checks and their order, the cap on unconfirmed chunks, a pipeline a durable write started kept while events arrive, the pipeline it starts for an unknown story, ingestion only after the sync, a retry that joins an earlier attempt, and shutdown |
+| `Unit_ChronoKeeper_KeeperDurableWriter` | 27 | `chrono_keeper_durable_writer_test.cpp` | The durable write path: its checks and their order, the cap on unconfirmed chunks, a pipeline a durable write started kept while events arrive, the pipeline it starts for an unknown story, ingestion only after the sync, a retry that joins an earlier attempt, and shutdown |
+| `Unit_ChronoKeeper_KeeperDurableWriterWalTest` | 7 | `chrono_keeper_durable_writer_wal_test.cpp` | The durable writer on a real WAL: every attempt that joined a claimed append gets its answer, a refused late event leaves no record, the admission stays registered across a held sync, and a retry to a failed WAL is not refused as too late |
+| `Unit_ChronoKeeper_AdmissionWindow` | 14 | `chrono_keeper_admission_window_test.cpp` | The ingest window: both bounds, a floor that never goes back, `off` counting what it would refuse, and the registrations that hold the seal back while a check is in progress |
+| `Unit_ChronoKeeper_Transports/KeeperRecordingServiceWindow`, `..._KeeperIngestCounters` | 19 | `chrono_keeper_recording_service_window_test.cpp` | Accepted writes checked before they are queued, over both transports, including events for a story with no pipeline; the per-story ingest counts and their summaries |
+| `Unit_ChronoKeeper_KeeperPendingEvents` | 8 | `chrono_keeper_pending_events_test.cpp` | Admitted events hold the seal bound while they are registered, queued, being merged, orphaned or being rescued |
+| `Unit_ChronoKeeper_KeeperFrontierSeal`, `..._KeeperDurableFrontierSeal` | 14 | `chrono_keeper_frontier_seal_test.cpp` | Chunks seal by the seal bound, where a new pipeline starts, when a stopped or durably started pipeline retires, the discard and count of a late merge, and the time-based seal of `off` |
+| `Unit_ChronoKeeper_KeeperSealedFrontier` | 17 | `chrono_keeper_sealed_frontier_test.cpp` | The sealed frontier of recorded, retired, rescued, recovered and never-recorded stories: it does not drop on a new acquire, honours its ceiling and never runs ahead of the retention store |
+| `Unit_ChronoKeeper_Transports/KeeperFinalBelow`, `..._HotRangeResponseSerialization` | 14 | `chrono_keeper_final_below_test.cpp` | `final_below` on the wire and over both transports: sampled before the fetch snapshot, and 0 for a truncated reply, `off` mode and a closed restart gate |
+| `Unit_ChronoKeeper_AdmissionFloorFileTest`, `..._KeeperClockOffsetTest` | 19 | `chrono_keeper_admission_floor_file_test.cpp` | The floor reservation file: restore after a backward clock step, corrupt files, failed writes and syncs, the restart gate, and the test clock offset |
 | `Unit_ChronoKeeper_WalFormat` | 14 | `chrono_keeper_wal_format_test.cpp` | The record frames: length, CRC32C, segment header and group record, and how a cut or flipped frame is read |
 | `Unit_ChronoKeeper_KeeperWalConf` | 12 | `chrono_keeper_wal_conf_test.cpp` | Parsing and validating the `WAL` configuration block |
 | `Unit_ChronoKeeper_WalMountCheck` | 13 | `chrono_keeper_wal_mount_check_test.cpp` | The startup warnings about the WAL directory: NFS, tmpfs, overlay, the root device and low space, and the nearest existing directory of a path not yet created, which the visor's catalog check also uses |
@@ -170,6 +179,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronologClient_Transports/DurableDeadline` | 18 | `durable_deadline_test.cpp` | Durable and accepted writes through the client's RPC runtime, over both transports, against a keeper in a child process: keeper codes, a resend with the same identity, the whole budget, one slot per write, and slots given back |
+| `Unit_ChronologClient_Transports/IngestWindowClient` | 12 | `ingest_window_client_test.cpp` | What the client returns when a keeper refuses an event as too late or too early, over both transports: the code and identity kept, no retry, and a fresh timestamp on the next write |
 | `Unit_ChronologClient_Transports/TailDeadline`, `..._TailPhaseBudget` | 13 | `tail_deadline_test.cpp` | Tail reads within one `tail_ms`: waves of two keepers, a failed keeper gives a partial result and its slot back, both keepers timing out |
 | `Unit_ChronologClient_ChronologTimer`, `..._ChronologClockOwnership`, `..._StorytellerEventIndex` | 12 | `chronolog_timer_test.cpp` | Strictly increasing timestamps, also across a clock step back and a reconnect; clock failures refused before a send; exhaustion; the event index |
 | `Unit_ChronologRpc_ClientRpcPolicy`, `..._RpcPolicy`, `..._RpcPolicyContext` | 10 | `rpc_policy_test.cpp` | Loading and validating the client's `RpcPolicy`, and the policy frozen at the first `Connect` |
@@ -181,8 +191,9 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronologClient_ClientIdentityTest` | 5 | `chronolog_client_identity_test.cpp` | The `ClientId` layout |
 | `Unit_ChronologClient_ClientLoginName` | 4 | `client_login_name_test.cpp` | The logged user name when the process has no login name |
 | `Unit_ChronologClient_LogEventOptions` | 4 | `client_log_event_options_test.cpp` | The defaults of `LogEventOptions`, and the default `log_event(record, options, event_time)` of a `StoryHandle` subclass |
-| `Unit_ChronologClient_ClientErrcode` | 2 | `client_errcode_durability_test.cpp` | The durability error codes and the names of all codes; reserved codes keep their meaning |
+| `Unit_ChronologClient_ClientErrcode` | 4 | `client_errcode_durability_test.cpp`, `client_errcode_visor_test.cpp` | The durability, visor and ingest window error codes and their names; reserved codes keep their meaning |
 | `Unit_PyClient_DurableBinding` | 1 | `py_client_durable_binding_test.py` | The Python binding of `Durability`, `LogEventOptions` and `log_event(record, options)`; a Python script, registered only when the Python module is built |
+| `Unit_PyClient_IngestWindow` | 1 | `py_client_ingest_window_test.py` | The Python binding passes the ingest window codes through from a fake keeper; a Python script, registered only when the Python module is built |
 
 ### RPC runtime (`tests/unit/chrono-rpc/`)
 
@@ -211,6 +222,7 @@ Shell tests that check scripts without deploying anything. Each is one CTest ent
 | `Unit_Deploy_LocalWal` | `deploy_local_wal_test.sh` | `deploy_local.sh --wal` in the generated keeper confs, the checks on `--restart-keeper` and `--force`, the `--stop` table of exit summaries, the absolute `catalog_db_path` in the visor conf and the catalog files `--clean` removes |
 | `Unit_Deploy_ClusterWal` | `deploy_cluster_wal_test.sh` | The keeper WAL handling of `deploy_cluster.sh --stop`, `--clean` and `--restart-keeper` against made-up keeper hosts, and the visor catalog path: `--catalog-dir`, a path already in the conf, the NFS warning, and a `--clean` that fails to remove the catalog and keeps the archive |
 | `Unit_Deploy_WalDirProbe` | `wal_dir_probe_test.sh` | `wal_dir_probe.sh` choosing a WAL directory on made-up hosts, and `deploy_cluster.sh` writing the choice into a keeper's conf |
+| `Unit_Deploy_ClockCheck` | `deploy_clock_check_test.sh` | The clock synchronization and offset warnings of `deploy_cluster.sh` against stub `timedatectl`, `chronyc` and `ssh` |
 | `Unit_Performance_ArchiveCleanup` | `performance_archive_cleanup_test.sh` | The same cleanup as the performance scripts run it |
 | `Unit_NFS_ComposeOverride` | `nfs_compose_override_test.sh` | The compose override that mounts each NFS profile |
 | `Unit_NFS_ServerDryRun` | `nfs_server_dry_run_test.sh` | What `nfs_server.sh` would run, without sudo |
