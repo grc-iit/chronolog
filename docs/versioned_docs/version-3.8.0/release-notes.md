@@ -28,3 +28,19 @@ The default applies to configurations without the new keys. Set `ingest_window_m
 
 See [Ingest Window](user-guide/architecture/chronokeeper.md#ingest-window) and
 [the error codes](client/cpp/error-codes.md#ingest-window-codes).
+
+## Keepers report a sealed frontier
+
+Each reply to a replay range fetch now carries `final_below`: every event of the story in the fetched
+range below it, that the keeper holds or will hold, is in the reply or already visible in the archive.
+It never decreases while the keeper runs, keeps rising after the story is released, and is 0 when the
+keeper makes no claim. It is not a durability promise: a keeper crash still loses accepted events of
+chunks ChronoGrapher has not confirmed. ChronoPlayer does not use the value yet.
+
+With the WAL on, a keeper also saves its admission floor in `<wal dir>/admission_floor` about once a
+second, and a restarted keeper admits nothing below it, even with its clock stepped back.
+
+The field changes the `story_range_fetch` reply, so upgrade keepers and players together.
+
+See [Sealed Frontier](user-guide/architecture/chronokeeper.md#sealed-frontier) and
+[Floor reservation](user-guide/architecture/keeper-wal.md#floor-reservation).

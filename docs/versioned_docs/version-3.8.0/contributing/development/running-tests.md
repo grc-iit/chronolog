@@ -338,6 +338,10 @@ WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/keeper_wal_startup_test.sh      # ~3 min, expect 6/6
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
+  tests/integration/ingest_window_test.sh           # ~3 min, expect 24/24
+WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
+  tests/integration/ingest_frontier_test.sh         # ~4 min, expect 13/13
+WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/keeper_sigterm_stop_test.sh     # ~1 min, expect 3/3
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/rpc_bulk_timeout_test.sh        # ~1 min, expect 58/58
@@ -353,13 +357,13 @@ WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/visor_restart_test.sh           # ~6 min, expect 30/30 (15 per transport)
 ```
 
-`keeper_wal_crash_test.sh`, `keeper_wal_off_test.sh`, `keeper_restart_held_test.sh`, `keeper_wal_cap_test.sh`, `keeper_wal_shutdown_test.sh` and `keeper_wal_startup_test.sh` run `chronolog-test-durable-probe`, which is built but not installed, so they need `BUILD_DIR`. The startup script also runs `chronolog-test-wal-fixture` to write its WAL directories, the crash script runs it to count the E records in the keeper's WAL, and the shutdown script preloads `libchronolog_wal_sync_hold.so`, both from the same build directory. `keeper_wal_group_test.sh` runs `chrono-bench` from the install tree. The durations are estimates from the scripts' timing settings.
+`keeper_wal_crash_test.sh`, `keeper_wal_off_test.sh`, `keeper_restart_held_test.sh`, `keeper_wal_cap_test.sh`, `keeper_wal_shutdown_test.sh` and `keeper_wal_startup_test.sh` run `chronolog-test-durable-probe`, which is built but not installed, so they need `BUILD_DIR`. The startup script also runs `chronolog-test-wal-fixture` to write its WAL directories, the crash script runs it to count the E records in the keeper's WAL, and the shutdown script preloads `libchronolog_wal_sync_hold.so`, both from the same build directory. `ingest_window_test.sh` and `ingest_frontier_test.sh` run the probe too, and the window script also runs the fixture, so both need `BUILD_DIR`. `ingest_frontier_test.sh` only reads the install: it deploys from a private run directory made beside it (in `RUN_PARENT`, on the same filesystem), which it removes when every check passed (`KEEP_RUN_DIR=1` keeps it). `keeper_wal_group_test.sh` runs `chrono-bench` from the install tree. The durations are estimates from the scripts' timing settings.
 
 `tests/integration/run_integration_tests.sh`, which the nightly workflow runs, runs them one at a time:
 
 ```bash
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
-  tests/integration/run_integration_tests.sh                       # every *_test.sh, ~33 min
+  tests/integration/run_integration_tests.sh                       # every *_test.sh, ~40 min
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/run_integration_tests.sh keeper_wal_crash_test keeper_wal_cap_test
 ```
@@ -378,6 +382,8 @@ Between scripts it stops any daemon left running from `WORK_DIR`'s `bin/`, and p
 | `keeper_wal_startup_test.sh` | A keeper whose older WAL segment contains a bad record exits without changing the files. A bad record in the last group, with an intact record after it, is copied aside and zeroed, the keeper stays up, and a replay returns the earlier event and not the intact one that followed the bad record. |
 | `keeper_wal_off_test.sh` | A durable write to a keeper with the WAL off gets `CL_ERR_DURABILITY_UNAVAILABLE` at once with no retry and stores nothing, while accepted writes to the same keeper still work. It no longer deploys a v3.3.0 keeper: mixed-version deployments are not supported. |
 | `keeper_restart_held_test.sh` | A keeper restarted while clients hold stories gets its pipelines back from the visor, accepts and durably stores new writes, is reached by the player's hot fetch, and the client reconnects at the same address; the durable events it acknowledged before the kill are recovered from its WAL. It runs the template's protocol and then the other one, 11 checks each; `PROTOCOLS` overrides the list. |
+| `ingest_window_test.sh` | A keeper refuses accepted and durable events stamped too late or too early, stores none of them, answers a durable retry of a stored event from the WAL, and seals a chunk once no older event can still be admitted. With `ingest_window_mode` `off` it admits everything, counts what it would have refused and seals by the decay grace. |
+| `ingest_frontier_test.sh` | With two keepers and the WAL on: every event below a keeper's `final_below` is in that fetch reply or already archived, including with writes that arrive late and are refused; `final_below` never decreases, keeps rising after the story is released, and does not drop when it is acquired again. A keeper killed and restarted with its clock 60 s behind admits nothing below its saved floor reservation and reports at least that much. |
 | `keeper_wal_group_test.sh` | One `fdatasync` covers many durable writes: with 64 MPI ranks writing to one keeper whose RPC pool has 4 streams, a synced group holds more than 4 events. |
 | `keeper_sigterm_stop_test.sh` | A keeper sent one SIGTERM while its last write is unconfirmed: its first stop attempt runs out with the grapher's confirmation still pending, and it exits by itself once the grapher confirms, inside `shutdown_confirm_timeout_secs`, with no second SIGTERM. |
 | `rpc_bulk_timeout_test.sh` | Runs the `Communication_RpcBulkLifetime_`, `RpcBulkReceiver_`, `RpcPlayerResponse_` and `RpcClientBulk_` cases one at a time on both transports. Deploys no daemons. |
@@ -387,7 +393,7 @@ Between scripts it stops any daemon left running from `WORK_DIR`'s `bin/`, and p
 | `visor_reboot_test.sh` | A full restart of every component keeps the visor's chronicles and stories from its catalog, with every written event replayed once. A destroyed story stays destroyed across another restart, a `--clean` refused by a keeper WAL directory leaves the catalog, and a `--clean` that runs removes it. It also checks the catalog path in the conf, that the catalog stays after `--stop` with no `-wal` file, and that the visor logs no NFS warning. It runs `deploy_local.sh --clean` on `WORK_DIR` three times (at its start and in checks 14 and 15), which deletes that tree's archive, generated confs, logs and catalog. It refuses to start when `WORK_DIR/wal` exists or daemons of `WORK_DIR` are running. `run_integration_tests.sh` runs every `*_test.sh`, so it wipes the tree too. It needs `BUILD_DIR`, and `H5DUMP` when the source tree has no `.spack-env`. |
 | `visor_restart_test.sh` | The visor alone is killed with SIGKILL and relaunched with `deploy_local.sh --restart-visor` while the keepers, graphers, players and clients keep running, and later restarted twice more, once while running. The relaunched visor rebuilds its holds, leases, client records, rosters, pending stops and pending destroys from its catalog: every daemon registers again, a writer's calls during the outage succeed and a replay returns every acknowledged event once, a hold nobody renews and a stopped client's record expire after one lease, a destroy sent while a grapher is not registered blocks the name until that grapher registers and finishes it, and a stop owed to a keeper that was down reaches it when it registers. It runs with each transport. Like `visor_reboot_test.sh` it runs `deploy_local.sh --clean` on `WORK_DIR` and refuses to start when daemons of `WORK_DIR` run or `WORK_DIR/wal` exists. It needs `BUILD_DIR` for its probe. |
 
-Run them one at a time; each deploys its own cluster on the same ports. Each restores the configuration it patched and stops its daemons on exit. If one is interrupted, check for leftover daemons and for a `*.backup` file in `~/chronolog-install/chronolog/conf/`.
+Run them one at a time; each deploys its own cluster on the same ports. Each stops its daemons on exit, and each that patches the installed configuration restores it. If one is interrupted, check for leftover daemons and for a `*.backup` file in `~/chronolog-install/chronolog/conf/`.
 
 ---
 

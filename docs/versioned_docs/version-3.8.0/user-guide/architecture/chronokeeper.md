@@ -255,7 +255,7 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
 | Component                       | Description                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ---------------------------------| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **Keeper Data Store**           | The main ChronoKeeper module. A collection of Story pipelines for all actively recorded Stories in the Recording Group. Instantiates a Story pipeline when ChronoKeeper receives a StartStoryRecording notification and dismantles it after StopStoryRecording. Sequencing threads are responsible for ordering ingested log events and grouping them into time-range bound StoryChunks. (See ChronoLog Story Pipeline Data Model for reference.) |
-| **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), refuses events outside the [ingest window](#ingest-window), serves on-demand tail reads directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`). |
+| **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), refuses events outside the [ingest window](#ingest-window), serves on-demand tail reads directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`), each reply with the keeper's [sealed frontier](#sealed-frontier). |
 | **Keeper Durable Writer (`KeeperDurableWriter`)** | Answers `record_event_durable`. It checks that the story id matches the chronicle and story names, refuses an event outside the [ingest window](#ingest-window), refuses the write with `CL_ERR_DURABILITY_FULL` above `durable_cap_mb` of chunks ChronoGrapher has not confirmed, appends the event to the WAL, and answers `CL_SUCCESS` only after the WAL's sync; then it passes the event to the Ingestion Queue. A retry of an event the WAL already holds gets the first attempt's answer. See [Keeper WAL](./keeper-wal.md). |
 | **Keeper WAL (`KeeperWal`)** | The write-ahead log, used only when `WAL.enabled` is set. It writes every durable event queued while the previous `fdatasync` ran as one group to pre-zeroed segments on a local drive, and answers the whole group after the sync. The retention store tells it when a chunk is confirmed, and a segment is deleted once none of its events are pending. At startup the keeper recovers the WAL and replays its events into sealed chunks before it takes requests. See [Keeper WAL](./keeper-wal.md). |
 | **Keeper Chunk Retention Store (`KeeperChunkRetentionStore`)** | Owns every sealed StoryChunk until ChronoGrapher confirms it is written to HDF5, and indexes the most recent sealed events per story to serve `playback(N)` from memory with no payload copy. See [Durable Chunk Retention](./durable-retention.md). |
@@ -284,8 +284,10 @@ refused attempt stores nothing: not in a chunk and not in the WAL. (An earlier a
 durable write may still be stored.) See
 [the error codes](../../client/cpp/error-codes.md#ingest-window-codes) for what the client does. A
 durable retry of an event the keeper's WAL already holds is answered from the WAL before the window is
-checked. Events read back from the WAL after a restart are not checked again. The floor is kept in
-memory, so a restarted keeper takes it from its clock again.
+checked. Events read back from the WAL after a restart are not checked again. A running keeper holds
+the floor in memory. With the WAL on, it also saves a [floor reservation](./keeper-wal.md#floor-reservation)
+and starts the floor at no less than that after a restart; with the WAL off, a restarted keeper takes
+the floor from its clock again.
 
 The settings are the keeper's
 [`DataStoreInternals`](../configuration/server-configuration.md#ingest-window) keys, and the clocks
@@ -334,6 +336,91 @@ Up to 3.7.0 a keeper answered a late event with `CL_SUCCESS`. The event could en
 chunk, or be dropped, and the writer was not told. Chunks sealed `acceptance_window_secs` after their
 end, 25 s after their start with the template. With the default `reject` mode a late or early event is
 now refused with an error, and chunks seal about 10 s sooner.
+
+---
+
+## Sealed Frontier
+
+With each reply to a replay range fetch (`story_range_fetch`), a keeper returns `final_below`, its
+**sealed frontier** for the story: a time up to which the keeper's answer is final. ChronoPlayer
+receives the value and does not use it yet.
+
+### What it promises
+
+Take a reply to a fetch of `[start, end)` with a non-zero `final_below`. Every event of the story in
+`[start, end)` with a timestamp below `final_below`, that this keeper holds or will ever hold, is in
+that reply or is already visible in the archive. The keeper leaves out of a reply the events that are
+visible in the archive below its last known [persisted watermark](./durable-retention.md) (`known_W`),
+and it frees a chunk only after that. The reply says nothing about events outside `[start, end)`.
+
+The keeper samples the value **before** it takes the snapshot of its retained chunks for the reply.
+So a chunk that seals between the two is in the reply or above `final_below`, never below it and
+missing.
+
+`final_below` never decreases on one keeper while that keeper runs, apart from the replies that carry
+0. A reader that wants a value that survives keeper restarts keeps the largest one it has seen.
+
+A value covers one keeper. A story is spread over the keepers of its recording group, so a statement
+about the whole story needs the smallest `final_below` over all of them, and no claim if any of them
+does not answer or answers 0.
+
+### When it is 0
+
+0 means **no claim**. It is not a time, and a reader must not compare event timestamps with it. A
+keeper reports 0:
+
+- with `ingest_window_mode` `off`;
+- in a reply cut short by the fetch's event limit (`truncated`);
+- during the restart gate. A keeper that starts without a floor reservation (WAL off, or no valid
+  `admission_floor` file) reports 0 for the first `ingest_late_bound_secs` after it starts. With the
+  WAL on it also reports 0 until it has saved its first reservation, so a WAL drive that refuses the
+  write leaves the keeper without a claim. A keeper that restores a valid file has no gate.
+
+For a keeper that did not answer a fetch, the player fills in 0 as well.
+
+The field is added to the end of the `story_range_fetch` reply, so keepers and players have to run the
+same version.
+
+### What bounds it
+
+For a story the keeper records, the frontier is the start of the story's oldest open chunk, that is,
+the end of the last chunk it sealed. It therefore moves one chunk at a time. The chunks seal by the
+[seal bound](#sealing-follows-the-admission-floor): the lowest of the admission floor, the floor any
+admission in progress on the keeper checks against, and the story's oldest event that is admitted and
+not yet merged. The keeper carries the first two as a keeper-wide high-water mark, so an admission
+that registers late does not pull the bound back. With the template, the frontier of a recorded story
+trails the keeper's clock by about 5 to 16 s; `story_chunk_duration_secs` and
+`ingest_late_bound_secs` set that lag.
+
+For a story the keeper does not record (its pipeline retired, or the keeper never had one since it
+started), the frontier is the seal bound itself.
+
+With the WAL on, a keeper never reports a value above the floor reservation it last saved and synced.
+If saving fails, the frontier stops rising at the last saved value. With the WAL off there is no such
+limit once the restart gate is past.
+
+A keeper therefore keeps reporting the seal bound after it stops recording a story, and the value
+keeps rising after the writers have released it. Acquiring the story again does not lower it: the
+keeper keeps a high-water mark for each story it has had a pipeline for, and seeds it with the seal
+bound when it creates the pipeline. A new pipeline can start its timeline at an earlier chunk boundary
+than a value already reported; the keeper reports the higher value.
+
+### What it does not promise
+
+`final_below` is not a durability promise.
+
+- An accepted write is only in keeper memory until ChronoGrapher confirms its chunk. A keeper that
+  crashes loses the accepted events of its unconfirmed chunks, including events below a `final_below`
+  it reported. Durable events come back from the [WAL](./keeper-wal.md).
+- A destroyed story's chunks are freed without being written.
+- After a keeper restart with the WAL off, there is no reservation. A keeper clock that stepped back
+  across the restart can then admit events below a value the old process reported.
+- An acknowledged write that would be merged below the start of its story's timeline is discarded, not
+  added below the frontier. With `reject` this can happen only after a keeper clock steps backward. The
+  keeper logs an ERROR with `late_merge` and counts it as `late_merges` in its periodic and exit
+  `[ChronoKeeper] Ingest counts` lines.
+- A keeper that leaves the recording group takes its frontier with it, while its events may not be in
+  the archive yet.
 
 ---
 
