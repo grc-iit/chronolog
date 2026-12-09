@@ -890,6 +890,11 @@ for k in rep:
             best = max(best, r["kw"])
         r["kwmax"] = best
 
+# missing() and the per-reply check below treat an event below its keeper W
+# as archived. fetchRange leaves such an event out only once its chunk is
+# visible in the archive (written, and past the archive visibility delay);
+# the keeper unit tests (chrono_keeper_final_below_test.cpp and
+# chrono_keeper_retention_store_test.cpp) cover that rule, not this script.
 def missing(reply_of, bound):
     """Events below bound in none of the replies and not below their keeper W."""
     union = set().union(*(r["ids"] for r in reply_of.values()))

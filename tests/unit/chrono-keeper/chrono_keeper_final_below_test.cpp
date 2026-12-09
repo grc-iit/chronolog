@@ -8,7 +8,9 @@
 //   - ingest mode Off, a closed restart gate (ceiling 0), and an empty frontier
 //     callback report final_below = 0;
 //   - concurrent sealing and retirement through story_range_fetch never claims
-//     final_below above an unreturned event.
+//     final_below above an unreturned event;
+//   - a late chunk below known_W and final_below is in unconfirmed_events until
+//     the grapher has written it and the archive visibility delay has passed.
 
 #include <gtest/gtest.h>
 
@@ -29,7 +31,9 @@
 #include <cereal/archives/binary.hpp>
 #include <thallium.hpp>
 
+#include <ChunkReceipt.h>
 #include <HotRangeResponse.h>
+#include <StoryChunk.h>
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
 #include <chronolog_types.h>
@@ -74,9 +78,10 @@ struct FetchKeeper
     FetchKeeper(chl::IngestMode mode,
                 std::string const& transport,
                 chl::SealedFrontierFunction custom_frontier = {},
-                std::size_t tail_capacity = 1024)
+                std::size_t tail_capacity = 1024,
+                std::chrono::milliseconds archive_visibility_delay = std::chrono::milliseconds(0))
         : window(mode, kLate, kEarly, [this] { return now.load(); })
-        , retained(extraction, tail_capacity, 0)
+        , retained(extraction, tail_capacity, 0, false, archive_visibility_delay)
         , store(queue,
                 extraction,
                 retained,
@@ -179,6 +184,17 @@ struct FetchKeeper
 class KeeperFinalBelow: public ::testing::TestWithParam<char const*>
 {
 };
+
+chl::StoryWatermarkReport
+watermarkReport(uint64_t w, uint64_t instance, uint64_t highest_receipt, std::vector<uint64_t> pending = {})
+{
+    chl::StoryWatermarkReport report;
+    report.watermark = w;
+    report.grapher_instance = instance;
+    report.highest_receipt = highest_receipt;
+    report.pending_receipts = std::move(pending);
+    return report;
+}
 
 } // namespace
 
@@ -476,6 +492,61 @@ TEST_P(KeeperFinalBelow, ConcurrentSealAndRetireNeverClaimsUnreturnedEvent)
             << "missing event at " << missing_time.value_or(0) << " below final_below=" << missing_frontier;
     EXPECT_GT(fetches, 0u);
     EXPECT_GT(previous_frontier, expected_times.back());
+}
+
+// A late chunk: the keeper seals and ships it after the grapher's W, moved by
+// other keepers, has passed its end. Its event is below known_W and below the
+// reply's final_below, but the archive cannot serve it until the grapher has
+// written the chunk and the archive visibility delay has passed, so until then
+// the reply carries it in unconfirmed_events. Afterwards fetchRange leaves it
+// to the archive. ingest_frontier_test.sh treats every event below its
+// keeper's W as archived, so only this test checks the rule for final_below.
+TEST_P(KeeperFinalBelow, LateChunkBelowWatermarkIsServedUntilVisibleInTheArchive)
+{
+    constexpr auto kVisibilityDelay = std::chrono::milliseconds(1000);
+    constexpr uint64_t kGrapher = 9;
+    constexpr uint64_t kWatermark = kStart + 3 * kChunk;
+    constexpr uint64_t kEventTime = kStart + 1 * kSecond;
+    FetchKeeper keeper(chl::IngestMode::Reject, GetParam(), {}, 1024, kVisibilityDelay);
+    keeper.startRecording();
+    keeper.retained.applyReport(kStory, watermarkReport(kWatermark, kGrapher, 4));
+    keeper.admit(kEventTime, 0);
+    keeper.store.collectIngestedEvents();
+    keeper.now = kStart + kChunk + kLate;
+    keeper.store.extractDecayedStoryChunks();
+
+    // Shipped under receipt 5, which the grapher reports not yet written.
+    chl::StoryChunk* chunk = keeper.extraction.ejectStoryChunk();
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_EQ(chunk->getEndTime(), kStart + kChunk);
+    chunk->setGrapherReceipt(kGrapher, 5);
+    keeper.retained.markShipped(chunk);
+    keeper.retained.applyReport(kStory, watermarkReport(kWatermark, kGrapher, 5, {5}));
+
+    auto expectServedUnconfirmed = [&](char const* when)
+    {
+        SCOPED_TRACE(when);
+        chl::HotRangeResponse reply = keeper.fetch();
+        EXPECT_FALSE(reply.truncated);
+        EXPECT_EQ(reply.known_W, kWatermark);
+        EXPECT_EQ(reply.final_below, kStart + kChunk);
+        EXPECT_TRUE(reply.events.empty());
+        ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+        EXPECT_EQ(reply.unconfirmed_events.front().time(), kEventTime);
+    };
+    expectServedUnconfirmed("receipt not written");
+
+    // Written now, but a player may not see the archive file yet.
+    keeper.retained.applyReport(kStory, watermarkReport(kWatermark, kGrapher, 5));
+    expectServedUnconfirmed("inside the archive visibility delay");
+
+    std::this_thread::sleep_for(kVisibilityDelay + std::chrono::milliseconds(100));
+    chl::HotRangeResponse visible = keeper.fetch();
+    EXPECT_FALSE(visible.truncated);
+    EXPECT_EQ(visible.known_W, kWatermark);
+    EXPECT_EQ(visible.final_below, kStart + kChunk);
+    EXPECT_TRUE(visible.events.empty());
+    EXPECT_TRUE(visible.unconfirmed_events.empty());
 }
 
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperFinalBelow, ::testing::Values("ofi+sockets", "ofi+tcp"));
