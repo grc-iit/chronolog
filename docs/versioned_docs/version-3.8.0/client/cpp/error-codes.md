@@ -56,7 +56,7 @@ durable writes alike (see also the [ingest window terms](../../user-guide/archit
 
 | Code | Meaning | What to do |
 |------|---------|------------|
-| `CL_ERR_EVENT_TOO_LATE` (-14) | The event's timestamp is older than the keeper's admission floor: the keeper's clock minus `ingest_late_bound_secs` (5 s), never decreasing. The event was delayed on its way, or the client's clock is behind the keeper's. | This attempt stored nothing (see [durable retries](#durable-retries-and-the-window)). Writing the record again with a new call gives it a fresh timestamp. If every write gets -14, check the clocks. |
+| `CL_ERR_EVENT_TOO_LATE` (-14) | The event's timestamp is older than the keeper's admission floor, which never decreases and which each check raises to at least the keeper's clock minus `ingest_late_bound_secs` (5 s). The event was delayed on its way, the client's clock is behind the keeper's, or the floor is ahead of the keeper's clock after a backward clock step or a restored floor reservation. | This attempt stored nothing (see [durable retries](#durable-retries-and-the-window)). Writing the record again with a new call gives it a fresh timestamp. If every write gets -14, check the clocks. |
 | `CL_ERR_EVENT_TOO_EARLY` (-15) | The event's timestamp is more than `ingest_early_bound_secs` (30 s) ahead of the keeper's clock. The client's clock is ahead of the keeper's. | This attempt stored nothing (see [durable retries](#durable-retries-and-the-window)). A new call is refused too while the client's clock is more than the early bound ahead: fix the clock. |
 
 The client stops on either reply: it does not send the event again and does not give it a new
@@ -83,11 +83,10 @@ earlier unanswered attempt may still be stored.
 A durable write keeps its timestamp across its attempts. An attempt that the keeper checks against the
 window gets -14 when that timestamp is below the keeper's admission floor, and the client then returns
 -14, not `CL_ERR_DURABILITY_UNKNOWN`. The floor never decreases while the keeper runs. A restarted
-keeper starts it at its clock minus the late bound or, with the WAL on in `reject` mode and a valid
-[floor reservation](../../user-guide/architecture/keeper-wal.md#floor-reservation), at no less than
-that reservation. The keeper answers a retry of an event its
-WAL holds, or one whose first attempt is still in progress, with that attempt's result before it checks
-the window.
+keeper starts it at its clock minus the late bound (0 if the clock reads less) or, with the WAL on in
+`reject` mode and a valid [floor reservation](../../user-guide/architecture/keeper-wal.md#floor-reservation),
+at the higher of that and the reservation. The keeper answers a retry of an event its WAL holds, or one
+whose first attempt is still in progress, with that attempt's result before it checks the window.
 
 A -14 on a retry means nothing was stored **only while the keeper still holds an earlier attempt**.
 The keeper forgets an event once its chunk is confirmed (archived by ChronoGrapher, or extracted by a

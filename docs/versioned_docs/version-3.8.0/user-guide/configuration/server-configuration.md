@@ -106,10 +106,10 @@ The defaults below are the template's. The first four keys have a different temp
 | --------------------------- | ------- | ------- | --------------------------------------------------------------------- |
 | `max_story_chunk_size`      | integer | `4096`  | Not used for now. Each component reads it, but nothing limits a chunk by its event count: a chunk covers a time range of `story_chunk_duration_secs`. |
 | `story_chunk_duration_secs` | integer | keeper `10`, grapher `30`, player `60` | How long a chunk remains open. |
-| `acceptance_window_secs`    | integer | keeper `15`, grapher `60`, player `300` | How long after its end a chunk stays open before it is sealed or written (the decay grace). On the keeper it is the decay grace with `ingest_window_mode` `off`; with `reject` it is only the minimum time a stopped story's pipeline is kept. See [Ingest window](#ingest-window). |
+| `acceptance_window_secs`    | integer | keeper `15`, grapher `60`, player `300` | How long after its end a chunk stays open before it is sealed or written (the decay grace). On the keeper it is the decay grace with `ingest_window_mode` `off`; with `reject` the keeper's sealing pass does not use it, and it is only a minimum wait before a story's pipeline retires, such as after the story stops. See [Ingest window](#ingest-window). |
 | `inactive_story_delay_secs` | integer | keeper `120`, grapher `300`, player `300` | Idle time before an in-memory story is evicted. |
 | `ingest_window_mode`        | string  | `"reject"` | *(Keeper only)* `"reject"` or `"off"`. See [Ingest window](#ingest-window). |
-| `ingest_late_bound_secs`    | integer | `5`     | *(Keeper only)* How far behind the keeper's clock an event's timestamp may be. |
+| `ingest_late_bound_secs`    | integer | `5`     | *(Keeper only)* How far behind the keeper's clock an event's timestamp may be at most. The [admission floor](../architecture/chronokeeper.md#ingest-window) never decreases, so after a backward clock step or a restored floor reservation it can refuse a timestamp that is less far behind. |
 | `ingest_early_bound_secs`   | integer | `30`    | *(Keeper only)* How far ahead of the keeper's clock an event's timestamp may be. |
 | `tail_capacity`             | integer | `65536` | *(Keeper only)* Maximum most-recent sealed events indexed per story for tail reads. A chunk with events in the index stays in memory; the index is released when the story retires. Must be $>0$. |
 | `live_tail_read`            | boolean | `false` | *(Keeper only)* When true, tail reads also serve unsealed events from the active timeline in addition to sealed chunks, dropping visibility latency to sub-second. |
@@ -137,16 +137,24 @@ the same values.
 }
 ```
 
-- `ingest_window_mode`: `reject` refuses an event older than the admission floor (the keeper's clock
-  minus the late bound, never decreasing) or further ahead than the early bound, and seals chunks by
-  that floor. `off` admits every event and seals by `acceptance_window_secs`, as 3.7.0 did.
+- `ingest_window_mode`: `reject` refuses an event older than the admission floor (never decreasing,
+  and at least the keeper's clock minus the late bound when it checks an event) or further ahead than
+  the early bound, and its periodic sealing pass seals chunks by the
+  [seal bound](../architecture/chronokeeper.md#sealing-follows-the-admission-floor), which follows that
+  floor. `off` admits every event, and its periodic sealing pass seals by `acceptance_window_secs`, as
+  3.7.0 did. In both modes a pipeline that retires seals its remaining chunks.
 - `ingest_late_bound_secs` and `ingest_early_bound_secs`: seconds, each a positive integer.
 
 A missing key takes the default, so a configuration written for 3.7.0 runs in `reject` mode. The mode
 must be exactly the string `reject` or `off`, and a bound must be a positive integer that fits in a
 32-bit signed integer; with any other value the keeper prints an error and does not start.
 
-A larger late bound admits events that took longer to arrive and delays sealing by the same amount.
+With `reject`, a larger late bound admits events that took longer to arrive and shifts the
+nominal periodic seal of each chunk later by the same amount, though admissions in progress, pending
+events, or an admission floor above the clock-derived floor (after a backward clock step or a restored
+floor reservation) can change that effect. The early bound sets the stop cutoff a stopped story's
+pipeline waits for, but does not directly set when the periodic pass seals a chunk. With `off` neither
+bound affects sealing.
 See [ChronoKeeper → Ingest Window](../architecture/chronokeeper.md#ingest-window),
 [Clock synchronization](../deployment/multi-node.md#clock-synchronization) and the
 [ingest window terms](../architecture/ingest-window-terms.md).
@@ -158,12 +166,13 @@ ChronoGrapher to write its chunks, and a player has to find a file before the ke
 go. Each component reads only its own settings, so nothing checks these relations when a component
 starts. If you change any of the settings below, keep the rules. The values are the template's.
 
-In the rules, the keeper's **seal delay** is `ingest_late_bound_secs` (5 s) with `ingest_window_mode`
-`reject`, and the keeper's `acceptance_window_secs` (15 s) with `off`.
+In the rules, the keeper's **seal delay**, the nominal time from a chunk's end to its periodic seal, is
+`ingest_late_bound_secs` (5 s) with `ingest_window_mode` `reject`, and the keeper's
+`acceptance_window_secs` (15 s) with `off`.
 
 | Rule | Template values | Why | If it is broken |
 | --- | --- | --- | --- |
-| grapher `acceptance_window_secs` > keeper `story_chunk_duration_secs` + keeper seal delay | 60 > 10 + 5 | A keeper ships a chunk that long after the chunk starts; it has to reach the grapher before the grapher's window for that time closes. | Every keeper chunk arrives after its window was written and lands in a second file for that window. |
+| grapher `acceptance_window_secs` > keeper `story_chunk_duration_secs` + keeper seal delay | 60 > 10 + 5 | A keeper normally ships a chunk that long after the chunk starts; it has to reach the grapher before the grapher's window for that time closes. | Every keeper chunk arrives after its window was written and lands in a second file for that window. |
 | grapher `story_chunk_duration_secs` + `acceptance_window_secs` (the write window) stays short | 30 + 60 = 90 s | An event reaches the archive within the write window, and a keeper holds each chunk at least that long. | Keepers hold more memory and replays read more from the keepers. |
 | keeper `watermark_resend_timeout_secs` ≥ 2 × the grapher's write window | 300 ≥ 180 | A keeper sends a chunk again only when the grapher has had time to write it. | A delivery about to be confirmed is replaced by a new one that has to be confirmed from the start; chunks are sent and written again, and a keeper can wait indefinitely. |
 | grapher `duplicate_receipt_hold_secs` > keeper `watermark_resend_timeout_secs` | 600 > 300 | A resend of a chunk already written still finds its receipt. | The resent chunk's events are written a second time; reads drop the copies, but the archive holds them twice. |

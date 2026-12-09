@@ -161,7 +161,7 @@ chrono-ldms-example-roundtrip -c <chrono-client-conf.json> ldms meminfo 10 90
 ```
 
 :::note Timing
-An event is visible to `playback()` only once its chunk seals — about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts (normally 5–16 s after the event's timestamp with shipped defaults), unless the keeper has `live_tail_read` enabled. It becomes visible to `ReplayStory()` at the same point, because replay reads events that are not yet persisted from keeper memory (see [Durable Chunk Retention](../user-guide/architecture/durable-retention.md)). Allow for that window when checking that samples arrived; the round-trip example's `max_settle_seconds` argument exists for exactly this.
+An event is visible to `playback()` only once its chunk seals — with `ingest_window_mode` `reject`, about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts (normally 5–16 s after the event's timestamp with shipped defaults), unless the keeper has `live_tail_read` enabled. It becomes visible to `ReplayStory()` at the same point, because replay reads events that are not yet persisted from keeper memory (see [Durable Chunk Retention](../user-guide/architecture/durable-retention.md)). Allow for that window when checking that samples arrived; the round-trip example's `max_settle_seconds` argument exists for exactly this.
 :::
 
 ## Behavior notes

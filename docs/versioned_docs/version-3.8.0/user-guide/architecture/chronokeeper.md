@@ -273,9 +273,12 @@ A ChronoKeeper admits an event only if its timestamp, which the client assigned,
 keeper's ingest window. The window is judged by the keeper's own clock and applies to every story the
 keeper records:
 
-- **Admission floor.** The oldest timestamp the keeper admits. It is the keeper's clock minus
-  `ingest_late_bound_secs` (5 s), and it never decreases: a keeper clock that steps back does not
-  move it back. An event older than the floor is refused with `CL_ERR_EVENT_TOO_LATE` (-14).
+- **Admission floor.** The oldest timestamp the keeper admits. It never decreases while the keeper
+  runs. Whenever the keeper updates it from a clock sample, it raises it to at least the
+  clock-derived floor: the keeper's clock minus `ingest_late_bound_secs` (5 s), or 0 if the clock
+  reads less. Each window check does that before it compares the timestamp; between updates the
+  floor can lag the clock-derived floor. A keeper clock that steps back does not move the floor back,
+  so the floor can then be above the clock-derived floor. An event older than the floor is refused with `CL_ERR_EVENT_TOO_LATE` (-14).
 - **Early bound.** An event more than `ingest_early_bound_secs` (30 s) ahead of the keeper's clock is
   refused with `CL_ERR_EVENT_TOO_EARLY` (-15).
 
@@ -285,9 +288,10 @@ durable write may still be stored.) See
 [the error codes](../../client/cpp/error-codes.md#ingest-window-codes) for what the client does. A
 durable retry of an event the keeper's WAL already holds is answered from the WAL before the window is
 checked. Events read back from the WAL after a restart are not checked again. A running keeper holds
-the floor in memory. With the WAL on, it also saves a [floor reservation](./keeper-wal.md#floor-reservation)
-and starts the floor at no less than that after a restart; with the WAL off, a restarted keeper takes
-the floor from its clock again.
+the floor in memory. With the WAL on in `reject` mode, it also saves a
+[floor reservation](./keeper-wal.md#floor-reservation), and a keeper restarted with a valid one starts
+the floor at the higher of the reservation and the clock-derived floor. Otherwise a restarted keeper
+starts the floor at the clock-derived floor again.
 
 The keeper logs its admission counts at INFO, every minute while they or `slot_waits` change and once
 at exit, in the line that starts `Ingest counts`. The line ends with `slot_waits=<n>`: the number of
@@ -307,24 +311,26 @@ of client and keeper hosts have to be [synchronized](../deployment/multi-node.md
 
 ### Sealing follows the admission floor
 
-With `ingest_window_mode` `reject`, the default, a keeper seals a chunk once the **seal bound** has
-reached the chunk's end. The seal bound is the admission floor, held back by:
+With `ingest_window_mode` `reject`, the default, the keeper's periodic sealing pass seals a chunk once
+the **seal bound** has reached the chunk's end; a pipeline that retires seals its remaining chunks
+without waiting for it (below). The seal bound is the admission floor, which can be held back by:
 
 - any admission still in progress on the keeper, of any story, from the window check until the event
   is queued. A durable write waiting for its WAL sync can therefore hold back another story's seal;
 - any event of the story that the keeper admitted and has not yet merged into a chunk.
 
-Nothing older than the bound can still arrive in that chunk. An idle story seals too, because the
-sealing pass advances the floor itself.
+[What bounds it](#what-bounds-it) gives the exact rule. Nothing older than the bound can still arrive
+in that chunk. An idle story seals too, because the sealing pass advances the floor itself.
 
-So `story_chunk_duration_secs` and `ingest_late_bound_secs` set how soon a chunk seals. With the
+So in normal operation `story_chunk_duration_secs` and `ingest_late_bound_secs` set how soon the
+sealing pass seals a chunk. With the
 template's 10 s and 5 s, the chunk starting at time `c` normally seals at about `c + 15 s`, plus up to
 about 1 s for the keeper's collection pass, which is about 5 to 16 s after an event's timestamp. That
 is an estimate for normal operation, not a limit on the time from a write to its visibility: a held
 back bound delays the seal, and an event stamped ahead of the keeper's clock waits that much longer.
-In this mode `acceptance_window_secs` does not decide when a chunk seals; it is only the minimum time
-a stopped story's pipeline is kept (below). Also, no chunk is ever added before the start of a story's
-timeline for a late event.
+In this mode the sealing pass does not use `acceptance_window_secs`; the setting is only a minimum wait
+before a story's pipeline retires, such as after the story stops (below). Also, no chunk is ever added
+before the start of a story's timeline for a late event.
 
 When a story stops recording, its pipeline stays until the seal bound has passed the time of the stop
 plus `ingest_early_bound_secs`, so that every event admitted before the stop, including one stamped
@@ -332,7 +338,8 @@ ahead of the keeper's clock, is in the pipeline when it retires. With the templa
 It is never shorter than `acceptance_window_secs`. Chunks that have not sealed by then are sealed
 when the pipeline retires. The exception is a keeper clock that steps backward between an event's
 admission and the stop: the event can miss the pipeline, and then goes to a recovery chunk, which is
-archived.
+archived. A keeper that is shutting down does not wait for the seal bound: it retires each pipeline
+once its `acceptance_window_secs` wait is over.
 
 A new pipeline starts early enough to take the admitted events that are already waiting for it.
 
@@ -404,10 +411,11 @@ claim.
 | `restart_gate` | 3 | 0 | The keeper has not passed its restart gate (below). |
 | `none` | 0 | 0 | No claim: the keeper has no frontier source, or ChronoPlayer filled in the reply for a keeper that did not answer. Reserved for those two cases. |
 
-The restart gate: a keeper that starts without a floor reservation (WAL off, or no valid
-`admission_floor` file) reports 0 for the first `ingest_late_bound_secs` after it starts. With the
-WAL on it also reports 0 until it has saved its first reservation, so a WAL drive that refuses the
-write leaves the keeper without a claim. A keeper that restores a valid file has no gate.
+The restart gate, in `reject` mode: a keeper that starts without a floor reservation (WAL off, or no
+valid `admission_floor` file) reports 0 for at least the first `ingest_late_bound_secs` after it
+starts, measured on the steady clock. With the WAL on it also reports 0 until it has saved and synced
+its first reservation, so a WAL drive that refuses the write leaves the keeper without a claim. A
+keeper that restores a valid file has no gate.
 
 For a keeper that did not answer a fetch, ChronoPlayer fills in 0 with `none`. Its `answered` field,
 which ChronoPlayer sets and the keeper does not send, is the only sign that the keeper did not answer.
@@ -423,12 +431,15 @@ and `frontier_state` after `final_below`, so keepers and players have to run the
 
 For a story the keeper records, the frontier is the start of the story's oldest open chunk, that is,
 the end of the last chunk it sealed. It therefore moves one chunk at a time. The chunks seal by the
-[seal bound](#sealing-follows-the-admission-floor): the lowest of the admission floor, the floor any
-admission in progress on the keeper checks against, and the story's oldest event that is admitted and
-not yet merged. The keeper carries the first two as a keeper-wide high-water mark, so an admission
-that registers late does not pull the bound back. With the template, the frontier of a recorded story
-trails the keeper's clock by about 5 to 16 s; `story_chunk_duration_secs` and
-`ingest_late_bound_secs` set that lag.
+[seal bound](#sealing-follows-the-admission-floor): the lower of a keeper-wide high-water mark and
+the story's oldest [pending event](./ingest-window-terms.md#pending-event). The high-water mark is the
+largest value the keeper has computed so far of the lower of the admission floor and the lowest floor
+published by an admission in progress on the keeper, so an admission that registers late does not
+pull the bound back. An admission publishes the floor it read before its check raises the floor to at
+least the clock-derived floor, so the published value can be lower than the floor the admission
+checks against. With the template, the frontier of a recorded story
+trails the keeper's clock by about 5 to 16 s; in normal operation `story_chunk_duration_secs` and
+`ingest_late_bound_secs` set that lag, and a held back seal bound makes it longer.
 
 For a story the keeper does not record (its pipeline retired, or the keeper never had one since it
 started), the frontier is the seal bound itself.
@@ -439,9 +450,9 @@ keeper keeps a high-water mark for each story it has had a pipeline for, and see
 bound when it creates the pipeline. A new pipeline can start its timeline at an earlier chunk boundary
 than a value already reported; the keeper reports the higher value.
 
-With the WAL on, a keeper never reports a value above the floor reservation it last saved and synced.
-If saving fails, the frontier stops rising at the last saved value. With the WAL off there is no such
-limit once the restart gate is past.
+With the WAL on, a keeper never reports a value above the floor reservation in force: the one it
+restored at startup, or the last one it saved and synced since. If saving fails, the frontier stops
+rising at that reservation. With the WAL off there is no such limit once the restart gate is past.
 
 ### What it does not promise
 

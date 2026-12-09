@@ -12,16 +12,17 @@ it, with `CL_ERR_EVENT_TOO_EARLY` (-15). The refused attempt stores nothing and 
 accepted and durable writes; for a retried durable write, see the error codes page. Up to 3.7.0 a late event got `CL_SUCCESS` and could be dropped or put in
 a recovery chunk.
 
-Keepers also seal a chunk once no older event can still arrive: about 15 s after the chunk starts with
-the template, instead of 25 s. A released story stays on its keepers for about 35 s.
+In `reject` mode a keeper's periodic sealing pass also seals a chunk once no older event can still
+arrive: about 15 s after the chunk starts with the template, instead of 25 s. A released story stays on its keepers for about 35 s.
 
 Before upgrading:
 
 - Synchronize the clocks of all service and client hosts. A client more than 5 s behind a keeper has
   every event refused. `deploy_cluster.sh --start` warns about unsynchronized hosts.
 - Handle -14 and -15 where your application checks write results.
-- Review settings that depend on `acceptance_window_secs` on the keeper: with `reject` it no longer
-  decides when a keeper chunk seals, and is only the minimum time a stopped story's pipeline is kept.
+- Review settings that depend on `acceptance_window_secs` on the keeper: with `reject` the keeper's
+  sealing pass no longer uses it, and it is only a minimum wait before a story's pipeline retires,
+  such as after the story stops.
 
 The default applies to configurations without the new keys. Set `ingest_window_mode` to `off` in
 `chrono_keeper.DataStoreInternals` to keep the 3.7.0 behaviour.
@@ -41,8 +42,12 @@ covers only events up to the last one it served, in event order. The reply also 
 promise: a keeper crash still loses accepted events of chunks ChronoGrapher has not confirmed.
 ChronoPlayer does not use the values yet.
 
-With the WAL on, a keeper also saves its admission floor in `<wal dir>/admission_floor` about once a
-second, and a restarted keeper admits nothing below it, even with its clock stepped back.
+With the WAL on and `ingest_window_mode` `reject`, a keeper also keeps a floor reservation in
+`<wal dir>/admission_floor`. About once a second it checks, and when its clock-derived floor (its clock
+minus `ingest_late_bound_secs`, or 0 if the clock reads less) plus 2 s is higher than the reservation
+in force, it tries to save that value; a failed save leaves the previous reservation in force (see
+[the rule](user-guide/architecture/keeper-wal.md#floor-reservation)). A keeper restarted with a valid
+file admits nothing below the saved reservation, even with its clock stepped back.
 
 The two fields change the `story_range_fetch` reply, so upgrade keepers and players together.
 

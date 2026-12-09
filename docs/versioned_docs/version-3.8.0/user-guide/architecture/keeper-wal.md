@@ -16,7 +16,7 @@ keeper crash in that interval loses it, and the writer is never told.
 The WAL is off by default. With it off, a keeper behaves as in 3.3.0. With it on and no durable
 writes, a keeper still prepares two 64 MiB segments, writes a `D` record for every story destroyed,
 writes an `exit-summary` as it exits and logs a stats line every 10 seconds. With `ingest_window_mode`
-`reject`, it also saves its [floor reservation](#floor-reservation) about once a second. The grapher syncs every
+`reject`, it also updates its [floor reservation](#floor-reservation), checking about once a second. The grapher syncs every
 window it writes in both cases (see [Grapher fsync](#grapher-fsync)).
 Only durable writes go into the WAL: an accepted write, `log_event(record)` or
 `Durability::Accepted`, takes the same path and costs the same as before. The client API is in
@@ -123,22 +123,25 @@ With the WAL on and `ingest_window_mode` `reject`, the keeper keeps its
 host clock has stepped back. The WAL directory holds `admission_floor`: a reservation, a time in
 nanoseconds (8 bytes, little-endian) followed by its CRC32C (4 bytes).
 
-- **Writing.** A thread of its own, not an RPC thread, checks about once a second and sets the
-  reservation to the floor its clock gives (the clock minus `ingest_late_bound_secs`) plus 2 s whenever
-  that is higher than the saved one. It writes `admission_floor.partial`, syncs it, renames it into
-  place and syncs the directory. The keeper uses the new value only after all of that succeeded. A failure is logged as
-  an ERROR, at most every 30 s, and the previous reservation stays in force.
+- **Writing.** A thread of its own, not an RPC thread, checks about once a second. When the floor its
+  clock gives (the clock minus `ingest_late_bound_secs`, or 0 if the clock reads less) plus 2 s is
+  higher than the reservation in force, it tries to save that value: at clock 1 s with a 5 s late
+  bound it proposes 2 s. It writes `admission_floor.partial`, syncs it, renames it into place and
+  syncs the directory. The keeper uses the new value only after all of that succeeded. A failure is
+  logged as an ERROR, at most every 30 s, and the previous reservation stays in force.
 - **Limit on the frontier.** The keeper never reports a
   [sealed frontier](./chronokeeper.md#sealed-frontier) above the saved reservation.
-- **Restart.** With a valid file, the keeper raises its floor to the reservation before it takes
-  requests, so it admits nothing below any value it reported before. It logs `Restored admission floor
+- **Restart.** With a valid file, the keeper makes the reservation a lower limit on its floor before
+  it takes requests: the floor starts at the higher of the reservation and the floor its clock gives.
+  So it admits nothing below any value it reported before. It logs `Restored admission floor
   reservation`, and warns when the reservation is more than 2 s ahead of the floor its clock gives.
   Until the clock catches up, events below the reservation are refused as too late, and the saved
   reservation stays as it is: it moves again once the floor its clock gives plus 2 s passes it. So
   restarts less than 2 s apart, or after a backward clock step, do not push the floor further ahead of
   the clock.
-- **Missing file.** The keeper starts, takes its floor from its clock and reports no frontier for the
-  first `ingest_late_bound_secs`.
+- **Missing file.** The keeper starts, takes its floor from its clock and reports no frontier
+  (`restart_gate`) for at least the first `ingest_late_bound_secs` after it starts, measured on the
+  steady clock, and until it has saved and synced its first reservation.
 - **Corrupt file** (wrong length or CRC). The keeper logs an ERROR, renames it to
   `admission_floor.corrupt` and starts as with a missing file.
 - **Startup stops** when the file cannot be read, when a corrupt file cannot be moved aside, or when
@@ -149,8 +152,9 @@ clock step could then admit an event between the reservation and the old floor. 
 every frontier the keeper reported, because none exceeded the reservation.
 
 A keeper that restarts without a valid reservation has no such protection: the WAL off, or the WAL on
-with the file missing (for example deleted) or corrupt. It only holds back its frontier for the first
-`ingest_late_bound_secs`, so a clock that stepped back across the restart can let it admit events below
+with the file missing (for example deleted) or corrupt. It only holds back its frontier with the
+restart gate (for at least the first `ingest_late_bound_secs`, and with the WAL on until its first
+save), so a clock that stepped back across the restart can let it admit events below
 a value it reported before. With `ingest_window_mode` `off` the keeper neither reads nor writes the
 file.
 
