@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 1805 CTest entries: 1518 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 1888 CTest entries: 1599 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 74 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -142,11 +142,11 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronoPlayer_ArchiveManifestIndex` | 22 | `chrono_player_archive_manifest_index_test.cpp` | The player finds archive files only through the manifest, and drops the files of destroyed stories |
-| `Unit_ChronoPlayer_HotRangeSplit`, `Unit_ChronoPlayer_ReplayPlan` | 14 | `chrono_player_hot_range_split_test.cpp` | Where a replay splits between the archive and the keepers, and where a replay that starts at 0 starts |
+| `Unit_ChronoPlayer_HotRangeSplit`, `Unit_ChronoPlayer_ReplayPlan` | 20 | `chrono_player_hot_range_split_test.cpp` | Where a replay splits between the archive and the keepers, where a replay that starts at 0 starts, and a whole-range archive read when an answered keeper reports no watermark |
 | `Unit_ChronoPlayer_ArchiveNumberedFiles` | 5 | `chrono_player_archive_numbered_files_test.cpp` | A window written more than once is read from every file |
-| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered` | 18 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim |
+| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered`, `..._PlaybackCoverage` | 38 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim. `PlaybackCoverage` checks `complete_through` and `holding_back` on a live reply, including two providers at one address, a keeper with no watermark, an empty roster and keepers the fan-out never reached |
 | `Unit_ChronoPlayer_ReplayEventMerge` | 4 | `chrono_player_replay_event_merge_test.cpp` | Merging archive and keeper events without duplicates |
-| `Unit_ChronoPlayer_ArchiveRequestReply`, `..._QueryResponseAgentLifetime` | 3 | `chrono_player_archive_request_reply_test.cpp` | An archive read the reading agent cannot use still answers its query, short; deleting the response agent of one client leaves another client's agent on the same provider id working |
+| `Unit_ChronoPlayer_ArchiveRequestReply`, `..._QueryResponseAgentLifetime` | 7 | `chrono_player_archive_request_reply_test.cpp` | An archive read the reading agent cannot use still answers its query, short, and caps `complete_through` at the replay's start without raising a value already below it; a read that succeeds leaves `complete_through` and `holding_back` as the hot fetch set them; deleting the response agent of one client leaves another client's agent on the same provider id working |
 | `Unit_ChronoPlayer_ArchiveClientId` | 2 | `chrono_player_archive_client_id_test.cpp` | The full 64-bit client id survives the archive |
 | `Unit_ChronoPlayer_ArchiveVisibility` | 2 | `chrono_player_archive_visibility_test.cpp` | Archive reads at the split point |
 | `Unit_ChronoPlayer_PlayerReaderConf` | 2 | `chrono_player_reader_conf_test.cpp` | The `ArchiveReaders` block; removed settings are ignored |
@@ -154,6 +154,8 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoPlayer_HDF5ArchiveReadingAgent` | 1 | `chrono_player_hdf5_archive_reader_test.cpp` | Reading story chunks from HDF5 files (custom `main`, not GTest) |
 | `Unit_ChronoPlayer_PlayerQueries` | 3 | `player_query_quiescence_test.cpp` | Closing the player's query entries refuses new queries without sending anything and waits for those already admitted |
 | `Unit_ChronoPlayer_PlayerRpcPolicy` | 3 | `rpc_policy_configuration_test.cpp` | The player's `RpcPolicy` block: defaults, overrides and refused values |
+| `Unit_ChronoPlayer_ReplayCoverage` | 25 | `chrono_player_replay_coverage_test.cpp` | Each keeper's bound, the story bound, `complete_through` clamped to the end, and the keepers holding it back: no answer, `mode_off`, the restart gate, an empty roster, a truncated reply, a claim of 0, and a whole-range archive read when an answered keeper reports no watermark |
+| `Unit_ChronoPlayer_PlayerStoryKeepers` | 4 | `player_story_keepers_test.cpp` | A second roster adds a new keeper and keeps one the new roster omits, in first-seen order; repeating a roster changes nothing; concurrent updates lose no keeper; another story's roster is left alone |
 
 ### ChronoVisor (`tests/unit/chrono-visor/`)
 
@@ -194,6 +196,9 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronologClient_ClientErrcode` | 4 | `client_errcode_durability_test.cpp`, `client_errcode_visor_test.cpp` | The durability, visor and ingest window error codes and their names; reserved codes keep their meaning |
 | `Unit_PyClient_DurableBinding` | 1 | `py_client_durable_binding_test.py` | The Python binding of `Durability`, `LogEventOptions` and `log_event(record, options)`; a Python script, registered only when the Python module is built |
 | `Unit_PyClient_IngestWindow` | 1 | `py_client_ingest_window_test.py` | The Python binding passes the ingest window codes through from a fake keeper; a Python script, registered only when the Python module is built |
+| `Unit_ChronologClient_EventOrderPoint`, `..._HoldingBack` | 12 | `event_order_test.cpp` | A point in event order: a time with no identity orders before every event at that time, identities order by time then client id then index, and the operators do not hide `ServiceId`'s. `HoldingBack` defaults to no reason, its reason values and names are fixed, and it serializes the keeper then the reason |
+| `Unit_ChronologClient_PlaybackQueryResponseSerialization`, `..._Transports/ReplayInfoClient` | 9 | `replay_info_test.cpp` | A replay reply round-trips `complete_through` and every holding-back reason in wire order. Over both transports, the client fills `ReplayInfo` from a complete reply and from a partial one, the older overloads return the same status and events, and a call with no reply clears `complete_through` and `holding_back` |
+| `Unit_PyClient_ReplayStoryInfo` | 1 | `py_client_replay_story_info_test.py` | `Client.ReplayStoryInfo` through the Python binding against a fake player: a complete reply and a partial one, and `ReplayStory` returns the same status and events; a Python script, registered only when the Python module is built |
 
 ### RPC runtime (`tests/unit/chrono-rpc/`)
 
@@ -312,7 +317,7 @@ These need no deployment; each runs its own engines in the test process, over bo
 | `Communication_RpcBulkLifetime_*` (22) | `tests/communication/rpc_bulk_lifetime_test.cpp` | A keeper's chunk send: capacity, large chunks, an expired preparation, identity and route of a resend; both transports |
 | `Communication_RpcBulkReceiver_*` (8) | `tests/communication/rpc_bulk_receiver_test.cpp` | The grapher's receiver: busy when its two receive slots are taken, decode and reply errors |
 | `Communication_RpcChunkReceive_*` (8) | `tests/communication/rpc_chunk_receive_test.cpp` | Pulling a chunk in pieces, its checksum, duplicates and pull errors |
-| `Communication_RpcPlayerResponse_*` (4) | `tests/communication/rpc_player_response_test.cpp` | The player's hot fetch and answer, also with three keepers |
+| `Communication_RpcPlayerResponse_*` (6) | `tests/communication/rpc_player_response_test.cpp` | The player's hot fetch and answer, also with three keepers, and a round trip of `complete_through` and `holding_back` on the wire; both transports |
 | `Communication_RpcDeadlineCapability_*` (2) | `tests/communication/rpc_deadline_capability_probe.cpp` | Timed forwards and bulk transfers against a delayed peer, with the caller and the drain bounded, on each transport |
 | `Overhead_Clock_HighResolutionClock` | `tests/overhead/clock/clock_high_resolution_test.cpp` | Clock resolution and monotonicity |
 | `Overhead_Clock_TimestampCollection` | `tests/overhead/clock/clock_timestamp_collection_test.cpp` | Cost of collecting timestamps |
