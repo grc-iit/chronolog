@@ -57,6 +57,7 @@ int QueryResponseAgent::addArchivedEventsToQueryResponse(ClientQueryId const& qu
                            TailArchivePart{true, status, stop_point},
                            std::move(response.events),
                            std::move(archived));
+        response.status = cut.status;
         response.events = std::move(cut.events);
         response.next = cut.next;
         response.frontier = cut.frontier;

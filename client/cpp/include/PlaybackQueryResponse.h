@@ -43,6 +43,11 @@ struct PlaybackQueryResponse
     // leaves them at FromStart and 0. Serialized after holding_back.
     TailPosition next;
     uint64_t frontier = 0;
+    // CL_SUCCESS for a replay and for a tail the player answers;
+    // CL_ERR_FRONTIER_UNAVAILABLE for a tail when a keeper of the story runs
+    // ingest_window_mode off (no events, next is the position, frontier 0).
+    // A replay's status still comes from complete. Serialized after frontier.
+    int32_t status = 0;
 
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)
@@ -54,6 +59,7 @@ struct PlaybackQueryResponse
         serT & holding_back;
         serT & next;
         serT & frontier;
+        serT & status;
     }
 };
 

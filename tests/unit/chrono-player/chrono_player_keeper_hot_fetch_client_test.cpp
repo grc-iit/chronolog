@@ -1007,6 +1007,7 @@ TEST_P(PlaybackTail, TailOverAKeeperAndTheArchive)
     EXPECT_EQ(reply->next, chl::TailPosition::FromTime(170));
     EXPECT_FALSE(reply->next.has_id);
     EXPECT_EQ(reply->frontier, 200u);
+    EXPECT_EQ(reply->status, chl::CL_SUCCESS);
     EXPECT_TRUE(reply->complete);
     ASSERT_EQ(reply->holding_back.size(), 1u);
     EXPECT_EQ(reply->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
@@ -1018,6 +1019,7 @@ TEST_P(PlaybackTail, TailOverAKeeperAndTheArchive)
     EXPECT_TRUE(reply->events.empty());
     EXPECT_EQ(reply->next, chl::TailPosition::FromTime(200));
     EXPECT_EQ(reply->frontier, 200u);
+    EXPECT_EQ(reply->status, chl::CL_SUCCESS);
 }
 
 // Every keeper answered and the keeper reports known_W 0 with its claim at
@@ -1087,6 +1089,7 @@ TEST_P(PlaybackTail, StalledTailReturnsNoEventsAndKeepsItsPosition)
     EXPECT_EQ(reply->next, after);
     EXPECT_TRUE(reply->next.has_id);
     EXPECT_EQ(reply->frontier, 0u);
+    EXPECT_EQ(reply->status, chl::CL_SUCCESS); // a stall is not an error
     EXPECT_TRUE(reply->complete);
     ASSERT_EQ(reply->holding_back.size(), 1u);
     EXPECT_EQ(reply->holding_back[0].keeper, chl::to_string(silent));
@@ -1110,9 +1113,9 @@ TEST_P(PlaybackTail, ArchiveFailureHoldsTheTailAtItsPosition)
     EXPECT_EQ(reply->holding_back[1].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
 }
 
-// A keeper in ingest_window_mode off: no events, next is the position,
-// frontier 0, and the keeper is named with reason mode_off, which the client
-// turns into CL_ERR_FRONTIER_UNAVAILABLE. No archive read is queued.
+// A keeper in ingest_window_mode off: status CL_ERR_FRONTIER_UNAVAILABLE, no
+// events, next is the position, frontier 0, and the keeper is named with
+// reason mode_off. No archive read is queued.
 TEST_P(PlaybackTail, KeeperInModeOffMakesTheFrontierUnavailable)
 {
     liveFrontier = 0;
@@ -1125,6 +1128,7 @@ TEST_P(PlaybackTail, KeeperInModeOffMakesTheFrontierUnavailable)
     EXPECT_TRUE(reply->events.empty());
     EXPECT_EQ(reply->next, chl::TailPosition::FromTime(100));
     EXPECT_EQ(reply->frontier, 0u);
+    EXPECT_EQ(reply->status, chl::CL_ERR_FRONTIER_UNAVAILABLE);
     ASSERT_EQ(reply->holding_back.size(), 1u);
     EXPECT_EQ(reply->holding_back[0].reason, chl::HoldingBackReason::MODE_OFF);
 }
@@ -1150,6 +1154,7 @@ TEST_P(PlaybackTail, ReplayLeavesTheTailFieldsAtTheirDefaults)
     EXPECT_EQ(response->next, chl::TailPosition{});
     EXPECT_FALSE(response->next.has_id);
     EXPECT_EQ(response->frontier, 0u);
+    EXPECT_EQ(response->status, chl::CL_SUCCESS);
     EXPECT_EQ(archiveEnd, 1000u); // known_W 0: the replay reads the archive to its end, as before
 }
 
