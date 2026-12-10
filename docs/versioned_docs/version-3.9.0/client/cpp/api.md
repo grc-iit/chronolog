@@ -20,9 +20,11 @@ static constexpr uint32_t chronolog::CLIENT_PROTOCOL_VERSION;
 The wire-protocol version exchanged on `Connect()`. The Visor returns `CL_ERR_PROTOCOL_VERSION_MISMATCH` if a connecting client's version doesn't match the server's expected version. The constant is bumped whenever the wire format between the client and any ChronoLog server component changes in an incompatible way.
 
 :::warning
-A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.7.0, and run the visor, keepers, graphers and players at the same version.
+A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.9.0, and run the visor, keepers, graphers and players at the same version.
 
-3.7.0 raises `CLIENT_PROTOCOL_VERSION` to 4: the Connect and Acquire replies carry the client's lease. A 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported; run every component and client at 3.7.0.
+3.7.0 raises `CLIENT_PROTOCOL_VERSION` to 4: the Connect and Acquire replies carry the client's lease. A 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
+
+3.9.0 raises `CLIENT_PROTOCOL_VERSION` to 5. A replay reply serializes `complete_through` and `holding_back` after `complete`. A 3.9.0 visor answers the `Connect()` of a protocol 4 client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers, graphers, players and clients together.
 :::
 
 ---
@@ -155,6 +157,64 @@ int Client::ReplayStory(std::string const& chronicle_name,
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
 - One `replay_ms` budget (180 s by default) covers the whole call: admission, lookup, the request and the player's answer. Each RPC within it is capped at `attempt_ms`. When the budget runs out the call returns `CL_ERR_QUERY_TIMED_OUT`, and nothing is written to `event_series` after that; if it ran out before the query was admitted it can return `CL_ERR_DEADLINE_EXCEEDED`. At most two replays run at a time per process; a third returns `CL_ERR_RPC_CAPACITY`.
 - Returns `CL_ERR_PARTIAL_RESULT` (`-18`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
+- When every keeper answered and one of them reports no persisted watermark (`known_W` 0), the player reads the archive over the whole nonempty range. This overload still returns `CL_SUCCESS` unless a reply was truncated or the archive read failed. The events then include archived events a restarted keeper had already freed, which a 3.8.0 player could miss while still returning `CL_SUCCESS`. An empty range is not read. See [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
+
+```cpp
+int Client::ReplayStory(std::string const& chronicle_name,
+                        std::string const& story_name,
+                        uint64_t start,
+                        uint64_t end,
+                        std::vector<Event>& event_series,
+                        ReplayInfo& info);
+```
+
+Same call as the vector overload above, and fills `info` from the reply. The returned status is the status the vector overload returns for the same reply, and `info.status` equals it. No error code was added for this overload. The codes listed on the vector overload are the codes this one returns.
+
+`info.complete_through` is a time. Every event of `[start, complete_through)` that will ever be readable is in `event_series`: every event a keeper admitted and still holds, or that the archive has, and no keeper will admit another below it. A write stamped below it is refused with `CL_ERR_EVENT_TOO_LATE`. The value is clamped to `end`. It is 0 when the player can claim no bound. With the template it trails the keepers' clocks by about 5 to 16 seconds. The guarantee has the limits in [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). A keeper's own claim, including a truncated reply and `frontier_state`, is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier).
+
+When the archive read fails, the player caps `complete_through` at the replay's start, so nothing in the range is claimed, and appends a `holding_back` entry for the archive. A start of 0 is run as 1, because no event has timestamp 0, and the cap is then 1.
+
+`info.holding_back` lists each keeper whose bound holds `complete_through` where it is, with the reason. The keeper string is `ServiceId{protocol:ip:port:provider}`. It is empty for the archive and for no roster.
+
+A status that comes back with no player reply leaves `complete_through` at 0 and `holding_back` empty, and `info.status` says why. That covers not reader mode (`CL_ERR_NOT_READER_MODE`), not connected and a failed submission (`CL_ERR_NO_PLAYERS`), reader admission (`CL_ERR_DEADLINE_EXCEEDED` or `CL_ERR_RPC_CAPACITY`), the story not acquired (`CL_ERR_NOT_ACQUIRED`), and a timeout (`CL_ERR_QUERY_TIMED_OUT`).
+
+### `ReplayInfo`
+
+```cpp
+struct ReplayInfo
+{
+    int status = CL_ERR_UNKNOWN;
+    uint64_t complete_through = 0;
+    std::vector<HoldingBack> holding_back;
+};
+```
+
+Defined in `chronolog_client.h`. Filled only by the overload above.
+
+### `HoldingBack`
+
+```cpp
+struct HoldingBack
+{
+    std::string keeper;
+    HoldingBackReason reason = HoldingBackReason::NONE;
+};
+```
+
+Defined in `HoldingBack.h`, which `chronolog_client.h` includes. `reason` is one byte on the wire. 0 is not a reason, so a default-constructed entry names none.
+
+| `HoldingBackReason` | Value | Meaning |
+|---|---:|---|
+| `NONE` | 0 | No reason. Not sent for a keeper that is holding the bound. |
+| `NO_ANSWER` | 1 | The keeper did not answer, the player never fetched it, or it answered with no frontier state. Its bound is 0. |
+| `MODE_OFF` | 2 | The keeper's `ingest_window_mode` is `off`. It makes no claim. Its bound is 0. |
+| `RESTART_GATE` | 3 | The keeper has not passed its restart gate. It makes no claim yet. Its bound is 0. |
+| `NO_ROSTER` | 4 | The player knows no keeper for the story. `keeper` is empty. The bound is 0. |
+| `ARCHIVE_UNREADABLE` | 5 | The archive read failed. `keeper` is empty. `complete_through` is capped at the replay's start. |
+| `CLAIM` | 6 | The keeper's sealed frontier (`final_below`) is the lowest bound, a claim of 0 included. |
+| `TRUNCATED` | 7 | The reply was cut at the fetch's event limit, so the bound is the last event served, or the fetch's start when it served none. |
+
+`holdingBackReasonName` returns those names in logs (`no_answer`, `mode_off`, `restart_gate`, `no_roster`, `archive_unreadable`, `claim`, `truncated`), and `unknown` for a value outside the enum.
 
 ```cpp
 using EventCallback = std::function<void(Event const&)>;
@@ -171,7 +231,7 @@ Streaming overload: invoke `callback` once per event in `[start, end)`, with no 
 - The callback runs on the query service receive thread; the caller is responsible for any locking it needs. No new callback starts once the budget has run out; one already running must finish before the call returns.
 - The callback must not throw. If it does, the exception is caught and logged, that event is skipped, and the remaining events in the response are still delivered.
 - Scope note: this overload removes the client-side vector materialization, but the wire-level response is unchanged — the Player still ships one `PlaybackQueryResponse` per query and events are fully deserialized into a server-supplied buffer before the callback loop runs. Player-side chunked delivery is tracked as a follow-up.
-- Returns the same error codes as the vector overload.
+- Returns the same error codes as the vector overload. This overload does not fill a `ReplayInfo`. The reply on the wire still carries `complete_through` and `holding_back`; this call discards them.
 
 ---
 
@@ -327,7 +387,7 @@ Its default implementation sends Accepted through `log_event(record)` and answer
 the two `log_event` overloads adds `using StoryHandle::log_event;` so it does not hide the other.
 The new virtual changes the client library's ABI: code built against an earlier `libchronolog_client`
 that calls `log_event`, including the plugins, needs a rebuild but no source change.
-`CLIENT_PROTOCOL_VERSION` is unchanged; a durable write uses a new keeper RPC, which an older
+The durable write did not change `CLIENT_PROTOCOL_VERSION`. 3.9.0 raises it to 5 for the replay reply; see [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
 keeper does not register. The client returns `CL_ERR_DURABILITY_UNAVAILABLE` for the resulting
 `HG_NO_MATCH` only while that keeper has never answered a durable call from this client and still
 answers a tail read of no story; otherwise it counts as an unanswered attempt (see [Durability error codes](./error-codes.md#durability-error-codes)).
