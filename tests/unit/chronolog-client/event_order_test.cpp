@@ -15,8 +15,27 @@
 
 #include <EventOrder.h>
 #include <HoldingBack.h>
+#include <ServiceId.h>
 
 namespace chl = chronolog;
+
+// Code inside the namespace that compares or prints types whose operators are
+// declared outside it, as ServiceId's are. Operators of EventOrderPoint
+// declared at namespace scope would hide those from ordinary lookup here.
+namespace chronolog
+{
+namespace
+{
+bool sameService(ServiceId const& a, ServiceId const& b) { return a == b; }
+
+std::string printed(ServiceId const& service)
+{
+    std::ostringstream out;
+    out << service;
+    return out.str();
+}
+} // namespace
+} // namespace chronolog
 using chl::EventOrderPoint;
 using chl::EventSequence;
 
@@ -163,6 +182,14 @@ TEST(EventOrderPoint, PrintsTheTimeOrTheIdentity)
     std::ostringstream out;
     out << EventOrderPoint::atEvent(7, 8, 9) << " " << EventOrderPoint::atTime(5);
     EXPECT_EQ(out.str(), "7:8:9 5");
+}
+
+TEST(EventOrderPoint, LeavesOtherOperatorsVisibleInTheNamespace)
+{
+    chl::ServiceId const a("ofi+tcp", "127.0.0.1", 6666, 21), b("ofi+tcp", "127.0.0.1", 6666, 22);
+    EXPECT_TRUE(chl::sameService(a, a));
+    EXPECT_FALSE(chl::sameService(a, b));
+    EXPECT_EQ(chl::printed(a), "ServiceId{ofi+tcp:127.0.0.1:6666:21}");
 }
 
 TEST(HoldingBack, DefaultEntryNamesNoReason)

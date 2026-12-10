@@ -11,12 +11,25 @@
 namespace chronolog
 {
 
+struct EventOrderPoint;
+inline int compareEventOrder(EventOrderPoint const& a, EventOrderPoint const& b);
+inline int compareEventOrder(EventSequence const& key, EventOrderPoint const& p);
+inline int compareEventOrder(EventOrderPoint const& p, EventSequence const& key);
+inline std::string to_string(EventOrderPoint const& point);
+
 // A point in event order, the (time, client id, index) order of EventSequence
 // that every replay sorts its events by. A point is either a time with no
 // identity, which orders before every event at that time, or an event's
 // identity, which orders where that event does. As an upper bound, a time
 // includes every event below it and none at it; an identity includes every
 // event up to and including its own.
+//
+// It compares with points and with EventSequence keys in either order: key <=
+// bound is true when an upper bound includes the event, key > position when
+// the event comes after a position. The operators are friends defined in the
+// struct, so only an EventOrderPoint argument finds them; declared in the
+// namespace, they would hide operators declared outside it, such as
+// ServiceId's ==, from code inside the namespace.
 struct EventOrderPoint
 {
     chrono_time time = 0;
@@ -36,6 +49,52 @@ struct EventOrderPoint
     {
         return atEvent(std::get<0>(key), std::get<1>(key), std::get<2>(key));
     }
+
+    friend bool operator==(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) == 0; }
+    friend bool operator!=(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) != 0; }
+    friend bool operator<(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) < 0; }
+    friend bool operator<=(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) <= 0; }
+    friend bool operator>(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) > 0; }
+    friend bool operator>=(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) >= 0; }
+
+    friend bool operator==(EventSequence const& key, EventOrderPoint const& p)
+    {
+        return compareEventOrder(key, p) == 0;
+    }
+    friend bool operator!=(EventSequence const& key, EventOrderPoint const& p)
+    {
+        return compareEventOrder(key, p) != 0;
+    }
+    friend bool operator<(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) < 0; }
+    friend bool operator<=(EventSequence const& key, EventOrderPoint const& p)
+    {
+        return compareEventOrder(key, p) <= 0;
+    }
+    friend bool operator>(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) > 0; }
+    friend bool operator>=(EventSequence const& key, EventOrderPoint const& p)
+    {
+        return compareEventOrder(key, p) >= 0;
+    }
+    friend bool operator==(EventOrderPoint const& p, EventSequence const& key)
+    {
+        return compareEventOrder(p, key) == 0;
+    }
+    friend bool operator!=(EventOrderPoint const& p, EventSequence const& key)
+    {
+        return compareEventOrder(p, key) != 0;
+    }
+    friend bool operator<(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) < 0; }
+    friend bool operator<=(EventOrderPoint const& p, EventSequence const& key)
+    {
+        return compareEventOrder(p, key) <= 0;
+    }
+    friend bool operator>(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) > 0; }
+    friend bool operator>=(EventOrderPoint const& p, EventSequence const& key)
+    {
+        return compareEventOrder(p, key) >= 0;
+    }
+
+    friend std::ostream& operator<<(std::ostream& out, EventOrderPoint const& point) { return out << to_string(point); }
 };
 
 // Less than 0, 0 or more than 0 as a orders before, with or after b.
@@ -64,36 +123,15 @@ inline int compareEventOrder(EventOrderPoint const& a, EventOrderPoint const& b)
     return 0;
 }
 
-inline bool operator==(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) == 0; }
-inline bool operator!=(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) != 0; }
-inline bool operator<(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) < 0; }
-inline bool operator<=(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) <= 0; }
-inline bool operator>(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) > 0; }
-inline bool operator>=(EventOrderPoint const& a, EventOrderPoint const& b) { return compareEventOrder(a, b) >= 0; }
-
-// An event's key against a point: key <= bound is true when an upper bound
-// includes the event, key > position when the event comes after a position.
 inline int compareEventOrder(EventSequence const& key, EventOrderPoint const& p)
 {
     return compareEventOrder(EventOrderPoint::atEvent(key), p);
 }
+
 inline int compareEventOrder(EventOrderPoint const& p, EventSequence const& key)
 {
     return compareEventOrder(p, EventOrderPoint::atEvent(key));
 }
-
-inline bool operator==(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) == 0; }
-inline bool operator!=(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) != 0; }
-inline bool operator<(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) < 0; }
-inline bool operator<=(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) <= 0; }
-inline bool operator>(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) > 0; }
-inline bool operator>=(EventSequence const& key, EventOrderPoint const& p) { return compareEventOrder(key, p) >= 0; }
-inline bool operator==(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) == 0; }
-inline bool operator!=(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) != 0; }
-inline bool operator<(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) < 0; }
-inline bool operator<=(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) <= 0; }
-inline bool operator>(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) > 0; }
-inline bool operator>=(EventOrderPoint const& p, EventSequence const& key) { return compareEventOrder(p, key) >= 0; }
 
 // "time" for a point with no identity, "time:client_id:index" for an identity.
 inline std::string to_string(EventOrderPoint const& point)
@@ -104,8 +142,6 @@ inline std::string to_string(EventOrderPoint const& point)
     }
     return std::to_string(point.time) + ":" + std::to_string(point.client_id) + ":" + std::to_string(point.index);
 }
-
-inline std::ostream& operator<<(std::ostream& out, EventOrderPoint const& point) { return out << to_string(point); }
 
 } // namespace chronolog
 
