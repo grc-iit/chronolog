@@ -11,6 +11,10 @@
 #   temporary file behind. The temporary file is created in the directory
 #   the kernel resolves for the path (link/../name through a symlinked
 #   directory), and a 250-byte file name still saves.
+# - --expect-manifest names a file of "<time> <payload>" lines. The reader
+#   exits 1 when a printed event is missing, repeated, unexpected, or not
+#   in that order. A matching file exits 0. After the file's events are
+#   read, one more next() runs; an event from that call fails the run.
 import contextlib
 import importlib.util
 import io
@@ -118,19 +122,20 @@ def run_reader(reader, replies, position_file, extra):
     sys.modules["py_chronolog_client"] = fake_module(replies, calls)
     sys.argv = ["tail_gapfree_reader.py", "--position-file", position_file] + extra
     output = io.StringIO()
+    error_output = io.StringIO()
     started = time.monotonic()
-    with contextlib.redirect_stdout(output):
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error_output):
         try:
             status = reader.main()
         except Exception as error:
             check(False, "reader raised %r" % (error,))
             status = None
-    return status, calls, time.monotonic() - started, output.getvalue()
+    return status, calls, time.monotonic() - started, output.getvalue(), error_output.getvalue()
 
 
 def check_paced(reader, directory, name, reply):
     position_file = os.path.join(directory, name + ".json")
-    status, calls, elapsed, _ = run_reader(
+    status, calls, elapsed, _, _ = run_reader(
         reader,
         lambda call: (reply, []),
         position_file,
@@ -151,7 +156,7 @@ def check_paced(reader, directory, name, reply):
 def check_not_utf8(reader, directory):
     position_file = os.path.join(directory, "bytes.json")
     batch = [Event(10, 7, 0, b"a\xffb"), Event(11, 7, 1, "next")]
-    status, calls, _, output = run_reader(
+    status, calls, _, output, _ = run_reader(
         reader,
         lambda call: (CL_SUCCESS, batch if call == 1 else []),
         position_file,
@@ -177,7 +182,7 @@ def check_temporary_file(reader, directory):
     with open(other, "w") as handle:
         handle.write("another reader's checkpoint\n")
     batch = [Event(20, 3, 4, "x")]
-    status, _, _, _ = run_reader(
+    status, _, _, _, _ = run_reader(
         reader,
         lambda call: (CL_SUCCESS, batch if call == 1 else []),
         position_file,
@@ -258,6 +263,86 @@ def check_temporary_directory(reader, directory):
     check(os.path.exists(long_name), "a 250-byte file name was not saved")
 
 
+def write_manifest(path, rows):
+    with open(path, "w") as handle:
+        for event_time, payload in rows:
+            handle.write("%d %s\n" % (event_time, payload))
+
+
+def check_manifest(reader, directory):
+    # Two stored events. The printed line is time, client id, index, payload.
+    events = [Event(10, 7, 0, "py_tail_event.0"), Event(11, 7, 1, "py_tail_event.1")]
+    written = [(10, "py_tail_event.0"), (11, "py_tail_event.1")]
+    manifest = os.path.join(directory, "written.txt")
+    position_file = os.path.join(directory, "pos.json")
+
+    def once(name, rows, batch, extra_tail):
+        write_manifest(manifest, rows)
+        status, calls, elapsed, output, err = run_reader(
+            reader,
+            lambda call, batch=batch: (CL_SUCCESS, batch if call == 1 else []),
+            position_file,
+            ["--events", str(max(len(batch), 1)), "--seconds", "0.4",
+             "--poll-interval", "50", "--max-wait", "50",
+             "--expect-manifest", manifest] + extra_tail,
+        )
+        lines = output.splitlines()
+        return name, status, elapsed, lines, err, calls
+
+    name, status, elapsed, lines, err, calls = once("match", written, events, [])
+    check(status == 0, "%s: reader returned %r, want 0 (%s)" % (name, status, err.strip()))
+    check(lines == ["10 7 0 py_tail_event.0", "11 7 1 py_tail_event.1"],
+          "%s: reader printed %r" % (name, lines))
+    check("exactly-once: 2 events" in err, "%s: stderr was %r" % (name, err))
+    check(len(calls) >= 2, "%s: reader called next() %d times, want a call after the manifest" % (name, len(calls)))
+    check(elapsed < 2.0, "%s: reader ran %.2fs" % (name, elapsed))
+
+    name, status, elapsed, _, err, _ = once(
+        "missing",
+        written + [(12, "py_tail_event.2")],
+        events,
+        [],
+    )
+    check(status == 1, "%s: reader returned %r, want 1" % (name, status))
+    check("missing 1" in err, "%s: stderr was %r" % (name, err))
+    check(elapsed < 2.0, "%s: reader ran %.2fs" % (name, elapsed))
+
+    repeated = [Event(10, 7, 0, "py_tail_event.0"), Event(10, 7, 0, "py_tail_event.0")]
+    name, status, _, _, err, _ = once("repeated", written[:1], repeated, [])
+    check(status == 1, "%s: reader returned %r, want 1" % (name, status))
+    check("repeated" in err, "%s: stderr was %r" % (name, err))
+
+    extra = events + [Event(12, 7, 2, "py_tail_event.2")]
+    name, status, _, _, err, _ = once("unexpected", written, extra, [])
+    check(status == 1, "%s: reader returned %r, want 1" % (name, status))
+    check("unexpected 1" in err, "%s: stderr was %r" % (name, err))
+
+    name, status, _, _, err, _ = once("order", list(reversed(written)), events, [])
+    check(status == 1, "%s: reader returned %r, want 1" % (name, status))
+    check("order" in err, "%s: stderr was %r" % (name, err))
+
+    write_manifest(manifest, written)
+
+    def repeat_on_next_call(call):
+        if call == 1:
+            return CL_SUCCESS, events
+        if call == 2:
+            return CL_SUCCESS, [events[-1]]
+        return CL_SUCCESS, []
+
+    status, calls, elapsed, _, err = run_reader(
+        reader,
+        repeat_on_next_call,
+        position_file,
+        ["--events", "2", "--seconds", "0.4", "--poll-interval", "50",
+         "--max-wait", "50", "--expect-manifest", manifest],
+    )
+    check(status == 1, "later repeat: reader returned %r, want 1" % (status,))
+    check("repeated" in err, "later repeat: stderr was %r" % (err,))
+    check(len(calls) >= 2, "later repeat: reader called next() %d times" % (len(calls),))
+    check(elapsed < 2.0, "later repeat: reader ran %.2fs" % (elapsed,))
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: %s <tail_gapfree_reader.py>" % sys.argv[0])
@@ -278,6 +363,8 @@ def main():
         check_temporary_file(reader, directory)
     with tempfile.TemporaryDirectory() as directory:
         check_temporary_directory(reader, directory)
+    with tempfile.TemporaryDirectory() as directory:
+        check_manifest(reader, directory)
     sys.argv = argv
 
     for failure in failures:

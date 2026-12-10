@@ -26,6 +26,10 @@
 #     # container A -- write, then hold the story so the chunks stay in memory
 #     python3 tail_reader_client.py --config <client.json> --mode write --hold 150
 #
+# --manifest, with --mode write, records each stored event as "<time> <payload>"
+# and exits 1 if log_event returns time 0. The file is flushed before the hold.
+# Without --manifest the write loop does not check the return value.
+#
 #     # container B -- acquire the same story and read it back
 #     python3 tail_reader_client.py --config <client.json> --mode read --expect-min 1
 #
@@ -77,6 +81,11 @@ def parse_args():
         help="write mode: seconds to keep the story acquired after writing, so a "
         "separate reader can play the events back before the pipeline retires",
     )
+    parser.add_argument(
+        "--manifest",
+        help="write mode: file of '<time> <payload>' lines, one per stored event, "
+        "flushed before the hold. A log_event that returns time 0 exits 1.",
+    )
     parser.add_argument("--playback-n", type=int, default=10)
     parser.add_argument(
         "--expect-min",
@@ -97,7 +106,10 @@ def parse_args():
         "the story's newest tail_capacity events and the story is still recorded "
         "on the keeper.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.manifest and args.mode != "write":
+        parser.error("--manifest is for --mode write")
+    return args
 
 
 def portal_conf_from(args, py_chronolog_client):
@@ -152,8 +164,26 @@ def tail_reader_client():
 
     if args.mode in ("both", "write"):
         print("\n logging", args.events, "events for", args.story, "using the StoryHandle")
-        for i in range(args.events):
-            story_handle.log_event("py_tail_event.{}".format(i))
+        manifest = None
+        if args.manifest:
+            manifest = open(args.manifest, "w")
+        try:
+            for i in range(args.events):
+                payload = "py_tail_event.{}".format(i)
+                event_time = story_handle.log_event(payload)
+                if manifest is None:
+                    continue
+                if not event_time:
+                    print("\n FAIL: log_event returned no timestamp for", payload)
+                    exit_code = 1
+                    break
+                manifest.write("%d %s\n" % (int(event_time), payload))
+                manifest.flush()
+        finally:
+            if manifest is not None:
+                manifest.close()
+        if manifest is not None and exit_code == 0:
+            print("\n recorded", args.events, "events in", args.manifest)
 
     if args.mode == "both":
         # keep the story acquired while the chunks seal into the keeper tail
@@ -161,7 +191,7 @@ def tail_reader_client():
         print("\n holding the story acquired for", args.settle, "seconds so the events seal...")
         time.sleep(args.settle)
 
-    if args.mode == "write" and args.hold > 0:
+    if args.mode == "write" and args.hold > 0 and exit_code == 0:
         # hold the story so a reader elsewhere can play these events back: a
         # released story retires, and a retired pipeline bypasses the tail
         print("\n holding the story acquired for", args.hold, "seconds for a separate reader...")
