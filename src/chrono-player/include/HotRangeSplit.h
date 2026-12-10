@@ -1,11 +1,13 @@
 #ifndef CHRONOLOG_HOT_RANGE_SPLIT_H
 #define CHRONOLOG_HOT_RANGE_SPLIT_H
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <vector>
 
 #include <chronolog_types.h>
+#include <EventOrder.h>
 #include <HotRangeResponse.h>
 
 namespace chronolog
@@ -41,6 +43,9 @@ struct HotRangeSplit
     std::vector<LogEvent> hotEvents;
     // the hot side reaches back to start: no archive read needed
     bool complete = false;
+    // a keeper that answered reports known_W 0: it may have restarted, and
+    // freed archived events above the boundary before that (see planReplay)
+    bool answeredWithoutWatermark = false;
 };
 
 // The start of a replay as the player plans it. ReplayStory takes a half-open
@@ -59,17 +64,40 @@ struct ReplayPlan
     bool complete = true;
 };
 
+// The end of a read of [start, end) that holds every event at or below the
+// bound: the bound's time, or the end of its tick when the bound is an event.
+// Clamped to end.
+inline uint64_t replayEndCovering(EventOrderPoint const& bound, uint64_t end_time)
+{
+    if(bound.time >= end_time)
+    {
+        return end_time;
+    }
+    return bound.has_id ? bound.time + 1 : bound.time;
+}
+
 // A keeper that did not answer leaves its watermark unknown, so the events it
 // has already freed can lie anywhere below the boundary the others reported.
 // The archive read then covers the whole range instead of stopping at B, and
 // the reply is short of whatever that keeper still held unwritten. A truncated
 // answer costs the newest events, which the archive cannot serve, so it only
 // marks the reply incomplete.
+//
+// A keeper keeps its known watermark in memory only. After a restart it
+// reports known_W 0 until the grapher's next report, and before the restart it
+// may have freed archived events above the B the other keepers give. So when
+// an answered keeper reports known_W 0, the archive read goes on to the story
+// bound (ReplayCoverage.h), and is planned whenever that passes start. A
+// keeper frees a chunk only once its known_W covers it, known_W only rises
+// while it runs, and the first report after a restart carries the grapher's
+// current watermark; so when every answered keeper reports one, everything any
+// of them freed lies below B, and the read stops at B as before.
 inline ReplayPlan planReplay(HotRangeSplit const& split,
                              uint64_t start_time,
                              uint64_t end_time,
                              bool all_keepers_answered,
-                             bool any_truncated)
+                             bool any_truncated,
+                             EventOrderPoint const& story_bound)
 {
     ReplayPlan plan;
     plan.complete = all_keepers_answered && !any_truncated;
@@ -79,8 +107,12 @@ inline ReplayPlan planReplay(HotRangeSplit const& split,
         plan.archiveEnd = end_time;
         return plan;
     }
-    plan.archiveNeeded = !split.complete;
     plan.archiveEnd = split.boundary;
+    if(split.answeredWithoutWatermark)
+    {
+        plan.archiveEnd = std::max(plan.archiveEnd, replayEndCovering(story_bound, end_time));
+    }
+    plan.archiveNeeded = (start_time < plan.archiveEnd);
     return plan;
 }
 
@@ -98,6 +130,10 @@ inline HotRangeSplit splitHotRange(std::vector<HotRangeResponse>& responses, uin
         if(response.hot_floor < lowest_floor)
         {
             lowest_floor = response.hot_floor;
+        }
+        if(response.answered && response.known_W == 0)
+        {
+            split.answeredWithoutWatermark = true;
         }
     }
     split.boundary = (highest_watermark > 0) ? highest_watermark : lowest_floor;

@@ -162,6 +162,8 @@ chl::HotRangeResponse fetchLikeKeeper(KeeperModel const& keeper, uint64_t start,
 struct ReplayOutcome
 {
     chl::StoryCoverage coverage;
+    uint64_t boundary = 0; // B
+    chl::ReplayPlan plan;
     // the reply's events: the hot events and what the archive read returned
     std::set<EventSequence> reply;
 };
@@ -206,13 +208,14 @@ ReplayOutcome replay(StoryModel const& story, uint64_t start, uint64_t end)
     ReplayOutcome outcome;
     outcome.coverage = chl::storyCoverage(roster, start, end);
     auto split = chl::splitHotRange(hot, start, end);
-    auto plan = chl::planReplay(split, start, end, all_answered, any_truncated);
+    outcome.boundary = split.boundary;
+    outcome.plan = chl::planReplay(split, start, end, all_answered, any_truncated, outcome.coverage.bound);
     for(auto const& log_event: split.hotEvents) { outcome.reply.insert(keyOf(log_event)); }
-    if(plan.archiveNeeded)
+    if(outcome.plan.archiveNeeded)
     {
         for(auto const& log_event: story.archive)
         {
-            if(log_event.time() >= start && log_event.time() < plan.archiveEnd)
+            if(log_event.time() >= start && log_event.time() < outcome.plan.archiveEnd)
             {
                 outcome.reply.insert(keyOf(log_event));
             }
@@ -609,7 +612,8 @@ TEST(ReplayCoverage, LastServedKeyIsTheLaterOfTheTwoListsLastEvents)
         k1.max_events = 2;
         story.retainVisible(k1, event(300, 2, 0));
         story.retainUnconfirmed(k1, event(300, 7, 0));
-        story.retainVisible(k1, event(300, 9, 0)); // cut
+        // cut; unconfirmed, so the archive does not have it either
+        story.retainUnconfirmed(k1, event(300, 9, 0));
         auto outcome = replayAndCheck(story);
         EXPECT_EQ(outcome.coverage.bound, EventOrderPoint::atEvent(300, 7, 0));
         EXPECT_EQ(outcome.coverage.complete_through, 300u);
@@ -743,13 +747,97 @@ TEST(ReplayCoverage, CompleteThroughIsClampedToTheEnd)
     EXPECT_EQ(describe(outcome.coverage.holding_back), (std::vector<std::string>{"k2 claim"}));
 }
 
+// A keeper keeps known_w in memory only: after a restart it reports known_W 0
+// until the grapher's next report, and before the restart it may have freed
+// archived events above the B the other keepers give. When an answered keeper
+// reports known_W 0, the archive read goes on to the story bound (D31).
+TEST(ReplayCoverage, RestartedKeepersFreedEventAboveBIsReadFromTheArchive)
+{
+    StoryModel story;
+    auto& k1 = story.keeper("k1", 500);
+    k1.known_W = 300; // under a high watermark it freed an archived event at 200
+    story.freed(k1, event(200, 1, 0));
+    k1.known_W = 0; // then restarted with a valid floor reservation, holding nothing
+    auto& k2 = story.keeper("k2", 500);
+    k2.known_W = 100; // the last watermark it heard
+
+    auto outcome = replayAndCheck(story, 1, kEnd);
+    EXPECT_EQ(outcome.boundary, 100u);
+    EXPECT_EQ(outcome.coverage.complete_through, 500u);
+    EXPECT_EQ(describe(outcome.coverage.holding_back), (std::vector<std::string>{"k1 claim", "k2 claim"}));
+    EXPECT_TRUE(outcome.plan.archiveNeeded);
+    EXPECT_EQ(outcome.plan.archiveEnd, 500u);
+    EXPECT_TRUE(outcome.plan.complete);
+    EXPECT_TRUE(inReply(outcome, 200, 1, 0));
+}
+
+// The story bound includes its own event, so the read covers that event's
+// whole tick: complete_through alone would stop before a freed event at the
+// bound's time that orders before the bound.
+TEST(ReplayCoverage, RestartedKeepersFreedEventAtTheBoundsTickIsReadFromTheArchive)
+{
+    StoryModel story;
+    auto& k1 = story.keeper("k1", 500);
+    k1.known_W = 400;
+    story.freed(k1, event(300, 1, 0));
+    k1.known_W = 0;
+    auto& k2 = story.keeper("k2", 600);
+    k2.known_W = 100;
+    k2.max_events = 1;
+    story.retainUnconfirmed(k2, event(300, 5, 0));
+    story.retainUnconfirmed(k2, event(300, 6, 0)); // cut
+
+    auto outcome = replayAndCheck(story, 1, kEnd);
+    EXPECT_EQ(outcome.coverage.bound, EventOrderPoint::atEvent(300, 5, 0));
+    EXPECT_EQ(outcome.coverage.complete_through, 300u);
+    EXPECT_EQ(outcome.plan.archiveEnd, 301u);
+    EXPECT_TRUE(inReply(outcome, 300, 1, 0));
+}
+
+TEST(ReplayCoverage, EveryKeeperWithAWatermarkKeepsTheArchiveReadAtB)
+{
+    StoryModel story;
+    auto& k1 = story.keeper("k1", 500);
+    k1.known_W = 300;
+    story.freed(k1, event(200, 1, 0));
+    auto& k2 = story.keeper("k2", 500);
+    k2.known_W = 100;
+
+    auto outcome = replayAndCheck(story, 1, kEnd);
+    EXPECT_EQ(outcome.boundary, 300u);
+    EXPECT_EQ(outcome.coverage.complete_through, 500u);
+    EXPECT_EQ(outcome.plan.archiveEnd, 300u);
+    EXPECT_TRUE(inReply(outcome, 200, 1, 0));
+}
+
+// The player cannot tell a keeper that holds nothing for the story, and so
+// never heard a watermark for it, from a restarted one: it reads on too.
+TEST(ReplayCoverage, KeeperHoldingNothingWithoutAWatermarkTakesTheArchiveReadToTheBound)
+{
+    StoryModel story;
+    story.keeper("k1", 500);
+    auto& k2 = story.keeper("k2", 500);
+    k2.known_W = 100;
+    story.freed(k2, event(50, 2, 0));
+    story.retainUnconfirmed(k2, event(150, 2, 1));
+
+    auto outcome = replayAndCheck(story, 1, kEnd);
+    EXPECT_EQ(outcome.boundary, 100u);
+    EXPECT_EQ(outcome.coverage.complete_through, 500u);
+    EXPECT_EQ(outcome.plan.archiveEnd, 500u);
+    EXPECT_TRUE(inReply(outcome, 50, 2, 0));
+    EXPECT_TRUE(inReply(outcome, 150, 2, 1));
+}
+
 // Brute force over random stories: several keepers, equal-time events from
 // several clients, archive-visible chunks below known_W, late chunks below B
-// and known_W, and caps that cut among equal-time events. Each keeper's state
-// is one the keeper can be in: it frees only archive-visible events below its
-// known_W, and with a claim it holds nothing unsealed below final_below. No
-// event held anywhere at or below the story bound may be missing from the
-// reply.
+// and known_W, caps that cut among equal-time events, and restarted keepers
+// that freed chunks under a watermark they no longer report (known_W 0),
+// holding nothing or the chunks recovered from their WAL. Each keeper's state
+// is one the keeper can be in: it frees only archive-visible events below the
+// watermark it knew, and with a claim it holds nothing unsealed below
+// final_below. No event held anywhere at or below the story bound may be
+// missing from the reply.
 TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
 {
     constexpr int kIterations = 20000;
@@ -789,8 +877,17 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
                                                              : static_cast<FrontierState>(uniform(4, 255));
                 keeper.frontier = chl::SealedFrontier{chance(0.5) ? 0 : uniform(1, 150), other};
             }
-            keeper.known_W = chance(0.25) ? 0 : uniform(1, 150);
+            // the watermark the keeper knew when it freed chunks; a restarted
+            // keeper has lost it and reports 0
+            uint64_t const watermark = chance(0.25) ? 0 : uniform(1, 150);
+            bool const restarted = chance(0.15);
+            bool const holds_nothing = restarted && chance(0.5);
+            keeper.known_W = restarted ? 0 : watermark;
             keeper.max_events = chance(0.4) ? uniform(0, 12) : kMaxEvents;
+            if(restarted)
+            {
+                seen["restarted keeper"]++;
+            }
 
             // bursts of events at one time from several clients
             std::size_t const bursts = uniform(0, 8);
@@ -803,15 +900,21 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
                     chl::ClientId const client = uniform(1, 4);
                     chl::LogEvent const log_event = event(time, client, next_index[client]++);
                     bool const may_be_unsealed = !claims || time >= keeper.frontier.value;
-                    bool const may_be_freed = time < keeper.known_W;
+                    bool const may_be_freed = time < watermark;
                     double const where = std::uniform_real_distribution<double>(0, 1)(random);
-                    if(may_be_freed && where < 0.25)
+                    if(may_be_freed && (where < 0.25 || holds_nothing))
                     {
                         story.archive.push_back(log_event);
                     }
-                    else if(may_be_unsealed && where < 0.4)
+                    else if(may_be_unsealed && (where < 0.4 || holds_nothing))
                     {
                         keeper.unsealed.push_back(log_event);
+                    }
+                    else if(holds_nothing)
+                    {
+                        // below its claim and not freed: a keeper holding
+                        // nothing cannot have it
+                        continue;
                     }
                     else if(where < 0.7)
                     {
@@ -855,6 +958,10 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
         {
             seen["claims part of the range"]++;
         }
+        if(outcome.plan.archiveNeeded && outcome.plan.archiveEnd > outcome.boundary)
+        {
+            seen["archive read past B"]++;
+        }
     }
     // every case came up
     for(char const* name: {"no_answer",
@@ -864,7 +971,9 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
                            "claim",
                            "truncated",
                            "identity bound",
-                           "claims part of the range"})
+                           "claims part of the range",
+                           "restarted keeper",
+                           "archive read past B"})
     {
         EXPECT_GT(seen[name], 50) << name;
     }

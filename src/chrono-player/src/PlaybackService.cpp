@@ -438,7 +438,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
               split.hotEvents.size(),
               coverage.complete_through,
               coverage.holding_back.size());
-    auto plan = planReplay(split, start, end, allAnswered, anyTruncated);
+    auto plan = planReplay(split, start, end, allAnswered, anyTruncated, coverage.bound);
     response = std::make_shared<PlaybackQueryResponse>(query);
     response->complete = plan.complete;
     response->complete_through = coverage.complete_through;

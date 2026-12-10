@@ -32,7 +32,9 @@ namespace chronolog
 //   is then truncated.
 // fetchRange leaves out only archive-visible events below the keeper's
 // known_W, and the archive read covers [start, B) with B at or above every
-// known_W (HotRangeSplit.h), so the archive returns those.
+// known_W (HotRangeSplit.h), so the archive returns those. A keeper that
+// reports known_W 0 may have restarted after freeing archived events above
+// B; planReplay then takes the archive read on to the story bound.
 //
 // The story bound is the lowest keeper bound: every event of [start, end) at
 // or below it that a keeper holds or will hold, or that the archive has, is

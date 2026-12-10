@@ -529,12 +529,19 @@ protected:
                                                                    chl::rpc::RpcDeadline::after(kDeadline),
                                                                    response);
         EXPECT_NE(agent, nullptr);
-        while(auto* request = data->requests.popReadingRequest()) { delete request; }
+        archiveEnd = 0;
+        while(auto* request = data->requests.popReadingRequest())
+        {
+            archiveEnd = request->endTime;
+            delete request;
+        }
         return response;
     }
 
     std::shared_ptr<Data> data;
     chl::PlaybackService* service = nullptr;
+    // end of the archive read the last prepare() queued; 0 for none
+    uint64_t archiveEnd = 0;
     std::unique_ptr<tl::engine> silentEngine;
     std::unique_ptr<HungKeeper> silentKeeper;
 };
@@ -559,6 +566,28 @@ TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
     EXPECT_EQ(response->complete_through, 180u);
     ASSERT_EQ(response->holding_back.size(), 1u);
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+}
+
+// The live keeper has heard no watermark for the story (known_W 0), so the
+// archive read goes on to complete_through instead of stopping at B, its hot
+// floor; once it reports a watermark, the read stops at B again (D31).
+TEST_P(PlaybackCoverage, KeeperWithoutAWatermarkTakesTheArchiveReadToCompleteThrough)
+{
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->complete_through, 200u);
+    EXPECT_EQ(archiveEnd, 200u);
+
+    retentionStore.applyReport(kStory, chl::StoryWatermarkReport{170, 0, 0, {}});
+    response = prepare(2, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->complete_through, 200u);
+    EXPECT_EQ(archiveEnd, 170u);
+    // the chunk was never confirmed written, so the keeper still serves it
+    ASSERT_EQ(response->events.size(), 1u);
+    EXPECT_EQ(response->events[0].time(), 150u);
 }
 
 TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
