@@ -66,27 +66,33 @@ struct SealedFrontier
 //
 // events and unconfirmed_events are the events the keeper retains in the
 // range, split by whether the grapher has confirmed the chunk holding them
-// written (acknowledged, and its receipt settled; see ChunkReceipt.h).
+// written (acknowledged, and its receipt settled; see ChunkReceipt.h). When
+// the fetch names a start identity, only events strictly after it are included.
 // known_W and hot_floor decide where the player splits the replay between
 // the archive and the keepers; see HotRangeSplit.h.
 //
 // final_below is the keeper's sealed frontier for the story, sampled before
-// the keeper took the snapshot the reply holds. With frontier_state CLAIM:
-// for every event of the story in [start, end) with a timestamp strictly
-// below final_below that this keeper holds or will hold, the reply has it,
-// or it is already visible in the archive (fetchRange leaves out
-// archive-visible events below known_W, and the keeper frees a chunk only
-// after that). The exception is a story the grapher destroyed, where
-// dropStory frees chunks that were never written. It says nothing about
-// events outside [start, end). A final_below of 0 with CLAIM claims nothing.
+// the keeper took the snapshot the reply holds. With frontier_state CLAIM
+// and no start identity: for every event of the story in [start, end) with a
+// timestamp strictly below final_below that this keeper holds or will hold,
+// the reply has it, or it is already visible in the archive (fetchRange
+// leaves out archive-visible events below known_W, and the keeper frees a
+// chunk only after that). The exception is a story the grapher destroyed,
+// where dropStory frees chunks that were never written. It says nothing
+// about events outside [start, end). A final_below of 0 with CLAIM claims
+// nothing. A start identity (TailPosition has_id) narrows the same promise
+// to events strictly after that identity: events at or before it were not
+// requested, so their absence does not weaken the claim.
 //
 // A truncated reply carries the sampled value and state too, and narrows
 // that promise, which covers only this keeper's events, by its last served
 // key. fetchRange walks the retained events of [start, end) in EventSequence
-// order, leaves out the archive-visible ones below known_W, and sends the
-// rest until max_events, so the reply holds a prefix of the events it could
-// send, not of every event held. Its claim: for every event of the story in
-// [start, end) with a timestamp strictly below final_below and an
+// order, leaves out the archive-visible ones below known_W and, when a start
+// identity is set, the events at or before it (neither counts toward
+// max_events), and sends the rest until max_events. The reply holds a prefix
+// of the events it could send, not of every event held. Its claim: for every
+// event of the story in [start, end), strictly after the start identity when
+// one was set, with a timestamp strictly below final_below and an
 // EventSequence key at most the last served key (the larger of the last keys
 // of events and unconfirmed_events) that this keeper holds or will hold, the
 // reply has it, or it is already visible in the archive, with the same

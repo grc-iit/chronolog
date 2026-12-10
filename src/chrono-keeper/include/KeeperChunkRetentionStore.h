@@ -15,6 +15,7 @@
 #include <ChunkReceipt.h>
 #include <HotRangeResponse.h>
 #include <StoryChunk.h>
+#include <TailPosition.h>
 
 #include "ActiveTailSource.h"
 #include "StoryChunkExtractionQueue.h"
@@ -510,7 +511,18 @@ public:
     // still retains for the story (UINT64_MAX if none) and known_W the
     // watermark it last saw, read under the same lock as the events;
     // HotRangeSplit.h explains how the player splits a replay with them.
-    HotRangeResponse fetchRange(StoryId const& story_id, uint64_t start, uint64_t end, std::size_t max_events)
+    // start_after, when has_id is set, drops every event at or before that
+    // identity in EventSequence order. An event at the same time with a
+    // larger client id or index is kept; the named event is not. Dropped
+    // events do not count toward max_events. has_id clear leaves the range
+    // [start, end), and the position's time, client id and index are ignored.
+    // hot_floor and known_W are unchanged. A truncated reply is still a
+    // prefix, in EventSequence order, of the events this fetch could send.
+    HotRangeResponse fetchRange(StoryId const& story_id,
+                                uint64_t start,
+                                uint64_t end,
+                                std::size_t max_events,
+                                TailPosition const& start_after = {})
     {
         HotRangeResponse response;
         std::lock_guard<std::mutex> lock(tailMutex);
@@ -546,6 +558,12 @@ public:
             // takes everything under it from the archive, so sending it would
             // only use up max_events.
             if(entry.second.second && entry.second.first->time() < response.known_W)
+            {
+                continue;
+            }
+            // At or before a start identity: not requested, and not part of
+            // the prefix max_events cuts. A replay sends no identity.
+            if(start_after.has_id && compareEventOrder(entry.first, eventOrderPoint(start_after)) <= 0)
             {
                 continue;
             }
