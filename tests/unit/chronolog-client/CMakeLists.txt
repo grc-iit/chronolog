@@ -319,4 +319,14 @@ if(TARGET py_chronolog_client)
     set_tests_properties(Unit_PyClient_IngestWindow PROPERTIES
         TIMEOUT 30
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
+    # Python binding of Client.ReplayStoryInfo against the fake player in
+    # py_client_fake_keeper_host. The old ReplayStory binding is called on the
+    # same replies.
+    add_test(NAME Unit_PyClient_ReplayStoryInfo
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_replay_story_info_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_ReplayStoryInfo PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 endif()

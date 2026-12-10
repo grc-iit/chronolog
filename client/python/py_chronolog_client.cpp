@@ -1,6 +1,7 @@
 
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -165,6 +166,22 @@ void BindChronologEvent(pybind11::module& m)
 
 void BindChronologEventVector(pybind11::module& m) { pybind11::bind_vector<std::vector<Event>>(m, "EventList"); };
 
+using chronolog::HoldingBackReason;
+void BindHoldingBackReason(pybind11::module& m)
+{
+    // Same form as Durability: a pybind11 enum Python code compares with ==
+    // and prints by enumerator name (HoldingBackReason.NO_ANSWER).
+    pybind11::enum_<HoldingBackReason>(m, "HoldingBackReason")
+            .value("NONE", HoldingBackReason::NONE)
+            .value("NO_ANSWER", HoldingBackReason::NO_ANSWER)
+            .value("MODE_OFF", HoldingBackReason::MODE_OFF)
+            .value("RESTART_GATE", HoldingBackReason::RESTART_GATE)
+            .value("NO_ROSTER", HoldingBackReason::NO_ROSTER)
+            .value("ARCHIVE_UNREADABLE", HoldingBackReason::ARCHIVE_UNREADABLE)
+            .value("CLAIM", HoldingBackReason::CLAIM)
+            .value("TRUNCATED", HoldingBackReason::TRUNCATED);
+}
+
 using chronolog::Client;
 
 void BindChronologClient(pybind11::module& m)
@@ -186,7 +203,40 @@ void BindChronologClient(pybind11::module& m)
                                          std::string const&,
                                          uint64_t,
                                          uint64_t,
-                                         std::vector<chronolog::Event>&>(&Client::ReplayStory));
+                                         std::vector<chronolog::Event>&>(&Client::ReplayStory))
+            // Range read with coverage metadata. Returns
+            // (status, EventList, complete_through, holding_back).
+            // holding_back is a list of (keeper, HoldingBackReason). The
+            // status matches ReplayStory for the same reply. A replay can
+            // block for the replay budget, so the GIL is released around
+            // the call.
+            .def(
+                    "ReplayStoryInfo",
+                    [](Client& self,
+                       std::string const& chronicle,
+                       std::string const& story,
+                       uint64_t start,
+                       uint64_t end) -> std::tuple<int,
+                                                   std::vector<chronolog::Event>,
+                                                   uint64_t,
+                                                   std::vector<std::pair<std::string, HoldingBackReason>>>
+                    {
+                        std::vector<chronolog::Event> events;
+                        chronolog::ReplayInfo info;
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            status = self.ReplayStory(chronicle, story, start, end, events, info);
+                        }
+                        std::vector<std::pair<std::string, HoldingBackReason>> holding_back;
+                        holding_back.reserve(info.holding_back.size());
+                        for(auto const& entry: info.holding_back) holding_back.emplace_back(entry.keeper, entry.reason);
+                        return {status, std::move(events), info.complete_through, std::move(holding_back)};
+                    },
+                    pybind11::arg("chronicle"),
+                    pybind11::arg("story"),
+                    pybind11::arg("start"),
+                    pybind11::arg("end"));
 };
 
 PYBIND11_MODULE(py_chronolog_client, m)
@@ -201,6 +251,8 @@ PYBIND11_MODULE(py_chronolog_client, m)
     // raw C++ type in its signature and help text instead of EventList.
     BindChronologEvent(m);
     BindChronologEventVector(m);
+    // Before Client.ReplayStoryInfo, whose signature names HoldingBackReason.
+    BindHoldingBackReason(m);
     BindChronologStoryHandle(m);
     BindChronologClient(m);
 }
