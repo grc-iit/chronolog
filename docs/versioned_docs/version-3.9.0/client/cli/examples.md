@@ -54,7 +54,7 @@ chrono-client-cli -c /etc/chronolog/client_conf.json < scripted_workload.txt
 
 Scripted runs are suitable for CI pipelines, synthetic workload generation, and automated integration testing.
 
-## 3. Tail-Reading Recent Events
+## 3. Playing Back Recent Events
 
 Use `-p` to play back the most recent $N$ Events of the acquired Story straight from ChronoKeeper memory, without going through ChronoPlayer or the HDF5 archive. Unlike `-r`, this works in writer-only mode.
 
@@ -79,7 +79,7 @@ Playback returned 2 event(s) of the last 2 requested
 
 Two behaviours are worth knowing when you use this interactively:
 
-- **Events are not immediately visible.** A tail read serves sealed chunks, so an Event appears once its chunk seals, with `ingest_window_mode` `reject` about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts (normally 5–16 s after the event's timestamp with the shipped defaults). Writing and immediately running `-p` normally returns nothing; wait out the seal window, or enable the keeper's `live_tail_read` knob to read the open chunk too.
+- **Events are not immediately visible.** Playback serves sealed chunks, so an Event appears once its chunk seals, with `ingest_window_mode` `reject` about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts (normally 5–16 s after the event's timestamp with the shipped defaults). Writing and immediately running `-p` normally returns nothing; wait out the seal window, or enable the keeper's `live_tail_read` knob to read the open chunk too.
 - **Asking for more than exists is fine.** `-p 100` against a Story holding 8 retained Events returns all 8 and reports a complete result — it is not an error, and not a partial result.
 
 If some Events are evicted from the keeper tail while the read is in flight, the CLI still prints what it retrieved and adds a note naming `CL_ERR_PARTIAL_RESULT`, so a truncated answer is never mistaken for a whole one.
