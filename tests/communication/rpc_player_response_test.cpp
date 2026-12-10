@@ -46,8 +46,11 @@ int main(int argc, char** argv)
     // roundtrip: PlaybackQueryResponse serialization round trip with
     // complete_through and every HoldingBackReason, plus a real player reply
     // over bulk transfer carrying both fields.
+    // tail: a real story_tail_request; the reply carries the keeper's event
+    // after the position, next and frontier.
     bool const threeKeepers = argc == 3 && std::string(argv[2]) == "three-keepers";
     bool const roundTrip = argc == 3 && std::string(argv[2]) == "roundtrip";
+    bool const tailCall = argc == 3 && std::string(argv[2]) == "tail";
     chl::chrono_monitor::initialize("console", "", chl::LogLevel::err, "player_response");
     if(roundTrip)
     {
@@ -164,20 +167,32 @@ int main(int argc, char** argv)
     };
     auto keeper = state->keepers->define(
             "story_range_fetch",
-            [state, roundTrip](tl::request const& request,
-                               chl::StoryId,
-                               uint64_t,
-                               uint64_t,
-                               uint64_t,
-                               chl::TailPosition const&)
+            [state, roundTrip, tailCall](tl::request const& request,
+                                         chl::StoryId story,
+                                         uint64_t,
+                                         uint64_t,
+                                         uint64_t,
+                                         chl::TailPosition const& start_after)
             {
                 ++state->fetches;
                 while(!state->release) margo_thread_sleep(state->keepers->get_margo_instance(), 1);
                 chl::HotRangeResponse reply;
-                if(roundTrip)
+                if(roundTrip || tailCall)
                 {
                     reply.final_below = 175;
                     reply.frontier_state = chl::FrontierState::CLAIM;
+                }
+                if(tailCall)
+                {
+                    // events at 150 and 160 held unconfirmed; the keeper serves
+                    // those after the position, as fetchRange does
+                    for(auto const& held: {chl::LogEvent(story, 150, 4, 0, "a"), chl::LogEvent(story, 160, 4, 1, "b")})
+                    {
+                        if(chl::isAfter(chl::Event(held.time(), held.clientId, held.index()), start_after))
+                            reply.unconfirmed_events.push_back(held);
+                    }
+                    reply.hot_floor = 150;
+                    reply.known_W = 120;
                 }
                 request.respond(reply);
             },
@@ -208,7 +223,7 @@ int main(int argc, char** argv)
                 19,
                 {serviceId(*state->keepers, 31), serviceId(*state->keepers, 32), serviceId(*state->keepers, 33)});
     }
-    else if(roundTrip)
+    else if(roundTrip || tailCall)
     {
         state->release = true;
         state->store.setStoryKeepers(19, {serviceId(*state->keepers, 31)});
@@ -258,6 +273,40 @@ int main(int argc, char** argv)
     destination.get_service_as_string(address);
     auto peer = tl::provider_handle(state->client->lookup(address), 25);
     bool early = true, ids = true;
+    if(tailCall)
+    {
+        auto tailRemote = state->client->define("story_tail_request");
+        uint32_t ack = tailRemote.on(peer).timed(1000ms,
+                                                 serviceId(*state->client, 41),
+                                                 uint32_t{8},
+                                                 chl::StoryId{19},
+                                                 std::string("chron"),
+                                                 std::string("story"),
+                                                 chl::TailPosition::After(chl::Event(150, 4, 0)),
+                                                 uint32_t{10});
+        auto until = Clock::now() + 1s;
+        while((state->received < 1 || hotCount(*owner, 0) != 0) && Clock::now() < until)
+            std::this_thread::sleep_for(1ms);
+        state->stop = true;
+        archives->join();
+        archiveStream->join();
+        std::lock_guard<std::mutex> lock(state->lastMutex);
+        auto const& reply = state->lastResponse;
+        bool ok = ack == 8 && state->received == 1 && reply.query_id == 8 && reply.complete &&
+                  reply.events.size() == 1u && reply.events[0].time() == 160u && reply.events[0].index() == 1u &&
+                  reply.next == chl::TailPosition::FromTime(175) && !reply.next.has_id && reply.frontier == 175u &&
+                  reply.holding_back.size() == 1u && reply.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
+        if(!ok)
+        {
+            std::cerr << "FAIL tail reply ack=" << ack << " received=" << state->received
+                      << " events=" << reply.events.size() << " next=" << reply.next.time << ":" << reply.next.has_id
+                      << " frontier=" << reply.frontier << std::endl;
+            return 1;
+        }
+        std::cout << "PASS story_tail_request answers with the events after the position, next and frontier"
+                  << std::endl;
+        return 0;
+    }
     if(roundTrip)
     {
         uint32_t ack = remote.on(peer).timed(1000ms,

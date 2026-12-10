@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <tuple>
 #include <thallium.hpp>
 
@@ -17,6 +18,8 @@
 #include <HotRangeSplit.h>
 #include <KeeperHotFetchClient.h>
 #include <PlayerDataStore.h>
+#include <ReplayCoverage.h>
+#include <TailPosition.h>
 
 namespace tl = thallium;
 
@@ -52,6 +55,19 @@ public:
                                 chrono_time const& start_time,
                                 chrono_time const& end_time);
 
+    // A tail call: the events of the story after `after` and below the story
+    // frontier, in event order, at most max_events (capped at 262144, at
+    // least 1), with next and frontier in the reply (TailCut.h). Admitted,
+    // acknowledged and answered as story_playback_request is.
+    void story_tail_request(tl::request const& request,
+                            ServiceId const& requesting_service_id,
+                            uint32_t query_id,
+                            StoryId const& story_id,
+                            ChronicleName const& chronicle_name,
+                            StoryName const& story_name,
+                            TailPosition const& after,
+                            uint32_t const& max_events);
+
 private:
     friend struct PlaybackServiceTestAccess;
     friend class PlaybackQueryWork;
@@ -64,6 +80,53 @@ private:
                                      chrono_time const&,
                                      rpc::RpcDeadline const&,
                                      std::shared_ptr<PlaybackQueryResponse>&);
+    QueryResponseAgent* prepareTail(ServiceId const&,
+                                    uint32_t,
+                                    StoryId const&,
+                                    ChronicleName const&,
+                                    StoryName const&,
+                                    TailPosition const&,
+                                    uint32_t,
+                                    rpc::RpcDeadline const&,
+                                    std::shared_ptr<PlaybackQueryResponse>&);
+    // story_tail_request's arguments, carried by the query's work
+    struct TailRequest
+    {
+        TailPosition after;
+        uint32_t max_events = 0;
+    };
+    void submitQuery(tl::request const&,
+                     ServiceId const&,
+                     uint32_t,
+                     StoryId const&,
+                     ChronicleName const&,
+                     StoryName const&,
+                     chrono_time,
+                     chrono_time,
+                     std::optional<TailRequest>);
+    // The response agent of a client receiver, created on first use.
+    QueryResponseAgent* responseAgentFor(std::shared_ptr<PlaybackRpcOwner> const&, ServiceId const&);
+    // The hot fetch replies of a roster, fetched in waves of two.
+    struct HotFanout
+    {
+        std::vector<HotRangeResponse> hot;
+        // hot[replyOf[k]] is the reply of the roster's keeper k
+        std::vector<size_t> replyOf;
+        bool allAnswered = true;
+        bool anyTruncated = false;
+    };
+    static constexpr size_t kNotFetched = SIZE_MAX;
+    HotFanout fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> const&,
+                             std::shared_ptr<rpc::RpcRuntime> const&,
+                             PlayerDataStore::StoryKeeperRoster const& storyRoster,
+                             StoryId const&,
+                             uint64_t start,
+                             uint64_t end,
+                             uint64_t max_events,
+                             TailPosition const& start_after,
+                             rpc::RpcDeadline const&);
+    // Each roster keeper with its reply, for storyCoverage; points into fanout.
+    static std::vector<KeeperReply> rosterReplies(std::vector<ServiceId> const& keepers, HotFanout const& fanout);
     using RegistrationObserver = std::function<void(PlaybackService&, bool)>;
     static PlaybackService* CreatePlaybackService(std::shared_ptr<PlaybackRpcOwner> const& owner,
                                                   uint16_t service_provider_id,
