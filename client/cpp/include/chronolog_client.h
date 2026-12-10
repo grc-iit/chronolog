@@ -131,12 +131,13 @@ public:
                 0};
     }
 
-    // Tail read: play back the most recent `n` events of this story directly
-    // from the assigned keepers' in-memory tail (sealed-but-not-yet-extracted
-    // events), bypassing the player/archive. The client gathers each keeper's
-    // last-N event sequences, selects the global last-N, then fetches just
-    // those payloads. On success returns CL_SUCCESS and fills `events` in
-    // ascending event order. Default implementation is a no-op.
+    // The most recent `n` events of this story from the assigned keepers'
+    // memory (sealed-but-not-yet-extracted events), bypassing the player and
+    // the archive. There is no resume position and no completeness claim. A
+    // resumable read is Client::TailStory and StoryTail. The client gathers
+    // each keeper's last-N event sequences, selects the global last-N, then
+    // fetches just those payloads. On success returns CL_SUCCESS and fills
+    // `events` in ascending event order. Default implementation is a no-op.
     virtual int playback(size_t n, std::vector<Event>& events)
     {
         (void)n;
