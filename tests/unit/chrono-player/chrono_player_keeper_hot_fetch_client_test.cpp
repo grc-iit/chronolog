@@ -171,17 +171,19 @@ public:
     void story_range_fetch(tl::request const& request, chl::StoryId const& story, uint64_t, uint64_t, uint64_t)
     {
         active++;
+        // counted before the reply goes out, so a player that has the reply
+        // sees the count
+        requests++;
         chl::HotRangeResponse response;
         response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
         response.hot_floor = 160;
         response.final_below = 300;
         response.frontier_state = chl::FrontierState::CLAIM;
         request.respond(response);
-        replies++;
         active--;
     }
 
-    std::atomic<int> active{0}, replies{0};
+    std::atomic<int> active{0}, requests{0};
 };
 
 class KeeperHotFetch: public ::testing::TestWithParam<char const*>
@@ -656,7 +658,7 @@ TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselves)
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
-    EXPECT_EQ(otherKeeper->replies.load(), 1);
+    EXPECT_EQ(otherKeeper->requests.load(), 1);
     EXPECT_TRUE(response->complete);
     EXPECT_EQ(response->complete_through, 200u); // the live keeper's claim; the other's is 300
     ASSERT_EQ(response->holding_back.size(), 1u);
@@ -673,7 +675,7 @@ TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselvesInTheOtherOrd
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
-    EXPECT_EQ(otherKeeper->replies.load(), 1);
+    EXPECT_EQ(otherKeeper->requests.load(), 1);
     EXPECT_EQ(response->complete_through, 200u);
     ASSERT_EQ(response->holding_back.size(), 1u);
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
