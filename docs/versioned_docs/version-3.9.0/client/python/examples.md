@@ -144,6 +144,28 @@ Actual timestamps and client IDs will differ on each run.
 
 ---
 
+## Replay with coverage (`ReplayStoryInfo`)
+
+`replay_info_client.py` reads one range and prints how far the reply is complete. It takes `--config` or the `--visor-*` flags, as `tail_reader_client.py` does. It also takes `--query-ip`, `--query-port` and `--query-provider`, which `tail_reader_client.py` does not have, plus `--chronicle`, `--story`, `--start` and `--end`. The defaults are a local visor, chronicle `py_chronicle`, story `my_story`, start `1` and a large end.
+
+```python
+status, event_series, complete_through, holding_back = reader_client.ReplayStoryInfo(
+    args.chronicle, args.story, args.start, args.end
+)
+
+print("complete_through:", complete_through)
+for keeper, reason in holding_back:
+    print("  keeper:", repr(keeper), "reason:", reason)
+```
+
+| Step | What it does |
+|------|-------------|
+| **`ReplayStoryInfo`** | Returns `(status, EventList, complete_through, holding_back)`. `status` matches `ReplayStory` for the same reply. |
+| **`complete_through`** | The time below which the reply holds every event of the range that will ever be readable, clamped to `end`. `0` means the player claims nothing. See [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). |
+| **`holding_back`** | A list of `(keeper, HoldingBackReason)`. `keeper` is empty for the archive and for no roster. |
+
+---
+
 ## Tail Reader Client (`playback`)
 
 This example demonstrates on-demand tail reading (`StoryHandle.playback`) directly from ChronoKeeper in-memory buffers. It corresponds to `tail_reader_client.py` in the repository.

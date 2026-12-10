@@ -96,9 +96,11 @@ Client.Connect() -> int
 - Returns `0` (`CL_SUCCESS`) on success, `-13` (`CL_ERR_PROTOCOL_VERSION_MISMATCH`) if the server rejects the client's protocol version, or another error code on failure.
 
 :::warning
-A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.7.0, and run the visor, keepers, graphers and players at the same version.
+A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.9.0, and run the visor, keepers, graphers and players at the same version.
 
-3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Install the Python client built with the servers.
+3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
+
+3.9.0 raises the client protocol to 5. A replay reply carries `complete_through` and `holding_back` after `complete`. A 3.9.0 visor answers the `Connect()` of a protocol 4 client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it.
 :::
 
 ```python
@@ -180,6 +182,39 @@ Client.ReplayStory(chronicle_name: str,
 - Events are appended to `event_series` (an `EventList` instance that must be created by the caller) in chronological order.
 - Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, or another error code on failure.
 - Returns `-18` (`CL_ERR_PARTIAL_RESULT`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
+- When every keeper answered and one of them reports no persisted watermark, this call also returns archived events a restarted keeper had already freed. The status stays `0` unless a reply was truncated or the archive read failed. See [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
+
+```python
+Client.ReplayStoryInfo(chronicle: str,
+                       story: str,
+                       start: int,
+                       end: int) -> tuple[int, EventList, int, list[tuple[str, HoldingBackReason]]]
+```
+
+Range read with coverage. Returns `(status, events, complete_through, holding_back)`.
+
+- `status` is the status `ReplayStory` returns for the same reply. No error code was added.
+- `events` is a new `EventList`. The caller does not pass one in.
+- `complete_through` is the time below which every event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds.
+- `holding_back` is a list of `(keeper, reason)`. `keeper` is `ServiceId{protocol:ip:port:provider}`, or `""` for the archive and for no roster. A call that gets no reply returns an empty list, and `status` says why (not reader mode, not connected, not acquired, no capacity, a failed submission, or a timeout).
+- The call can block for the replay budget. The binding releases the GIL around it.
+
+### `HoldingBackReason`
+
+A `pybind11` enum. Compare with `==` and print by name (`HoldingBackReason.NO_ANSWER`).
+
+| Name | Value | Meaning |
+|---|---:|---|
+| `NONE` | 0 | No reason. |
+| `NO_ANSWER` | 1 | The keeper did not answer, was never fetched, or answered with no frontier state. |
+| `MODE_OFF` | 2 | The keeper's ingest window mode is `off`. It makes no claim. |
+| `RESTART_GATE` | 3 | The keeper has not passed its restart gate. |
+| `NO_ROSTER` | 4 | The player knows no keeper for the story. `keeper` is `""`. |
+| `ARCHIVE_UNREADABLE` | 5 | The archive read failed. `keeper` is `""`, and `complete_through` is capped at the replay's start (1 when the caller passed 0). |
+| `CLAIM` | 6 | The keeper's sealed frontier is the lowest bound, a claim of 0 included. |
+| `TRUNCATED` | 7 | The keeper's reply was cut at its event limit. Its bound is the last event it served, or the fetch's start when it served none. |
+
+The keeper-side claim is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier). How the player combines the replies, and the limits, are [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
 
 ---
 
