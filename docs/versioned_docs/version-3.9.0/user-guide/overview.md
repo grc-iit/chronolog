@@ -14,7 +14,7 @@ The User Guide covers everything you need to understand, configure, deploy, and 
 A top-down look at how ChronoLog is structured, from the high-level data flow to the internals of each component:
 
 - [System Overview](./architecture/system-overview.md) — tiered storage, data flow, and component interactions
-- [On-Demand Tail Read](./architecture/on-demand-tail-read.md) — millisecond-scale in-memory tail reads from ChronoKeeper RAM
+- [On-Demand Playback](./architecture/on-demand-tail-read.md) — millisecond-scale playback of the last events in ChronoKeeper RAM
 - **Component deep-dives** — [ChronoVisor](./architecture/chronovisor.md), [ChronoKeeper](./architecture/chronokeeper.md), [ChronoGrapher](./architecture/chronographer.md), and [ChronoPlayer](./architecture/chronoplayer.md), with the [Keeper WAL](./architecture/keeper-wal.md) for durable writes
 
 ### Data Model

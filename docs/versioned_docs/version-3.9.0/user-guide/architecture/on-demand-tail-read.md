@@ -1,17 +1,21 @@
 ---
 sidebar_position: 6
-title: "On-Demand Tail Read (Playback)"
+title: "On-Demand Playback"
 ---
 
-# On-Demand Tail Read Architecture & Design
+# On-Demand Playback Architecture & Design
 
-ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing client applications to query the most recent $N$ events of a story directly from ChronoKeeper in-memory buffers with millisecond-scale latency (~0.4 ms median, 1–5 ms at p90–p99), bypassing the persistent HDF5 tier and ChronoPlayer query service.
+ChronoLog 3.1 introduces **On-Demand Keeper Playback** (`playback`), allowing client applications to query the most recent $N$ events of a story directly from ChronoKeeper in-memory buffers with millisecond-scale latency (~0.4 ms median, 1–5 ms at p90–p99), bypassing the persistent HDF5 tier and ChronoPlayer query service.
+
+:::note Playback is not a tail
+`playback(n)` returns the last $n$ events in keeper memory, with no resume position and no completeness claim. Two calls can overlap or leave a gap between them. To follow a story as it grows and read every event once, in event order, use `Client::TailStory` or `StoryTail` (3.9.0); see [Story Tail](../../client/cpp/api.md#story-tail) and [Tail reads](./chronoplayer.md#tail-reads).
+:::
 
 <svg viewBox="0 0 720 380" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="380" rx="10" fill="#1e2330"/>
 
   {/* Title */}
-  <text x="360" y="20" textAnchor="middle" fill="#c3e04d" fontSize="10" fontWeight="600">ON-DEMAND TAIL READ IN-MEMORY ARCHITECTURE</text>
+  <text x="360" y="20" textAnchor="middle" fill="#c3e04d" fontSize="10" fontWeight="600">ON-DEMAND PLAYBACK IN-MEMORY ARCHITECTURE</text>
 
   {/* ChronoKeeper Memory container (left / center) */}
   <rect x="20" y="34" width="460" height="330" rx="8" fill="none" stroke="#4a90a4" strokeWidth="0.75" strokeDasharray="6,3" strokeOpacity="0.4"/>
@@ -58,10 +62,10 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   <text x="60" y="302" fill="#e4e7ed" fontSize="9" fontWeight="600">StoryChunk Extraction Queue</text>
   <text x="60" y="316" fill="#9ca3b0" fontSize="7">Sealed chunks sent via RDMA bulk transfer to ChronoGrapher</text>
 
-  {/* === CLIENT TAIL READ CONSUMER (Right Side) === */}
+  {/* === CLIENT PLAYBACK CONSUMER (Right Side) === */}
   <rect x="500" y="110" width="200" height="170" rx="8" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="516" cy="130" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="526" y="134" fill="#c3e04d" fontSize="9.5" fontWeight="600">Client Tail Read</text>
+  <text x="526" y="134" fill="#c3e04d" fontSize="9.5" fontWeight="600">Client Playback</text>
   <text x="516" y="148" fill="#e4e7ed" fontSize="8">{"StoryHandle::playback(N)"}</text>
   <text x="516" y="160" fill="#9ca3b0" fontSize="7">Two-Phase Scatter/Gather</text>
 
@@ -76,12 +80,12 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   <text x="600" y="256" textAnchor="middle" fill="#9ca3b0" fontSize="6">Bypasses Player and HDF5 disks</text>
 
   {/* Connecting Arrows to Client */}
-  {/* KeeperChunkRetentionStore -> Client (Sealed Tail Read) */}
+  {/* KeeperChunkRetentionStore -> Client (Sealed Playback) */}
   <line x1="464" y1="230" x2="498" y2="230" stroke="#c3e04d" strokeWidth="0.85" strokeOpacity="0.7"/>
   <polygon points="500,230 494,226 494,234" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="482" y="222" textAnchor="middle" fill="#c3e04d" fontSize="6" fontWeight="600">Sealed Tail</text>
+  <text x="482" y="222" textAnchor="middle" fill="#c3e04d" fontSize="6" fontWeight="600">Sealed Playback</text>
 
-  {/* Active Timeline -> Client (Live Tail Read) */}
+  {/* Active Timeline -> Client (Live Playback) */}
   <path d="M 464,154 L 485,154 L 485,185 L 498,185" fill="none" stroke="#4a90a4" strokeWidth="0.8" strokeDasharray="4,3" strokeOpacity="0.8"/>
   <polygon points="500,185 494,181 494,189" fill="#4a90a4" fillOpacity="0.8"/>
   <text x="482" y="176" textAnchor="middle" fill="#4a90a4" fontSize="6" fontStyle="italic">live_tail_read</text>
@@ -102,14 +106,14 @@ Historically, retrieving logged events required querying the **ChronoPlayer** vi
 
 Many real-time use cases — such as live dashboards, monitoring alerts, stream processing, and rapid failover recovery — only need the **last $N$ events** produced by a story. 
 
-On-Demand Tail Read provides:
+On-Demand Playback provides:
 - **Direct Client $\leftrightarrow$ Keeper Communication**: Clients communicate directly with the story's assigned ChronoKeepers via lightweight Thallium RPCs. No ChronoPlayer or ChronoVisor is in the read path.
 - **Zero-Copy In-Memory Indexing**: Events are indexed directly by their memory pointers in the sealed chunks the keeper retains until they are persisted.
 - **Two-Phase Scatter/Gather Protocol**: Minimal network transfer — exactly $N$ payloads cross the wire across the entire keeper group.
-- **Writer-Mode Compatibility**: Clients instantiated in writer-only mode (`ClientPortalServiceConf` only) can perform tail reads without configuring query endpoints.
+- **Writer-Mode Compatibility**: Clients instantiated in writer-only mode (`ClientPortalServiceConf` only) can call playback without configuring query endpoints.
 
 :::tip Trying it without writing code
-The interactive CLI exposes this path as `-p <num_events>`, which tail-reads the Story you currently hold:
+The interactive CLI exposes this path as `-p <num_events>`, which plays back the Story you currently hold:
 
 ```
 -a -s my_chronicle my_story
@@ -123,7 +127,7 @@ See the [CLI API Reference](../../client/cli/api.md). Remember that an Event is 
 
 ## 2. In-Memory Retention & Single Payload Model
 
-In ChronoKeeper, when a `StoryChunk` [seals](./chronokeeper.md#sealing-follows-the-admission-floor), `KeeperChunkRetentionStore` takes ownership of it: it indexes the chunk's events for tail reads and sends the chunk to ChronoGrapher at once.
+In ChronoKeeper, when a `StoryChunk` [seals](./chronokeeper.md#sealing-follows-the-admission-floor), `KeeperChunkRetentionStore` takes ownership of it: it indexes the chunk's events for playback and sends the chunk to ChronoGrapher at once.
 
 <svg viewBox="0 0 720 260" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="260" rx="10" fill="#1e2330"/>
@@ -209,7 +213,7 @@ A story's events are striped across its assigned ChronoKeepers. To gather the gl
   <rect x="0" y="0" width="720" height="520" rx="10" fill="#1e2330"/>
 
   {/* Title */}
-  <text x="360" y="20" textAnchor="middle" fill="#c3e04d" fontSize="10" fontWeight="600">TWO-PHASE SCATTER / GATHER TAIL READ PROTOCOL</text>
+  <text x="360" y="20" textAnchor="middle" fill="#c3e04d" fontSize="10" fontWeight="600">TWO-PHASE SCATTER / GATHER PLAYBACK PROTOCOL</text>
 
   {/* Actor Columns */}
   {/* Lifelines */}
@@ -344,11 +348,11 @@ Archival no longer waits for the tail: every chunk is sent to ChronoGrapher as s
 
 ---
 
-## 5. Live Tail from Unsealed Chunks (`live_tail_read`)
+## 5. Live Playback from Unsealed Chunks (`live_tail_read`)
 
 By default, events become visible in `playback()` once their chunk seals (with `ingest_window_mode` `reject`, about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts, so normally 5–16 s after an event's timestamp with the template). For latency-critical streaming applications, ChronoKeeper provides the optional **`live_tail_read`** setting.
 
-- **Mechanism**: `KeeperStoryPipeline` implements the `ActiveTailSource` interface, registering with `KeeperChunkRetentionStore`. When enabled, `getTailSequences` unions the sealed tail with the unsealed active timeline (`storyTimelineMap`), and `getTailEvents` falls back to `findActiveEvent()` under `sequencingMutex`.
+- **Mechanism**: `KeeperStoryPipeline` implements the `ActiveTailSource` interface, registering with `KeeperChunkRetentionStore`. When enabled, `getTailSequences` merges event identities from two sources: up to $n$ of the newest from the sealed tail index and up to $n$ of the newest from the unsealed active timeline (`storyTimelineMap`). It removes duplicates and keeps the newest $n$ in ascending order. When `getTailEvents` cannot find an identity in the sealed index, it falls back to `findActiveEvent()` under `sequencingMutex`.
 - **Visibility Latency**: Send-to-visible latency drops from around 10 seconds to **~0.5 s on average, bounded by ~1 s**. An event becomes readable only once `collectIngestedEvents()` merges it into `storyTimelineMap`, and that maintenance tick runs once per second, so the tick interval — not the RPC — sets this floor.
 - **Provisional Ordering**: Because events of an open chunk arrive out of order from distributed clients, active window reads are provisional (a late event may sort behind an already-seen event until sealed).
 
@@ -364,7 +368,7 @@ To prevent data loss when stories are released, retired, or unhooked:
 
 ## 7. Performance Characteristics
 
-| Metric | Persistent Replay (`ReplayStory`) | Sealed Tail Read (`playback`) | Live Tail Read (`live_tail_read = true`) |
+| Metric | Persistent Replay (`ReplayStory`) | Sealed Playback (`playback`) | Live Playback (`live_tail_read = true`) |
 |---|---|---|---|
 | **Query Latency** | ~1000–2500 ms (disk / HDF5) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
 | **Visibility Delay** | After chunk seal (normally ~5–16 s); recent events come from keeper memory | After chunk seal (normally ~5–16 s) | **~0.5 s mean, ~1 s max** (one ingestion tick) |

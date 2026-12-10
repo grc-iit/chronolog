@@ -19,7 +19,7 @@ outage therefore lost every chunk sent during it, with nothing recording the los
 
 1. **Seal and send.** When a chunk seals, the keeper sends it to the grapher and keeps it in memory.
    The grapher answers with a *receipt*, a number it gives the chunk. The chunk keeps serving
-   [tail reads](./on-demand-tail-read.md) while it is held. The keeper serializes the chunk once,
+   [playback](./on-demand-tail-read.md) while it is held. The keeper serializes the chunk once,
    with a CRC-32C, and the grapher (and a player that receives chunks) pulls it in pieces of at most
    `transfer_piece_bytes` (1 MiB) within its `transfer_ms`, checks the CRC, and answers within
    `attempt_ms`. A receiver with no free receive slot answers *busy*, and the keeper sends the chunk
@@ -89,6 +89,9 @@ reports that 0, the player reads the archive over the whole nonempty range inste
 `B`, and the reply stays complete unless a keeper reply was truncated or the archive read failed.
 An empty range is not read. See [Range reads](./chronoplayer.md#range-reads).
 
+A tail, which follows a story as it grows, uses the same split from its resume position and reads
+the archive part in bounded steps; see [Tail reads](./chronoplayer.md#tail-reads).
+
 - Events in a chunk the grapher has not yet confirmed written come from the keeper even below `B`,
   since the archive may not have them. So do events in a chunk confirmed less than
   `archive_visibility_delay_secs` ago, which covers a replay already under way when the confirmation
@@ -149,7 +152,7 @@ that: about `3 × 115 s × peak per-keeper MB/s`. The template's `4096` suits a 
 A chunk also stays in memory for `archive_visibility_delay_secs` after it is confirmed written, so
 a keeper holds about that many more seconds of its incoming data than it would otherwise.
 
-While a story is recorded, up to `tail_capacity` of its events stay in memory for tail reads even
+While a story is recorded, up to `tail_capacity` of its events stay in memory for playback even
 after they are written, together with the chunks holding them. They are released when the story
 retires.
 

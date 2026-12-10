@@ -5,8 +5,9 @@ title: "Ingest Window Terms"
 
 # Ingest Window Terms
 
-This page lists the terms that 3.8.0 adds for the keeper's ingest window and sealed frontier. Each entry
-says what the term is and links to the section that explains it. The chunk terms are the usual ones: a
+This page lists the terms that 3.8.0 adds for the keeper's ingest window and sealed frontier, and the
+terms that 3.9.0 adds for range completeness and the tail ([Tail and range completeness](#tail-and-range-completeness)).
+Each entry says what the term is and links to the section that explains it. The chunk terms are the usual ones: a
 **keeper partial chunk** holds one story's events for a time range on one keeper; a **story chunk
 across all keepers** is the union of those keeper partial chunks for one range over the keepers of the
 recording group.
@@ -135,3 +136,69 @@ periodic sealing pass does not use the setting; it is only a minimum wait before
 for example at least that long by the keeper's clock after its story stops. It is not the ingest
 window. See [`off` mode](./chronokeeper.md#off-mode) and
 [Server Configuration → `DataStoreInternals`](../configuration/server-configuration.md#datastoreinternals--story-chunk-tuning).
+
+## Tail and range completeness
+
+The terms below come with 3.9.0. Event order is timestamp, then client id, then event index, the
+order a replay returns. A time with no identity orders before every event at that time.
+
+## Tail
+
+A resumable read of one story (`Client::TailStory`, `StoryTail`) that returns every event after a
+resume position and within the delivery bound, each once, in event order, and the position to
+continue from. The delivery bound is the lower, in event order, of the story bound and, when the
+call read the archive, the time where the archive read stopped. It is a time, and the tail returns
+the events below it, or the last event a keeper served in a reply cut at its event limit when that
+keeper sets the story bound, and the tail returns the events up to and including it. A time orders
+before every event at that time, so with a story bound at the event (40, client 2, index 0) an
+archive stop at 40 returns no event at time 40, and a stop at 41 leaves the bound at that event.
+Repeating it from the position it returns never misses or repeats an event, within the limits
+in [Limits of a tail](./chronoplayer.md#limits-of-a-tail). See
+[Tail reads](./chronoplayer.md#tail-reads) and the C++ [Story Tail](../../client/cpp/api.md#story-tail)
+API.
+
+## Resume position
+
+Where a tail continues (`TailPosition`). Either an event identity (time, client id, index), meaning
+every event ordered after that event, or a time with no identity, meaning every event at or after
+that time. `FromStart()` is time 0 with no identity. A tail reply returns the next one as `next`.
+
+## Delivery frontier
+
+How far a tail has read. For a reader that started at a resume position and keeps the `next` of
+each reply, the tail has returned every event after the starting position and before its current
+position, and the current position never decreases. A reader started at `FromTime(100)` that has
+reached 120 has returned every event from 100 to below 120, and none at 90. The delivery frontier
+is the time of the current position; the position's identity, when it has one, says where the next
+read resumes among the events at that time. It is not the `frontier` field of a tail reply, which is the story bound's time: how far the story is complete now, whether or not the
+reader has fetched that far.
+
+## Complete through
+
+For a range read, the time below which the reply holds every event of the range that will ever be
+readable (`complete_through`); at most the range's end. See [Range reads](./chronoplayer.md#range-reads).
+
+## Keeper bound
+
+For one keeper's reply to the player's fetch: the point in event order up to which every event of
+the requested portion of the story that the keeper holds or will hold is accounted for. The reply
+holds it, or the keeper left it for the archive: a keeper omits archive-visible events below its
+`known_W`, even ones it still retains. The archive supplies the omitted events within the part it
+reads. A tail's archive read can stop before an omitted event; the delivery bound is then at most
+the archive's stop point (the lower of it and the story bound), and a later call reads on from the
+new position. It is `final_below` as a time with no
+identity, or, for a reply cut at its event limit, its last served event (inclusive) when that is
+lower. A keeper that did not answer, runs `off`, or has not passed its restart gate has bound 0. The
+lowest keeper bound is the story bound. See [Range reads](./chronoplayer.md#range-reads).
+
+## Holding back
+
+A keeper, or the archive, whose bound keeps the story bound or the tail where it is, with the reason:
+no answer, mode `off`, restart gate, no roster, archive unreadable, claim (its sealed frontier is the
+lowest, a claim of 0 included), or truncated (its reply was cut at its event limit). Range reads and
+tails return it as `holding_back`. See [`HoldingBack`](../../client/cpp/api.md#holdingback).
+
+## Playback
+
+What `StoryHandle::playback(n)` does: the last `n` events in keeper memory, with no resume position
+and no completeness claim. It is not a tail. See [On-Demand Playback](./on-demand-tail-read.md).

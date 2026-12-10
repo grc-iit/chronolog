@@ -68,7 +68,7 @@ The workflow starts 7 containers from the base image (`c1` to `c7`: 1 visor, 2 k
 3. **Client performance test**: `chrono-bench` writes from MPI ranks spread over several containers, without a barrier after each call (`-y`): on the 4-CPU runner, ranks waiting in a barrier poll and take the CPUs the daemons need. The containers use `ofi+tcp` with `FI_TCP_IFACE=eth0`.
 4. **Read path test**: the distributed telemetry writer writes, `chrono-bench -l` reads the newest events back from the keepers (`playback`), and a replay reads them from the archive into a CSV file.
 5. **Every recording group archived data**: each grapher wrote at least one non-empty window.
-6. **Python tail read**: the writer on `c2`, the reader on `c3`.
+6. **Python playback**: the writer on `c2`, the reader on `c3`.
 7. **Keeper shutdown**: a keeper stopped with SIGTERM delivers the chunks it holds to the grapher before it exits.
 8. **NFS pass**: the archive tests again, with the archive on an NFS export.
 
