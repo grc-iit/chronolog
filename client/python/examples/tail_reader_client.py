@@ -1,13 +1,15 @@
-# ChronoLog tail-read example: StoryHandle.playback(n, events)
+# ChronoLog playback example: StoryHandle.playback(n, events)
 #
-# playback() returns the most recent `n` events of a story directly from the
-# keepers' in-memory tail (sealed-but-not-yet-archived chunks), without going
-# through the player/archive path used by Client.ReplayStory().
+# playback() returns the most recent `n` events of a story from the keepers'
+# memory (sealed-but-not-yet-extracted events), without going through the
+# player or the archive. It has no resume position and makes no completeness
+# claim. A resumable read is Client.TailStory and StoryTail; see
+# tail_gapfree_reader.py.
 #
 # Two things to know about playback():
 #   1. It is a writer-mode API: a Client constructed with only the portal
 #      configuration (no query service configuration) can use it.
-#   2. Events become visible in the tail once their story chunk seals. Under
+#   2. Events become visible to playback once their story chunk seals. Under
 #      reject (the default) that is about story_chunk_duration_secs +
 #      ingest_late_bound_secs after the chunk starts (~15 s with the template).
 #      Under off it is story_chunk_duration_secs + acceptance_window_secs
@@ -21,7 +23,7 @@
 # The writer and the reader can also run as separate processes, which is how the
 # CI pipeline exercises this path across two containers:
 #
-#     # container A -- write, then hold the story so the chunks stay in the tail
+#     # container A -- write, then hold the story so the chunks stay in memory
 #     python3 tail_reader_client.py --config <client.json> --mode write --hold 150
 #
 #     # container B -- acquire the same story and read it back
@@ -29,7 +31,7 @@
 #
 # The writer HOLDS the story rather than releasing it: releasing retires the
 # story pipeline, and a retired pipeline hands its chunks straight to the
-# extraction queue instead of the tail, so playback() would find nothing.
+# extraction queue instead of staying in memory, so playback() would find nothing.
 #
 # See writer_client.py for the post-installation steps (PYTHONPATH /
 # LD_LIBRARY_PATH / py_chronolog_client.so symlink) needed to import the
@@ -42,7 +44,7 @@ import time
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="ChronoLog tail-read (playback) example")
+    parser = argparse.ArgumentParser(description="ChronoLog playback example (last n events in keeper memory)")
     parser.add_argument(
         "--config",
         help="ChronoLog client config JSON; its VisorClientPortalService block "
@@ -119,7 +121,7 @@ def portal_conf_from(args, py_chronolog_client):
 
 def tail_reader_client():
     args = parse_args()
-    print("Basic test for py_chronolog_client tail read (playback), mode =", args.mode)
+    print("Basic test for py_chronolog_client playback, mode =", args.mode)
 
     import py_chronolog_client
 
