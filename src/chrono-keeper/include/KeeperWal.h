@@ -19,6 +19,7 @@
 
 #include <thallium.hpp>
 
+#include <chronolog_errcode.h>
 #include <chronolog_types.h>
 #include <ChronoKeeperConfiguration.h>
 #include <WalFileSink.h>
@@ -49,6 +50,41 @@ struct WalStats
     uint64_t pending_bytes = 0;        // frame bytes of their copies
     uint64_t segments = 0;             // segment files, the active one included
     uint64_t queued_events = 0;        // durable writes waiting for their group to sync
+    uint64_t joined_waiting = 0;       // attempts waiting for another attempt with the same identity
+};
+
+class DurableLog;
+
+// The identity of a durable write, registered by DurableLog::claimDurable as
+// in flight before the write's other checks run. While the claim is held,
+// every other attempt with that identity (a claim, a lookup or an append)
+// waits for this one and gets its answer, so a check that refuses this attempt
+// answers them too, and no retry is refused while this attempt goes on to
+// store the event. The claim ends when appendClaimed queues the event's record
+// (the committer then answers the attempts that joined) or when release
+// answers them. A claim destroyed while held is released with
+// CL_ERR_DURABILITY_UNAVAILABLE. Neither copyable nor movable.
+class DurableClaim
+{
+public:
+    DurableClaim() = default;
+    DurableClaim(DurableClaim const&) = delete;
+    DurableClaim& operator=(DurableClaim const&) = delete;
+    ~DurableClaim() { release(CL_ERR_DURABILITY_UNAVAILABLE); }
+
+    // Unregisters the identity and answers every attempt that joined this one
+    // with status, a code that says nothing was stored. Does nothing when not
+    // held.
+    inline void release(int status) noexcept;
+    bool held() const { return log != nullptr; }
+
+private:
+    friend class DurableLog;
+
+    DurableLog* log = nullptr;
+    StoryId storyId = 0;
+    EventSequence identity{};
+    std::shared_ptr<void> token; // the log's own record of the claim
 };
 
 // What the keeper's durable write path needs from the WAL; the
@@ -58,22 +94,76 @@ class DurableLog
 public:
     virtual ~DurableLog() = default;
     virtual WalAdmit admit() const = 0;
-    // The first check of a durable request, before admit() and the cap, so a
-    // retry is answered by its first attempt and never refused while that
-    // attempt is on disk or on its way there. CL_SUCCESS when the event's
-    // group synced and the event is still pending. When an attempt with the
-    // event's identity is queued or in its group's write or sync, waits for it
-    // (a ULT yields on its tl::eventual) and returns its result: CL_SUCCESS,
-    // CL_ERR_DURABILITY_UNAVAILABLE, or CL_ERR_DURABILITY_UNKNOWN when its
-    // group failed and could not be erased. std::nullopt when the WAL holds
-    // neither; only then may the request be refused or written.
-    virtual std::optional<int> lookupDurable(StoryId, EventSequence const&) = 0;
-    // Sets wrote when this call queued the event's record itself, so the
-    // caller ingests the event only then. It stays false when the call was
-    // answered by an earlier attempt with the same identity, which ingested
-    // the event when its own group synced.
-    virtual int appendDurable(ChronicleName const&, StoryName const&, LogEvent const&, bool& wrote) = 0;
+    // The first step of a durable request, before the admission window,
+    // admit() and the cap, so a retry is answered by its first attempt and
+    // never refused while that attempt is on disk or on its way there.
+    // CL_SUCCESS when the event's group synced and the event is still
+    // pending. When an attempt with the event's identity holds a claim, is
+    // queued, or is in its group's write or sync, waits for it (a ULT yields
+    // on its tl::eventual) and returns its result: CL_SUCCESS,
+    // CL_ERR_DURABILITY_UNAVAILABLE, CL_ERR_DURABILITY_UNKNOWN when its group
+    // failed and could not be erased, or the code its claim was released
+    // with. std::nullopt when the WAL holds none of these: then claim holds
+    // the identity, and the caller either passes it to appendClaimed or
+    // releases it with the code it answers.
+    virtual std::optional<int> claimDurable(StoryId, EventSequence const&, DurableClaim&) = 0;
+    // Queues the event's record under the claim claimDurable gave for it and
+    // waits for its group's sync (a ULT yields). Ends the claim whatever the
+    // answer: CL_SUCCESS, CL_ERR_DURABILITY_UNAVAILABLE (failed or stopped),
+    // CL_ERR_DURABILITY_UNKNOWN, or CL_ERR_INVALID_ARG (a record too large
+    // for the WAL, or no claim held for the event). The attempts that joined
+    // the claim get the same answer. Only the claim's holder queues the
+    // event, so on CL_SUCCESS it ingests it.
+    virtual int appendClaimed(ChronicleName const&, StoryName const&, LogEvent const&, DurableClaim&) = 0;
+
+protected:
+    // For implementations of claimDurable and appendClaimed: hold gives the
+    // claim this log's record of it; peek returns that record and leaves the
+    // claim held; take ends the claim and returns the record. peek and take
+    // return nullptr when the claim is not this log's for the identity.
+    void hold(DurableClaim& claim, StoryId story_id, EventSequence const& identity, std::shared_ptr<void> token)
+    {
+        claim.release(CL_ERR_DURABILITY_UNAVAILABLE);
+        claim.log = this;
+        claim.storyId = story_id;
+        claim.identity = identity;
+        claim.token = std::move(token);
+    }
+    std::shared_ptr<void> peek(DurableClaim const& claim, StoryId story_id, EventSequence const& identity) const
+    {
+        if(claim.log != this || claim.storyId != story_id || claim.identity != identity)
+        {
+            return nullptr;
+        }
+        return claim.token;
+    }
+    std::shared_ptr<void> take(DurableClaim& claim, StoryId story_id, EventSequence const& identity)
+    {
+        if(peek(claim, story_id, identity) == nullptr)
+        {
+            return nullptr;
+        }
+        claim.log = nullptr;
+        return std::move(claim.token);
+    }
+
+private:
+    friend class DurableClaim;
+    // Unregisters a claim that ended unappended and answers every attempt
+    // that joined it with status.
+    virtual void releaseClaim(StoryId, EventSequence const&, std::shared_ptr<void> token, int status) noexcept = 0;
 };
+
+void DurableClaim::release(int status) noexcept
+{
+    if(log == nullptr)
+    {
+        return;
+    }
+    DurableLog* const owner = log;
+    log = nullptr;
+    owner->releaseClaim(storyId, identity, std::move(token), status);
+}
 
 // The keeper's write-ahead log for durable writes: a group-commit committer on
 // its own Argobots stream writes every queued record with one writev and one
@@ -150,25 +240,38 @@ public:
     // Unavailable when not started, stopped or failed; Full below the reserve.
     WalAdmit admit() const override;
     // The event's group synced and the event is still pending. Not part of
-    // DurableLog: the write path asks lookupDurable, which also covers an
+    // DurableLog: the write path asks claimDurable, which also covers an
     // attempt still on its way; this is for tests and diagnostics.
     bool isDurable(StoryId, EventSequence const&) const;
     // See DurableLog. Answers the same way whether the WAL is running, failed
-    // or stopped: a durable event stays durable, and an attempt that was
-    // queued gets its answer from the committer or from stop().
-    std::optional<int> lookupDurable(StoryId, EventSequence const&) override;
-    // Blocks the calling thread (a ULT yields) on a tl::eventual until the
-    // event's group synced, and returns CL_SUCCESS or
-    // CL_ERR_DURABILITY_UNAVAILABLE; CL_ERR_DURABILITY_UNKNOWN when the
-    // group's write or sync failed and its bytes could not be erased (see the
-    // failure latch above). The identity is looked up first: a request
-    // whose identity is already queued waits for that request's result instead
-    // of queuing a copy, and one whose identity is already durable and pending
-    // gets CL_SUCCESS at once; only then is a failed or stopped WAL refused.
-    // CL_ERR_INVALID_ARG for an event too large for a WAL record. The event's
-    // record is written from the caller's LogEvent, not copied. wrote is set
-    // only when this call queued the record (see DurableLog).
-    int appendDurable(ChronicleName const&, StoryName const&, LogEvent const&, bool& wrote) override;
+    // or stopped: a durable event stays durable, an attempt that was queued
+    // gets its answer from the committer or from stop(), and a claim from its
+    // holder.
+    std::optional<int> claimDurable(StoryId, EventSequence const&, DurableClaim&) override;
+    // See DurableLog. The claim leaves the claimed table and the record joins
+    // inFlight and the queue in one hold of the mutex, so an attempt with the
+    // identity always finds one or the other. The claim stays held until then:
+    // when encoding or queuing throws, nothing is left queued, the exception
+    // propagates, and the caller's claim answers the attempts that joined it
+    // when it is destroyed. A failed or stopped WAL refuses the record after
+    // encoding it. The event's record is written from the caller's LogEvent,
+    // not copied.
+    int appendClaimed(ChronicleName const&, StoryName const&, LogEvent const&, DurableClaim&) override;
+    // claimDurable without taking a claim: std::nullopt when the WAL holds
+    // nothing for the identity. For tests and diagnostics.
+    std::optional<int> lookupDurable(StoryId, EventSequence const&);
+    // A durable write without a claim, for tests. Blocks the calling thread
+    // (a ULT yields) on a tl::eventual until the event's group synced, and
+    // returns CL_SUCCESS or CL_ERR_DURABILITY_UNAVAILABLE;
+    // CL_ERR_DURABILITY_UNKNOWN when the group's write or sync failed and its
+    // bytes could not be erased (see the failure latch above). The identity
+    // is looked up first: a request whose identity is claimed or already
+    // queued waits for that attempt's result instead of queuing a copy, and
+    // one whose identity is already durable and pending gets CL_SUCCESS at
+    // once; only then is a failed or stopped WAL refused. CL_ERR_INVALID_ARG
+    // for an event too large for a WAL record. wrote is set only when this
+    // call queued the record.
+    int appendDurable(ChronicleName const&, StoryName const&, LogEvent const&, bool& wrote);
 
     WalStats stats() const;
     std::string directory() const { return walDirectory; }
@@ -217,9 +320,15 @@ private:
     };
 
     // Called with the mutex held. True when an attempt with the identity is
-    // queued or in the group being committed (completion is set to it), or
-    // the identity is durable and pending (status is set to CL_SUCCESS).
+    // queued, in the group being committed or claimed (completion is set to
+    // it), or the identity is durable and pending (status is set to
+    // CL_SUCCESS).
     bool findIdentity(Identity const&, std::shared_ptr<Completion>& completion, int& status) const;
+    // DurableLog: a claim that ended without appendClaimed.
+    void releaseClaim(StoryId, EventSequence const&, std::shared_ptr<void> token, int status) noexcept override;
+    // Encodes the event's E record and its story's N record into entry,
+    // without the mutex. False, logged, for an event too large for a record.
+    bool encodeEntry(ChronicleName const&, StoryName const&, LogEvent const&, Identity const&, Queued& entry) const;
     // Undoes a start whose committer could not be created: back to Created,
     // with nothing pending and every request queued meanwhile refused.
     void abandonStart(std::string const& reason);
@@ -325,6 +434,9 @@ private:
         std::atomic<uint64_t> acquired{0};
     };
 
+    // attempts waiting on another attempt's completion (stats().joined_waiting)
+    std::atomic<uint64_t> joinedWaiting{0};
+
     // admit() reads these without the mutex
     std::atomic<bool> running{false};
     std::atomic<bool> failed{false};
@@ -338,6 +450,10 @@ private:
     uint64_t queuedBytes = 0;
     // every queued E, and the E records of the group being committed
     std::map<Identity, std::shared_ptr<Completion>> inFlight;
+    // Identities claimed by a durable write that has not queued its record
+    // yet; its holder answers the completion (appendClaimed or a release).
+    // Not cleared by abandonStart: only the holder ends a claim.
+    std::map<Identity, std::shared_ptr<Completion>> claimed;
     WalReleaseTracker tracker;
     // Per story with pending copies, the identities added to the tracker, in
     // log order, released ones pruned from the front. Only lets a D drop a

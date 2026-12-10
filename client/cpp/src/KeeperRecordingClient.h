@@ -177,6 +177,19 @@ public:
                 switch(sendOnce(operation, chronicle, story, event, timeoutMs, code))
                 {
                     case Outcome::Answered:
+                        // The keeper answers a retry from its WAL, or joins it
+                        // to the in-flight attempt with the same identity,
+                        // before it applies the ingest window, and
+                        // CL_ERR_EVENT_TOO_LATE and CL_ERR_EVENT_TOO_EARLY pass
+                        // through unchanged without retrying. Once the keeper
+                        // has forgotten an earlier attempt (its chunk was
+                        // confirmed), a retry is checked as a new write: it can
+                        // get CL_ERR_EVENT_TOO_LATE although that attempt stored
+                        // the event, or be stored again if still inside the
+                        // window. Likewise, a retry answered
+                        // CL_ERR_EVENT_TOO_EARLY stored nothing itself, but an
+                        // earlier attempt that reaches the keeper later can
+                        // still be admitted and stored; see chronolog_client.h.
                         if(mayBeStored && (code == CL_ERR_DURABILITY_UNAVAILABLE || code == CL_ERR_DURABILITY_FULL))
                             code = CL_ERR_DURABILITY_UNKNOWN;
                         return {CL_SUCCESS, true, code};

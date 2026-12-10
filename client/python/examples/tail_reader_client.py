@@ -7,10 +7,11 @@
 # Two things to know about playback():
 #   1. It is a writer-mode API: a Client constructed with only the portal
 #      configuration (no query service configuration) can use it.
-#   2. Events become visible in the tail once their story chunk SEALS, i.e.
-#      after chunk_duration + acceptance_window (keeper configuration; ~25-30s
-#      with the default local deployment). Events still in the active/open
-#      chunk are not returned.
+#   2. Events become visible in the tail once their story chunk seals. Under
+#      reject (the default) that is about story_chunk_duration_secs +
+#      ingest_late_bound_secs after the chunk starts (~15 s with the template).
+#      Under off it is story_chunk_duration_secs + acceptance_window_secs
+#      (~25 s). Events still in the active/open chunk are not returned.
 #
 # Run with no arguments for the original single-process demo: it writes events,
 # waits for them to seal, then plays them back.
@@ -87,8 +88,10 @@ def parse_args():
         default=0,
         help="read mode: keep retrying playback for up to this many seconds until "
         "--expect-min events come back. A single shot is inherently racy: an event "
-        "is readable only once its chunk seals (story_chunk_duration_secs + "
-        "acceptance_window_secs after it), and stays readable while it is among "
+        "is readable only once its chunk seals (under reject, about "
+        "story_chunk_duration_secs + ingest_late_bound_secs after the chunk "
+        "starts; under off, story_chunk_duration_secs + acceptance_window_secs), "
+        "and stays readable while it is among "
         "the story's newest tail_capacity events and the story is still recorded "
         "on the keeper.",
     )
@@ -152,7 +155,7 @@ def tail_reader_client():
 
     if args.mode == "both":
         # keep the story acquired while the chunks seal into the keeper tail
-        # (chunk_duration + acceptance_window; ~30s for the default local deploy)
+        # (under reject, about chunk duration + late bound; ~15s on the template)
         print("\n holding the story acquired for", args.settle, "seconds so the events seal...")
         time.sleep(args.settle)
 

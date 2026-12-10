@@ -1,4 +1,8 @@
 #include <gtest/gtest.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <limits>
 #include <map>
 #include <set>
@@ -916,4 +920,24 @@ TEST(StoryPipeline_TestIncarnation, EachPipelineIsNumberedAboveTheLastAndStampsI
     first.finalize(q);
     second.finalize(q);
     freeChunks(q);
+}
+
+// A pass whose time equals a chunk's end plus the acceptance window exactly
+// must extract that chunk and return. The loop tested >= while the locked
+// check tested >, so such a pass looped forever holding the data store lock.
+TEST(StoryPipeline_TestExtractDecayed, PassAtExactDecayTimeExtractsTheHeadChunkAndReturns)
+{
+    initLogger();
+    chl::StoryPipeline p("C", "S", 1, 0, 1, 1);
+    ExtractedChunks extracted;
+    auto pass = std::async(std::launch::async, [&] { p.extractDecayedStoryChunks(2 * NS, extracted); });
+    if(pass.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        std::fprintf(stderr, "extractDecayedStoryChunks did not return at the exact decay time\n");
+        std::_Exit(1);
+    }
+    pass.get();
+    ASSERT_EQ(extracted.size(), 1u);
+    EXPECT_EQ(extracted.front()->getStartTime(), 0u);
+    EXPECT_EQ(extracted.front()->getEndTime(), NS);
 }

@@ -74,6 +74,7 @@ endif()
 # ofi+sockets on 127.0.0.1
 add_executable(keeper_hot_fetch_client_test
     chrono_player_keeper_hot_fetch_client_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-player/src/PlaybackService.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-player/src/PlayerDataStore.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-player/src/QueryResponseTransferAgent.cpp

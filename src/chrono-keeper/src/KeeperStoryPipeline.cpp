@@ -11,6 +11,7 @@
 
 #include <StoryChunk.h>
 #include <KeeperStoryPipeline.h>
+#include <KeeperIngestCounters.h>
 #include <StoryIngestionHandle.h>
 #include <StoryChunkExtractionQueue.h>
 #include <chrono_monitor.h>
@@ -29,7 +30,10 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
                                                     chronolog::StoryId const& story_id,
                                                     uint64_t story_start_time,
                                                     uint32_t chunk_granularity,
-                                                    uint32_t acceptance_window)
+                                                    uint32_t acceptance_window,
+                                                    IngestWindowMode ingest_mode,
+                                                    AdmissionWindow::Clock arrival_clock,
+                                                    KeeperIngestCounters* ingest_counters)
     : theExtractionQueue(extractionQueue)
     , theTailStore(tail_store)
     , storyId(story_id)
@@ -37,6 +41,9 @@ chronolog::KeeperStoryPipeline::KeeperStoryPipeline(StoryChunkExtractionQueue& e
     , storyName(story_name)
     , chunkGranularity(chunk_granularity)
     , acceptanceWindow(acceptance_window)
+    , ingestMode(ingest_mode)
+    , arrivalClock(std::move(arrival_clock))
+    , ingestCounters(ingest_counters)
     , activeIngestionHandle(nullptr)
 {
     activeIngestionHandle = new chl::StoryIngestionHandle(ingestionMutex, &eventQueue1, &eventQueue2);
@@ -227,6 +234,7 @@ void chronolog::KeeperStoryPipeline::collectIngestedEvents()
     if(!activeIngestionHandle->getPassiveDeque().empty())
     {
         mergeEvents(activeIngestionHandle->getPassiveDeque());
+        activeIngestionHandle->finishPassiveMerge();
     }
     LOG_TRACE("[KeeperStoryPipeline] Collected ingested events for StoryID={}", storyId);
 }
@@ -323,8 +331,11 @@ void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_
 
         {
             // lock the TimelineMap & check that the decayed storychunk is still there
+            // with the loop's own test: a stricter one here would leave a
+            // chunk ending exactly current_time - acceptanceWindow in place
+            // and the loop would never end
             std::lock_guard<std::mutex> lock(sequencingMutex);
-            if(current_time > acceptanceWindow + (*storyTimelineMap.begin()).second->getEndTime())
+            if(current_time >= acceptanceWindow + (*storyTimelineMap.begin()).second->getEndTime())
             {
                 extractedChunk = (*storyTimelineMap.begin()).second;
                 storyTimelineMap.erase(storyTimelineMap.begin());
@@ -367,7 +378,39 @@ void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_
 #endif
 }
 
+void chronolog::KeeperStoryPipeline::sealStoryChunksThrough(uint64_t bound)
+{
+    for(;;)
+    {
+        StoryChunk* chunk;
+        {
+            std::lock_guard<std::mutex> lock(sequencingMutex);
+            auto head = storyTimelineMap.begin();
+            if(head->second->getEndTime() > bound)
+                return;
+
+            chunk = head->second;
+            storyTimelineMap.erase(head);
+            if(storyTimelineMap.size() < 2)
+                appendStoryChunk();
+        }
+        theTailStore.ingestSealedChunk(storyId, chunk);
+    }
+}
+
 ////////////////////
+
+void chronolog::KeeperStoryPipeline::discardEvent(LogEvent const& event, bool late_merge)
+{
+    if(ingestCounters)
+    {
+        if(late_merge)
+            ingestCounters->recordLateMergeDiscard(storyId);
+        else
+            ingestCounters->recordDiscard(storyId);
+    }
+    theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+}
 
 void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_deque)
 {
@@ -377,7 +420,12 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
     }
 
     std::lock_guard<std::mutex> lock(sequencingMutex);
-    lastArrival.store(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    if(arrivalClock)
+        lastArrival.store(arrivalClock());
+    else
+        lastArrival.store(std::chrono::time_point_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now())
+                                  .time_since_epoch()
+                                  .count());
     chl::LogEvent event;
     // the last chunk is most likely the one that would get the events, so we'd start with the last
     // chunk and do the lookup only if it's not the one
@@ -414,7 +462,7 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                     LOG_ERROR("[KeeperStoryPipeline] StoryID: {} - Discarded event with timestamp: {}",
                               storyId,
                               event.time());
-                    theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+                    discardEvent(event);
                 }
             }
         }
@@ -433,8 +481,16 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                 LOG_ERROR("[KeeperStoryPipeline] StoryID: {} - Discarding event with timestamp: {}",
                           storyId,
                           event.time());
-                theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+                discardEvent(event);
             }
+        }
+        else if(ingestMode == IngestWindowMode::Reject)
+        {
+            LOG_ERROR("[KeeperStoryPipeline] StoryID={} late_merge: discarding event {} before timeline start {}",
+                      storyId,
+                      event.time(),
+                      TimelineStart());
+            discardEvent(event, /*late_merge=*/true);
         }
         else
         {
@@ -469,7 +525,7 @@ void chronolog::KeeperStoryPipeline::mergeEvents(chronolog::EventDeque& event_de
                 LOG_ERROR("[KeeperStoryPipeline] StoryID: {} - Discarding event with timestamp: {}",
                           storyId,
                           event.time());
-                theTailStore.eventDiscarded(storyId, {event.time(), event.getClientId(), event.index()});
+                discardEvent(event);
             }
         }
         event_deque.pop_front();

@@ -18,11 +18,13 @@
 //   1. It is a writer-mode API. It talks to the keeper recording service, so a
 //      Client constructed with only the portal configuration (no query service
 //      configuration) can use it.
-//   2. Events become visible in the tail once their story chunk SEALS, i.e.
-//      after chunk_duration + acceptance_window (keeper configuration; ~25-30s
-//      with the default local deployment). The writer below therefore holds
-//      the story acquired while it waits before playing back. Events still in
-//      the active/open chunk are not returned.
+//   2. Events become visible in the tail once their story chunk SEALS. Under
+//      reject that is about chunk_duration + ingest_late_bound_secs after the
+//      chunk starts (~15s with the template's 10s chunk and 5s late bound).
+//      Under off it is chunk_duration + acceptance_window (~25s with the 15s
+//      window). The writer below therefore holds the story acquired while it
+//      waits before playing back. Events still in the active/open chunk are
+//      not returned.
 
 int main(int argc, char** argv)
 {
@@ -101,7 +103,8 @@ int main(int argc, char** argv)
     for(int i = 0; i < event_count; i++) { story_handle->log_event("Tail event #" + std::to_string(i)); }
 
     // Keep the story acquired while the chunks seal into the keeper tail.
-    // (chunk_duration + acceptance_window; ~30s for the default local deploy)
+    // Under reject, chunk_duration + ingest_late_bound_secs (~15s with the
+    // template). Under off, chunk_duration + acceptance_window (~25s).
     const int settle_seconds = 40;
     std::cout << "[TailReaderExample] Holding the story acquired for " << settle_seconds
               << "s so the events seal into the keeper tail...\n";

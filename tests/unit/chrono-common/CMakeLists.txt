@@ -80,6 +80,32 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(data_store_conf_test DESTINATION tests)
 endif()
 
+# IngestWindowConfig (GTest): the keeper's ingest window mode and bounds
+add_executable(ingest_window_config_test
+    chrono_common_ingest_window_config_test.cpp
+)
+
+target_include_directories(ingest_window_config_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_compile_definitions(ingest_window_config_test PRIVATE
+    CHRONOLOG_CONF_TEMPLATE="${CMAKE_SOURCE_DIR}/conf/default_conf.json.in"
+)
+
+target_link_libraries(ingest_window_config_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+)
+
+set_target_properties(ingest_window_config_test PROPERTIES OUTPUT_NAME chronolog-test-common-ingest-window-config)
+gtest_discover_tests(ingest_window_config_test TEST_PREFIX "Unit_ChronoCommon_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(ingest_window_config_test DESTINATION tests)
+endif()
+
 # StoryPipeline (GTest)
 add_executable(story_pipeline_test
     chrono_common_story_pipeline_test.cpp

@@ -219,6 +219,17 @@ add_dependencies(durable_deadline_test client_native_peer)
 gtest_discover_tests(durable_deadline_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
 
+# Client handling of keeper ingest-window refusals (-14 / -15) across
+# append_event, log_event(record) and log_event(record, options, event_time).
+add_executable(ingest_window_client_test ingest_window_client_test.cpp)
+target_include_directories(ingest_window_client_test PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(ingest_window_client_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(ingest_window_client_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(ingest_window_client_test client_native_peer)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(ingest_window_client_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Lease renewal from Connect to Disconnect, against a Visor in the child native
 # peer.
 add_executable(client_lease_renewal_test client_lease_renewal_test.cpp)
@@ -260,4 +271,21 @@ if(TARGET py_chronolog_client)
     endif()
     set_tests_properties(Unit_PyClient_DurableBinding PROPERTIES
         ENVIRONMENT "${py_client_test_environment}")
+
+    add_executable(py_client_fake_keeper_host py_client_fake_keeper_host.cpp)
+    target_include_directories(py_client_fake_keeper_host PRIVATE
+        ${CMAKE_SOURCE_DIR}/client/cpp/include
+        ${CMAKE_SOURCE_DIR}/tests/support
+    )
+    target_compile_definitions(py_client_fake_keeper_host PRIVATE
+        CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>"
+    )
+    add_dependencies(py_client_fake_keeper_host client_native_peer)
+
+    add_test(NAME Unit_PyClient_IngestWindow
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_ingest_window_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_IngestWindow PROPERTIES
+        TIMEOUT 30
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 endif()

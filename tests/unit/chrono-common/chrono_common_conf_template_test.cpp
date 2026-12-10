@@ -37,6 +37,18 @@ int writeWindowSecs()
 {
     return knob("chrono_grapher", "story_chunk_duration_secs") + knob("chrono_grapher", "acceptance_window_secs");
 }
+
+// Delay after a chunk's end before the keeper seals it. Under reject that is
+// the late bound. Under off it is the acceptance window.
+int keeperSealDelaySecs()
+{
+    json_object* keeper = json_object_object_get(conf(), "chrono_keeper");
+    json_object* internals = keeper == nullptr ? nullptr : json_object_object_get(keeper, "DataStoreInternals");
+    json_object* mode = internals == nullptr ? nullptr : json_object_object_get(internals, "ingest_window_mode");
+    bool const off = mode != nullptr && json_object_is_type(mode, json_type_string) &&
+                     std::string(json_object_get_string(mode)) == "off";
+    return knob("chrono_keeper", off ? "acceptance_window_secs" : "ingest_late_bound_secs");
+}
 } // namespace
 
 TEST(ConfTemplate, TheTemplateParses) { ASSERT_NE(conf(), nullptr) << CHRONOLOG_CONF_TEMPLATE; }
@@ -62,25 +74,26 @@ TEST(ConfTemplate, AStoppingKeeperWaitsOutTheWriteWindow)
 
 TEST(ConfTemplate, KeeperSealsWellInsideTheGrapherAcceptanceWindow)
 {
-    // a keeper ships a chunk story_chunk_duration + acceptance_window after its
-    // first event; arriving after the grapher's window closed makes it a late
+    // a keeper ships a chunk story_chunk_duration + the mode's seal delay after
+    // its first event: the late bound under reject, the acceptance window
+    // under off. Arriving after the grapher's window closed makes it a late
     // chunk, written to a second file for that window
-    int const keeper_seal_secs =
-            knob("chrono_keeper", "story_chunk_duration_secs") + knob("chrono_keeper", "acceptance_window_secs");
+    int const keeper_seal_secs = knob("chrono_keeper", "story_chunk_duration_secs") + keeperSealDelaySecs();
     EXPECT_LT(keeper_seal_secs, knob("chrono_grapher", "acceptance_window_secs"));
 }
 
 TEST(ConfTemplate, TheRetentionWarningIsAboveWhatAHealthyKeeperHolds)
 {
-    // A keeper holds a chunk from the moment it seals until the grapher writes
-    // it, reports it, and the archive file is visible. That is the steady state
-    // with nothing wrong, so a cap below it warns in normal operation and the
+    // A keeper holds a chunk from the moment it opens until the grapher writes
+    // it, reports it, and the archive file is visible. The unsealed part of
+    // that is one chunk plus the mode's seal delay: the late bound under
+    // reject, the acceptance window under off. That is the steady state with
+    // nothing wrong, so a cap below it warns in normal operation and the
     // warning stops meaning anything. Sized here at the 10 MB/s per-keeper
     // reference rate the configuration docs use, with 3x headroom for a short
     // grapher hiccup.
-    int const held_secs = knob("chrono_keeper", "story_chunk_duration_secs") +
-                          knob("chrono_keeper", "acceptance_window_secs") + writeWindowSecs() +
-                          knob("chrono_grapher", "watermark_report_interval_secs") +
+    int const held_secs = knob("chrono_keeper", "story_chunk_duration_secs") + keeperSealDelaySecs() +
+                          writeWindowSecs() + knob("chrono_grapher", "watermark_report_interval_secs") +
                           knob("chrono_keeper", "archive_visibility_delay_secs");
     EXPECT_GE(knob("chrono_keeper", "retention_cap_mb"), 3 * held_secs * 10);
 }

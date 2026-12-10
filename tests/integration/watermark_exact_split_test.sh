@@ -27,7 +27,8 @@
 # held events, and no second file for any window (none rewritten).
 #
 # Timing (seconds; patched into the installed conf template and restored):
-#   keeper  window K=5, acceptance AK=3   -> a chunk seals at most K+AK after its first event
+#   keeper  window K=5, late bound and acceptance AK=3
+#           -> under reject a chunk seals at most K+AK after its first event
 #   grapher window G=10, acceptance AG=15 -> window [s, s+10) is written at s+25
 #   report interval 1, keeper visibility delay 3
 # The grapher keeps at least two windows open and writes each one, empty or not,
@@ -191,6 +192,7 @@ say "patching installed conf template: keeper ${K_CHUNK}s/${K_ACCEPT}s, grapher 
 cp "$CONF_TEMPLATE" "$CONF_TEMPLATE.wmark_exact_backup"
 jq ".chrono_keeper.DataStoreInternals.story_chunk_duration_secs = $K_CHUNK |
     .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_ACCEPT |
+    .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_ACCEPT |
     .chrono_keeper.DataStoreInternals.inactive_story_delay_secs = 600 |
     .chrono_keeper.DataStoreInternals.watermark_resend_timeout_secs = $RESEND_SECS |
     .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs = $VISIBILITY_SECS |
@@ -293,8 +295,9 @@ check_eq "phase 3 (split)" "B (start of C's window)" $((sC * 1000000000)) "$P_B"
 # --------------------------------------------------- phase 4: frozen ----
 # The writer holds the story so the probes can acquire it while the grapher is
 # stopped. The grapher is stopped once the keepers have sealed and sent D
-# (at most K_CHUNK + K_ACCEPT after its first event, plus a loop pass) and
-# before it would write the window ending at D's start, at sD + G_ACCEPT.
+# (at most K_CHUNK + K_ACCEPT after its first event: the late bound is
+# K_ACCEPT, plus a loop pass) and before it would write the window ending
+# at D's start, at sD + G_ACCEPT.
 sD=$(next_window_start $(($(date +%s) + 1)))
 wait_until_sec "$sD"
 write_burst D 90 || exit 1

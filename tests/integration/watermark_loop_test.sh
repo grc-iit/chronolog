@@ -55,7 +55,13 @@ RESEND_SECS=40
 # archive, player and keepers share one local disk: the player lists a new
 # file on its next rescan (5s)
 VISIBILITY_SECS=6
-# keeper seal delay (template: 10s chunks + 15s acceptance) + grapher loop
+# The outage stops the grapher 8s after the writer starts. With the template's
+# 5s late bound, a write 9s into a 10s chunk seals about 6s later, so that
+# sleep can land after the transfer. Pin the late bound to the acceptance
+# window, 15s, so the seal stays a chunk plus 15s and the 8s stop keeps the
+# margin it was written for.
+K_SEAL_SECS=15
+# keeper seal delay (10s chunks + the pinned 15s late bound) + grapher loop
 FREE_DEADLINE=$((25 + 2 * (G_ACCEPT_SECS + G_CHUNK_SECS + REPORT_SECS) + VISIBILITY_SECS + 10))
 
 PASS=0
@@ -135,7 +141,7 @@ h5_story_events() { # total events across the TailChronicle/TailStory files
 }
 
 # ---------------------------------------------------------------- setup ----
-say "patching installed conf template (keeper tail_capacity=1, resend=${RESEND_SECS}s; grapher ${G_CHUNK_SECS}s/${G_ACCEPT_SECS}s windows)"
+say "patching installed conf template (keeper tail_capacity=1, resend=${RESEND_SECS}s, late bound and acceptance ${K_SEAL_SECS}s; grapher ${G_CHUNK_SECS}s/${G_ACCEPT_SECS}s windows)"
 command -v jq >/dev/null || { say "jq not found"; exit 2; }
 [ -x "$TAIL_EXAMPLE" ] || { say "tail-reader example not found at $TAIL_EXAMPLE"; exit 2; }
 [ -x "$WRITE_PROBE" ] || { say "held writer probe not found at $WRITE_PROBE"; exit 2; }
@@ -147,6 +153,8 @@ cp "$CONF_TEMPLATE" "$CONF_TEMPLATE.wmark_test_backup"
 jq ".chrono_keeper.DataStoreInternals.tail_capacity = 1 |
     .chrono_keeper.DataStoreInternals.watermark_resend_timeout_secs = $RESEND_SECS |
     .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs = $VISIBILITY_SECS |
+    .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_SEAL_SECS |
+    .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_SEAL_SECS |
     .chrono_grapher.DataStoreInternals.story_chunk_duration_secs = $G_CHUNK_SECS |
     .chrono_grapher.DataStoreInternals.acceptance_window_secs = $G_ACCEPT_SECS |
     .chrono_grapher.DataStoreInternals.watermark_report_interval_secs = $REPORT_SECS" \
@@ -156,6 +164,11 @@ mv -f "$CONF_TEMPLATE.wmark_test_patched" "$CONF_TEMPLATE"
 
 restore_conf() { mv -f "$CONF_TEMPLATE.wmark_test_backup" "$CONF_TEMPLATE"; }
 trap 'cleanup; restore_conf' EXIT
+
+# The tail-reader example is a libfabric client: it has no query service to
+# bind. ofi+tcp among 127.0.0.1 endpoints is answered on lo. Without that, the
+# visor records the client and the Connect call comes back unconfirmed.
+export FI_TCP_IFACE="${FI_TCP_IFACE:-lo}"
 
 kill_daemons
 sleep 2
@@ -208,9 +221,11 @@ grapher_pid=$(pgrep -f "$WORK_DIR/bin/chrono-grapher" | head -1)
 read -r base_retained base_freed <<< "$(totals)"
 
 # the writer must acquire + write while the grapher is still responsive (the
-# visor notifies the grapher at acquire); the keeper seals the chunks ~25s in
-# (10s chunks + 15s acceptance), so stopping the grapher at +8s puts the
-# outage squarely across the keeper->grapher transfer
+# visor notifies the grapher at acquire). With the late bound pinned to 15s
+# the keeper seals a chunk about 25s after it starts (10s chunk + 15s), so
+# stopping the grapher at +8s puts the outage across the keeper->grapher
+# transfer. The acceptance window is pinned to the same 15s; under reject it
+# does not set the seal time.
 say "running the writer; grapher will be stopped during the transfer window"
 "$TAIL_EXAMPLE" --config "$CLIENT_CONF" > /dev/null 2>&1 &
 example_pid=$!

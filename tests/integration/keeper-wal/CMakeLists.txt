@@ -3,8 +3,9 @@ cmake_minimum_required(VERSION 3.25)
 find_package(Thallium REQUIRED)
 
 #------------------------------------------------------------------------------
-# Durable and accepted writer and replay probe used by
-# tests/integration/keeper_wal_crash_test.sh
+# Durable and accepted writer, crafted-event sender, hot fetch watcher and
+# replay probe used by tests/integration/keeper_wal_crash_test.sh and
+# ingest_window_test.sh, among others
 #------------------------------------------------------------------------------
 add_executable(durable_probe
     durable_probe.cpp

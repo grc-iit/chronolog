@@ -1,7 +1,11 @@
 #ifndef INGESTION_QUEUE_H
 #define INGESTION_QUEUE_H
 
+#include <algorithm>
 #include <deque>
+#include <limits>
+#include <optional>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -11,6 +15,7 @@
 #include <chrono_monitor.h>
 #include <chronolog_types.h>
 
+#include "KeeperIngestCounters.h"
 #include "StoryIngestionHandle.h"
 
 //
@@ -25,10 +30,20 @@ typedef std::deque<LogEvent> EventDeque;
 
 class IngestionQueue
 {
+    static constexpr auto noPending = std::numeric_limits<uint64_t>::max();
+
+    struct OrphanBatch
+    {
+        EventDeque events;
+        uint64_t oldest = noPending;
+    };
+
 public:
     IngestionQueue() {}
 
     ~IngestionQueue() { shutDown(); }
+
+    KeeperIngestCounters& ingestCounters() { return counters; }
 
     void addStoryIngestionHandle(StoryId const& story_id, StoryIngestionHandle* ingestion_handle)
     {
@@ -100,7 +115,37 @@ public:
 
         LOG_WARNING("[IngestionQueue] Orphan event for story {}. Storing for later processing.", event.storyId);
         std::lock_guard<std::mutex> orphan_lock(orphanQueueMutex);
-        orphanEventQueue.push_back(event);
+        auto [batch, inserted] = orphanEvents.try_emplace(event.storyId);
+        try
+        {
+            batch->second.events.push_back(event);
+        }
+        catch(...)
+        {
+            if(inserted)
+                orphanEvents.erase(batch);
+            throw;
+        }
+        batch->second.oldest = std::min(batch->second.oldest, event.time());
+    }
+
+    uint64_t oldestOrphanTime(StoryId const& story_id) const
+    {
+        std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
+        return oldestOrphanTimeLocked(story_id);
+    }
+
+    uint64_t oldestPendingTime(StoryId const& story_id) const
+    {
+        // Hold the orphan lock through both reads so a drain cannot move
+        // an event between the two observations.
+        std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
+        auto oldest = oldestOrphanTimeLocked(story_id);
+        std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
+        auto handle = storyIngestionHandles.find(story_id);
+        if(handle != storyIngestionHandles.end())
+            oldest = std::min(oldest, handle->second->oldestPendingTime());
+        return oldest;
     }
 
     // Lock ordering when both mutexes are needed: orphanQueueMutex first,
@@ -109,35 +154,46 @@ public:
     void drainOrphanEvents()
     {
         std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
-        if(orphanEventQueue.empty())
+        if(orphanEvents.empty())
         {
             LOG_DEBUG("[IngestionQueue] Orphan event queue is empty. No actions taken.");
             return;
         }
         std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
-        for(EventDeque::iterator iter = orphanEventQueue.begin(); iter != orphanEventQueue.end();)
+        for(auto batch = orphanEvents.begin(); batch != orphanEvents.end();)
         {
-            auto ingestionHandle_iter = storyIngestionHandles.find((*iter).storyId);
-            if(ingestionHandle_iter != storyIngestionHandles.end())
+            auto handle = storyIngestionHandles.find(batch->first);
+            if(handle == storyIngestionHandles.end())
             {
-                // Individual StoryIngestionHandle has its own mutex
-                (*ingestionHandle_iter).second->ingestEvent(*iter);
-                // Remove the event from the orphan deque and get the iterator to the next element prior to removal
-                iter = orphanEventQueue.erase(iter);
+                ++batch;
+                continue;
             }
-            else
+
+            auto& events = batch->second.events;
+            try
             {
-                ++iter;
+                while(!events.empty())
+                {
+                    handle->second->ingestEvent(events.front());
+                    events.pop_front();
+                }
             }
+            catch(...)
+            {
+                batch->second.oldest = noPending;
+                for(auto const& event: events) batch->second.oldest = std::min(batch->second.oldest, event.time());
+                throw;
+            }
+            batch = orphanEvents.erase(batch);
         }
-        LOG_DEBUG("[IngestionQueue] Drained {} orphan events into known handles.", orphanEventQueue.size());
+        LOG_DEBUG("[IngestionQueue] Drained orphans into known handles. Stories still queued: {}", orphanEvents.size());
     }
 
     bool is_empty() const
     {
         std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
         std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
-        return (orphanEventQueue.empty() && storyIngestionHandles.empty());
+        return (orphanEvents.empty() && storyIngestionHandles.empty());
     }
 
     // Distinct story ids that currently have orphaned (un-routable) events.
@@ -148,41 +204,48 @@ public:
     {
         std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
         std::unordered_set<StoryId> ids;
-        for(auto const& orphan_event: orphanEventQueue) { ids.insert(orphan_event.storyId); }
+        ids.reserve(orphanEvents.size());
+        for(auto const& batch: orphanEvents) ids.insert(batch.first);
         return ids;
     }
 
-    // Remove and return all orphaned events for a single story (used by the
-    // DataStore right before it seals them into a recovery StoryChunk).
-    std::deque<LogEvent> extractOrphansForStory(StoryId const& story_id)
+    // The data store serializes rescues through finishOrphanRescue(). A
+    // rescue batch remains pending until the retention store takes it.
+    std::deque<LogEvent> extractOrphansForStory(StoryId const& story_id, bool keep_pending = false)
     {
         std::deque<LogEvent> extracted;
         std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
-        for(auto iter = orphanEventQueue.begin(); iter != orphanEventQueue.end();)
+        auto batch = orphanEvents.find(story_id);
+        if(batch != orphanEvents.end())
         {
-            if((*iter).storyId == story_id)
-            {
-                extracted.push_back(*iter);
-                iter = orphanEventQueue.erase(iter);
-            }
-            else
-            {
-                ++iter;
-            }
+            if(keep_pending)
+                rescuingOrphan.emplace(story_id, batch->second.oldest);
+            extracted.swap(batch->second.events);
+            orphanEvents.erase(batch);
         }
         return extracted;
     }
 
+    void finishOrphanRescue()
+    {
+        std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
+        rescuingOrphan.reset();
+    }
+
+    // Called after recording and collection are quiescent.
     void shutDown()
     {
+        if(std::exchange(shutdownComplete, true))
+            return;
+
         {
             std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
             std::shared_lock<std::shared_mutex> mapLock(handleMapMutex);
-            LOG_INFO("[IngestionQueue] Initiating shutdown. HandleMapSize={}, Orphan EventQueueSize={}",
+            LOG_INFO("[IngestionQueue] Initiating shutdown. HandleMapSize={}, OrphanStoryCount={}",
                      storyIngestionHandles.size(),
-                     orphanEventQueue.size());
+                     orphanEvents.size());
         }
-        // last attempt to drain orphanEventQueue into known ingestionHandles
+        // last attempt to drain orphan queue into known ingestionHandles
         drainOrphanEvents();
 
         // Any events still orphaned here belong to stories that have no
@@ -195,19 +258,20 @@ public:
         // silently.
         {
             std::lock_guard<std::mutex> orphanLock(orphanQueueMutex);
-            if(!orphanEventQueue.empty())
+            if(!orphanEvents.empty())
             {
-                std::unordered_map<StoryId, std::size_t> per_story;
-                for(auto const& orphan_event: orphanEventQueue) { per_story[orphan_event.storyId]++; }
+                std::size_t eventCount = 0;
                 std::stringstream story_breakdown;
-                for(auto const& entry: per_story)
+                for(auto const& [story_id, batch]: orphanEvents)
                 {
-                    story_breakdown << " story=" << entry.first << ":" << entry.second;
+                    eventCount += batch.events.size();
+                    counters.recordDiscard(story_id, batch.events.size());
+                    story_breakdown << " story=" << story_id << ":" << batch.events.size();
                 }
                 LOG_ERROR("[IngestionQueue] Shutdown is dropping {} un-drainable orphan event(s) across {} "
                           "story(ies) that had no ingestion handle to seal them:{}",
-                          orphanEventQueue.size(),
-                          per_story.size(),
+                          eventCount,
+                          orphanEvents.size(),
                           story_breakdown.str());
             }
         }
@@ -223,18 +287,31 @@ private:
 
     IngestionQueue& operator=(IngestionQueue const&) = delete;
 
+    // Caller holds orphanQueueMutex.
+    uint64_t oldestOrphanTimeLocked(StoryId const& story_id) const
+    {
+        auto batch = orphanEvents.find(story_id);
+        auto oldest = batch != orphanEvents.end() ? batch->second.oldest : noPending;
+        if(rescuingOrphan && rescuingOrphan->first == story_id)
+            oldest = std::min(oldest, rescuingOrphan->second);
+        return oldest;
+    }
+
     // handleMapMutex is shared/exclusive: ingestLogEvent and drainOrphanEvents
     // take shared locks (concurrent map lookups); add/remove take exclusive.
     // mutable so const observers (is_empty) can take a shared lock.
     mutable std::shared_mutex handleMapMutex;
     std::unordered_map<StoryId, StoryIngestionHandle*> storyIngestionHandles;
 
-    // events for unknown stories or late events for closed stories will end up
-    // in orphanEventQueue that we'll periodically try to drain into the DataStore
+    // Buffer unknown and retired stories in arrival order within each story.
     mutable std::mutex orphanQueueMutex;
-    std::deque<LogEvent> orphanEventQueue;
+    std::unordered_map<StoryId, OrphanBatch> orphanEvents;
+    std::optional<std::pair<StoryId, uint64_t>> rescuingOrphan;
 
-    //Timer to triger periodic attempt to drain orphanEventQueue and collect/log statistics
+    KeeperIngestCounters counters;
+    bool shutdownComplete = false;
+
+    //Timer to triger periodic attempt to drain orphan queue and collect/log statistics
 };
 } // namespace chronolog
 

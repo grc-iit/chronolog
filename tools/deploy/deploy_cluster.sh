@@ -300,6 +300,114 @@ check_archive_mount() {
   [[ "${verbose}" == "true" ]] && echo -e "${DEBUG}Check archive mount done${NC}" || true
 }
 
+# Prints one "WARNING: ..." line when timedatectl does not report
+# NTPSynchronized=yes, one when `chronyc tracking` reports a Leap status other
+# than Normal, and one when it reports a System time offset, slow or fast,
+# above half of the late bound in seconds. Both directions count: a keeper
+# whose clock is ahead of a client refuses that client's events as late, and
+# two hosts off by half the bound in opposite directions disagree by the whole
+# bound. A timedatectl that is installed but exits nonzero, or prints nothing
+# (it could not reach D-Bus), warns that synchronization could not be
+# confirmed. Stdout of yes is trusted only together with exit status 0.
+# Synchronization is confirmed by timedatectl reporting yes or by chronyc
+# reporting Leap status Normal. When neither confirms it and neither has
+# warned, for example both tools are missing or chronyc alone cannot reach its
+# daemon, one warning says it could not be confirmed.
+# Exits 0. check_host_clocks runs this once on each deployment host.
+# deploy_local.sh does not.
+host_clock_warnings() {
+  local late=$1
+  local sync offset_line offset direction ntp_status tracking leap
+  local confirmed=false warned=false
+  if command -v timedatectl >/dev/null 2>&1; then
+    ntp_status=0
+    sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) || ntp_status=$?
+    sync=${sync//$'\r'/}
+    sync=${sync#"${sync%%[![:space:]]*}"}
+    sync=${sync%"${sync##*[![:space:]]}"}
+    if [[ "${ntp_status}" -ne 0 || -z "${sync}" ]]; then
+      echo "WARNING: timedatectl did not report NTPSynchronized=yes; clock synchronization could not be confirmed."
+      warned=true
+    elif [[ "${sync}" != yes ]]; then
+      echo "WARNING: timedatectl reports NTPSynchronized=${sync}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
+      warned=true
+    else
+      confirmed=true
+    fi
+  fi
+  if command -v chronyc >/dev/null 2>&1; then
+    tracking=$(chronyc tracking 2>/dev/null || true)
+    leap=$(printf '%s\n' "${tracking}" | sed -n 's/^Leap status[[:space:]]*:[[:space:]]*//p' | head -n 1)
+    leap=${leap%"${leap##*[![:space:]]}"}
+    if [[ "${leap}" == Normal ]]; then
+      confirmed=true
+    elif [[ -n "${leap}" ]]; then
+      echo "WARNING: chronyc tracking reports Leap status: ${leap}. A keeper refuses an event stamped more than ingest_late_bound_secs behind its clock."
+      warned=true
+    fi
+    offset_line=$(printf '%s\n' "${tracking}" | sed -n 's/^System time[[:space:]]*:[[:space:]]*//p' | head -n 1)
+    if [[ "${offset_line}" =~ ^([0-9]+([.][0-9]+)?)[[:space:]]+seconds[[:space:]]+(slow|fast)[[:space:]] ]]; then
+      offset=${BASH_REMATCH[1]}
+      direction=${BASH_REMATCH[3]}
+      if awk -v off="${offset}" -v late="${late}" 'BEGIN { exit !(off > late / 2) }'; then
+        echo "WARNING: chronyc tracking reports the system clock ${offset} seconds ${direction} of NTP time, above half of ingest_late_bound_secs (${late})."
+      fi
+    fi
+  fi
+  if [[ "${confirmed}" == false && "${warned}" == false ]]; then
+    echo "WARNING: neither timedatectl nor chronyc confirmed that the clock is synchronized; clock synchronization could not be confirmed."
+  fi
+  return 0
+}
+
+# Warns, and never fails the deploy, when a host's clock is not synchronized or
+# is offset from NTP by more than half of ingest_late_bound_secs. The bound is
+# read from the keeper section of CONF_FILE and is 5 when the key is absent or
+# not a positive integer. Each host in the visor, grapher, keeper and player
+# hosts files is checked once, over ssh, the way the archive mount is checked.
+# The check script is one base64 argument of the remote command. ssh -n does
+# not forward stdin, so an ssh config with StdinNull, or any client that
+# drops stdin, cannot discard the script. The remote command is POSIX:
+# printf the base64, decode it, and run it with bash. -o StdinNull=no is not
+# set. OpenSSH before 8.7 rejects an unknown option, and RHEL 8 ships 8.0,
+# so a refused option would skip the host with no warning. ConnectTimeout
+# covers the connection only: timeout bounds the whole probe, so a
+# timedatectl that has connected and is waiting on D-Bus cannot hold up
+# start. A probe that does not finish warns, and the next host is checked.
+# A probe that ssh cannot run, such as an unreachable host, warns too.
+check_host_clocks() {
+  local late host remote_body remote_b64 reply line probe_status
+  late=$(jq -r '.chrono_keeper.DataStoreInternals.ingest_late_bound_secs // 5' "${CONF_FILE}" 2>/dev/null || true)
+  if [[ ! "${late}" =~ ^[1-9][0-9]*$ ]]; then
+    late=5
+  fi
+  echo -e "${INFO}Checking clocks on deployment hosts ...${NC}"
+  # $1 is for the remote bash -s, not this shell. base64 -w 0 keeps the
+  # argument to [A-Za-z0-9+/=], which single quotes can carry.
+  remote_body=$(declare -f host_clock_warnings)$'\n''host_clock_warnings "$1"'
+  remote_b64=$(printf '%s\n' "${remote_body}" | base64 -w 0) || remote_b64=
+  if [[ ! "${remote_b64}" =~ ^[A-Za-z0-9+/=]+$ ]]; then
+    echo -e "${WARN}WARNING: the clock check could not be sent; deployment hosts were not checked.${NC}" >&2
+    return 0
+  fi
+  while IFS= read -r host; do
+    [[ -z "${host}" || "${host}" == \#* ]] && continue
+    probe_status=0
+    reply=$(timeout 20s ssh -n -o BatchMode=yes -o ConnectTimeout=10 "${host}" \
+      "printf '%s' '${remote_b64}' | base64 -d | bash -s -- '${late}'" 2>/dev/null) || probe_status=$?
+    if ((probe_status == 124)); then
+      echo -e "${WARN}WARNING: ${host}: the clock could not be checked; the probe did not finish within 20 s.${NC}" >&2
+    elif ((probe_status != 0)); then
+      echo -e "${WARN}WARNING: ${host}: the clock could not be checked; the probe exited with status ${probe_status}.${NC}" >&2
+    fi
+    while IFS= read -r line; do
+      [[ "${line}" == WARNING:* ]] && echo -e "${WARN}WARNING: ${host}: ${line#WARNING: }${NC}" >&2 || true
+    done <<<"${reply}"
+  done < <(sort -u "${VISOR_HOSTS}" "${GRAPHER_HOSTS}" "${KEEPER_HOSTS}" "${PLAYER_HOSTS}")
+  [[ "${verbose}" == "true" ]] && echo -e "${DEBUG}Check host clocks done${NC}" || true
+  return 0
+}
+
 check_op_validity() {
   count=0
   [[ $start == true ]] && count=$((count + 1))
@@ -934,6 +1042,7 @@ start() {
   generate_conf_for_each_recording_group
   check_rpc_comm_conf
   check_archive_mount
+  check_host_clocks
 
   launch_hosts "${VISOR_HOSTS}" "${VISOR_BIN}" "${CONF_FILE}" visor
   for i in $(seq 1 "${NUM_RECORDING_GROUP}"); do

@@ -1,10 +1,11 @@
 // Builds the WAL directories keeper_wal_startup_test.sh starts a real keeper
-// on, and counts the event records in a keeper's WAL directory for
-// keeper_wal_crash_test.sh.
+// on, and counts or lists the event records in a keeper's WAL directory for
+// keeper_wal_crash_test.sh and ingest_window_test.sh.
 //
 //   wal_fixture --dir <path> --chronicle <name> --story <name>
 //               --mode older-bad|last-group
 //   wal_fixture --dir <path> --count-events
+//   wal_fixture --dir <path> --list-events
 //
 // older-bad writes two segments. Segment 1 has a record whose CRC is wrong and
 // an intact record after it. Segment 2 has a valid event, so segment 1 is not
@@ -25,6 +26,11 @@
 // DUPLICATES <identities found in more than one E record>. A segment's size
 // does not change as records are written, so this is how the crash test sees
 // whether a resent identity was written a second time.
+//
+// --list-events reads the segments the same way and prints one
+// "<story id> <time> <client id> <index>" line per E record, a record found
+// twice printed twice, so a script can compare a keeper's WAL with the
+// identities it acknowledged.
 
 #include <chrono>
 #include <cstdint>
@@ -102,14 +108,14 @@ void usage(char const* name)
 {
     std::cerr << "Usage: " << name << " --dir <path> --chronicle <name> --story <name> --mode older-bad|last-group"
               << std::endl
-              << "       " << name << " --dir <path> --count-events" << std::endl;
+              << "       " << name << " --dir <path> --count-events|--list-events" << std::endl;
 }
 
-int countEvents(fs::path const& dir)
+// Calls `each` with every E record of every "<n>.wal" segment in `dir`, up to
+// each segment's end of data or first bad frame.
+template <typename Each>
+void scanEvents(fs::path const& dir, Each each)
 {
-    using Identity = std::tuple<chl::StoryId, uint64_t, chl::ClientId, uint32_t>;
-    std::map<Identity, long> seen;
-    long events = 0;
     for(auto const& entry: fs::directory_iterator(dir))
     {
         if(!entry.is_regular_file() || !wal::parseSegmentFileName(entry.path().filename().string()))
@@ -135,10 +141,22 @@ int countEvents(fs::path const& dir)
             {
                 throw std::runtime_error("an E record in " + entry.path().string() + " does not decode");
             }
-            ++events;
-            ++seen[Identity{event.getStoryId(), event.time(), event.getClientId(), event.index()}];
+            each(event);
         }
     }
+}
+
+int countEvents(fs::path const& dir)
+{
+    using Identity = std::tuple<chl::StoryId, uint64_t, chl::ClientId, uint32_t>;
+    std::map<Identity, long> seen;
+    long events = 0;
+    scanEvents(dir,
+               [&](chl::LogEvent const& event)
+               {
+                   ++events;
+                   ++seen[Identity{event.getStoryId(), event.time(), event.getClientId(), event.index()}];
+               });
     long duplicates = 0;
     for(auto const& [identity, count]: seen)
     {
@@ -152,6 +170,18 @@ int countEvents(fs::path const& dir)
     return 0;
 }
 
+int listEvents(fs::path const& dir)
+{
+    scanEvents(dir,
+               [](chl::LogEvent const& event)
+               {
+                   std::cout << event.getStoryId() << " " << event.time() << " " << event.getClientId() << " "
+                             << event.index() << "\n";
+               });
+    std::cout << std::flush;
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -161,6 +191,7 @@ int main(int argc, char** argv)
     std::string story;
     std::string mode;
     bool count_events = false;
+    bool list_events = false;
     for(int i = 1; i < argc; ++i)
     {
         std::string const arg = argv[i];
@@ -193,22 +224,26 @@ int main(int argc, char** argv)
         {
             count_events = true;
         }
+        else if(arg == "--list-events")
+        {
+            list_events = true;
+        }
         else
         {
             usage(argv[0]);
             return 2;
         }
     }
-    if(count_events)
+    if(count_events || list_events)
     {
-        if(dir.empty() || !chronicle.empty() || !story.empty() || !mode.empty())
+        if(dir.empty() || (count_events && list_events) || !chronicle.empty() || !story.empty() || !mode.empty())
         {
             usage(argv[0]);
             return 2;
         }
         try
         {
-            return countEvents(dir);
+            return count_events ? countEvents(dir) : listEvents(dir);
         }
         catch(std::exception const& ex)
         {

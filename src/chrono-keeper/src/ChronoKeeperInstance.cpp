@@ -2,11 +2,15 @@
 #include <sys/uio.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <utility>
+#include <AdmissionWindow.h>
 #include <KeeperRecordingService.h>
 #include <KeeperDurableWriter.h>
 #include <KeeperWal.h>
@@ -28,6 +32,41 @@
 namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 using namespace std::chrono_literals;
+
+static void log_ingest_summary(char const* reason,
+                               chl::KeeperIngestCounters::Snapshot const& snapshot,
+                               uint64_t slot_waits,
+                               chl::KeeperIngestCounters::Snapshot const* previous = nullptr)
+{
+    auto const selected = snapshot.summaryStories(previous);
+    std::ostringstream stories;
+    for(auto const& [story, counts]: selected)
+    {
+        stories << " StoryId=" << story << "{admitted=" << counts.admitted << " too_late=" << counts.too_late
+                << " too_early=" << counts.too_early << " late_merges=" << counts.late_merges
+                << " discards=" << counts.discards << '}';
+    }
+    auto const& totals = snapshot.totals;
+    auto const& other = snapshot.other_stories;
+    LOG_INFO("[ChronoKeeper] Ingest counts ({}) admitted={} too_late={} too_early={} late_merges={} discards={} "
+             "affected_stories={} omitted_stories={}{} "
+             "other_stories={admitted:{} too_late:{} too_early:{} late_merges:{} discards:{}} slot_waits={}",
+             reason,
+             totals.admitted,
+             totals.too_late,
+             totals.too_early,
+             totals.late_merges,
+             totals.discards,
+             snapshot.stories.size(),
+             snapshot.stories.size() - selected.size(),
+             stories.str(),
+             other.admitted,
+             other.too_late,
+             other.too_early,
+             other.late_merges,
+             other.discards,
+             slot_waits);
+}
 
 // The file a keeper with the WAL on leaves in its WAL directory when it exits:
 // "pending_events=<n> pending_bytes=<b>", the durable events the grapher had
@@ -242,11 +281,22 @@ void request_stop(int)
     if(stop_requests < SIG_ATOMIC_MAX)
         ++stop_requests;
 }
+uint64_t nanosecondsOf(int secs)
+{
+    return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(secs)).count());
+}
 struct KeeperData
 {
     chl::KeeperConfiguration conf;
     chl::KeeperIdCard id;
     chl::ServiceId admin;
+    // The keeper's one admission window, shared by all stories. KeeperData is
+    // each RPC owner's dependencies, which its cleanup releases only after the
+    // providers and Margo's handler fence, so the window outlives every
+    // record_event handler and the ticket it holds. Declared before the data
+    // store and the durable writer so it also outlives them.
+    chl::AdmissionWindow admission;
     // The WAL for durable writes, when WAL.enabled. Declared before the
     // retention store, which keeps a pointer to it as its WalObserver.
     std::unique_ptr<chl::KeeperWal> wal;
@@ -271,6 +321,9 @@ struct KeeperData
                 c.DATA_STORE_ADMIN_SERVICE_CONF.IP,
                 c.DATA_STORE_ADMIN_SERVICE_CONF.BASE_PORT,
                 c.DATA_STORE_ADMIN_SERVICE_CONF.SERVICE_PROVIDER_ID)
+        , admission(c.DATA_STORE_CONF.ingest_window_mode,
+                    nanosecondsOf(c.DATA_STORE_CONF.ingest_late_bound_secs),
+                    nanosecondsOf(c.DATA_STORE_CONF.ingest_early_bound_secs))
         , extraction(c.EXTRACTION_MODULE_CONF.extraction_stream_count)
         , retained(extraction.getExtractionQueue(),
                    c.DATA_STORE_CONF.tail_capacity,
@@ -284,7 +337,8 @@ struct KeeperData
                 c.DATA_STORE_CONF.story_chunk_duration_secs,
                 c.DATA_STORE_CONF.acceptance_window_secs,
                 c.DATA_STORE_CONF.inactive_story_delay_secs,
-                c.DATA_STORE_CONF.watermark_resend_timeout_secs)
+                c.DATA_STORE_CONF.watermark_resend_timeout_secs,
+                &admission)
     {}
 };
 std::string address(chl::RPCProviderConf const& conf)
@@ -317,6 +371,14 @@ int main(int argc, char** argv)
     rpc::LifecycleRecord lifecycle;
     auto startup = rpc::RpcDeadline::fromStart(startupEntered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
     auto data = std::make_shared<KeeperData>(conf);
+    LOG_INFO("[ChronoKeeperInstance] Ingest window: mode {}, late bound {} s, early bound {} s, admission floor {}",
+             chl::getIngestWindowModeString(conf.DATA_STORE_CONF.ingest_window_mode),
+             conf.DATA_STORE_CONF.ingest_late_bound_secs,
+             conf.DATA_STORE_CONF.ingest_early_bound_secs,
+             data->admission.floor());
+    if(data->admission.mode() == chl::IngestWindowMode::Reject)
+        LOG_INFO("[ChronoKeeperInstance] Keeper chunk sealing follows the admission floor. "
+                 "acceptance_window_secs is unused for sealing.");
     auto generation = std::make_shared<rpc::NativeProcessGeneration>(4);
     auto sending = std::make_shared<rpc::NativeMidRuntime>(generation);
     std::vector<std::shared_ptr<rpc::RpcRuntime>> runtimes;
@@ -453,18 +515,21 @@ int main(int argc, char** argv)
                 {
                     // The keeper side of record_event_durable. With no WAL it
                     // answers every durable write CL_ERR_DURABILITY_UNAVAILABLE
-                    // and ingests nothing.
+                    // and ingests nothing. It checks the same admission window
+                    // as record_event.
                     data->durableWriter =
                             std::make_unique<chl::KeeperDurableWriter>(data->wal.get(),
                                                                        data->ingestion,
                                                                        data->retained,
                                                                        data->store,
+                                                                       data->admission,
                                                                        data->conf.WAL_CONF.durableCapBytes());
                     return chl::KeeperRecordingService::CreateKeeperRecordingService(
                                    owner,
                                    data->conf.KEEPER_RECORDING_SERVICE_CONF.RPC_CONF.SERVICE_PROVIDER_ID,
                                    data->ingestion,
                                    data->retained,
+                                   data->admission,
                                    [writer = data->durableWriter.get()](chl::ChronicleName const& chronicle,
                                                                         chl::StoryName const& story,
                                                                         chl::LogEvent const& event)
@@ -508,6 +573,9 @@ int main(int argc, char** argv)
         // this keeper, keeping its pipelines. Ends with the managed stop.
         chl::RegistrationMonitor registration(chl::RegistrationMonitor::Clock::now());
         auto nextStats = rpc::RpcDeadline::Clock::now();
+        auto nextIngestSummary = nextStats + 1min;
+        chl::KeeperIngestCounters::Snapshot lastIngestSummary;
+        uint64_t lastSlotWaits = 0;
         while(!stop_requests)
         {
             publisher->pump(*runtimes[1], startup, data);
@@ -532,6 +600,19 @@ int main(int argc, char** argv)
                              stats.segments);
                 }
                 nextStats = rpc::RpcDeadline::Clock::now() + 10s;
+            }
+            auto const now = rpc::RpcDeadline::Clock::now();
+            if(now >= nextIngestSummary)
+            {
+                auto snapshot = data->ingestion.ingestCounters().snapshot();
+                auto const slot_waits = data->admission.counts().slot_waits;
+                if(!(snapshot.totals == lastIngestSummary.totals) || slot_waits != lastSlotWaits)
+                {
+                    log_ingest_summary("periodic", snapshot, slot_waits, &lastIngestSummary);
+                    lastIngestSummary = std::move(snapshot);
+                    lastSlotWaits = slot_waits;
+                }
+                nextIngestSummary = now + 1min;
             }
             std::this_thread::sleep_for(100ms);
         }
@@ -759,6 +840,10 @@ int main(int argc, char** argv)
         if(stop(deadline) && publisher->terminalPublished())
         {
             lifecycle.stopped();
+            data->ingestion.shutDown();
+            log_ingest_summary("exit",
+                               data->ingestion.ingestCounters().snapshot(),
+                               data->admission.counts().slot_waits);
             return exitCode;
         }
         lifecycle.draining();

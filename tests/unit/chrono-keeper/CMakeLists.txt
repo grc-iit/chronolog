@@ -8,6 +8,76 @@ include(GoogleTest)
 # chrono_keeper unit tests
 #------------------------------------------------------------------------------
 
+add_executable(keeper_admission_window_test
+    chrono_keeper_admission_window_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+)
+target_include_directories(keeper_admission_window_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_admission_window_test PRIVATE GTest::gtest_main chrono_common thallium)
+set_target_properties(keeper_admission_window_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-admission-window)
+gtest_discover_tests(keeper_admission_window_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 20)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_admission_window_test DESTINATION tests)
+endif()
+
+add_executable(keeper_pending_events_test
+    chrono_keeper_pending_events_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_pending_events_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_pending_events_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+set_target_properties(keeper_pending_events_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-pending-events)
+gtest_discover_tests(keeper_pending_events_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 30)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_pending_events_test DESTINATION tests)
+endif()
+
+add_executable(keeper_frontier_seal_test
+    chrono_keeper_frontier_seal_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_frontier_seal_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_frontier_seal_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+set_target_properties(keeper_frontier_seal_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-frontier-seal)
+gtest_discover_tests(keeper_frontier_seal_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 30)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_frontier_seal_test DESTINATION tests)
+endif()
+
+# KeeperRecordingService's admission check (GTest) — record_event refuses an
+# event outside the ingest window without queueing it and keeps an admitted
+# event's registration until it is queued. Over ofi+sockets and ofi+tcp on
+# 127.0.0.1.
+add_executable(keeper_recording_service_window_test
+    chrono_keeper_recording_service_window_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+)
+
+target_include_directories(keeper_recording_service_window_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(keeper_recording_service_window_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+)
+
+set_target_properties(keeper_recording_service_window_test PROPERTIES
+    OUTPUT_NAME chronolog-test-keeper-recording-service-window)
+gtest_discover_tests(keeper_recording_service_window_test TEST_PREFIX "Unit_ChronoKeeper_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_recording_service_window_test DESTINATION tests)
+endif()
+
 # KeeperChunkRetentionStore (GTest) — header-only store, no network needed
 add_executable(keeper_retention_store_test
     chrono_keeper_retention_store_test.cpp
@@ -89,6 +159,7 @@ endif()
 # two .cpp files directly into the test target.
 add_executable(keeper_release_dataloss_test
     chrono_keeper_release_dataloss_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
 )
@@ -116,6 +187,7 @@ endif()
 # Same in-process KeeperDataStore setup as the data-loss test above.
 add_executable(keeper_story_retirement_test
     chrono_keeper_story_retirement_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
 )
@@ -144,6 +216,7 @@ endif()
 # data-loss test above.
 add_executable(keeper_wal_replay_test
     chrono_keeper_wal_replay_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
 )
@@ -440,6 +513,7 @@ endif()
 add_executable(keeper_durable_writer_test
     chrono_keeper_durable_writer_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDurableWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
 )
@@ -461,4 +535,43 @@ set_target_properties(keeper_durable_writer_test PROPERTIES OUTPUT_NAME chronolo
 gtest_discover_tests(keeper_durable_writer_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 60)
 if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_durable_writer_test DESTINATION tests)
+endif()
+
+# KeeperDurableWriter with the real KeeperWal (GTest) — the claim a durable
+# write takes on its identity before the admission window, so a retry joins
+# the attempt instead of being refused while that attempt stores the event;
+# no WAL record for a refused event; the window registration held across the
+# group's sync. Temporary directory, fault-injecting sink, ULT requests.
+add_executable(keeper_durable_writer_wal_test
+    chrono_keeper_durable_writer_wal_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDurableWriter.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperWal.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalRecovery.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalSegmentManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalReleaseTracker.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalFileSink.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalFormat.cpp
+)
+
+target_include_directories(keeper_durable_writer_wal_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(keeper_durable_writer_wal_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+)
+
+set_target_properties(keeper_durable_writer_wal_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-durable-writer-wal)
+# a waiter that is never answered shows as a hang
+gtest_discover_tests(keeper_durable_writer_wal_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 60)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_durable_writer_wal_test DESTINATION tests)
 endif()
