@@ -42,7 +42,8 @@ private:
     friend class PlaybackService;
     // tests/unit/chrono-player: stashes a response as PlaybackService does.
     friend struct QueryResponseAgentTestAccess;
-    int stashOwnedQueryResponse(ClientQueryId, std::shared_ptr<PlaybackQueryResponse> const&, bool);
+    int
+    stashOwnedQueryResponse(ClientQueryId, std::shared_ptr<PlaybackQueryResponse> const&, bool, chrono_time start = 0);
     QueryResponseAgent(std::shared_ptr<PlaybackRpcOwner> owner, ServiceId route)
         : owner_(owner)
         , route_(std::move(route))
@@ -51,6 +52,9 @@ private:
     {
         bool ready;
         std::shared_ptr<PlaybackQueryResponse> response;
+        // Replay start time kept with the pending response (not on the wire)
+        // so an archive failure can cap complete_through at start.
+        chrono_time start = 0;
     };
     std::weak_ptr<PlaybackRpcOwner> owner_;
     ServiceId route_;

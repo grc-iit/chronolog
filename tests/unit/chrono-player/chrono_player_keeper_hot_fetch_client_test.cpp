@@ -492,8 +492,9 @@ TEST_P(KeeperHotFetchC6, ActivationAfterClosureAndActualCallbackStartNoQueryOrHo
 }
 // PlaybackService::prepareQuery keeps the replay's coverage with the query:
 // complete_through and the keepers holding it back, each named by its
-// recording service address ("protocol://ip:port") and listed in roster
-// order. The archive read is not run; what complete means is unchanged.
+// recording service identity ("ServiceId{protocol:ip:port:provider}") and
+// listed in roster order. The archive read is not run; what complete means is
+// unchanged.
 class PlaybackCoverage: public KeeperHotFetch
 {
 protected:
@@ -549,11 +550,6 @@ protected:
         return static_cast<uint16_t>(std::stoul(self.substr(self.rfind(':') + 1)));
     }
 
-    std::string addressAt(uint16_t port) const
-    {
-        return std::string(GetParam()) + "://127.0.0.1:" + std::to_string(port);
-    }
-
     std::shared_ptr<chl::PlaybackQueryResponse> prepare(uint32_t query, uint64_t start, uint64_t end)
     {
         std::shared_ptr<chl::PlaybackQueryResponse> response;
@@ -598,7 +594,7 @@ TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
     EXPECT_TRUE(response->complete);
     EXPECT_EQ(response->complete_through, 200u); // the live keeper's final_below
     ASSERT_EQ(response->holding_back.size(), 1u);
-    EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*keeperEngine)));
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(keeperServiceId(kLiveKeeperProvider)));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
     ASSERT_EQ(response->events.size(), 1u);
     EXPECT_EQ(response->events[0].time(), 150u);
@@ -651,6 +647,10 @@ TEST_P(PlaybackCoverage, EmptyRangeWithAKeeperWithoutAWatermarkQueuesNoArchiveRe
     ASSERT_NE(ready, nullptr); // nothing left to wait for
     EXPECT_TRUE(ready->complete);
     EXPECT_TRUE(ready->events.empty());
+    EXPECT_EQ(ready->complete_through, 100u);
+    ASSERT_EQ(ready->holding_back.size(), 1u);
+    EXPECT_EQ(ready->holding_back[0].keeper, chl::to_string(keeperServiceId(kLiveKeeperProvider)));
+    EXPECT_EQ(ready->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
 }
 
 TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
@@ -664,7 +664,7 @@ TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
     EXPECT_FALSE(response->complete);
     EXPECT_EQ(response->complete_through, 0u);
     ASSERT_EQ(response->holding_back.size(), 1u);
-    EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*silentEngine)));
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(silent));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
     // the live keeper's event is in the reply all the same
     ASSERT_EQ(response->events.size(), 1u);
@@ -685,6 +685,7 @@ TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselves)
     EXPECT_TRUE(response->complete);
     EXPECT_EQ(response->complete_through, 200u); // the live keeper's claim; the other's is 300
     ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(keeperServiceId(kLiveKeeperProvider)));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
     ASSERT_EQ(response->events.size(), 2u);
     EXPECT_EQ(response->events[0].time(), 150u);
@@ -701,10 +702,34 @@ TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselvesInTheOtherOrd
     EXPECT_EQ(otherKeeper->requests.load(), 1);
     EXPECT_EQ(response->complete_through, 200u);
     ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(keeperServiceId(kLiveKeeperProvider)));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
     ASSERT_EQ(response->events.size(), 2u);
     EXPECT_EQ(response->events[0].time(), 150u);
     EXPECT_EQ(response->events[1].time(), 160u);
+}
+
+// Two keeper providers at one address that tie at the story bound produce two
+// distinct holding_back entries distinguished by their provider ids.
+TEST_P(PlaybackCoverage, TwoProvidersAtOneAddressHaveDistinctKeeperEntries)
+{
+    liveFrontier = 300;
+    otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
+    chl::ServiceId const first = keeperServiceId(kLiveKeeperProvider);
+    chl::ServiceId const second = keeperServiceId(kOtherKeeperProvider);
+    data->store.setStoryKeepers(kStory, {first, second});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(otherKeeper->requests.load(), 1);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(response->complete_through, 300u);
+    ASSERT_EQ(response->holding_back.size(), 2u);
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(first));
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+    EXPECT_EQ(response->holding_back[1].keeper, chl::to_string(second));
+    EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::CLAIM);
+    EXPECT_NE(response->holding_back[0].keeper, response->holding_back[1].keeper);
 }
 
 // A provider at the live keeper's address that holds every fetch does not
@@ -719,6 +744,7 @@ TEST_P(PlaybackCoverage, KeeperAtOneAddressThatDoesNotAnswerIsNotCoveredByAnothe
     EXPECT_FALSE(response->complete);
     EXPECT_EQ(response->complete_through, 0u);
     ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(keeperServiceId(kHungKeeperProvider)));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
     ASSERT_EQ(response->events.size(), 1u);
     EXPECT_EQ(response->events[0].time(), 150u);
@@ -739,9 +765,9 @@ TEST_P(PlaybackCoverage, KeepersTheFanOutNeverReachedAreListedAsNoAnswer)
     EXPECT_FALSE(response->complete);
     EXPECT_EQ(response->complete_through, 0u);
     ASSERT_EQ(response->holding_back.size(), 2u);
-    EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*keeperEngine)));
+    EXPECT_EQ(response->holding_back[0].keeper, chl::to_string(keeperServiceId(kLiveKeeperProvider)));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
-    EXPECT_EQ(response->holding_back[1].keeper, addressAt(1));
+    EXPECT_EQ(response->holding_back[1].keeper, chl::to_string(unreached));
     EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::NO_ANSWER);
     EXPECT_TRUE(response->events.empty());
 }

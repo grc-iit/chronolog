@@ -61,9 +61,9 @@ inline char const* holdingBackReasonName(HoldingBackReason reason)
 // One keeper, or the archive, holding complete_through back.
 struct HoldingBack
 {
-    // The keeper's recording service address, "protocol://ip:port"
-    // (ServiceId::get_service_as_string); empty for the archive and for no
-    // roster.
+    // The keeper's recording service identity,
+    // "ServiceId{protocol:ip:port:provider}" (chronolog::to_string(ServiceId));
+    // empty for the archive and for no roster.
     std::string keeper;
     HoldingBackReason reason = HoldingBackReason::NONE;
 

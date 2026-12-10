@@ -49,7 +49,7 @@ namespace chronolog
 // One keeper of the story's roster and the reply its hot fetch gave.
 struct KeeperReply
 {
-    // recording service address, as in HoldingBack
+    // recording service identity, as in HoldingBack
     std::string keeper;
     // nullptr when the player never fetched the keeper
     HotRangeResponse const* response = nullptr;

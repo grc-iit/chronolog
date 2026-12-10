@@ -30,9 +30,11 @@ struct PlaybackQueryResponse
     // in the range could not be read. The client reports CL_ERR_PARTIAL_RESULT.
     bool complete = true;
     // The time below which the reply holds every event of the range that will
-    // ever be readable, and the keepers holding it there; the player fills
-    // them in from the keepers' hot fetch replies (ReplayCoverage.h). Not on
-    // the wire yet: CLIENT_PROTOCOL_VERSION 5 sends them after complete.
+    // ever be readable, and the keepers (or archive) holding it there; the
+    // player fills them in from the keepers' hot fetch replies
+    // (ReplayCoverage.h) and caps complete_through at the replay's start when
+    // the archive read fails. Serialized after complete since
+    // CLIENT_PROTOCOL_VERSION 5.
     uint64_t complete_through = 0;
     std::vector<HoldingBack> holding_back;
 
@@ -42,6 +44,8 @@ struct PlaybackQueryResponse
         serT & query_id;
         serT & events;
         serT & complete;
+        serT & complete_through;
+        serT & holding_back;
     }
 };
 

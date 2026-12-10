@@ -44,6 +44,13 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     std::vector<Event>&,
+                     ReplayInfo&,
+                     Clock::time_point = Clock::now());
+    int replay_story(ChronicleName const&,
+                     StoryName const&,
+                     uint64_t,
+                     uint64_t,
                      Client::EventCallback,
                      Clock::time_point = Clock::now());
     // Private producers: acquire while this facade is alive. Work retains the

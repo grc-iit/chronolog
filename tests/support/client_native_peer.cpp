@@ -3,6 +3,8 @@
 #include <ConnectResponseMsg.h>
 #include <AcquireStoryResponseMsg.h>
 #include <RenewAcquisitionsResponseMsg.h>
+#include <PlaybackQueryResponse.h>
+#include <private/RpcBulkSerialization.h>
 #include <margo.h>
 #include <thallium.hpp>
 #include <thallium/serialization/stl/string.hpp>
@@ -251,12 +253,60 @@ int main(int argc, char** argv)
                 },
                 clock ? 52 : 74));
     }
+    auto receiveQueryResponse = engine.define("receive_query_response");
+    calls.push_back(engine.define(
+            "story_playback_request",
+            [state, &engine, &receiveQueryResponse](thallium::request const& req,
+                                                    ServiceId const& receiver,
+                                                    uint32_t query,
+                                                    StoryId,
+                                                    std::string const&,
+                                                    std::string const&,
+                                                    uint64_t,
+                                                    uint64_t)
+            {
+                ++state->replayCalls;
+                if(state->replayBadAck.load())
+                {
+                    req.respond(query + 1);
+                    return;
+                }
+                req.respond(query);
+                if(state->replayDropResponse.load())
+                    return;
+                PlaybackQueryResponse response(query);
+                response.complete = state->replayComplete.load();
+                response.complete_through = state->replayCompleteThrough.load();
+                unsigned const eventCount = std::min(state->replayEventCount.load(), 16u);
+                for(unsigned i = 0; i < eventCount; ++i)
+                    response.events.emplace_back(150 + i, 1, i, "ev-" + std::to_string(i));
+                unsigned const hbCount = std::min(state->replayHoldingBackCount.load(), 8u);
+                for(unsigned i = 0; i < hbCount; ++i)
+                {
+                    HoldingBack entry;
+                    entry.keeper = state->replayHoldingBack[i].keeper;
+                    entry.reason = static_cast<HoldingBackReason>(state->replayHoldingBack[i].reason);
+                    response.holding_back.push_back(std::move(entry));
+                }
+                auto bytes = rpc::serializeBulk(response);
+                auto bulk = engine.expose({{bytes.data(), bytes.size()}}, thallium::bulk_mode::read_only);
+                std::string destination;
+                receiver.get_service_as_string(destination);
+                try
+                {
+                    auto target = thallium::provider_handle(engine.lookup(destination), receiver.getProviderId());
+                    receiveQueryResponse.on(target)(bulk);
+                }
+                catch(...)
+                {}
+            },
+            provider));
     calls.push_back(engine.define(
             "AcquireStory",
-            [state, mid, roster, clock](thallium::request const& req,
-                                        ClientId,
-                                        std::string const&,
-                                        std::string const& story)
+            [state, mid, roster, clock, protocol, port, provider](thallium::request const& req,
+                                                                  ClientId,
+                                                                  std::string const&,
+                                                                  std::string const& story)
             {
                 ++state->acquisitions;
                 if(state->delay.load())
@@ -266,10 +316,12 @@ int main(int argc, char** argv)
                 auto assigned = roster;
                 if(clock && state->keeperCount.load() < assigned.size())
                     assigned.resize(state->keeperCount.load());
+                ServiceId const player =
+                        state->replayEnabled.load() ? ServiceId(protocol, "127.0.0.1", port, provider) : ServiceId();
                 req.respond(AcquireStoryResponseMsg(state->acquireStatus.load(),
                                                     clock && story != "a" ? 2 : 1,
                                                     clock || state->roster.load() ? assigned : std::vector<ServiceId>{},
-                                                    ServiceId(),
+                                                    player,
                                                     state->leaseSecs.load()));
             },
             provider));

@@ -11,6 +11,7 @@
 #include <memory>
 
 #include "ClientConfiguration.h"
+#include "HoldingBack.h"
 #include "chronolog_types.h"
 #include "client_errcode.h"
 
@@ -23,7 +24,9 @@ namespace chronolog
 // if a connecting client's version doesn't match the server's expectation.
 // Version 4: acquisitions and client records have leases the client renews
 // (RenewAcquisitions); a version 3 client never renews.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 4;
+// Version 5: PlaybackQueryResponse serializes complete_through and
+// holding_back after complete.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 5;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the
@@ -273,6 +276,14 @@ public:
     }
 };
 
+// Outcome and coverage metadata of ReplayStory(..., event_series, info).
+struct ReplayInfo
+{
+    int status = CL_ERR_UNKNOWN;
+    uint64_t complete_through = 0;
+    std::vector<HoldingBack> holding_back;
+};
+
 class ChronologClientImpl;
 
 // Top-level Chronolog Client. Implementation details in ChronologClientImpl.
@@ -370,6 +381,31 @@ public:
                     uint64_t start,
                     uint64_t end,
                     std::vector<Event>& event_series);
+
+    // Like the vector overload above, and fills `info` with the reply's
+    // completeness metadata. Returns the same status as the vector overload
+    // for the same reply, with `info.status` equal to it.
+    //
+    // `info.complete_through` is the time below which every event of
+    // [start, complete_through) that will ever be readable is in
+    // `event_series` (every event admitted and still held by a keeper, or in
+    // the archive, and no keeper will admit another below it). It is clamped
+    // to `end`, and is 0 when no bound can be claimed or when no reply arrived
+    // (timeout, capacity, submission error, or not connected).
+    //
+    // `info.holding_back` lists each keeper whose bound holds
+    // `complete_through` where it is (with its reason), an empty-keeper entry
+    // with HoldingBackReason::NO_ROSTER when the player knows no roster for
+    // the story, and an empty-keeper entry with
+    // HoldingBackReason::ARCHIVE_UNREADABLE when the replay's archive read
+    // failed (which caps `complete_through` at `start`). When no reply
+    // arrived, `info.holding_back` is empty and `info.status` says why.
+    int ReplayStory(std::string const& chronicle,
+                    std::string const& story,
+                    uint64_t start,
+                    uint64_t end,
+                    std::vector<Event>& event_series,
+                    ReplayInfo& info);
 
     // Streaming overload: invoke `callback` once per event in the requested
     // [start, end) range, with no client-side std::vector<Event> materialization.

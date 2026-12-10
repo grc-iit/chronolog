@@ -30,6 +30,11 @@ struct PeerEvent
     char durable = 0; // sent by record_event_durable
     char record[128]{};
 };
+struct PeerHoldingBack
+{
+    char keeper[96]{};
+    uint8_t reason = 0;
+};
 struct PeerState
 {
     std::atomic<bool> stop{false}, delay{false}, roster{false}, blockRecords{false};
@@ -61,6 +66,18 @@ struct PeerState
     std::atomic<int64_t> renewalTimesNs[8]{};
     std::atomic_flag eventWriter = ATOMIC_FLAG_INIT;
     PeerEvent events[16];
+    // story_playback_request: when replayEnabled is true, AcquireStory returns
+    // this peer as the story's player and story_playback_request answers with a
+    // PlaybackQueryResponse built from these fields.
+    std::atomic<bool> replayEnabled{false};
+    std::atomic<bool> replayComplete{true};
+    std::atomic<bool> replayDropResponse{false};
+    std::atomic<bool> replayBadAck{false};
+    std::atomic<uint64_t> replayCompleteThrough{0};
+    std::atomic<unsigned> replayEventCount{0};
+    std::atomic<unsigned> replayHoldingBackCount{0};
+    std::atomic<unsigned> replayCalls{0};
+    PeerHoldingBack replayHoldingBack[8];
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<int>::is_always_lock_free);

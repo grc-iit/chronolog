@@ -165,6 +165,18 @@ target_include_directories(replay_deadline_test PRIVATE ${CMAKE_SOURCE_DIR}/clie
 target_link_libraries(replay_deadline_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
 gtest_discover_tests(replay_deadline_test TEST_PREFIX "Unit_ChronologClient_" PROPERTIES TIMEOUT 30)
 
+add_executable(replay_info_test replay_info_test.cpp)
+target_include_directories(replay_info_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/src
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(replay_info_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(replay_info_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(replay_info_test client_native_peer)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(replay_info_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Durability error codes
 add_executable(chronolog_client_errcode_durability_test
     client_errcode_durability_test.cpp

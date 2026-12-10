@@ -8,6 +8,7 @@
 #include <thread>
 #include <atomic>
 #include <iostream>
+#include <mutex>
 using namespace std::chrono_literals;
 namespace tl = thallium;
 namespace chl = chronolog;
@@ -42,8 +43,76 @@ int main(int argc, char** argv)
         return 2;
     // three-keepers: a story with three keepers that answer at once. The
     // replay must fetch from all three, in waves of the two hot permits.
+    // roundtrip: PlaybackQueryResponse serialization round trip with
+    // complete_through and every HoldingBackReason, plus a real player reply
+    // over bulk transfer carrying both fields.
     bool const threeKeepers = argc == 3 && std::string(argv[2]) == "three-keepers";
+    bool const roundTrip = argc == 3 && std::string(argv[2]) == "roundtrip";
     chl::chrono_monitor::initialize("console", "", chl::LogLevel::err, "player_response");
+    if(roundTrip)
+    {
+        chl::PlaybackQueryResponse original(42);
+        original.events.emplace_back(100, 7, 0, "first");
+        original.events.emplace_back(250, 9, 3, "second");
+        original.complete = false;
+        original.complete_through = 1234567890123456789ull;
+        original.holding_back = {
+                {"ServiceId{ofi+tcp:127.0.0.1:6666:11}", chl::HoldingBackReason::NONE},
+                {"ServiceId{ofi+tcp:127.0.0.1:6666:12}", chl::HoldingBackReason::NO_ANSWER},
+                {"ServiceId{ofi+tcp:127.0.0.1:6666:13}", chl::HoldingBackReason::MODE_OFF},
+                {"ServiceId{ofi+tcp:127.0.0.1:6666:14}", chl::HoldingBackReason::RESTART_GATE},
+                {"", chl::HoldingBackReason::NO_ROSTER},
+                {"", chl::HoldingBackReason::ARCHIVE_UNREADABLE},
+                {"ServiceId{ofi+tcp:127.0.0.1:6666:15}", chl::HoldingBackReason::CLAIM},
+                {"ServiceId{ofi+tcp:127.0.0.1:6666:16}", chl::HoldingBackReason::TRUNCATED},
+        };
+        auto bytes = chl::rpc::serializeBulk(original);
+        chl::PlaybackQueryResponse decoded;
+        if(!chl::rpc::deserializeBulk(bytes.data(), bytes.size(), decoded))
+        {
+            std::cerr << "FAIL deserializeBulk failed" << std::endl;
+            return 1;
+        }
+        bool ok = decoded.query_id == original.query_id && decoded.complete == original.complete &&
+                  decoded.events.size() == original.events.size() &&
+                  decoded.complete_through == original.complete_through &&
+                  decoded.holding_back.size() == original.holding_back.size();
+        for(size_t i = 0; ok && i < original.events.size(); ++i)
+        {
+            ok = decoded.events[i] == original.events[i] &&
+                 decoded.events[i].log_record() == original.events[i].log_record();
+        }
+        for(size_t i = 0; ok && i < original.holding_back.size(); ++i)
+        {
+            ok = decoded.holding_back[i].keeper == original.holding_back[i].keeper &&
+                 decoded.holding_back[i].reason == original.holding_back[i].reason;
+        }
+        if(!ok)
+        {
+            std::cerr << "FAIL roundtrip mismatch: complete_through=" << decoded.complete_through
+                      << " holding_back=" << decoded.holding_back.size() << std::endl;
+            return 1;
+        }
+        // Check exact wire order: query_id, events, complete, complete_through, holding_back, EOF.
+        {
+            chl::rpc::BulkInputBuffer buffer(bytes.data(), bytes.size());
+            std::istream stream(&buffer);
+            cereal::BinaryInputArchive archive(stream);
+            chl::ClientQueryId wire_query_id = 0;
+            std::vector<chl::Event> wire_events;
+            bool wire_complete = true;
+            uint64_t wire_complete_through = 0;
+            std::vector<chl::HoldingBack> wire_holding_back;
+            archive(wire_query_id, wire_events, wire_complete, wire_complete_through, wire_holding_back);
+            if(stream.peek() != std::char_traits<char>::eof() || wire_query_id != original.query_id ||
+               wire_complete != original.complete || wire_complete_through != original.complete_through ||
+               wire_holding_back.size() != original.holding_back.size())
+            {
+                std::cerr << "FAIL wire-order decode mismatch" << std::endl;
+                return 1;
+            }
+        }
+    }
     margo_set_environment(nullptr);
     ABT_init(0, nullptr);
     struct State
@@ -53,6 +122,8 @@ int main(int argc, char** argv)
         chl::ArchiveReadingRequestQueue archives;
         std::atomic<bool> release{false}, stop{false};
         std::atomic<unsigned> fetches{0}, responses{0}, received{0};
+        std::mutex lastMutex;
+        chl::PlaybackQueryResponse lastResponse;
         std::shared_ptr<tl::engine> keepers, client;
     };
     auto state = std::make_shared<State>();
@@ -80,11 +151,16 @@ int main(int argc, char** argv)
     };
     auto keeper = state->keepers->define(
             "story_range_fetch",
-            [state](tl::request const& request, chl::StoryId, uint64_t, uint64_t, uint64_t)
+            [state, roundTrip](tl::request const& request, chl::StoryId, uint64_t, uint64_t, uint64_t)
             {
                 ++state->fetches;
                 while(!state->release) margo_thread_sleep(state->keepers->get_margo_instance(), 1);
                 chl::HotRangeResponse reply;
+                if(roundTrip)
+                {
+                    reply.final_below = 175;
+                    reply.frontier_state = chl::FrontierState::CLAIM;
+                }
                 request.respond(reply);
             },
             uint16_t{31});
@@ -114,6 +190,11 @@ int main(int argc, char** argv)
                 19,
                 {serviceId(*state->keepers, 31), serviceId(*state->keepers, 32), serviceId(*state->keepers, 33)});
     }
+    else if(roundTrip)
+    {
+        state->release = true;
+        state->store.setStoryKeepers(19, {serviceId(*state->keepers, 31)});
+    }
     else
         state->store.setStoryKeepers(19, {serviceId(*state->keepers, 31), serviceId(*state->keepers, 32)});
     auto receive = state->client->define(
@@ -126,6 +207,10 @@ int main(int argc, char** argv)
                 chl::PlaybackQueryResponse response;
                 if(!chl::rpc::deserializeBulk(bytes.data(), bytes.size(), response))
                     return;
+                {
+                    std::lock_guard<std::mutex> lock(state->lastMutex);
+                    state->lastResponse = response;
+                }
                 if(!response.complete && response.query_id > 0)
                     ++state->responses;
                 ++state->received;
@@ -155,6 +240,38 @@ int main(int argc, char** argv)
     destination.get_service_as_string(address);
     auto peer = tl::provider_handle(state->client->lookup(address), 25);
     bool early = true, ids = true;
+    if(roundTrip)
+    {
+        uint32_t ack = remote.on(peer).timed(1000ms,
+                                             serviceId(*state->client, 41),
+                                             uint32_t{7},
+                                             chl::StoryId{19},
+                                             std::string("chron"),
+                                             std::string("story"),
+                                             uint64_t{100},
+                                             uint64_t{200});
+        auto until = Clock::now() + 1s;
+        while((state->received < 1 || hotCount(*owner, 0) != 0) && Clock::now() < until)
+            std::this_thread::sleep_for(1ms);
+        state->stop = true;
+        archives->join();
+        archiveStream->join();
+        std::lock_guard<std::mutex> lock(state->lastMutex);
+        auto const expectedKeeper = chl::to_string(serviceId(*state->keepers, 31));
+        bool ok = ack == 7 && state->received == 1 && state->lastResponse.query_id == 7 &&
+                  state->lastResponse.complete && state->lastResponse.complete_through == 175u &&
+                  state->lastResponse.holding_back.size() == 1u &&
+                  state->lastResponse.holding_back[0].keeper == expectedKeeper &&
+                  state->lastResponse.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
+        if(!ok)
+        {
+            std::cerr << "FAIL wire reply complete_through=" << state->lastResponse.complete_through
+                      << " holding_back=" << state->lastResponse.holding_back.size() << std::endl;
+            return 1;
+        }
+        std::cout << "PASS PlaybackQueryResponse carries complete_through and holding_back on the wire" << std::endl;
+        return 0;
+    }
     if(threeKeepers)
     {
         uint32_t ack = remote.on(peer).timed(1000ms,

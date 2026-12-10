@@ -425,9 +425,8 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
         roster.reserve(keepers.size());
         for(size_t k = 0; k < keepers.size(); ++k)
         {
-            std::string address;
-            keepers[k].get_service_as_string(address);
-            roster.push_back(KeeperReply{address, (replyOf[k] == kNotFetched) ? nullptr : &hot[replyOf[k]]});
+            roster.push_back(KeeperReply{chronolog::to_string(keepers[k]),
+                                         (replyOf[k] == kNotFetched) ? nullptr : &hot[replyOf[k]]});
         }
         coverage = storyCoverage(roster, start, end);
     }
@@ -455,7 +454,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
               story,
               response->events.size(),
               keepers.size());
-    if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded) != CL_SUCCESS)
+    if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
         return nullptr;
     if(plan.archiveNeeded)
     {
