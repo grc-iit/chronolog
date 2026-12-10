@@ -26,12 +26,8 @@ Python `Client.ReplayStoryInfo` returns `(status, EventList, complete_through, h
 The player keeps the union of every keeper roster a story has been given, and does not drop a keeper
 while the player process runs. A replay asks every keeper in that union.
 
-`CLIENT_PROTOCOL_VERSION` is 5. A 3.9.0 visor rejects an older client at `Connect` with
-`CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers,
-graphers, players and clients together, and install the Python client built with them. No error code
-was added.
-
-`StoryHandle::playback` is unchanged.
+`StoryHandle::playback` is unchanged. It returns the last n events in keeper memory, with no resume
+position and no completeness claim, and is not a tail.
 
 Limits, including a keeper that joins with a lagging clock or a larger late bound, a departed keeper
 that stays in the union, the whole-range archive read after a keeper restart, and a keeper
@@ -40,3 +36,32 @@ restarting with its grapher, are in
 
 See [ReplayInfo](client/cpp/api.md#replayinfo) and
 [Range reads](user-guide/architecture/chronoplayer.md#range-reads).
+
+## A tail reads a story as it grows
+
+`Client::TailStory(chronicle, story, after, max_events, events, info)` returns the events after a
+resume position (`TailPosition`) and within the delivery bound, each once, in event order, with the
+position to resume from (`TailInfo::next`), the story bound's time (`frontier`) and `holding_back`.
+The delivery bound is the lower, in event order, of the story bound and the time where the archive
+read stopped, when the call read the archive. It is a time (events below it), or the last event a
+keeper served when its reply was cut and that keeper sets the story bound (events up to and
+including it); an archive stop at that event's time still excludes every event at that time.
+Calling it again from `next` never misses or repeats an event, within the limits in
+[Limits of a tail](user-guide/architecture/chronoplayer.md#limits-of-a-tail). `StoryTail` polls it
+and keeps the position. Python has `TailPosition`, `Client.TailStory` and `StoryTail`, and the
+example `tail_gapfree_reader.py` saves the position to a file and resumes from it. See
+[Story Tail](client/cpp/api.md#story-tail) and
+[Tail reads](user-guide/architecture/chronoplayer.md#tail-reads).
+
+New error code: `CL_ERR_FRONTIER_UNAVAILABLE` (-31). A tail returns it when a keeper of the story
+answers that it runs `ingest_window_mode` `off` and reports no frontier.
+
+## Upgrade
+
+`CLIENT_PROTOCOL_VERSION` is 6; 3.8.0 used 4. Protocol 5, which no release used, added
+`complete_through` and `holding_back` after `complete` in the reply format that `ReplayStory` and
+`TailStory` share, and protocol 6 appends `next`, `frontier` and `status`; a replay reply carries
+those three at their defaults. A 3.9.0 visor rejects an older client at
+`Connect` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the
+visor, keepers, graphers, players and clients together, and install the Python client built with
+them.
