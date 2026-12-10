@@ -76,9 +76,18 @@ it and sends it again, however far other keepers' data has moved the watermark.
 For a replay of `[start, end)`, the player asks each keeper of the story for the events it still
 holds in the range, the watermark it last received, and the oldest event time it holds. The boundary
 `B` is the highest of those watermarks: the archive serves `[start, B)`, the keepers serve
-`[B, end)`. Everything below `B` is on disk, and a keeper never frees a chunk its own watermark does
-not cover, so every event at or above `B` is still in some keeper's memory. If no keeper has received
-a watermark yet, no keeper has freed anything, and `B` is the oldest event time any keeper holds.
+`[B, end)`. While the grapher that sent the watermarks keeps running, everything below `B` is on
+disk, and a keeper never frees a keeper partial chunk its own watermark does not cover, so every
+event at or above `B` is still in some keeper's memory. If no answered keeper reports a watermark,
+`B` is the oldest event time any keeper holds. A keeper that has freed its last keeper partial chunk of the story
+still reports the watermark it last heard. A fetch that failed reports neither a watermark nor a
+floor, and moves `B` neither way.
+
+A keeper keeps its watermark in memory only. After a restart it reports 0 until the grapher's next
+report, and it may already have freed archived events above `B`. When every keeper answered and one
+reports that 0, the player reads the archive over the whole nonempty range instead of stopping at
+`B`, and the reply stays complete unless a keeper reply was truncated or the archive read failed.
+An empty range is not read. See [Range reads](./chronoplayer.md#range-reads).
 
 - Events in a chunk the grapher has not yet confirmed written come from the keeper even below `B`,
   since the archive may not have them. So do events in a chunk confirmed less than

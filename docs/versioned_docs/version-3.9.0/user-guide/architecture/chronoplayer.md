@@ -9,7 +9,7 @@ title: "ChronoPlayer"
 
 ChronoLog provides two complementary event consumption mechanisms:
 - **On-Demand Tail Read (`StoryHandle::playback`)**: Directly queries the in-memory `KeeperChunkRetentionStore` on ChronoKeeper compute nodes for the most recent $N$ events with millisecond-scale latency (~0.4 ms median, 1–5 ms at p90–p99), bypassing ChronoPlayer and HDF5 storage entirely. See [On-Demand Tail Read](./on-demand-tail-read.md).
-- **Historical Story Replay (`Client::ReplayStory`)**: Queries **ChronoPlayer** for events across an arbitrary time range `[start, end)`. ChronoPlayer reads the part of the range that is already persisted from the HDF5 archives and fetches the rest from the story's ChronoKeepers (see [Durable Chunk Retention](./durable-retention.md#replay)).
+- **Historical Story Replay (`Client::ReplayStory`)**: Queries **ChronoPlayer** for events across an arbitrary time range `[start, end)`. ChronoPlayer reads the part of the range that is already persisted from the HDF5 archives and fetches the rest from the story's ChronoKeepers (see [Durable Chunk Retention](./durable-retention.md#replay)). The reply also says how far that range is complete; see [Range reads](#range-reads).
 
 <svg viewBox="0 0 720 710" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="710" rx="10" fill="#1e2330"/>
@@ -250,7 +250,122 @@ ChronoLog provides two complementary event consumption mechanisms:
 | **Player Registry Client**                  | The client side of RPC communication between the ChronoPlayer process and ChronoVisor's ProcessRegistryService. Used to send register/unregister and periodic heartbeat/statistics messages to ChronoVisor.                                                                                                                   |
 | **Player Data Store Admin Service**         | Listens to Start/Stop Story recording notifications from ChronoVisor. These notifications trigger instantiation or dismantling of the appropriate active StoryPipelines based on client data access requests.                                                                                                                 |
 | **Player Recording Service**                | The RPC service that receives StoryChunks pushed by ChronoKeepers configured with `dual_endpoint_rdma_extractor`. The shipped configuration no longer pushes to ChronoPlayer: replay fetches recent events from the keepers on demand. |
-| **Player Data Store**                       | Tracks the active stories and the ChronoKeepers each one is recorded on (the roster ChronoVisor sends at story start), which replay queries for recent events. When chunks are pushed to ChronoPlayer it also merges them the way ChronoGrapher does. |
-| **Playback/Replay Service**                 | Listens to replay queries from client applications and serves responses. It fetches the story's recent events from its ChronoKeepers (`story_range_fetch`), in waves of two keepers, all within one deadline of the player's `attempt_ms` (5 s) and the replay's remaining `replay_ms`; a keeper not fetched or not answering by then makes the reply partial. It splits the range at the highest persisted watermark the keepers report, and reads the part below that from the HDF5 archives; see [Durable Chunk Retention](./durable-retention.md#replay). Returns all sorted events for the story within the requested range. |
+| **Player Data Store**                       | Tracks the active stories and, for each one, the union of every keeper roster ChronoVisor has sent since this player process started. A story start adds keepers that are not already stored, in the order they first appear, and never removes one. Replay queries for recent events use that union. See [Range reads](#range-reads). When chunks are pushed to ChronoPlayer it also merges them the way ChronoGrapher does. |
+| **Playback/Replay Service**                 | Listens to replay queries from client applications and serves responses. It fetches the story's recent events from its ChronoKeepers (`story_range_fetch`), in waves of two keepers, all within one deadline of the player's `attempt_ms` (5 s) and the replay's remaining `replay_ms`; a keeper not fetched or not answering by then makes the reply partial. It splits the range at the highest persisted watermark the keepers report, except when an answered keeper reports no watermark, and reads the archive part from the HDF5 files; see [Durable Chunk Retention](./durable-retention.md#replay) and [Range reads](#range-reads). The reply carries `complete_through` and `holding_back`. |
 | **Playback/Replay Response Transfer Agent** | The RPC client responsible for bulk transfer of the range query response event series back to the requesting client application. Instantiated by the Playback Service for each client query, using the client's response-receiving service credentials provided in the query request.                                         |
-| **Archive Reading Agent**                   | Reads Chronicle and Story data persisted in HDF5 Archives, extracts the subset of events relevant to the requested range query as StoryChunks for use by the Playback Service. It finds a story's files through the archive manifest the ChronoGraphers keep, reading what the manifest gained before each query; see [HDF5 Archive](./hdf5-archive.md). |
+| **Archive Reading Agent**                   | Reads Chronicle and Story data persisted in HDF5 Archives, extracts the subset of events relevant to the requested range query as StoryChunks for use by the Playback Service. It finds a story's files through the archive manifest the ChronoGraphers keep, reading what the manifest gained before each query; see [HDF5 Archive](./hdf5-archive.md). A failed read caps `complete_through` at the replay's start. |
+
+## Range reads
+
+A replay of `[start, end)` fetches every keeper in the story's roster. The roster is the union of
+every list ChronoVisor has sent for that story since the player process started. Each story start
+adds a keeper the first time its recording-service identity appears and never removes one. A keeper
+that a later roster omits may still hold the story's keeper partial chunks and still answers, so
+the player keeps fetching from it. A keeper that left the recording group never answers. The player
+cannot tell those two apart, so the list does not shrink while the process runs.
+
+The list is the player's memory. A restart drops it. When the player registers, ChronoVisor sends
+each story a client still holds, with the roster the visor has stored. That stored roster is the
+latest one the visor wrote for the story, not the union the previous player process had built, and
+unregistering a keeper does not rewrite it. A story nobody holds has no stored roster, so until the
+next acquire the player has no keeper to ask.
+
+The player computes `complete_through` from the fetch replies before it moves their events out.
+Event order is timestamp, then client id, then event index. A time with no identity orders before
+every event at that time. Each keeper's bound is the point in that order up to which its reply
+holds every event of the range the keeper holds or will hold, or leaves to the archive:
+
+- Not fetched, not answered, `frontier_state` `none`, or a state this player does not know: bound 0,
+  reason `no_answer`.
+- `mode_off` or `restart_gate`: bound 0, with that reason.
+- `claim`: `final_below` as a time with no identity, reason `claim`. A `final_below` of 0 with
+  `claim` is a claim of nothing.
+- A truncated reply holds a prefix, in event order, of what the keeper could send. Its bound is the
+  lower of the claim and the last event it served (the later of the last event in `events` and the
+  last in `unconfirmed_events`), inclusive. A truncated reply that served no event is bound at the
+  fetch's start, with no identity, when that is lower. The reason is `truncated` only when the cut
+  lowered the bound below `final_below`.
+
+What one keeper's `final_below` and `frontier_state` promise, including a truncated reply, is
+[Sealed Frontier](./chronokeeper.md#sealed-frontier) and
+[`frontier_state`](./ingest-window-terms.md#frontier_state). The player uses those fields. It does
+not restate the keeper's rule.
+
+The story bound is the lowest keeper bound. `complete_through` is that bound's time, clamped to
+`end`. A bound that names an event at time t counts as t, so the reply does not claim part of that
+nanosecond. It is 0 when the bound is 0. Every keeper whose bound is 0 or equal to the story bound
+is listed in `holding_back`, in roster order, with its reason. The keeper string is
+`ServiceId{protocol:ip:port:provider}` (`chronolog::to_string` of the recording service). It is
+empty for the archive and for no roster.
+
+An empty roster gives bound 0 and one `holding_back` entry with an empty keeper and reason
+`no_roster`.
+
+When the archive read succeeds, and the limit below about a keeper restarting with its grapher does
+not apply, a positive `complete_through` means this: every event with a timestamp strictly below
+it, in `[start, complete_through)`, that any keeper admitted and still holds, or that the archive
+has, is in the reply, and no keeper will admit another below it. A write stamped below it is
+refused with `CL_ERR_EVENT_TOO_LATE`. With the template (10 s keeper partial chunks, 5 s late bound)
+it trails the keepers' clocks by about 5 to 16 seconds, the same lag as one keeper's sealed
+frontier.
+
+A keeper that answered with `mode_off`, `restart_gate` or a claim of 0 holds `complete_through` at
+0. The reply is still `CL_SUCCESS` when every keeper answered, no reply was truncated, and the
+archive read succeeded. The older `ReplayStory` overloads then return success and do not show the
+empty claim; `ReplayInfo` does.
+
+A failed archive read caps `complete_through` at the replay's start and appends an empty-keeper
+entry with reason `archive_unreadable`. The caller that passed 0 is started at 1, because no event
+has timestamp 0 and the archive request treats 0 as no range, so the cap is 1. The reply is
+`CL_ERR_PARTIAL_RESULT`. Events the player already gathered stay in the reply.
+
+The archive split is [Replay](./durable-retention.md#replay). One change from 3.8.0: when every
+keeper answered and one reports `known_W` 0, the player reads the archive over the whole nonempty
+range, and `complete` stays true. A keeper keeps its watermark in memory only, so after a restart
+it reports 0 until the grapher's next report, and it may have freed archived events above the
+boundary the other keepers give. The older `ReplayStory` overloads return those archived events
+too. Before this they could miss them and still return `CL_SUCCESS`. An empty range is not read:
+there is nothing in it, and the archive request refuses a start at or after the end. When a keeper
+does not answer, the whole-range read is the older rule and the reply stays partial. A truncated
+reply also stays partial, including when the archive is read over the whole range. When every
+answered keeper reports a watermark above 0, the read still stops at the highest of those
+watermarks.
+
+`StoryHandle::playback` is unchanged. It does not report `complete_through`.
+
+## Limits of a range read
+
+- A keeper that joins the roster with a clock behind the others, or with a larger
+  `ingest_late_bound_secs`, can admit an event below a `complete_through` already reported. One
+  replay uses the roster it copied at the start, so a keeper added while that replay runs is not
+  fetched for it and is not in its claim. Keepers of one recording group need synchronized clocks
+  and one late bound. This is the same class as a keeper clock that steps back; see
+  [What it does not promise](./chronokeeper.md#what-it-does-not-promise).
+- A keeper that left the group stays in the player's union for the life of the process. Each replay
+  waits for it, in the waves of two keepers and within one `attempt_ms`, lists it with `no_answer`,
+  and sets `complete_through` to 0 because that bound is the lowest. The reply is
+  `CL_ERR_PARTIAL_RESULT`, and the archive is read over the whole range. A player restart drops the
+  in-memory union. The visor then sends the stored roster of each held story, and unregistering a
+  keeper does not rewrite that roster, so a held story can name the departed keeper again.
+- When every answered keeper reports a watermark above 0, the archive read stops at the highest of
+  them. That is sound while the grapher keeps running: a keeper frees a keeper partial chunk only
+  once its own watermark covers it, the watermark only rises, and the first report after a keeper
+  restart carries the grapher's current watermark, so everything any keeper freed lies below the
+  boundary. The grapher keeps that watermark only in memory. A keeper and its grapher restarting
+  together break it. The new grapher can send a watermark below events the keeper freed before the
+  restart. The keeper takes that watermark, so `known_W` is above 0, the archive read stops at the
+  boundary, and the replay can miss the freed events while `complete_through` claims them. Reading
+  the archive over the whole range when some answered keeper reports `known_W` 0 does not cover
+  this case.
+- Accepted events of a keeper that crashes can vanish below a `complete_through` already reported.
+  A keeper with the WAL off is gap-free only above that value after a restart. See
+  [What it does not promise](./chronokeeper.md#what-it-does-not-promise).
+- A failed archive read stops the claim at the start of the failed range, as above. A file the
+  player cannot yet see because the archive is mounted with `nocto`, or with a long attribute
+  cache, is a miss the reply does not report. A correct mount is a deployment requirement;
+  `deploy_cluster.sh --start` warns. See
+  [Archive on a Shared File System](../deployment/multi-node.md#archive-on-a-shared-file-system).
+- After a player restart, a story nobody holds has no roster. `complete_through` is 0 with reason
+  `no_roster` until the next acquire. The player still reads a nonempty range from the archive, and
+  the older `ReplayStory` overloads return `CL_SUCCESS` with those events. Events that were only
+  still in keeper memory are missing, and those overloads do not say so. `ReplayInfo` does.

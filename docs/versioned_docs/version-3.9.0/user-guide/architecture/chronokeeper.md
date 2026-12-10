@@ -363,7 +363,8 @@ now refused with an error, and chunks seal about 10 s sooner.
 With each reply to a replay range fetch (`story_range_fetch`), a keeper returns `final_below`, its
 **sealed frontier** for the story: a time up to which the keeper's answer is final. With it comes
 `frontier_state`, which says whether the value is a claim and, when it is not, why. ChronoPlayer
-receives both and does not use them yet.
+uses both to decide `complete_through` for a replay; see
+[Range reads](./chronoplayer.md#range-reads).
 
 ### What it promises
 
