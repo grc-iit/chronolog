@@ -15,7 +15,7 @@ Every new feature and bug fix should include tests. ChronoLog uses **Google Test
 | Functional | `tests/functional/` | One component's real code paths, such as file deletion | No |
 | Integration | `tests/integration/<scope>/` | Two or more components talking to each other | Yes |
 | Integration scripts | `tests/integration/*.sh` | Scenarios across keepers, graphers and players; each deploys and stops its own daemons | No (they start one) |
-| End-to-end | `tests/end-to-end/` | Client APIs against a deployment: tail read, destroy, data integrity | Yes |
+| End-to-end | `tests/end-to-end/` | Client APIs against a deployment: playback, destroy, data integrity | Yes |
 | Distributed | `tests/distributed/` | The NFS pass that the distributed pipeline runs, and the visor kill and restart of `docker/local_distributed_ci.sh --visor-restart` | The NFS pass by the pipeline; the visor restart only locally |
 | Communication | `tests/communication/` | Thallium RPC and MPI | Yes |
 | Overhead | `tests/overhead/` | Clock and lock costs | No |

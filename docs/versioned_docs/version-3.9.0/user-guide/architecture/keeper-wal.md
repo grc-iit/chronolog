@@ -54,7 +54,7 @@ RPC, `record_event_durable`, that also carries the chronicle and story names. Th
    `group_commit_max_bytes`, writes it with one `writev` and syncs it with one `fdatasync`, so
    concurrent durable writes share a sync;
 7. after the sync, puts the event into the ingestion queue like any accepted event, and answers
-   `CL_SUCCESS`. From here on the event is sealed, shipped, archived, tail-read and replayed exactly
+   `CL_SUCCESS`. From here on the event is sealed, shipped, archived, played back and replayed exactly
    as an accepted event is, except after a keeper restart (see [Recovery](#recovery)). Only the call that queued the event's record ingests it: a retry that
    found the first attempt still on its way to the WAL, and joined it, does not ingest the event a
    second time.
@@ -192,7 +192,7 @@ warning, since that means the grapher is behind or down. Durable writes are refu
 `CL_ERR_DURABILITY_FULL` while the free space on the WAL's file system is below the reserve, the
 larger of `reserve_min_bytes` and `reserve_percent` of the file system, or while the keeper holds
 more than `durable_cap_mb` of chunks the grapher has not confirmed. A confirmed chunk that the tail
-index still keeps for tail reads does not count. Once over the cap, durable writes are refused
+index still keeps for playback does not count. Once over the cap, durable writes are refused
 until the unconfirmed chunks are down to three quarters of it.
 
 ---
@@ -230,8 +230,8 @@ registers with the visor:
    normal extraction path sends them to the grapher. The grapher usually has no pipeline for those
    stories and adopts the chunks by their chronicle and story names. Its confirmations come back to
    this keeper and release the records. A replay returns the recovered events from this keeper
-   until they are archived, and from the archive after that. Tail reads (`playback`) do not return
-   them: the keeper holds them for shipping, not in a story's tail, so a tail read after a restart
+   until they are archived, and from the archive after that. Playback does not return
+   them: the keeper holds them for shipping, not in a story's playback index, so playback after a restart
    shows only the events written since.
 
 A story whose chronicle and story names the WAL does not hold cannot be replayed. The keeper logs an

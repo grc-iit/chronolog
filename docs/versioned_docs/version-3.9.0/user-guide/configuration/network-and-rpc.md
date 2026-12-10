@@ -100,7 +100,7 @@ Since 3.6.0 every RPC that a client or a server component makes has a deadline. 
 |---|---|---|
 | `append_ms` | 5000 | One accepted `log_event` / `append_event` |
 | `control_ms` | 5000 | One metadata call: connect, disconnect, chronicle and story create, acquire, release and destroy, show; and ChronoVisor's start and stop of a story on its components |
-| `tail_ms` | 5000 | One tail read (`StoryHandle::playback`), both its phases |
+| `tail_ms` | 5000 | One playback (`StoryHandle::playback`), both its phases |
 | `replay_ms` | 180000 | One `ReplayStory`, including the player's answer |
 | `attempt_ms` | 5000 | The cap on any single RPC attempt inside an operation; a component's answer to another also uses it |
 | `startup_ms` | 30000 | A server component's startup: its RPC services, its registration with ChronoVisor and, on a keeper, the WAL replay |
@@ -123,7 +123,7 @@ The table below lists the default ports for every service across all ChronoLog c
 |---|---|---|---|---|
 | **ChronoVisor** | `VisorClientPortalService` | 5555 | 55 | ChronoClient |
 | **ChronoVisor** | `VisorKeeperRegistryService` | 8888 | 88 | ChronoKeeper, ChronoGrapher, ChronoPlayer |
-| **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoClient (event logging & tail reads) |
+| **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoClient (event logging & playback) |
 | **ChronoKeeper** | `KeeperDataStoreAdminService` | 7777 | 77 | ChronoVisor (admin) |
 | **ChronoKeeper** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoGrapher |
 | **ChronoGrapher** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoKeeper |
