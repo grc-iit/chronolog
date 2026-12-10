@@ -288,6 +288,26 @@ TEST(ReplayPlan, AnsweredKeeperWithoutAWatermarkPlansAnArchiveReadEvenWhenTheHot
     EXPECT_FALSE(plan.archiveNeeded);
 }
 
+// An empty range has nothing to read, and the archive reading request
+// refuses start >= end: queued, it would be answered short and cost the
+// reply its completeness.
+TEST(ReplayPlan, EmptyRangeWithAnAnsweredKeeperWithoutAWatermarkPlansNoArchiveRead)
+{
+    std::vector<chl::HotRangeResponse> responses{keeperResponse(UINT64_MAX, {})}; // known_W 0
+    chl::HotRangeSplit split = chl::splitHotRange(responses, 100, 100);
+    ASSERT_TRUE(split.answeredWithoutWatermark);
+    chl::ReplayPlan plan = chl::planReplay(split, 100, 100, true, false);
+    EXPECT_FALSE(plan.archiveNeeded);
+    EXPECT_TRUE(plan.complete);
+
+    // nor an inverted one
+    responses = {keeperResponse(UINT64_MAX, {})};
+    split = chl::splitHotRange(responses, 100, 50);
+    plan = chl::planReplay(split, 100, 50, true, false);
+    EXPECT_FALSE(plan.archiveNeeded);
+    EXPECT_TRUE(plan.complete);
+}
+
 TEST(ReplayPlan, KeeperThatDidNotAnswerStillReadsTheWholeRange)
 {
     chl::HotRangeSplit split;

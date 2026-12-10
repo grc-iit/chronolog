@@ -32,7 +32,8 @@ namespace chronolog
 // before that. planReplay covers both: for a failed fetch it reads the whole
 // range from the archive and marks the replay incomplete, since that keeper
 // may have held events nobody else can supply; for an answered keeper with
-// known_W 0 it reads the whole range from the archive as well.
+// known_W 0 it reads the whole range from the archive as well, unless the
+// range is empty.
 //
 // Keeper events below B are in the archive, which returns them too, so they
 // are dropped, except those in chunks the grapher has not confirmed written:
@@ -79,7 +80,9 @@ struct ReplayPlan
 // may have freed archived events above the B the other keepers give. So when
 // an answered keeper reports known_W 0, the archive read covers the whole
 // range as well; the keeper answered, so this does not make the reply
-// incomplete.
+// incomplete. An empty range is not read: there is nothing in it, and the
+// archive reading request refuses start >= end, which would cost the reply
+// its completeness.
 //
 // When every answered keeper reports a watermark, the read stops at B. That
 // holds while the grapher keeps running: a keeper frees a chunk only once its
@@ -98,9 +101,17 @@ inline ReplayPlan planReplay(HotRangeSplit const& split,
 {
     ReplayPlan plan;
     plan.complete = all_keepers_answered && !any_truncated;
-    if(!all_keepers_answered || split.answeredWithoutWatermark)
+    if(!all_keepers_answered)
     {
         plan.archiveNeeded = true;
+        plan.archiveEnd = end_time;
+        return plan;
+    }
+    if(split.answeredWithoutWatermark)
+    {
+        // an empty range has nothing to read, and the archive reading request
+        // refuses start >= end
+        plan.archiveNeeded = (start_time < end_time);
         plan.archiveEnd = end_time;
         return plan;
     }

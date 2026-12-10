@@ -566,10 +566,13 @@ protected:
                                                                    chl::rpc::RpcDeadline::after(kDeadline),
                                                                    response);
         EXPECT_NE(agent, nullptr);
+        lastAgent = agent;
         archiveEnd = 0;
+        archiveRequests = 0;
         while(auto* request = data->requests.popReadingRequest())
         {
             archiveEnd = request->endTime;
+            ++archiveRequests;
             delete request;
         }
         return response;
@@ -579,6 +582,8 @@ protected:
     chl::PlaybackService* service = nullptr;
     // end of the archive read the last prepare() queued; 0 for none
     uint64_t archiveEnd = 0;
+    std::size_t archiveRequests = 0;
+    chl::QueryResponseAgent* lastAgent = nullptr;
     std::unique_ptr<tl::engine> silentEngine;
     std::unique_ptr<HungKeeper> silentKeeper;
     std::unique_ptr<OtherKeeper> otherKeeper;
@@ -628,6 +633,24 @@ TEST_P(PlaybackCoverage, KeeperWithoutAWatermarkReadsTheArchiveOverTheWholeRange
     // the chunk was never confirmed written, so the keeper still serves it
     ASSERT_EQ(response->events.size(), 1u);
     EXPECT_EQ(response->events[0].time(), 150u);
+}
+
+// ReplayStory [100, 100) has nothing to read. The keeper has heard no
+// watermark, but an archive request for an empty range would be refused and
+// answered short, so none is queued: the reply is ready at once and complete,
+// and the client gets CL_SUCCESS with no events.
+TEST_P(PlaybackCoverage, EmptyRangeWithAKeeperWithoutAWatermarkQueuesNoArchiveRead)
+{
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+
+    auto response = prepare(1, 100, 100);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(archiveRequests, 0u);
+    ASSERT_NE(lastAgent, nullptr);
+    auto ready = lastAgent->takeReady(1);
+    ASSERT_NE(ready, nullptr); // nothing left to wait for
+    EXPECT_TRUE(ready->complete);
+    EXPECT_TRUE(ready->events.empty());
 }
 
 TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)

@@ -166,7 +166,13 @@ struct ReplayOutcome
     // every keeper answered and one reports known_W 0: the whole range is
     // read from the archive though no keeper failed
     bool answeredWithoutWatermark = false;
+    // every keeper answered and none truncated its reply
+    bool answeredInFull = false;
     chl::ReplayPlan plan;
+    // the reply's complete once the archive read is done: the reading agent
+    // refuses a request ArchiveReadingRequest::is_valid rejects (start 0, or
+    // start >= end) and answers it short, which clears complete
+    bool complete = false;
     // the reply's events: the hot events and what the archive read returned
     std::set<EventSequence> reply;
 };
@@ -213,9 +219,12 @@ ReplayOutcome replay(StoryModel const& story, uint64_t start, uint64_t end)
     auto split = chl::splitHotRange(hot, start, end);
     outcome.boundary = split.boundary;
     outcome.answeredWithoutWatermark = all_answered && split.answeredWithoutWatermark;
+    outcome.answeredInFull = all_answered && !any_truncated;
     outcome.plan = chl::planReplay(split, start, end, all_answered, any_truncated);
+    bool const archive_refused = outcome.plan.archiveNeeded && !(start > 0 && start < outcome.plan.archiveEnd);
+    outcome.complete = outcome.plan.complete && !archive_refused;
     for(auto const& log_event: split.hotEvents) { outcome.reply.insert(keyOf(log_event)); }
-    if(outcome.plan.archiveNeeded)
+    if(outcome.plan.archiveNeeded && !archive_refused)
     {
         for(auto const& log_event: story.archive)
         {
@@ -289,6 +298,8 @@ ReplayOutcome replayAndCheck(StoryModel const& story, uint64_t start = kStart, u
     auto missed = missedBelowBound(story, start, end, outcome);
     EXPECT_TRUE(missed.empty()) << "bound " << outcome.coverage.bound << ", complete_through "
                                 << outcome.coverage.complete_through << ", missed" << describe(missed);
+    // a reply every keeper answered in full is complete
+    EXPECT_TRUE(!outcome.answeredInFull || outcome.complete);
     return outcome;
 }
 
@@ -822,8 +833,10 @@ TEST(ReplayCoverage, KeeperHoldingNothingWithoutAWatermarkReadsTheArchiveOverThe
 // watermark it knew, and with a claim it holds nothing unsealed below
 // final_below. A restarted keeper that has taken a lower watermark from a
 // restarted grapher is left out: a keeper and its grapher restarting together
-// is a documented limit (HotRangeSplit.h). No event held anywhere at or below
-// the story bound may be missing from the reply.
+// is a documented limit (HotRangeSplit.h). Some ranges are empty. No event
+// held anywhere at or below the story bound may be missing from the reply,
+// and a reply every keeper answered in full must be complete: the model's
+// archive read refuses an empty request as the reading agent does.
 TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
 {
     constexpr int kIterations = 20000;
@@ -838,7 +851,8 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
     {
         StoryModel story;
         uint64_t const start = uniform(1, 60);
-        uint64_t const end = uniform(start, 140);
+        // empty ranges too: ReplayStory refuses neither equal endpoints
+        uint64_t const end = chance(0.03) ? start : uniform(start, 140);
         std::size_t const keeper_count = chance(0.03) ? 0 : uniform(1, 4);
         std::map<chl::ClientId, chl::chrono_index> next_index;
         for(std::size_t k = 0; k < keeper_count; ++k)
@@ -927,13 +941,15 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
                 coverage.complete_through == std::min(coverage.bound.time, end) && !coverage.holding_back.empty() &&
                 std::none_of(coverage.holding_back.begin(),
                              coverage.holding_back.end(),
-                             [](chl::HoldingBack const& entry) { return entry.reason == HoldingBackReason::NONE; });
+                             [](chl::HoldingBack const& entry) { return entry.reason == HoldingBackReason::NONE; }) &&
+                (!outcome.answeredInFull || outcome.complete);
         if(!missed.empty() || !consistent)
         {
             ++failures;
             ADD_FAILURE() << "iteration " << iteration << ": range " << start << "-" << end << ", bound "
                           << coverage.bound << ", complete_through " << coverage.complete_through << ", holding back ["
-                          << join(describe(coverage.holding_back)) << "], missed" << describe(missed);
+                          << join(describe(coverage.holding_back)) << "], complete " << outcome.complete << ", missed"
+                          << describe(missed);
         }
         for(auto const& entry: coverage.holding_back) { seen[chl::holdingBackReasonName(entry.reason)]++; }
         if(coverage.bound.has_id)
@@ -952,6 +968,10 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
         {
             seen["whole range for known_W 0"]++;
         }
+        if(outcome.answeredWithoutWatermark && start >= end)
+        {
+            seen["empty range for known_W 0"]++;
+        }
     }
     // every case came up
     for(char const* name: {"no_answer",
@@ -964,7 +984,8 @@ TEST(ReplayCoverage, NoEventAtOrBelowTheStoryBoundIsMissingFromTheReply)
                            "claims part of the range",
                            "restarted keeper",
                            "archive read past B",
-                           "whole range for known_W 0"})
+                           "whole range for known_W 0",
+                           "empty range for known_W 0"})
     {
         EXPECT_GT(seen[name], 50) << name;
     }
