@@ -83,6 +83,7 @@ namespace
 {
 constexpr uint16_t kLiveKeeperProvider = 21;
 constexpr uint16_t kHungKeeperProvider = 22;
+constexpr uint16_t kOtherKeeperProvider = 23;
 constexpr chl::StoryId kStory = 5;
 constexpr std::chrono::milliseconds kDeadline{300};
 constexpr std::chrono::seconds kHang{3};
@@ -152,6 +153,34 @@ public:
     }
 
     std::atomic<bool> released{false};
+    std::atomic<int> active{0}, replies{0};
+};
+
+// A second keeper provider that answers every story_range_fetch at once with
+// a claim of 300 and one unconfirmed event of its own at 160, so its reply
+// differs from the live keeper's (a claim of 200 and an event at 150).
+class OtherKeeper: public tl::provider<OtherKeeper>
+{
+public:
+    OtherKeeper(tl::engine& engine, uint16_t provider_id)
+        : tl::provider<OtherKeeper>(engine, provider_id)
+    {
+        define("story_range_fetch", &OtherKeeper::story_range_fetch);
+    }
+
+    void story_range_fetch(tl::request const& request, chl::StoryId const& story, uint64_t, uint64_t, uint64_t)
+    {
+        active++;
+        chl::HotRangeResponse response;
+        response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
+        response.hot_floor = 160;
+        response.final_below = 300;
+        response.frontier_state = chl::FrontierState::CLAIM;
+        request.respond(response);
+        replies++;
+        active--;
+    }
+
     std::atomic<int> active{0}, replies{0};
 };
 
@@ -488,6 +517,12 @@ protected:
             silentKeeper->released = true;
             while(silentKeeper->active > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
         }
+        if(otherKeeper)
+        {
+            while(otherKeeper->active > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+            // a provider goes before the engine it is registered with
+            otherKeeper.reset();
+        }
         KeeperHotFetch::TearDown();
         silentKeeper.reset();
         if(silentEngine)
@@ -544,6 +579,7 @@ protected:
     uint64_t archiveEnd = 0;
     std::unique_ptr<tl::engine> silentEngine;
     std::unique_ptr<HungKeeper> silentKeeper;
+    std::unique_ptr<OtherKeeper> otherKeeper;
 };
 
 TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
@@ -604,6 +640,59 @@ TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
     EXPECT_EQ(response->holding_back[0].keeper, addressAt(portOf(*silentEngine)));
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
     // the live keeper's event is in the reply all the same
+    ASSERT_EQ(response->events.size(), 1u);
+    EXPECT_EQ(response->events[0].time(), 150u);
+}
+
+// Two keeper providers at one address, provider ids 21 and 23 on one engine:
+// each roster slot gets its own provider's reply and bound, whichever slot
+// the player reaches first.
+TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselves)
+{
+    otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), keeperServiceId(kOtherKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(otherKeeper->replies.load(), 1);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(response->complete_through, 200u); // the live keeper's claim; the other's is 300
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+    ASSERT_EQ(response->events.size(), 2u);
+    EXPECT_EQ(response->events[0].time(), 150u);
+    EXPECT_EQ(response->events[1].time(), 160u);
+}
+
+TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselvesInTheOtherOrder)
+{
+    otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kOtherKeeperProvider), keeperServiceId(kLiveKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(otherKeeper->replies.load(), 1);
+    EXPECT_EQ(response->complete_through, 200u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+    ASSERT_EQ(response->events.size(), 2u);
+    EXPECT_EQ(response->events[0].time(), 150u);
+    EXPECT_EQ(response->events[1].time(), 160u);
+}
+
+// A provider at the live keeper's address that holds every fetch does not
+// answer, and the live keeper's reply must not stand in for it.
+TEST_P(PlaybackCoverage, KeeperAtOneAddressThatDoesNotAnswerIsNotCoveredByAnother)
+{
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), keeperServiceId(kHungKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(hungKeeper->active.load(), 1); // the fetch reached it
+    EXPECT_FALSE(response->complete);
+    EXPECT_EQ(response->complete_through, 0u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
     ASSERT_EQ(response->events.size(), 1u);
     EXPECT_EQ(response->events[0].time(), 150u);
 }

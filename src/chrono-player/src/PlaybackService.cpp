@@ -70,9 +70,14 @@ chronolog::PlaybackService::~PlaybackService()
 
 chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(chl::ServiceId const& keeper_service_id)
 {
+    // a client is bound to the provider id of the ServiceId it was made for
+    KeeperServiceKey const key{keeper_service_id.getProtocol(),
+                               keeper_service_id.getIPaddr(),
+                               keeper_service_id.getPort(),
+                               keeper_service_id.getProviderId()};
     {
         std::lock_guard<std::mutex> lock(hotFetchMutex);
-        auto client_iter = hotFetchClients.find(keeper_service_id.get_service_endpoint());
+        auto client_iter = hotFetchClients.find(key);
         if(client_iter != hotFetchClients.end())
         {
             return client_iter->second;
@@ -88,7 +93,7 @@ chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(c
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(hotFetchMutex);
-    auto emplaced = hotFetchClients.emplace(keeper_service_id.get_service_endpoint(), client);
+    auto emplaced = hotFetchClients.emplace(key, client);
     if(!emplaced.second)
     {
         // another thread won the race; keep the cached one
