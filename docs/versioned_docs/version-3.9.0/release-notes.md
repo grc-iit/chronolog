@@ -2,54 +2,41 @@
 title: "Release notes"
 ---
 
-# ChronoLog 3.8.0
+# ChronoLog 3.9.0
 
-## Events outside the ingest window are refused
+## A range read reports how far it is complete
 
-A ChronoKeeper now refuses an event whose timestamp is more than `ingest_late_bound_secs` (5 s) behind
-its clock, with `CL_ERR_EVENT_TOO_LATE` (-14), or more than `ingest_early_bound_secs` (30 s) ahead of
-it, with `CL_ERR_EVENT_TOO_EARLY` (-15). The refused attempt stores nothing and the client does not retry. This covers
-accepted and durable writes; for a retried durable write, see the error codes page. Up to 3.7.0 a late event got `CL_SUCCESS` and could be dropped or put in
-a recovery chunk.
+A replay reply now carries `complete_through` and `holding_back` after `complete`.
+`complete_through` is the time below which every event of `[start, complete_through)` that will ever
+be readable is in the reply: every event a keeper admitted and still holds, or that the archive has,
+and no keeper will admit another below it. It is clamped to the call's end. `holding_back` names
+each keeper that holds that time where it is, with a reason (`no_answer`, `mode_off`,
+`restart_gate`, `no_roster`, `archive_unreadable`, `claim`, `truncated`). A failed archive read caps
+the value at the replay's start.
 
-In `reject` mode a keeper's periodic sealing pass also seals a chunk once no older event can still
-arrive: about 15 s after the chunk starts with the template, instead of 25 s. A released story stays on its keepers for about 35 s.
+`Client::ReplayStory` gains an overload that fills a `ReplayInfo` with the status, `complete_through`
+and `holding_back`. The two older overloads keep their signatures and their status codes. When every
+keeper answered and one reports no persisted watermark, those overloads also return archived events
+a restarted keeper had freed, which a 3.8.0 player could miss while still returning `CL_SUCCESS`.
 
-Before upgrading:
+Python `Client.ReplayStoryInfo` returns `(status, EventList, complete_through, holding_back)`, and
+`holding_back` is a list of `(keeper, HoldingBackReason)`. The example is
+[Replay with coverage](client/python/examples.md#replay-with-coverage-replaystoryinfo).
 
-- Synchronize the clocks of all service and client hosts. A client more than 5 s behind a keeper has
-  every event refused. `deploy_cluster.sh --start` warns about unsynchronized hosts.
-- Handle -14 and -15 where your application checks write results.
-- Review settings that depend on `acceptance_window_secs` on the keeper: with `reject` the keeper's
-  sealing pass no longer uses it, and it is only a minimum wait before a story's pipeline retires,
-  such as after the story stops.
+The player keeps the union of every keeper roster a story has been given, and does not drop a keeper
+while the player process runs. A replay asks every keeper in that union.
 
-The default applies to configurations without the new keys. Set `ingest_window_mode` to `off` in
-`chrono_keeper.DataStoreInternals` to keep the 3.7.0 behaviour.
+`CLIENT_PROTOCOL_VERSION` is 5. A 3.9.0 visor rejects an older client at `Connect` with
+`CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers,
+graphers, players and clients together, and install the Python client built with them. No error code
+was added.
 
-See [Ingest Window](user-guide/architecture/chronokeeper.md#ingest-window) and
-[the error codes](client/cpp/error-codes.md#ingest-window-codes).
+`StoryHandle::playback` is unchanged.
 
-## Keepers report a sealed frontier
+Limits, including a keeper that joins with a lagging clock or a larger late bound, a departed keeper
+that stays in the union, the whole-range archive read after a keeper restart, and a keeper
+restarting with its grapher, are in
+[Limits of a range read](user-guide/architecture/chronoplayer.md#limits-of-a-range-read).
 
-Each reply to a replay range fetch now carries `final_below`: every event of the story in the fetched
-range below it, that the keeper holds or will hold, is in the reply or already visible in the archive.
-It never decreases while the keeper runs, keeps rising after the story is released, and is 0 when the
-keeper makes no claim. A reply cut short by the fetch's event limit keeps the value, and its claim
-covers only events up to the last one it served, in event order. The reply also carries
-`frontier_state`: `claim`, or why there is none (`mode_off` for `ingest_window_mode` `off`,
-`restart_gate` for the restart gate after a keeper starts, `none` otherwise). It is not a durability
-promise: a keeper crash still loses accepted events of chunks ChronoGrapher has not confirmed.
-ChronoPlayer does not use the values yet.
-
-With the WAL on and `ingest_window_mode` `reject`, a keeper also keeps a floor reservation in
-`<wal dir>/admission_floor`. About once a second it checks, and when its clock-derived floor (its clock
-minus `ingest_late_bound_secs`, or 0 if the clock reads less) plus 2 s is higher than the reservation
-in force, it tries to save that value; a failed save leaves the previous reservation in force (see
-[the rule](user-guide/architecture/keeper-wal.md#floor-reservation)). A keeper restarted with a valid
-file admits nothing below the saved reservation, even with its clock stepped back.
-
-The two fields change the `story_range_fetch` reply, so upgrade keepers and players together.
-
-See [Sealed Frontier](user-guide/architecture/chronokeeper.md#sealed-frontier) and
-[Floor reservation](user-guide/architecture/keeper-wal.md#floor-reservation).
+See [ReplayInfo](client/cpp/api.md#replayinfo) and
+[Range reads](user-guide/architecture/chronoplayer.md#range-reads).
