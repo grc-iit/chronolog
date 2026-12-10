@@ -364,6 +364,7 @@ TEST_F(ArchiveRequestReplyTail, BoundedReadStopsAtMaxEventsAndNextIsTheStopPoint
     EXPECT_EQ(response->next, chl::TailPosition::FromTime(2 * NS));
     EXPECT_FALSE(response->next.has_id);
     EXPECT_EQ(response->frontier, 10 * NS);
+    EXPECT_EQ(response->status, chl::CL_SUCCESS);
     EXPECT_TRUE(response->complete);
     EXPECT_TRUE(response->holding_back.empty());
 
@@ -432,6 +433,7 @@ TEST_F(ArchiveRequestReplyTail, ArchiveFailureHoldsTheTailAtItsPosition)
     EXPECT_EQ(response->next, after);
     EXPECT_TRUE(response->next.has_id);
     EXPECT_EQ(response->frontier, 10 * NS);
+    EXPECT_EQ(response->status, chl::CL_SUCCESS); // a stall is not an error
     EXPECT_TRUE(response->complete);
     ASSERT_EQ(response->holding_back.size(), 2u);
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
