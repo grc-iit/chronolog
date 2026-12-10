@@ -51,13 +51,14 @@ def rpc_from(block, protocol, ip, port, provider):
 
 
 def confs_from(args, py_chronolog_client):
-    protocol, visor_ip, visor_port, visor_provider = (
+    visor_protocol, visor_ip, visor_port, visor_provider = (
         args.protocol,
         args.visor_ip,
         args.visor_port,
         args.visor_provider,
     )
-    query_ip, query_port, query_provider = (
+    query_protocol, query_ip, query_port, query_provider = (
+        args.protocol,
         args.query_ip,
         args.query_port,
         args.query_provider,
@@ -65,35 +66,35 @@ def confs_from(args, py_chronolog_client):
     if args.config:
         with open(args.config) as conf_file:
             client = json.load(conf_file)["chrono_client"]
-        protocol, visor_ip, visor_port, visor_provider = rpc_from(
+        visor_protocol, visor_ip, visor_port, visor_provider = rpc_from(
             client["VisorClientPortalService"],
-            protocol,
+            visor_protocol,
             visor_ip,
             visor_port,
             visor_provider,
         )
-        protocol, query_ip, query_port, query_provider = rpc_from(
+        query_protocol, query_ip, query_port, query_provider = rpc_from(
             client["ClientQueryService"],
-            protocol,
+            query_protocol,
             query_ip,
             query_port,
             query_provider,
         )
     print(
         " connecting to ChronoVisor at {}://{}:{}@{}".format(
-            protocol, visor_ip, visor_port, visor_provider
+            visor_protocol, visor_ip, visor_port, visor_provider
         )
     )
     print(
         " query service at {}://{}:{}@{}".format(
-            protocol, query_ip, query_port, query_provider
+            query_protocol, query_ip, query_port, query_provider
         )
     )
     portal = py_chronolog_client.ClientPortalServiceConf(
-        protocol, visor_ip, visor_port, visor_provider
+        visor_protocol, visor_ip, visor_port, visor_provider
     )
     query = py_chronolog_client.ClientQueryServiceConf(
-        protocol, query_ip, query_port, query_provider
+        query_protocol, query_ip, query_port, query_provider
     )
     return portal, query
 

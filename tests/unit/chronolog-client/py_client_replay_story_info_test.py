@@ -145,6 +145,8 @@ def check_reason_enum():
         check(name in repr(reason), "HoldingBackReason.%s prints as %r" % (name, reason))
     doc = m.Client.ReplayStoryInfo.__doc__ or ""
     check("EventList" in doc, "ReplayStoryInfo signature does not name EventList:\n%s" % doc)
+    check("HoldingBackReason" in doc,
+          "ReplayStoryInfo signature does not name HoldingBackReason:\n%s" % doc)
 
 
 def main():
