@@ -32,7 +32,7 @@ void yieldForSlot()
 bool configureKeeperTestClockOffset(std::optional<int64_t>& seconds)
 {
     seconds.reset();
-    auto const* value = std::getenv(keeperTestClockOffsetEnv);
+    auto const* value = std::getenv(KEEPER_TEST_CLOCK_OFFSET_ENV);
     if(!value)
     {
         testClockOffsetSeconds.store(0, std::memory_order_relaxed);

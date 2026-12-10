@@ -407,12 +407,12 @@ int main(int argc, char** argv)
     std::optional<int64_t> testClockOffset;
     if(!chl::configureKeeperTestClockOffset(testClockOffset))
     {
-        LOG_ERROR("[ChronoKeeperInstance] {} must be a signed integer in seconds", chl::keeperTestClockOffsetEnv);
+        LOG_ERROR("[ChronoKeeperInstance] {} must be a signed integer in seconds", chl::KEEPER_TEST_CLOCK_OFFSET_ENV);
         return 1;
     }
     if(testClockOffset)
         LOG_WARNING("[ChronoKeeperInstance] {} is set. Shifting the keeper ingest clock by {} s.",
-                    chl::keeperTestClockOffsetEnv,
+                    chl::KEEPER_TEST_CLOCK_OFFSET_ENV,
                     *testClockOffset);
     auto publisher = rpc::LifecyclePublisher::Create(config);
     rpc::LifecycleRecord lifecycle;

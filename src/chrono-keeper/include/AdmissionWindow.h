@@ -15,7 +15,7 @@
 namespace chronolog
 {
 
-inline constexpr char keeperTestClockOffsetEnv[] = "CHRONOLOG_KEEPER_TEST_CLOCK_OFFSET_SECS";
+inline constexpr char KEEPER_TEST_CLOCK_OFFSET_ENV[] = "CHRONOLOG_KEEPER_TEST_CLOCK_OFFSET_SECS";
 // Read once at keeper startup. An unset variable leaves seconds empty.
 bool configureKeeperTestClockOffset(std::optional<int64_t>& seconds);
 uint64_t keeperWallTimeNs();
