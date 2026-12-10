@@ -403,6 +403,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
         for(size_t i = 0; i < clients.size(); ++i)
             pending.emplace_back(
                     clients[i],
+                    // No start identity: a replay still fetches the whole [start, end).
                     clients[i]->fetchRangeAsync(std::move(reserved[i]),
                                                 story,
                                                 start,

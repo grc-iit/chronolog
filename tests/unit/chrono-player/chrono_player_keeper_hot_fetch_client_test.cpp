@@ -135,7 +135,12 @@ public:
         define("story_range_fetch", &HungKeeper::story_range_fetch);
     }
 
-    void story_range_fetch(tl::request const& request, chl::StoryId const&, uint64_t, uint64_t, uint64_t)
+    void story_range_fetch(tl::request const& request,
+                           chl::StoryId const&,
+                           uint64_t,
+                           uint64_t,
+                           uint64_t,
+                           chl::TailPosition const&)
     {
         active++;
         auto const until = std::chrono::steady_clock::now() + kHang;
@@ -168,7 +173,12 @@ public:
         define("story_range_fetch", &OtherKeeper::story_range_fetch);
     }
 
-    void story_range_fetch(tl::request const& request, chl::StoryId const& story, uint64_t, uint64_t, uint64_t)
+    void story_range_fetch(tl::request const& request,
+                           chl::StoryId const& story,
+                           uint64_t,
+                           uint64_t,
+                           uint64_t,
+                           chl::TailPosition const&)
     {
         active++;
         // counted before the reply goes out, so a player that has the reply
@@ -291,6 +301,50 @@ TEST_P(KeeperHotFetch, LiveKeeperReturnsItsRetainedRange)
     EXPECT_TRUE(truncated.unconfirmed_events.empty());
     EXPECT_EQ(truncated.final_below, 200u);
     EXPECT_EQ(truncated.frontier_state, chl::FrontierState::CLAIM);
+}
+
+// The live keeper holds several events at time 150. A fetch that names the
+// first one returns from the next, over the real story_range_fetch RPC, and
+// a truncated reply still carries the keeper's claim.
+TEST_P(KeeperHotFetch, StartIdentityOverTheRealRpcReturnsTheNextEvent)
+{
+    auto* chunk = new chl::StoryChunk("chron", "story", kStory, 150, 152);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 150, 1, 1, "next-index")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 150, 2, 0, "next-client")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 151, 1, 0, "next-time")), 1);
+    retentionStore.ingestSealedChunk(kStory, chunk);
+
+    liveClient = clientOf(kLiveKeeperProvider);
+    ASSERT_NE(liveClient, nullptr);
+
+    chl::TailPosition const after = chl::TailPosition::After(chl::Event(150, 1, 0, "event"));
+    chl::HotRangeResponse response = liveClient->fetchRange(kStory, 0, 1000, 100, after);
+    EXPECT_TRUE(response.answered);
+    EXPECT_FALSE(response.truncated);
+    EXPECT_TRUE(response.events.empty());
+    ASSERT_EQ(response.unconfirmed_events.size(), 3u);
+    EXPECT_EQ(response.unconfirmed_events[0].getRecord(), "next-index");
+    EXPECT_EQ(response.unconfirmed_events[0].getClientId(), 1u);
+    EXPECT_EQ(response.unconfirmed_events[0].index(), 1u);
+    EXPECT_EQ(response.unconfirmed_events[1].getRecord(), "next-client");
+    EXPECT_EQ(response.unconfirmed_events[2].getRecord(), "next-time");
+    EXPECT_EQ(response.final_below, 200u);
+    EXPECT_EQ(response.frontier_state, chl::FrontierState::CLAIM);
+
+    chl::HotRangeResponse truncated = liveClient->fetchRange(kStory, 0, 1000, 1, after);
+    EXPECT_TRUE(truncated.answered);
+    EXPECT_TRUE(truncated.truncated);
+    ASSERT_EQ(truncated.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(truncated.unconfirmed_events[0].getRecord(), "next-index");
+    EXPECT_EQ(truncated.final_below, 200u);
+    EXPECT_EQ(truncated.frontier_state, chl::FrontierState::CLAIM);
+
+    // no identity: the event the identity names is still served
+    chl::HotRangeResponse full = liveClient->fetchRange(kStory, 0, 1000, 100);
+    ASSERT_EQ(full.unconfirmed_events.size(), 4u);
+    EXPECT_EQ(full.unconfirmed_events.front().getClientId(), 1u);
+    EXPECT_EQ(full.unconfirmed_events.front().index(), 0u);
+    EXPECT_FALSE(full.truncated);
 }
 
 // Two replays can race to create the client of one keeper; the player keeps one
@@ -605,6 +659,37 @@ TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
     EXPECT_EQ(response->complete_through, 180u);
     ASSERT_EQ(response->holding_back.size(), 1u);
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+}
+
+// A replay sends no start identity, so it still returns the event a fetch
+// that names that event would skip. The keeper call is the real RPC.
+TEST_P(PlaybackCoverage, ReplayReturnsTheEventAStartIdentitySkips)
+{
+    auto* chunk = new chl::StoryChunk("chron", "story", kStory, 150, 152);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 150, 2, 0, "later-client")), 1);
+    retentionStore.ingestSealedChunk(kStory, chunk);
+    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(response->events.size(), 2u);
+    EXPECT_EQ(response->events[0].time(), 150u);
+    EXPECT_EQ(response->events[0].client_id(), 1u);
+    EXPECT_EQ(response->events[0].index(), 0u);
+    EXPECT_EQ(response->events[1].time(), 150u);
+    EXPECT_EQ(response->events[1].client_id(), 2u);
+    EXPECT_EQ(response->events[1].index(), 0u);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(response->complete_through, 200u);
+
+    liveClient = clientOf(kLiveKeeperProvider);
+    ASSERT_NE(liveClient, nullptr);
+    chl::HotRangeResponse skipped =
+            liveClient->fetchRange(kStory, 0, 1000, 100, chl::TailPosition::After(chl::Event(150, 1, 0, "event")));
+    EXPECT_TRUE(skipped.answered);
+    ASSERT_EQ(skipped.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(skipped.unconfirmed_events[0].getClientId(), 2u);
+    EXPECT_EQ(skipped.unconfirmed_events[0].getRecord(), "later-client");
 }
 
 // The live keeper has heard no watermark for the story (known_W 0), so the

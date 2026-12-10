@@ -137,6 +137,7 @@
 
 #include <ClientConfiguration.h>
 #include <HotRangeResponse.h>
+#include <TailPosition.h>
 #include <chronolog_types.h>
 #include <thallium/serialization/stl/string.hpp>
 #include <ServiceId.h>
@@ -502,8 +503,12 @@ int fetch_watch(std::string const& chronicle,
         std::vector<std::string> identities;
         try
         {
-            chronolog::HotRangeResponse response =
-                    rpc.on(keeper).timed(std::chrono::milliseconds(2000), story_id, range_start, range_end, max_events);
+            chronolog::HotRangeResponse response = rpc.on(keeper).timed(std::chrono::milliseconds(2000),
+                                                                        story_id,
+                                                                        range_start,
+                                                                        range_end,
+                                                                        max_events,
+                                                                        chronolog::TailPosition{});
             for(auto const* part: {&response.events, &response.unconfirmed_events})
             {
                 for(auto const& event: *part)
