@@ -592,6 +592,47 @@ TEST(StoryTail, ReturnsAtOnceWithEventsAndAdvancesPosition)
     EXPECT_LT(elapsed, std::chrono::milliseconds(200));
 }
 
+TEST(StoryTail, HugeMaxWaitKeepsCallingWhileNextMovesBelowFrontier)
+{
+    // The first reply has no events and moves next below the frontier, so
+    // next() calls again only if the deadline is still ahead. A max_wait
+    // that overflowed the deadline into the past would return after it.
+    int calls = 0;
+    auto const resumed = TailPosition::After(oneEvent(20, 0, "a"));
+    auto tail = StoryTailTestAccess::open(
+            [&](TailPosition const& after, std::size_t, std::vector<Event>& events, TailInfo& info)
+            {
+                ++calls;
+                info.status = CL_SUCCESS;
+                info.frontier = 100;
+                if(calls == 1)
+                {
+                    EXPECT_EQ(after, TailPosition::FromTime(5));
+                    info.next = TailPosition::FromTime(10);
+                    return CL_SUCCESS;
+                }
+                EXPECT_EQ(after, TailPosition::FromTime(10));
+                events.push_back(oneEvent(20, 0, "a"));
+                info.next = resumed;
+                return CL_SUCCESS;
+            },
+            TailPosition::FromTime(5),
+            7,
+            std::chrono::seconds(1));
+
+    std::vector<Event> events;
+    auto const started = std::chrono::steady_clock::now();
+    int const status = tail->next(events, std::chrono::milliseconds::max());
+    auto const elapsed = std::chrono::steady_clock::now() - started;
+
+    EXPECT_EQ(status, CL_SUCCESS);
+    EXPECT_EQ(calls, 2);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].log_record(), "a");
+    EXPECT_EQ(tail->position(), resumed);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(200));
+}
+
 TEST(StoryTail, CallsAgainAtOnceWhileNextMovedAndStillBelowFrontier)
 {
     int calls = 0;

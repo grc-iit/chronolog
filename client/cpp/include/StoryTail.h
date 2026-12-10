@@ -44,6 +44,10 @@ struct StoryTailTestAccess;
 // CL_ERR_RPC_CAPACITY, next() returns CL_ERR_RPC_CAPACITY. An in-flight
 // TailStory is not cancelled; it keeps the replay budget.
 //
+// A max_wait that would put the deadline past the steady clock's maximum
+// is saturated there. next() waits until that maximum instead of
+// overflowing the addition. A negative or zero max_wait does not wait.
+//
 // max_events defaults to 4096. The player still clamps a call to
 // [1, 262144]; 0 is refused by TailStory. The poll interval defaults to 1s.
 // An interval below 1ms is raised to 1ms, so a stall cannot busy-loop.

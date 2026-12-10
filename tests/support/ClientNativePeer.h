@@ -100,6 +100,12 @@ struct PeerState
     std::atomic<bool> tailHoldResponse{false};
     std::atomic<bool> tailDropResponse{false};
     std::atomic<bool> tailBadAck{false};
+    // Milliseconds the bulk response waits after the ACK.
+    std::atomic<unsigned> tailReplyDelayMs{0};
+    // While above zero, a call takes one and its response has no events
+    // and next = FromTime(tailEmptyNextTime).
+    std::atomic<unsigned> tailEmptyReplies{0};
+    std::atomic<uint64_t> tailEmptyNextTime{0};
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<int>::is_always_lock_free);
