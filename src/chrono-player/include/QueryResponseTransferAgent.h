@@ -7,8 +7,17 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 namespace chronolog
 {
+// What a tail's cut needs once its archive read is in (TailCut.h), kept with
+// the pending response; the keepers' events wait in the response.
+struct TailQueryState
+{
+    TailPosition after;
+    uint32_t max_events = 0;
+    EventOrderPoint story_bound;
+};
 class QueryResponseAgent
 {
 public:
@@ -26,8 +35,10 @@ public:
     // Unreserved raw records cannot create retained payload state. Production
     // uses the owned overload under the whole-query admission below.
     int stashQueryResponseRecord(ClientQueryId const&, PlaybackQueryResponse*, bool) { return CL_ERR_RPC_CAPACITY; }
-    int
-    addArchivedEventsToQueryResponse(ClientQueryId const&, std::list<StoryChunk*> const&, int read_status = CL_SUCCESS);
+    int addArchivedEventsToQueryResponse(ClientQueryId const&,
+                                         std::list<StoryChunk*> const&,
+                                         int read_status = CL_SUCCESS,
+                                         uint64_t stop_point = 0);
     void drainQueryResponses() {}
     void startResponseThreads(int) {}
     void stopResponseThreads() {}
@@ -43,6 +54,7 @@ private:
     // tests/unit/chrono-player: stashes a response as PlaybackService does.
     friend struct QueryResponseAgentTestAccess;
     int stashOwnedQueryResponse(ClientQueryId, std::shared_ptr<PlaybackQueryResponse> const&, bool, chrono_time start);
+    int stashOwnedTailResponse(ClientQueryId, std::shared_ptr<PlaybackQueryResponse> const&, TailQueryState const&);
     QueryResponseAgent(std::shared_ptr<PlaybackRpcOwner> owner, ServiceId route)
         : owner_(owner)
         , route_(std::move(route))
@@ -54,6 +66,8 @@ private:
         // Replay start time kept with the pending response (not on the wire)
         // so an archive failure can cap complete_through at start.
         chrono_time start = 0;
+        // set for a tail: its archive part ends in the cut, not a merge
+        std::optional<TailQueryState> tail;
     };
     std::weak_ptr<PlaybackRpcOwner> owner_;
     ServiceId route_;

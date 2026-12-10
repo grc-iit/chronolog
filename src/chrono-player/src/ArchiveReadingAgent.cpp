@@ -68,35 +68,59 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
 
         std::list<chl::StoryChunk*> listOfChunks;
 
-        int const read_status = theReadingAgent.readArchivedStory(readingRequest->chronicleName,
-                                                                  readingRequest->storyName,
-                                                                  readingRequest->startTime,
-                                                                  readingRequest->endTime,
-                                                                  listOfChunks);
+        // A tail's read stops once the events after its position reach its
+        // max_events, at the start of the first file it did not read; a
+        // replay reads every file in the range.
+        int read_status = chl::CL_SUCCESS;
+        uint64_t stop_point = 0;
+        if(readingRequest->bound)
+        {
+            auto const bounded = theReadingAgent.readArchivedStoryBounded(readingRequest->chronicleName,
+                                                                          readingRequest->storyName,
+                                                                          readingRequest->startTime,
+                                                                          readingRequest->endTime,
+                                                                          listOfChunks,
+                                                                          readingRequest->bound->max_events,
+                                                                          readingRequest->bound->accept);
+            read_status = bounded.status;
+            stop_point = bounded.stop_point;
+        }
+        else
+        {
+            read_status = theReadingAgent.readArchivedStory(readingRequest->chronicleName,
+                                                            readingRequest->storyName,
+                                                            readingRequest->startTime,
+                                                            readingRequest->endTime,
+                                                            listOfChunks);
+        }
         if(read_status != chl::CL_SUCCESS)
         {
             // the response still goes out; it is short by whatever those files held
             LOG_WARNING("[ReadingAgent] archive read for query {} Chronicle={}, Story={} failed on at least one file "
-                        "({}); the replay is missing its events",
+                        "({}); a replay is missing its events, a tail holds at its position",
                         readingRequest->queryId,
                         readingRequest->chronicleName,
                         readingRequest->storyName,
                         read_status);
         }
 
-        LOG_DEBUG("[ReadingAgent] Read {} StoryChunks for query {} Chronicle={}, Story={}, TimeRange=[{}, {})",
+        LOG_DEBUG("[ReadingAgent] Read {} StoryChunks for query {} Chronicle={}, Story={}, TimeRange=[{}, {}) "
+                  "bounded {} stop_point {}",
                   listOfChunks.size(),
                   readingRequest->queryId,
                   readingRequest->chronicleName,
                   readingRequest->storyName,
                   readingRequest->startTime,
-                  readingRequest->endTime);
+                  readingRequest->endTime,
+                  readingRequest->bound.has_value(),
+                  stop_point);
 
         // notify the queryResponseAgent that archive read is completed
         // even if no events within the query time range were found
         readingRequest->queryResponseAgent->addArchivedEventsToQueryResponse(readingRequest->queryId,
                                                                              listOfChunks,
-                                                                             read_status);
+                                                                             read_status,
+                                                                             stop_point);
 
         // in case queryResponseAgent didn't recognise the query and failed to drain listOfChunks
         // drain it here

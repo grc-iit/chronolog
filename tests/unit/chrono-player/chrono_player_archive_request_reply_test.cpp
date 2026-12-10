@@ -32,6 +32,10 @@
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
 #include <private/RpcBulkSerialization.h>
+#include <StoryChunk.h>
+#include <TailPosition.h>
+
+#include "ArchiveTestSupport.h"
 
 namespace chl = chronolog;
 namespace tl = thallium;
@@ -47,6 +51,16 @@ struct QueryResponseAgentTestAccess
                      chrono_time start)
     {
         return agent.stashOwnedQueryResponse(query, response, false, start);
+    }
+
+    // The stash PlaybackService makes for a tail whose archive read is
+    // pending: the keepers' events in response, the cut's inputs in tail.
+    static int stashTail(QueryResponseAgent& agent,
+                         ClientQueryId query,
+                         std::shared_ptr<PlaybackQueryResponse> response,
+                         TailQueryState const& tail)
+    {
+        return agent.stashOwnedTailResponse(query, response, tail);
     }
 };
 } // namespace chronolog
@@ -271,6 +285,174 @@ TEST_F(ArchiveRequestReply, SuccessfulArchiveReadLeavesCompleteThroughAndHolding
     ASSERT_EQ(response->holding_back.size(), 1u);
     EXPECT_EQ(response->holding_back[0].keeper, "ServiceId{ofi+sockets:127.0.0.1:6666:21}");
     EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+}
+
+//------------------------------------------------------------------------------
+// Tails: the archive read is bounded at the tail's max_events, and the reading
+// agent hands its stop point back with the archived events, where the cut and
+// next are made.
+
+namespace
+{
+constexpr uint64_t NS = 1000000000ULL;
+
+// A window [start_secs, end_secs) with one event per time, client 5.
+chl::StoryChunk window(uint64_t start_secs, uint64_t end_secs, std::vector<uint64_t> const& times)
+{
+    chl::StoryChunk chunk("chronicle", "story", 7, start_secs * NS, end_secs * NS);
+    uint32_t index = 0;
+    for(uint64_t const time: times) chunk.insertEvent(chl::LogEvent(7, time, 5, index++, "archived"));
+    return chunk;
+}
+
+std::vector<uint64_t> timesOf(std::vector<chl::Event> const& events)
+{
+    std::vector<uint64_t> times;
+    for(auto const& event: events) times.push_back(event.time());
+    return times;
+}
+} // namespace
+
+class ArchiveRequestReplyTail: public ArchiveRequestReply
+{
+protected:
+    void publish(chl::StoryChunk chunk) { ASSERT_FALSE(chl::test::publishWindow(archiveDir, chunk).empty()); }
+
+    // What PlaybackService does for a tail whose archive read is needed.
+    void startTail(chl::ClientQueryId query_id,
+                   chl::TailPosition const& after,
+                   uint32_t max_events,
+                   chl::EventOrderPoint const& story_bound,
+                   uint64_t end,
+                   std::vector<chl::Event> hot = {},
+                   std::vector<chl::HoldingBack> holding_back = {})
+    {
+        auto response = std::make_shared<chl::PlaybackQueryResponse>(query_id);
+        response->events = std::move(hot);
+        response->holding_back = std::move(holding_back);
+        chl::TailQueryState tail{after, max_events, story_bound};
+        ASSERT_EQ(chl::QueryResponseAgentTestAccess::stashTail(*agent, query_id, response, tail), chl::CL_SUCCESS);
+        requestQueue.pushReadingRequest(
+                new chl::ArchiveReadingRequest(agent.get(),
+                                               query_id,
+                                               "chronicle",
+                                               "story",
+                                               std::max<uint64_t>(after.time, 1),
+                                               end,
+                                               chl::ArchiveReadBound::after(after, max_events)));
+    }
+};
+
+// Three archive files of two events each and max_events 2: the read stops
+// after the first file, and the reply holds its two events and resumes at the
+// second file's start. The keeper's event above the stop point waits.
+TEST_F(ArchiveRequestReplyTail, BoundedReadStopsAtMaxEventsAndNextIsTheStopPoint)
+{
+    publish(window(1, 2, {1 * NS + 100, 1 * NS + 200}));
+    publish(window(2, 3, {2 * NS + 100, 2 * NS + 200}));
+    publish(window(3, 4, {3 * NS + 100, 3 * NS + 200}));
+
+    startTail(31,
+              chl::TailPosition::FromTime(1 * NS),
+              2,
+              chl::EventOrderPoint::atTime(10 * NS),
+              10 * NS,
+              {chl::Event(9 * NS, 2, 0, "hot")});
+    auto response = waitReady(31, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{1 * NS + 100, 1 * NS + 200}));
+    EXPECT_EQ(response->next, chl::TailPosition::FromTime(2 * NS));
+    EXPECT_FALSE(response->next.has_id);
+    EXPECT_EQ(response->frontier, 10 * NS);
+    EXPECT_TRUE(response->complete);
+    EXPECT_TRUE(response->holding_back.empty());
+
+    // the next call resumes at the stop point and reads the rest
+    startTail(32,
+              response->next,
+              10,
+              chl::EventOrderPoint::atTime(10 * NS),
+              10 * NS,
+              {chl::Event(9 * NS, 2, 0, "hot")});
+    response = waitReady(32, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(timesOf(response->events),
+              (std::vector<uint64_t>{2 * NS + 100, 2 * NS + 200, 3 * NS + 100, 3 * NS + 200, 9 * NS}));
+    EXPECT_EQ(response->next, chl::TailPosition::FromTime(10 * NS));
+}
+
+// The bound counts only events after the position: a file read whole holds
+// events at or before it, which are neither counted nor delivered.
+TEST_F(ArchiveRequestReplyTail, EventsAtOrBeforeThePositionAreNotCountedOrDelivered)
+{
+    publish(window(1, 2, {1 * NS + 100, 1 * NS + 200, 1 * NS + 300}));
+    publish(window(2, 3, {2 * NS + 100}));
+
+    // after the first event of the first file; max_events 2 takes the other two
+    auto after = chl::TailPosition::After(chl::Event(1 * NS + 100, 5, 0));
+    startTail(33, after, 2, chl::EventOrderPoint::atTime(10 * NS), 10 * NS);
+    auto response = waitReady(33, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{1 * NS + 200, 1 * NS + 300}));
+    EXPECT_EQ(response->next, chl::TailPosition::FromTime(2 * NS));
+}
+
+// A cut among the archived events of one file resumes at the last delivered
+// event's identity.
+TEST_F(ArchiveRequestReplyTail, CutInsideAFileResumesAtTheLastDeliveredEvent)
+{
+    publish(window(1, 2, {1 * NS + 100, 1 * NS + 200, 1 * NS + 300}));
+
+    startTail(34, chl::TailPosition::FromStart(), 2, chl::EventOrderPoint::atTime(10 * NS), 10 * NS);
+    auto response = waitReady(34, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{1 * NS + 100, 1 * NS + 200}));
+    EXPECT_EQ(response->next, chl::TailPosition::After(chl::Event(1 * NS + 200, 5, 1)));
+    EXPECT_TRUE(response->next.has_id);
+}
+
+// An unreadable archive holds the tail at its position: no events, not even
+// the keepers', next is the position, and the archive is named holding it
+// back after the keepers.
+TEST_F(ArchiveRequestReplyTail, ArchiveFailureHoldsTheTailAtItsPosition)
+{
+    std::filesystem::remove_all(archiveDir);
+
+    auto after = chl::TailPosition::After(chl::Event(1 * NS, 5, 3));
+    startTail(35,
+              after,
+              10,
+              chl::EventOrderPoint::atTime(10 * NS),
+              10 * NS,
+              {chl::Event(9 * NS, 2, 0, "hot")},
+              {chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM}});
+    auto response = waitReady(35, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(response->events.empty());
+    EXPECT_EQ(response->next, after);
+    EXPECT_TRUE(response->next.has_id);
+    EXPECT_EQ(response->frontier, 10 * NS);
+    EXPECT_TRUE(response->complete);
+    ASSERT_EQ(response->holding_back.size(), 2u);
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+    EXPECT_TRUE(response->holding_back[1].keeper.empty());
+    EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
+}
+
+// A replay over the same files sets no bound and reads every file, as before.
+TEST_F(ArchiveRequestReplyTail, ReplayReadsEveryFileWithNoBound)
+{
+    publish(window(1, 2, {1 * NS + 100, 1 * NS + 200}));
+    publish(window(2, 3, {2 * NS + 100, 2 * NS + 200}));
+    publish(window(3, 4, {3 * NS + 100, 3 * NS + 200}));
+
+    startArchivedQuery(36, 1 * NS, 10 * NS);
+    auto response = waitReady(36, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->events.size(), 6u);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(response->next, chl::TailPosition{});
+    EXPECT_EQ(response->frontier, 0u);
 }
 
 // Deleting one QueryResponseAgent leaves the other agents of the same engine

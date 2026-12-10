@@ -5,13 +5,37 @@
 #include <cstdint>
 #include <mutex>
 #include <deque>
+#include <functional>
+#include <optional>
 
 #include <chronolog_types.h>
+#include <EventOrder.h>
+#include <TailPosition.h>
 
 namespace chronolog
 {
 
 class QueryResponseAgent;
+
+// A tail's archive read is bounded: the reading agent reads the story's files
+// in start-time order and stops once the events accept takes reach
+// max_events (HDF5ArchiveReadingAgent::readArchivedStoryBounded), and hands
+// the point where it stopped back with the archived events. A replay's read
+// has no bound.
+struct ArchiveReadBound
+{
+    std::size_t max_events = 0;
+    std::function<bool(LogEvent const&)> accept;
+
+    // Counts the events after a tail's position.
+    static ArchiveReadBound after(TailPosition const& position, std::size_t max_events)
+    {
+        EventOrderPoint const from = eventOrderPoint(position);
+        return ArchiveReadBound{max_events, [from](LogEvent const& event) {
+                                    return EventOrderPoint::atEvent(event.time(), event.clientId, event.index()) > from;
+                                }};
+    }
+};
 
 class ArchiveReadingRequest
 {
@@ -22,6 +46,8 @@ public:
     StoryName storyName;
     chrono_time startTime;
     chrono_time endTime;
+    // set for a tail, empty for a replay
+    std::optional<ArchiveReadBound> bound;
 
     ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
                           uint32_t query_id,
@@ -36,6 +62,18 @@ public:
         , startTime(start)
         , endTime(end)
     {}
+
+    ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
+                          uint32_t query_id,
+                          ChronicleName const& chronicle,
+                          StoryName const& story,
+                          chrono_time const& start,
+                          chrono_time const& end,
+                          ArchiveReadBound read_bound)
+        : ArchiveReadingRequest(query_response_agent, query_id, chronicle, story, start, end)
+    {
+        bound.emplace(std::move(read_bound));
+    }
 
     bool is_valid() const
     {
