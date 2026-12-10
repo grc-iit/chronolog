@@ -332,10 +332,16 @@ int main(int argc, char** argv)
                     return;
                 if(state->tailDropResponse.load())
                     return;
+                if(unsigned const delayMs = state->tailReplyDelayMs.load(); delayMs > 0)
+                    margo_thread_sleep(mid, delayMs);
+                unsigned emptyReplies = state->tailEmptyReplies.load();
+                while(emptyReplies > 0 &&
+                      !state->tailEmptyReplies.compare_exchange_weak(emptyReplies, emptyReplies - 1))
+                {}
                 PlaybackQueryResponse response(query);
                 response.complete = state->replayComplete.load();
                 response.complete_through = state->replayCompleteThrough.load();
-                unsigned const eventCount = std::min(state->tailEventCount.load(), 16u);
+                unsigned const eventCount = emptyReplies > 0 ? 0u : std::min(state->tailEventCount.load(), 16u);
                 for(unsigned i = 0; i < eventCount; ++i)
                     response.events.emplace_back(150 + i, 1, i, "ev-" + std::to_string(i));
                 unsigned const hbCount = std::min(state->replayHoldingBackCount.load(), 8u);
@@ -352,6 +358,8 @@ int main(int argc, char** argv)
                 response.next.has_id = state->tailNextHasId.load();
                 response.next.client_id = state->tailNextClient.load();
                 response.next.index = state->tailNextIndex.load();
+                if(emptyReplies > 0)
+                    response.next = TailPosition::FromTime(state->tailEmptyNextTime.load());
                 auto bytes = rpc::serializeBulk(response);
                 auto bulk = engine.expose({{bytes.data(), bytes.size()}}, thallium::bulk_mode::read_only);
                 std::string destination;

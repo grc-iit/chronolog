@@ -363,4 +363,13 @@ if(TARGET py_chronolog_client)
     set_tests_properties(Unit_PyClient_ReplayStoryInfo PROPERTIES
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
+    # Python binding of TailStory and StoryTail against the fake player in
+    # py_client_fake_keeper_host.
+    add_test(NAME Unit_PyClient_TailStory
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_tail_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_TailStory PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 endif()

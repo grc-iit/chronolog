@@ -31,6 +31,19 @@ StoryTail::StoryTail(TailCall call,
     , poll_(poll_interval.count() < 1 ? std::chrono::milliseconds(1) : poll_interval)
 {}
 
+// Saturate a max_wait that would pass the steady clock's maximum.
+std::chrono::steady_clock::time_point deadlineAfter(std::chrono::milliseconds max_wait)
+{
+    auto const now = std::chrono::steady_clock::now();
+    if(max_wait.count() <= 0)
+        return now;
+    auto const room =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now);
+    if(max_wait >= room)
+        return std::chrono::steady_clock::time_point::max();
+    return now + max_wait;
+}
+
 bool StoryTail::waitForPoll(std::chrono::steady_clock::time_point deadline) const
 {
     auto now = std::chrono::steady_clock::now();
@@ -52,7 +65,7 @@ bool StoryTail::waitForPoll(std::chrono::steady_clock::time_point deadline) cons
 int StoryTail::next(std::vector<Event>& events, std::chrono::milliseconds max_wait)
 {
     events.clear();
-    auto const deadline = std::chrono::steady_clock::now() + max_wait;
+    auto const deadline = deadlineAfter(max_wait);
     for(;;)
     {
         TailPosition const called_with = position_;
