@@ -32,7 +32,10 @@
 #   1. Normal progression: acquire StoryNormal, write accepted and durable
 #      events, and poll --replay-info until complete_through rises past the
 #      last event's timestamp within story_chunk_duration_secs +
-#      ingest_late_bound_secs + 5 s. Every acknowledged event below
+#      ingest_late_bound_secs + 5 s, measured to the probe's info_returned_ns
+#      (the wall clock right after the ReplayInfo call returned, an upper
+#      bound on when complete_through passed the event, without the probe's
+#      second call and teardown). Every acknowledged event below
 #      complete_through must appear in the replay once by exact identity
 #      (time, client id, index); missing events are never excused as archived
 #      via a keeper's watermark.
@@ -538,7 +541,10 @@ run_scenario() {
         st=$(json_field "$RUN_DIR/replay_1.json" 'd["status"]')
         ct=$(json_field "$RUN_DIR/replay_1.json" 'd["complete_through"]')
         if [ "$st" = "CL_SUCCESS" ] && [ -n "${ct:-}" ] && [ "$ct" -gt "${last_normal_ns:-0}" ]; then
-            passed_ns=$(now_ns)
+            # the time the ReplayInfo call returned; the clock now if the
+            # probe printed none
+            passed_ns=$(json_field "$RUN_DIR/replay_1.json" 'd.get("info_returned_ns", 0)')
+            [ "${passed_ns:-0}" -gt 0 ] 2> /dev/null || passed_ns=$(now_ns)
             ct_normal=$ct
             break
         fi

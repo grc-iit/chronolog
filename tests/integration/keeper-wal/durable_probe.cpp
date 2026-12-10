@@ -27,8 +27,9 @@
 //       old vector overload ReplayStory(..., old_events) for the same range
 //       (default [1, 2000000000000000000)), releases it, and prints one JSON
 //       line with status, info_status, complete_through, holding_back (keeper
-//       and reason name), events, old_status and old_events (each event as
-//       [time, client_id, index]).
+//       and reason name), events, info_returned_ns (the wall clock right after
+//       the first call returned; 0 when it was not made), old_status and
+//       old_events (each event as [time, client_id, index]).
 //   --loop --stop-file <path> --release-file <path>
 //       acquires the story and prints ACQUIRED <CL_...>, then logs an event
 //       every --interval-ms (default 200) until <stop file> exists, odd calls
@@ -615,6 +616,7 @@ void append_event_identities_json(std::string& out, std::vector<chronolog::Event
 void print_replay_info_json(int status,
                             chronolog::ReplayInfo const& info,
                             std::vector<chronolog::Event> const& info_events,
+                            uint64_t info_returned_ns,
                             int old_status,
                             std::vector<chronolog::Event> const& old_events)
 {
@@ -641,6 +643,8 @@ void print_replay_info_json(int status,
     }
     out += "],\"events\":";
     append_event_identities_json(out, info_events);
+    out += ",\"info_returned_ns\":";
+    out += std::to_string(info_returned_ns);
     out += ",\"old_status\":\"";
     out += json_escape(chronolog::to_string_client(old_status));
     out += "\",\"old_events\":";
@@ -955,7 +959,7 @@ int main(int argc, char** argv)
         {
             chronolog::ReplayInfo failed_info;
             failed_info.status = ret;
-            print_replay_info_json(ret, failed_info, {}, ret, {});
+            print_replay_info_json(ret, failed_info, {}, 0, ret, {});
         }
         else
         {
@@ -978,7 +982,7 @@ int main(int argc, char** argv)
         {
             chronolog::ReplayInfo failed_info;
             failed_info.status = acquire_result.first;
-            print_replay_info_json(acquire_result.first, failed_info, {}, acquire_result.first, {});
+            print_replay_info_json(acquire_result.first, failed_info, {}, 0, acquire_result.first, {});
         }
         else
         {
@@ -1026,10 +1030,11 @@ int main(int argc, char** argv)
         std::vector<chronolog::Event> info_events;
         chronolog::ReplayInfo info;
         ret = client.ReplayStory(chronicle_name, story_name, replay_info_start, replay_info_end, info_events, info);
+        uint64_t const info_returned_ns = wall_clock_ns();
         std::vector<chronolog::Event> old_events;
         int const old_ret =
                 client.ReplayStory(chronicle_name, story_name, replay_info_start, replay_info_end, old_events);
-        print_replay_info_json(ret, info, info_events, old_ret, old_events);
+        print_replay_info_json(ret, info, info_events, info_returned_ns, old_ret, old_events);
         client.ReleaseStory(chronicle_name, story_name);
         client.Disconnect();
         return (ret == chronolog::CL_SUCCESS && old_ret == chronolog::CL_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
