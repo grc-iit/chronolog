@@ -166,17 +166,17 @@ for keeper, reason in holding_back:
 
 ---
 
-## Tail Reader Client (`playback`)
+## Playback Client (`playback`)
 
-This example demonstrates on-demand tail reading (`StoryHandle.playback`) directly from ChronoKeeper in-memory buffers. It corresponds to `tail_reader_client.py` in the repository.
+This example reads the last events of a story (`StoryHandle.playback`) directly from ChronoKeeper in-memory buffers. It corresponds to `tail_reader_client.py` in the repository. `playback` returns the last `n` events in keeper memory, with no resume position and no completeness claim. To read every event once, in order, and resume after a restart, use the [Gap-free Tail Reader](#gap-free-tail-reader-storytail).
 
 ```python
 import time
 import py_chronolog_client
 
-print("Basic test for py_chronolog_client tail read (playback)")
+print("Basic test for py_chronolog_client playback")
 
-# Create ClientPortalServiceConf (writer mode is sufficient for tail reads)
+# Create ClientPortalServiceConf (writer mode is sufficient for playback)
 client_conf = py_chronolog_client.ClientPortalServiceConf("ofi+tcp", "127.0.0.1", 5555, 55)
 
 client = py_chronolog_client.Client(client_conf)
@@ -213,3 +213,93 @@ client.ReleaseStory("py_chronicle", "tail_story")
 client.Disconnect()
 ```
 
+---
+
+## Gap-free Tail Reader (`StoryTail`)
+
+`tail_gapfree_reader.py` in the repository reads one story with `StoryTail`, prints each event, and
+keeps the resume position in a JSON file (`time`, `has_id`, `client_id`, `index`). A missing file
+starts at `TailPosition.FromStart()`. A second run with the same file continues where the first one
+stopped.
+
+```bash
+python3 tail_gapfree_reader.py --config "$CLIENT_CONF" \
+    --chronicle py_chronicle --story my_story \
+    --position-file tail.pos --seconds 60
+```
+
+Give `--events`, `--seconds`, or both; the run stops at the first limit reached. `--max-events`
+(4096) is the events per call, `--poll-interval` (1000 ms) the wait after a call with no events,
+and `--max-wait` (5000 ms) how long one `StoryTail.next` may keep polling. Both limits are checked
+between batches, so one call can still run up to the replay budget. `--events` is a threshold, not
+a cap: the script prints every event of a batch and then saves the batch's `next`, which can be
+later than the last event printed. With `--events 1` and ten events in the first batch, the last
+at time 110, and a delivery bound of `FromTime(120)`, it prints all ten and saves `FromTime(120)`.
+
+`$CLIENT_CONF` is the path of a client configuration JSON file. The core of the reader is the short
+script below. It runs from the examples directory, so it can import the helpers `load_position`,
+`save_position` and `record_text` from `tail_gapfree_reader.py`, and it connects to the visor and
+player at the script's default addresses. It reads until a call fails or it is interrupted.
+
+```python
+import sys
+
+import py_chronolog_client
+from tail_gapfree_reader import load_position, record_text, save_position
+
+CL_ERR_RPC_CAPACITY = -24  # no free RPC slot; the binding does not export the constant
+
+path = "tail.pos"
+chronicle, story = "py_chronicle", "my_story"
+portal = py_chronolog_client.ClientPortalServiceConf("ofi+tcp", "127.0.0.1", 5555, 55)
+query = py_chronolog_client.ClientQueryServiceConf("ofi+tcp", "127.0.0.1", 5557, 57)
+client = py_chronolog_client.Client(portal, query)  # reader mode
+if client.Connect() != 0:
+    sys.exit("Connect failed")
+status, handle = client.AcquireStory(chronicle, story)
+if status != 0:
+    client.Disconnect()
+    sys.exit(f"AcquireStory returned {status}")
+try:
+    position = load_position(path, py_chronolog_client)
+    tail = py_chronolog_client.StoryTail(client, chronicle, story, position,
+                                         max_events=4096, poll_interval_ms=1000)
+    while True:
+        status, events = tail.next(5000)
+        if status == CL_ERR_RPC_CAPACITY:  # transient; position() keeps any earlier advance
+            continue
+        if status != 0:
+            save_position(path, tail.position())
+            print("StoryTail.next returned", status, file=sys.stderr)
+            break
+        for event in events:
+            print(event.time(), event.client_id(), event.index(), record_text(event))
+            sys.stdout.flush()
+        save_position(path, tail.position())
+finally:
+    client.ReleaseStory(chronicle, story)
+    client.Disconnect()
+```
+
+The full script adds the command-line options, reads the addresses from `--config`, pauses after an
+empty return so a short `--max-wait` does not spin, and exits without saving on a broken stdout
+pipe.
+
+- **Print, flush, then save.** Each event is printed and flushed before the position file is
+  replaced. A kill between the flush and the save repeats at most the last batch on the next run,
+  and never skips one. A broken stdout pipe exits without saving, so the next run repeats that batch
+  too.
+- **Atomic position file.** `save_position` writes a new temporary file in the same directory,
+  flushes and fsyncs it, and renames it over the old file.
+- **Records that are not UTF-8.** `log_record()` raises `UnicodeDecodeError` for such a record. The
+  reader prints it with the bad bytes escaped (`backslashreplace`) and moves on.
+- **Acquire.** The reader acquires the story before it tails it, and releases it at exit.
+  `AcquireStory` creates a missing story, so a misspelled `--story` gives an empty tail, not an
+  error.
+
+| API | Purpose |
+|---|---|
+| **`TailPosition`** | A resume position: `FromStart()`, `FromTime(t)`, `After(event)`, or its four fields set from a saved file. |
+| **`StoryTail`** | Polls `Client.TailStory` and keeps the position. `next(max_wait_ms)` returns `(status, EventList)`; `position()` is the position to save. |
+
+See [Story Tail](./api.md#story-tail) for the API.
