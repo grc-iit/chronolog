@@ -605,16 +605,18 @@ TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
 }
 
 // The live keeper has heard no watermark for the story (known_W 0), so the
-// archive read goes on to complete_through instead of stopping at B, its hot
-// floor; once it reports a watermark, the read stops at B again (D31).
-TEST_P(PlaybackCoverage, KeeperWithoutAWatermarkTakesTheArchiveReadToCompleteThrough)
+// archive is read over the whole range instead of stopping at B, its hot
+// floor (150, its first retained event), and the reply stays complete; once
+// it reports a watermark, the read stops at B again.
+TEST_P(PlaybackCoverage, KeeperWithoutAWatermarkReadsTheArchiveOverTheWholeRange)
 {
     data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(response->complete);
     EXPECT_EQ(response->complete_through, 200u);
-    EXPECT_EQ(archiveEnd, 200u);
+    EXPECT_EQ(archiveEnd, 1000u);
 
     retentionStore.applyReport(kStory, chl::StoryWatermarkReport{170, 0, 0, {}});
     response = prepare(2, 1, 1000);

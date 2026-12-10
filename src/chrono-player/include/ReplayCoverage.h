@@ -34,11 +34,12 @@ namespace chronolog
 // known_W, and the archive read covers [start, B) with B at or above every
 // known_W (HotRangeSplit.h), so the archive returns those. A keeper that
 // reports known_W 0 may have restarted after freeing archived events above
-// B; planReplay then takes the archive read on to the story bound.
+// B; planReplay then reads the whole range from the archive.
 //
 // The story bound is the lowest keeper bound: every event of [start, end) at
 // or below it that a keeper holds or will hold, or that the archive has, is
-// in the reply, provided the archive read succeeds. complete_through is the
+// in the reply, provided the archive read succeeds and no keeper restarted
+// together with its grapher (a documented limit, see planReplay). complete_through is the
 // story bound's time clamped to end (an identity at time t counts as t, so no
 // part of a tick is claimed), 0 when the bound is 0. Every keeper whose bound
 // is 0 or equals the story bound is holding it back, listed with its reason
