@@ -8,6 +8,7 @@
 
 #include <chronolog_client.h>
 #include <HoldingBack.h>
+#include <TailPosition.h>
 
 namespace chronolog
 {
@@ -37,6 +38,11 @@ struct PlaybackQueryResponse
     // CLIENT_PROTOCOL_VERSION 5.
     uint64_t complete_through = 0;
     std::vector<HoldingBack> holding_back;
+    // A tail's reply (story_tail_request) also carries where the next call
+    // resumes and the story bound's time (TailCut.h in the player); a replay
+    // leaves them at FromStart and 0. Serialized after holding_back.
+    TailPosition next;
+    uint64_t frontier = 0;
 
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)
@@ -46,6 +52,8 @@ struct PlaybackQueryResponse
         serT & complete;
         serT & complete_through;
         serT & holding_back;
+        serT & next;
+        serT & frontier;
     }
 };
 

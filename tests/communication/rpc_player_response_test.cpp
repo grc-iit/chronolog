@@ -66,6 +66,8 @@ int main(int argc, char** argv)
                 {"ServiceId{ofi+tcp:127.0.0.1:6666:15}", chl::HoldingBackReason::CLAIM},
                 {"ServiceId{ofi+tcp:127.0.0.1:6666:16}", chl::HoldingBackReason::TRUNCATED},
         };
+        original.next = chl::TailPosition::After(chl::Event(250, 9, 3));
+        original.frontier = 987654321ull;
         auto bytes = chl::rpc::serializeBulk(original);
         chl::PlaybackQueryResponse decoded;
         if(!chl::rpc::deserializeBulk(bytes.data(), bytes.size(), decoded))
@@ -76,7 +78,8 @@ int main(int argc, char** argv)
         bool ok = decoded.query_id == original.query_id && decoded.complete == original.complete &&
                   decoded.events.size() == original.events.size() &&
                   decoded.complete_through == original.complete_through &&
-                  decoded.holding_back.size() == original.holding_back.size();
+                  decoded.holding_back.size() == original.holding_back.size() && decoded.next == original.next &&
+                  decoded.next.has_id && decoded.frontier == original.frontier;
         for(size_t i = 0; ok && i < original.events.size(); ++i)
         {
             ok = decoded.events[i] == original.events[i] &&
@@ -93,7 +96,8 @@ int main(int argc, char** argv)
                       << " holding_back=" << decoded.holding_back.size() << std::endl;
             return 1;
         }
-        // Check exact wire order: query_id, events, complete, complete_through, holding_back, EOF.
+        // Check exact wire order: query_id, events, complete, complete_through, holding_back, next,
+        // frontier, EOF.
         {
             chl::rpc::BulkInputBuffer buffer(bytes.data(), bytes.size());
             std::istream stream(&buffer);
@@ -103,10 +107,19 @@ int main(int argc, char** argv)
             bool wire_complete = true;
             uint64_t wire_complete_through = 0;
             std::vector<chl::HoldingBack> wire_holding_back;
-            archive(wire_query_id, wire_events, wire_complete, wire_complete_through, wire_holding_back);
+            chl::TailPosition wire_next;
+            uint64_t wire_frontier = 0;
+            archive(wire_query_id,
+                    wire_events,
+                    wire_complete,
+                    wire_complete_through,
+                    wire_holding_back,
+                    wire_next,
+                    wire_frontier);
             if(stream.peek() != std::char_traits<char>::eof() || wire_query_id != original.query_id ||
                wire_complete != original.complete || wire_complete_through != original.complete_through ||
-               wire_holding_back.size() != original.holding_back.size())
+               wire_holding_back.size() != original.holding_back.size() || wire_next != original.next ||
+               wire_frontier != original.frontier)
             {
                 std::cerr << "FAIL wire-order decode mismatch" << std::endl;
                 return 1;
