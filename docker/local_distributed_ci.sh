@@ -21,7 +21,7 @@
 #   6  verify deployment (process count AND host distribution)
 #   7  client performance test        (chrono-bench, write path)
 #   8  client read path test          (write -> tail read -> archive read)
-#   9  python tail read               (writer on c2, reader on c3)
+#   9  python playback and tail       (writer on c2, reader on c3)
 #   10 every recording group archived data
 #   11 keeper shutdown delivers its retained chunks
 #   11b NFS pass (only with --nfs): the archive tests again, once per mount
@@ -111,6 +111,7 @@ WAL_CONF_PATCHED=0
 VISOR_RESTART=0
 VISOR_RESTART_ONLY=0
 CONTAINERS_CREATED=0
+GAPFREE_WRITER_STARTED=0
 
 # Paths inside the containers -- identical to the workflow's.
 WORK_DIR="/home/grc-iit/chronolog-install/chronolog"
@@ -214,8 +215,18 @@ summary() {
     echo ""
 }
 
+# The gap-free writer holds py_gapfree_story for --hold 300. Stop that
+# process when the reader returns and on every exit, including --keep.
+# The playback writer uses py_tail_story and is left alone.
+stop_gapfree_writer() {
+    docker exec chronolog-c2 pkill -f -- '--story py_gapfree_story' >/dev/null 2>&1 || true
+}
+
 cleanup() {
     local rc=$?
+    if [ "${GAPFREE_WRITER_STARTED}" = 1 ]; then
+        stop_gapfree_writer
+    fi
     if [ "${rc}" -ne 0 ] && [ "${CONTAINERS_CREATED}" = 1 ] && [ "${KEEP}" != 1 ]; then
         local failure_dir
         failure_dir=$(mktemp -d "${TMPDIR:-/tmp}/chronolog-distributed-failure.XXXXXX")
@@ -224,7 +235,17 @@ cleanup() {
         for artifact in chrono_bench_write.log telemetry_writer.log tail_read_output.log reader_to_csv.log py_tail_writer.log shutdown_writer.log shutdown_stop.log shutdown_events.log shutdown_events.ids shutdown_data_check.json; do
             docker cp "chronolog-c1:/tmp/${artifact}" "${failure_dir}/${artifact}" >/dev/null 2>&1 || true
         done
+        docker cp chronolog-c2:/tmp/py_gapfree_writer.log "${failure_dir}/py_gapfree_writer.log" >/dev/null 2>&1 || true
+        docker cp chronolog-c3:/tmp/py_gapfree_reader.log "${failure_dir}/py_gapfree_reader.log" >/dev/null 2>&1 || true
+        docker cp "chronolog-c1:${WORK_DIR}/py_gapfree_written.txt" "${failure_dir}/py_gapfree_written.txt" >/dev/null 2>&1 || true
+        docker cp "chronolog-c1:${WORK_DIR}/py_gapfree_read.txt" "${failure_dir}/py_gapfree_read.txt" >/dev/null 2>&1 || true
         echo "failure logs and configs saved: ${failure_dir}"
+    elif [ "${rc}" -eq 0 ] && [ "${CONTAINERS_CREATED}" = 1 ]; then
+        # The writer and reader logs live on c2 and c3. On failure they are
+        # copied above. On success only the shared manifest is debris.
+        docker exec --user grc-iit chronolog-c1 rm -f \
+            "${WORK_DIR}/py_gapfree_written.txt" "${WORK_DIR}/py_gapfree_read.txt" \
+            >/dev/null 2>&1 || true
     fi
     if [ "${KEEP}" = "1" ]; then
         # stage 11c patched the conf template of the cluster left up
@@ -659,8 +680,8 @@ dex c1 bash -c "
 " || stage_fail "read path test failed"
 stage_ok
 
-# --------------------------------------------------- 9. python tail read ------
-stage "9. Python tail read (writer on c2, reader on c3)"
+# --------------------------------------------------- 9. python playback and tail
+stage "9. Python playback and tail (writer on c2, reader on c3)"
 if [ "${NUM_CONTAINERS}" -lt 3 ]; then
     echo "⚠️  need at least 3 containers to split writer and reader; skipping"
 else
@@ -696,6 +717,83 @@ else
         dex c2 cat /tmp/py_tail_writer.log 2>/dev/null | tail -20 || true
         stage_fail "python tail read failed"
     fi
+
+    # Gap-free tail on its own story, after the playback check above.
+    # The writer records each stored event as "<time> <payload>". The reader
+    # polls until it has printed that many events, or for the keeper chunk
+    # duration plus the late bound plus 45s, then calls next() once more.
+    # It fails if a recorded event is missing, repeated, unexpected, or not
+    # in the order written, or if that extra call returns an event.
+    PY="${PY_BIN}"
+    CLIENT_CONF="${CONF_PATH}"
+    WRITER=chronolog-c2
+    READER=chronolog-c3
+    GAP_EXAMPLE="${REPO_DIR}/client/python/examples/tail_gapfree_reader.py"
+    GAP_MANIFEST="${WORK_DIR}/py_gapfree_written.txt"
+    GAP_READ="${WORK_DIR}/py_gapfree_read.txt"
+    echo "--- gap-free tail (writer on ${WRITER}, reader on ${READER}) ---"
+    docker exec --user grc-iit chronolog-c1 rm -f "${GAP_MANIFEST}" "${GAP_READ}"
+    GAPFREE_WRITER_STARTED=1
+    docker exec -d --user grc-iit "${WRITER}" bash -c "
+        export PYTHONPATH=${WORK_DIR}/lib:\$PYTHONPATH
+        export LD_LIBRARY_PATH=${WORK_DIR}/lib:\$LD_LIBRARY_PATH
+        rm -f ${GAP_MANIFEST}
+        ${PY} -u ${EXAMPLE} --config ${CLIENT_CONF} --mode write \
+          --chronicle py_gapfree_ci --story py_gapfree_story --events 40 --hold 300 \
+          --manifest ${GAP_MANIFEST} \
+          > /tmp/py_gapfree_writer.log 2>&1
+    " || stage_fail "could not start the gap-free writer on c2"
+    GAP_HOLD_DEADLINE=$(( SECONDS + 120 ))
+    while [ "${SECONDS}" -lt "${GAP_HOLD_DEADLINE}" ]; do
+        if docker exec --user grc-iit "${WRITER}" grep -q "holding the story acquired" /tmp/py_gapfree_writer.log 2>/dev/null; then
+            break
+        fi
+        if docker exec --user grc-iit "${WRITER}" grep -q "FAIL:" /tmp/py_gapfree_writer.log 2>/dev/null; then
+            break
+        fi
+        sleep 2
+    done
+    if docker exec --user grc-iit "${WRITER}" grep -q "FAIL:" /tmp/py_gapfree_writer.log 2>/dev/null; then
+        echo "--- gap-free writer log ---"
+        docker exec --user grc-iit "${WRITER}" tail -40 /tmp/py_gapfree_writer.log 2>/dev/null || true
+        stage_fail "gap-free writer failed: log_event returned no timestamp"
+    fi
+    if ! docker exec --user grc-iit "${WRITER}" grep -q "holding the story acquired" /tmp/py_gapfree_writer.log 2>/dev/null; then
+        echo "--- gap-free writer log ---"
+        docker exec --user grc-iit "${WRITER}" tail -40 /tmp/py_gapfree_writer.log 2>/dev/null || true
+        stage_fail "gap-free writer did not hold the story within 120s"
+    fi
+    GAP_CHUNK=$(docker exec --user grc-iit chronolog-c1 jq -r '.chrono_keeper.DataStoreInternals.story_chunk_duration_secs' "${WORK_DIR}/conf/default-chrono-conf.json" || true)
+    GAP_LATE=$(docker exec --user grc-iit chronolog-c1 jq -r '.chrono_keeper.DataStoreInternals.ingest_late_bound_secs' "${WORK_DIR}/conf/default-chrono-conf.json" || true)
+    case "${GAP_CHUNK}" in ''|*[!0-9]*) GAP_CHUNK=10 ;; esac
+    case "${GAP_LATE}" in ''|*[!0-9]*) GAP_LATE=5 ;; esac
+    GAP_MARGIN=45
+    GAP_SECONDS=$(( GAP_CHUNK + GAP_LATE + GAP_MARGIN ))
+    echo "  reader timeout ${GAP_SECONDS}s (chunk ${GAP_CHUNK} + late bound ${GAP_LATE} + margin ${GAP_MARGIN})"
+    GAP_RC=0
+    docker exec --user grc-iit "${READER}" bash -c "
+        export PYTHONPATH=${WORK_DIR}/lib:\$PYTHONPATH
+        export LD_LIBRARY_PATH=${WORK_DIR}/lib:\$LD_LIBRARY_PATH
+        rm -f /tmp/py_gapfree_position.json ${GAP_READ}
+        ${PY} -u ${GAP_EXAMPLE} --config ${CLIENT_CONF} \
+          --chronicle py_gapfree_ci --story py_gapfree_story \
+          --position-file /tmp/py_gapfree_position.json \
+          --events 40 --seconds ${GAP_SECONDS} --max-wait 5000 --poll-interval 1000 \
+          --expect-manifest ${GAP_MANIFEST} \
+          > ${GAP_READ} 2>/tmp/py_gapfree_reader.log
+    " || GAP_RC=$?
+    stop_gapfree_writer
+    if [ "${GAP_RC}" -ne 0 ]; then
+        echo "--- gap-free reader log ---"
+        docker exec --user grc-iit "${READER}" tail -40 /tmp/py_gapfree_reader.log 2>/dev/null || true
+        echo "--- gap-free reader output ---"
+        docker exec --user grc-iit chronolog-c1 tail -20 "${GAP_READ}" 2>/dev/null || true
+        echo "--- gap-free writer log ---"
+        docker exec --user grc-iit "${WRITER}" tail -40 /tmp/py_gapfree_writer.log 2>/dev/null || true
+        stage_fail "gap-free tail missed or repeated an event (reader exit ${GAP_RC})"
+    fi
+    docker exec --user grc-iit "${READER}" cat /tmp/py_gapfree_reader.log 2>/dev/null || true
+    echo "  ✅ gap-free tail: reader on ${READER} returned each event written on ${WRITER} once"
 fi
 stage_ok
 

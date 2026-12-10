@@ -24,6 +24,14 @@
 # The position file is written to a new temporary file in its directory,
 # flushed, fsynced and renamed over the old one.
 #
+# --expect-manifest names a file of "<time> <payload>" lines, one per event
+# the writer stored. After those events have been read, one more next()
+# runs, long enough for StoryTail to reach the frontier or to stall for
+# one poll. Any event that call returns fails the run. The run also exits
+# 1 unless the printed events are that list in that order, each once. A
+# repeated (time, client id, index) fails as well. Without the option the
+# exit status is unchanged, and the reader does not keep the events.
+#
 # See writer_client.py for PYTHONPATH, LD_LIBRARY_PATH and the
 # py_chronolog_client.so symlink.
 
@@ -33,6 +41,7 @@ import os
 import sys
 import tempfile
 import time
+from collections import Counter
 
 
 def parse_args():
@@ -69,6 +78,11 @@ def parse_args():
     parser.add_argument("--protocol", default="ofi+tcp")
     parser.add_argument("--max-events", type=int, default=4096, help="events per TailStory call")
     parser.add_argument("--poll-interval", type=int, default=1000, help="milliseconds between polls")
+    parser.add_argument(
+        "--expect-manifest",
+        help="file of '<time> <payload>' lines, one per event the writer stored. "
+        "Exit 1 unless the printed events are that list in that order, each once.",
+    )
     args = parser.parse_args()
     if args.events is None and args.seconds is None:
         parser.error("give --events or --seconds")
@@ -146,6 +160,51 @@ def save_position(path, position):
         raise
 
 
+def load_manifest(path):
+    rows = []
+    with open(path) as handle:
+        for line_no, line in enumerate(handle, 1):
+            text = line.strip()
+            if not text:
+                continue
+            parts = text.split(" ", 1)
+            if len(parts) != 2:
+                raise ValueError("line %d has no payload" % line_no)
+            rows.append((int(parts[0]), parts[1]))
+    return rows
+
+
+def manifest_mismatch(printed, written):
+    # printed rows are (time, client id, index, payload). written rows are
+    # (time, payload), the events the writer stored, in write order.
+    identities = [(row[0], row[1], row[2]) for row in printed]
+    if len(identities) != len(set(identities)):
+        return "repeated event identity"
+    got = [(row[0], row[3]) for row in printed]
+    if got == written:
+        return None
+    got_counts = Counter(got)
+    written_counts = Counter(written)
+    missing = sum(
+        written_counts[item] - got_counts[item]
+        for item in written_counts
+        if got_counts[item] < written_counts[item]
+    )
+    repeated = sum(
+        got_counts[item] - written_counts[item] for item in got_counts if got_counts[item] > written_counts[item]
+    )
+    unexpected = sum(count for item, count in got_counts.items() if item not in written_counts)
+    if missing or repeated or unexpected:
+        return "missing %d, repeated %d, unexpected %d (read %d, wrote %d)" % (
+            missing,
+            repeated,
+            unexpected,
+            len(got),
+            len(written),
+        )
+    return "read once but not in the order written"
+
+
 def record_text(event):
     # log_record() raises UnicodeDecodeError for bytes that are not UTF-8.
     # The error carries the raw record, which is printed escaped instead.
@@ -156,8 +215,9 @@ def record_text(event):
 
 
 # StoryTail returns this when the player had no free RPC slot. It is
-# transient: the position did not move, so the loop calls next() again
-# after at least one poll interval.
+# transient. An earlier empty success in the same next() can already
+# have advanced the position, so this status does not mean the position
+# stayed put. The loop calls next() again after at least one poll.
 CL_ERR_RPC_CAPACITY = -24
 
 
@@ -190,6 +250,14 @@ def main():
             return 1
         acquired = True
 
+        written = None
+        if args.expect_manifest:
+            try:
+                written = load_manifest(args.expect_manifest)
+            except (OSError, ValueError) as error:
+                print("manifest:", error, file=sys.stderr)
+                return 1
+
         position = load_position(args.position_file, py_chronolog_client)
         tail = py_chronolog_client.StoryTail(
             client,
@@ -201,17 +269,28 @@ def main():
         )
         started = time.monotonic()
         printed = 0
+        printed_rows = []
+        probing = False
         while True:
-            if args.events is not None and printed >= args.events:
+            # One more next() after the manifest's events. StoryTail keeps
+            # calling while the resume position is still below the frontier,
+            # then waits one poll on a stall. Any event from that call fails
+            # the check. --events and --seconds do not skip it.
+            if written is not None and printed >= len(written):
+                probing = True
+            elif args.events is not None and printed >= args.events:
                 break
             remaining_ms = None
-            if args.seconds is not None:
+            if not probing and args.seconds is not None:
                 remaining_ms = int((args.seconds - (time.monotonic() - started)) * 1000)
                 if remaining_ms <= 0:
                     break
-            wait_ms = args.max_wait
-            if remaining_ms is not None:
-                wait_ms = min(wait_ms, remaining_ms)
+            if probing:
+                wait_ms = max(args.max_wait, args.poll_interval, 1)
+            else:
+                wait_ms = args.max_wait
+                if remaining_ms is not None:
+                    wait_ms = min(wait_ms, remaining_ms)
             called = time.monotonic()
             status, events = tail.next(wait_ms)
             if status != 0 and status != CL_ERR_RPC_CAPACITY:
@@ -221,13 +300,26 @@ def main():
             if status == 0:
                 try:
                     for event in events:
-                        print(event.time(), event.client_id(), event.index(), record_text(event))
+                        text = record_text(event)
+                        print(event.time(), event.client_id(), event.index(), text)
                         sys.stdout.flush()
+                        if written is not None:
+                            printed_rows.append(
+                                (int(event.time()), int(event.client_id()), int(event.index()), text)
+                            )
                         printed += 1
                 except BrokenPipeError:
                     silence_broken_stdout()
+                    if written is not None:
+                        print(
+                            "gap-free tail: stdout closed before the manifest check",
+                            file=sys.stderr,
+                        )
+                        return 1
                     return 0
                 save_position(args.position_file, tail.position())
+            if probing:
+                break
             if status == CL_ERR_RPC_CAPACITY or len(events) == 0:
                 # next() returns at once with no events when max_wait is
                 # shorter than a poll, both on a stall and on
@@ -238,6 +330,12 @@ def main():
                     pause = min(pause, args.seconds - (time.monotonic() - started))
                 if pause > 0:
                     time.sleep(pause)
+        if written is not None:
+            mismatch = manifest_mismatch(printed_rows, written)
+            if mismatch:
+                print("gap-free tail:", mismatch, file=sys.stderr)
+                return 1
+            print("exactly-once: %d events" % len(printed_rows), file=sys.stderr)
         return 0
     finally:
         if acquired:
