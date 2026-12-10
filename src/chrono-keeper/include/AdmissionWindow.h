@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include <ConfigurationBlocks.h>
@@ -13,6 +14,11 @@
 
 namespace chronolog
 {
+
+inline constexpr char KEEPER_TEST_CLOCK_OFFSET_ENV[] = "CHRONOLOG_KEEPER_TEST_CLOCK_OFFSET_SECS";
+// Read once at keeper startup. An unset variable leaves seconds empty.
+bool configureKeeperTestClockOffset(std::optional<int64_t>& seconds);
+uint64_t keeperWallTimeNs();
 
 enum class Admission : uint8_t
 {
@@ -38,6 +44,7 @@ inline int admissionStatus(Admission admission)
 
 class AdmissionWindow
 {
+    friend struct AdmissionWindowTestPeer;
     static constexpr auto noRegistration = std::numeric_limits<uint64_t>::max();
 
     struct Slot
@@ -83,6 +90,7 @@ public:
     // In Reject, read the admission floor before this scan and pending events after it.
     uint64_t lowestRegistered() const;
     uint64_t floor() const;
+    uint64_t clockFloor() const;
     void raiseFloor(uint64_t at_least);
     IngestWindowMode mode() const { return ingestMode; }
     uint64_t earlyBound() const { return earlyNs; }

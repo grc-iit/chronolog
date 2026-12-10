@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 1660 CTest entries: 1373 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 1805 CTest entries: 1518 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 72 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -75,11 +75,12 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronoCommon_StoryChunk_` | 52 | `chrono_common_story_chunk_test.cpp` | Inserting, merging, erasing and extracting events in a StoryChunk, including window boundaries and duplicates |
-| `Unit_ChronoCommon_StoryPipeline_` | 38 | `chrono_common_story_pipeline_test.cpp` | The story pipeline's timeline: chunk allocation, ingestion, decay, prepend/append, finalize, receipts and incarnation numbers |
+| `Unit_ChronoCommon_StoryPipeline_` | 39 | `chrono_common_story_pipeline_test.cpp` | The story pipeline's timeline: chunk allocation, ingestion, decay, prepend/append, finalize, receipts and incarnation numbers |
 | `Unit_ChronoCommon_ArchiveManifest` | 34 | `chrono_common_archive_manifest_test.cpp` | Manifest records, the writer's appends and the reader's tail, including a log replaced on the same inode |
 | `Unit_ChronoCommon_ChunkWriter`, `Unit_ChronoCommon_ArchiveLayout`, `Unit_ChronoCommon_FileSync` | 23 | `chrono_common_story_chunk_writer_test.cpp` | Writing a window through a temporary name into its story directory; name encoding and file names |
 | `Unit_ChronoCommon_ConfTemplate` | 7 | `chrono_common_conf_template_test.cpp` | The shipped configuration template keeps the timing rules between components |
 | `Unit_ChronoCommon_DataStoreConf` | 6 | `chrono_common_data_store_conf_test.cpp` | Validation of the DataStoreInternals settings |
+| `Unit_ChronoCommon_IngestWindowConfig` | 4 | `chrono_common_ingest_window_config_test.cpp` | Parsing the keeper's ingest window mode and bounds: defaults, and a bad mode or a bound that is not positive refused |
 | `Unit_ChronoCommon_ExtractionModule` | 5 | `chrono_common_extraction_module_test.cpp` | The drain loop shared by the keeper and the grapher |
 | `Unit_ChronoCommon_LogEventCodec` | 5 | `chrono_common_log_event_codec_test.cpp` | The byte layout of a keeper WAL event, and how a cut, oversized or newer-version encoding is refused |
 | `Unit_ChronoCommon_ChunkSenderAnswer` | 6 | `chrono_common_chunk_sender_answer_test.cpp` | The answer an RPC handler gives its caller: a thallium error from it does not leave the handler, and the grapher's, the player's and the keeper's handlers answer only through it |
@@ -101,7 +102,15 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoKeeper_WalRecoveryTest` | 37 | `chrono_keeper_wal_recovery_test.cpp` | Reading a WAL at startup: log order, torn tails, bad records in the last group and in earlier ones, the copy of a zeroed tail, unknown versions, dropped stories and `dropped-unlogged` |
 | `Unit_ChronoKeeper_WalFileSinkTest` | 22 | `chrono_keeper_wal_file_sink_test.cpp` | The WAL's file layer and its fault-injecting test sink: `flock`, zeroed files, `writev`, renames, directory sync, held and failed syncs |
 | `Unit_ChronoKeeper_WalSegmentManagerTest` | 17 | `chrono_keeper_wal_segment_manager_test.cpp` | Segment headers, the spare prepared ahead on its own stream, adopting a header-only segment, and an idle preparer that does not spin |
-| `Unit_ChronoKeeper_KeeperDurableWriter` | 19 | `chrono_keeper_durable_writer_test.cpp` | The durable write path: its checks and their order, the cap on unconfirmed chunks, a pipeline a durable write started kept while events arrive, the pipeline it starts for an unknown story, ingestion only after the sync, a retry that joins an earlier attempt, and shutdown |
+| `Unit_ChronoKeeper_KeeperDurableWriter` | 27 | `chrono_keeper_durable_writer_test.cpp` | The durable write path: its checks and their order, the cap on unconfirmed chunks, a pipeline a durable write started kept while events arrive, the pipeline it starts for an unknown story, ingestion only after the sync, a retry that joins an earlier attempt, and shutdown |
+| `Unit_ChronoKeeper_KeeperDurableWriterWalTest` | 7 | `chrono_keeper_durable_writer_wal_test.cpp` | The durable writer on a real WAL: every attempt that joined a claimed append gets its answer, a refused late event leaves no record, the admission stays registered across a held sync, and a retry to a failed WAL is not refused as too late |
+| `Unit_ChronoKeeper_AdmissionWindow` | 14 | `chrono_keeper_admission_window_test.cpp` | The ingest window: both bounds, a floor that never goes back, `off` counting what it would refuse, and the registrations that hold the seal back while a check is in progress |
+| `Unit_ChronoKeeper_Transports/KeeperRecordingServiceWindow`, `..._KeeperIngestCounters` | 19 | `chrono_keeper_recording_service_window_test.cpp` | Accepted writes checked before they are queued, over both transports, including events for a story with no pipeline; the per-story ingest counts and their summaries |
+| `Unit_ChronoKeeper_KeeperPendingEvents` | 8 | `chrono_keeper_pending_events_test.cpp` | Admitted events hold the seal bound while they are registered, queued, being merged, orphaned or being rescued |
+| `Unit_ChronoKeeper_KeeperFrontierSeal`, `..._KeeperDurableFrontierSeal` | 14 | `chrono_keeper_frontier_seal_test.cpp` | Chunks seal by the seal bound, where a new pipeline starts, when a stopped or durably started pipeline retires, the discard and count of a late merge, and the time-based seal of `off` |
+| `Unit_ChronoKeeper_KeeperSealedFrontier` | 18 | `chrono_keeper_sealed_frontier_test.cpp` | The sealed frontier of recorded, retired, rescued, recovered and never-recorded stories: it does not drop on a new acquire, honours its ceiling, never runs ahead of the retention store, and says whether a 0 comes from `off` mode or the restart gate; a frontier computed as 0 is still a claim |
+| `Unit_ChronoKeeper_Transports/KeeperFinalBelow`, `..._HotRangeResponseSerialization` | 16 | `chrono_keeper_final_below_test.cpp` | `final_below` and `frontier_state` on the wire and over both transports: sampled before the fetch snapshot; kept with `claim` in a truncated reply; 0 with `mode_off`, `restart_gate` or `none` for `off` mode, a closed restart gate or no frontier source; every held event below it returned while chunks seal and retire on another thread, for a truncated reply up to its last served key, and every event in an uncapped fetch after retirement; and a late chunk below `known_W` returned as unconfirmed until it is visible in the archive |
+| `Unit_ChronoKeeper_AdmissionFloorFileTest`, `..._KeeperClockOffsetTest` | 20 | `chrono_keeper_admission_floor_file_test.cpp` | The floor reservation file: restore after a backward clock step, repeated restarts at one clock reading, corrupt files, failed writes and syncs, the restart gate (reported as `restart_gate`), and the test clock offset |
 | `Unit_ChronoKeeper_WalFormat` | 14 | `chrono_keeper_wal_format_test.cpp` | The record frames: length, CRC32C, segment header and group record, and how a cut or flipped frame is read |
 | `Unit_ChronoKeeper_KeeperWalConf` | 12 | `chrono_keeper_wal_conf_test.cpp` | Parsing and validating the `WAL` configuration block |
 | `Unit_ChronoKeeper_WalMountCheck` | 13 | `chrono_keeper_wal_mount_check_test.cpp` | The startup warnings about the WAL directory: NFS, tmpfs, overlay, the root device and low space, and the nearest existing directory of a path not yet created, which the visor's catalog check also uses |
@@ -135,7 +144,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoPlayer_ArchiveManifestIndex` | 22 | `chrono_player_archive_manifest_index_test.cpp` | The player finds archive files only through the manifest, and drops the files of destroyed stories |
 | `Unit_ChronoPlayer_HotRangeSplit`, `Unit_ChronoPlayer_ReplayPlan` | 14 | `chrono_player_hot_range_split_test.cpp` | Where a replay splits between the archive and the keepers, and where a replay that starts at 0 starts |
 | `Unit_ChronoPlayer_ArchiveNumberedFiles` | 5 | `chrono_player_archive_numbered_files_test.cpp` | A window written more than once is read from every file |
-| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._HotFetchPhaseDeadline` | 17 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split |
+| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered` | 18 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim |
 | `Unit_ChronoPlayer_ReplayEventMerge` | 4 | `chrono_player_replay_event_merge_test.cpp` | Merging archive and keeper events without duplicates |
 | `Unit_ChronoPlayer_ArchiveRequestReply`, `..._QueryResponseAgentLifetime` | 3 | `chrono_player_archive_request_reply_test.cpp` | An archive read the reading agent cannot use still answers its query, short; deleting the response agent of one client leaves another client's agent on the same provider id working |
 | `Unit_ChronoPlayer_ArchiveClientId` | 2 | `chrono_player_archive_client_id_test.cpp` | The full 64-bit client id survives the archive |
@@ -170,6 +179,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronologClient_Transports/DurableDeadline` | 18 | `durable_deadline_test.cpp` | Durable and accepted writes through the client's RPC runtime, over both transports, against a keeper in a child process: keeper codes, a resend with the same identity, the whole budget, one slot per write, and slots given back |
+| `Unit_ChronologClient_Transports/IngestWindowClient` | 12 | `ingest_window_client_test.cpp` | What the client returns when a keeper refuses an event as too late or too early, over both transports: the code and identity kept, no retry, and a fresh timestamp on the next write |
 | `Unit_ChronologClient_Transports/TailDeadline`, `..._TailPhaseBudget` | 13 | `tail_deadline_test.cpp` | Tail reads within one `tail_ms`: waves of two keepers, a failed keeper gives a partial result and its slot back, both keepers timing out |
 | `Unit_ChronologClient_ChronologTimer`, `..._ChronologClockOwnership`, `..._StorytellerEventIndex` | 12 | `chronolog_timer_test.cpp` | Strictly increasing timestamps, also across a clock step back and a reconnect; clock failures refused before a send; exhaustion; the event index |
 | `Unit_ChronologRpc_ClientRpcPolicy`, `..._RpcPolicy`, `..._RpcPolicyContext` | 10 | `rpc_policy_test.cpp` | Loading and validating the client's `RpcPolicy`, and the policy frozen at the first `Connect` |
@@ -181,8 +191,9 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronologClient_ClientIdentityTest` | 5 | `chronolog_client_identity_test.cpp` | The `ClientId` layout |
 | `Unit_ChronologClient_ClientLoginName` | 4 | `client_login_name_test.cpp` | The logged user name when the process has no login name |
 | `Unit_ChronologClient_LogEventOptions` | 4 | `client_log_event_options_test.cpp` | The defaults of `LogEventOptions`, and the default `log_event(record, options, event_time)` of a `StoryHandle` subclass |
-| `Unit_ChronologClient_ClientErrcode` | 2 | `client_errcode_durability_test.cpp` | The durability error codes and the names of all codes; reserved codes keep their meaning |
+| `Unit_ChronologClient_ClientErrcode` | 4 | `client_errcode_durability_test.cpp`, `client_errcode_visor_test.cpp` | The durability, visor and ingest window error codes and their names; reserved codes keep their meaning |
 | `Unit_PyClient_DurableBinding` | 1 | `py_client_durable_binding_test.py` | The Python binding of `Durability`, `LogEventOptions` and `log_event(record, options)`; a Python script, registered only when the Python module is built |
+| `Unit_PyClient_IngestWindow` | 1 | `py_client_ingest_window_test.py` | The Python binding passes the ingest window codes through from a fake keeper; a Python script, registered only when the Python module is built |
 
 ### RPC runtime (`tests/unit/chrono-rpc/`)
 
@@ -211,6 +222,7 @@ Shell tests that check scripts without deploying anything. Each is one CTest ent
 | `Unit_Deploy_LocalWal` | `deploy_local_wal_test.sh` | `deploy_local.sh --wal` in the generated keeper confs, the checks on `--restart-keeper` and `--force`, the `--stop` table of exit summaries, the absolute `catalog_db_path` in the visor conf and the catalog files `--clean` removes |
 | `Unit_Deploy_ClusterWal` | `deploy_cluster_wal_test.sh` | The keeper WAL handling of `deploy_cluster.sh --stop`, `--clean` and `--restart-keeper` against made-up keeper hosts, and the visor catalog path: `--catalog-dir`, a path already in the conf, the NFS warning, and a `--clean` that fails to remove the catalog and keeps the archive |
 | `Unit_Deploy_WalDirProbe` | `wal_dir_probe_test.sh` | `wal_dir_probe.sh` choosing a WAL directory on made-up hosts, and `deploy_cluster.sh` writing the choice into a keeper's conf |
+| `Unit_Deploy_ClockCheck` | `deploy_clock_check_test.sh` | The clock synchronization and offset warnings of `deploy_cluster.sh` against stub `timedatectl`, `chronyc` and `ssh` |
 | `Unit_Performance_ArchiveCleanup` | `performance_archive_cleanup_test.sh` | The same cleanup as the performance scripts run it |
 | `Unit_NFS_ComposeOverride` | `nfs_compose_override_test.sh` | The compose override that mounts each NFS profile |
 | `Unit_NFS_ServerDryRun` | `nfs_server_dry_run_test.sh` | What `nfs_server.sh` would run, without sudo |
@@ -338,6 +350,10 @@ WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/keeper_wal_startup_test.sh      # ~3 min, expect 6/6
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
+  tests/integration/ingest_window_test.sh           # ~3 min, expect 24/24
+WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
+  tests/integration/ingest_frontier_test.sh         # ~4 min, expect 13/13
+WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/keeper_sigterm_stop_test.sh     # ~1 min, expect 3/3
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/rpc_bulk_timeout_test.sh        # ~1 min, expect 58/58
@@ -353,13 +369,13 @@ WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/visor_restart_test.sh           # ~6 min, expect 30/30 (15 per transport)
 ```
 
-`keeper_wal_crash_test.sh`, `keeper_wal_off_test.sh`, `keeper_restart_held_test.sh`, `keeper_wal_cap_test.sh`, `keeper_wal_shutdown_test.sh` and `keeper_wal_startup_test.sh` run `chronolog-test-durable-probe`, which is built but not installed, so they need `BUILD_DIR`. The startup script also runs `chronolog-test-wal-fixture` to write its WAL directories, the crash script runs it to count the E records in the keeper's WAL, and the shutdown script preloads `libchronolog_wal_sync_hold.so`, both from the same build directory. `keeper_wal_group_test.sh` runs `chrono-bench` from the install tree. The durations are estimates from the scripts' timing settings.
+`keeper_wal_crash_test.sh`, `keeper_wal_off_test.sh`, `keeper_restart_held_test.sh`, `keeper_wal_cap_test.sh`, `keeper_wal_shutdown_test.sh` and `keeper_wal_startup_test.sh` run `chronolog-test-durable-probe`, which is built but not installed, so they need `BUILD_DIR`. The startup script also runs `chronolog-test-wal-fixture` to write its WAL directories, the crash script runs it to count the E records in the keeper's WAL, and the shutdown script preloads `libchronolog_wal_sync_hold.so`, both from the same build directory. `ingest_window_test.sh` and `ingest_frontier_test.sh` run the probe too, and the window script also runs the fixture, so both need `BUILD_DIR`. `ingest_frontier_test.sh` only reads the install: it deploys from a private run directory made beside it (in `RUN_PARENT`, on the same filesystem), which it removes when every check passed (`KEEP_RUN_DIR=1` keeps it). `keeper_wal_group_test.sh` runs `chrono-bench` from the install tree. The durations are estimates from the scripts' timing settings.
 
 `tests/integration/run_integration_tests.sh`, which the nightly workflow runs, runs them one at a time:
 
 ```bash
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
-  tests/integration/run_integration_tests.sh                       # every *_test.sh, ~33 min
+  tests/integration/run_integration_tests.sh                       # every *_test.sh, ~40 min
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/run_integration_tests.sh keeper_wal_crash_test keeper_wal_cap_test
 ```
@@ -378,6 +394,8 @@ Between scripts it stops any daemon left running from `WORK_DIR`'s `bin/`, and p
 | `keeper_wal_startup_test.sh` | A keeper whose older WAL segment contains a bad record exits without changing the files. A bad record in the last group, with an intact record after it, is copied aside and zeroed, the keeper stays up, and a replay returns the earlier event and not the intact one that followed the bad record. |
 | `keeper_wal_off_test.sh` | A durable write to a keeper with the WAL off gets `CL_ERR_DURABILITY_UNAVAILABLE` at once with no retry and stores nothing, while accepted writes to the same keeper still work. It no longer deploys a v3.3.0 keeper: mixed-version deployments are not supported. |
 | `keeper_restart_held_test.sh` | A keeper restarted while clients hold stories gets its pipelines back from the visor, accepts and durably stores new writes, is reached by the player's hot fetch, and the client reconnects at the same address; the durable events it acknowledged before the kill are recovered from its WAL. It runs the template's protocol and then the other one, 11 checks each; `PROTOCOLS` overrides the list. |
+| `ingest_window_test.sh` | A keeper refuses accepted and durable events stamped too late or too early, stores none of them, answers a durable retry of a stored event from the WAL, and seals a chunk once no older event can still be admitted. With `ingest_window_mode` `off` it admits everything, counts what it would have refused and seals by the decay grace. |
+| `ingest_frontier_test.sh` | With two keepers and the WAL on: every event below a keeper's `final_below` is in that fetch reply or already archived, including with writes that arrive late and are refused (a truncated reply fails the check); `final_below` never decreases, comes with `frontier_state` `claim` whenever it is above 0 (and is 0 with `mode_off` or `restart_gate`), keeps rising after the story is released, and does not drop when it is acquired again. A keeper killed and restarted with its clock 60 s behind admits nothing below its saved floor reservation and reports at least that much, with `claim` and no truncated answer. |
 | `keeper_wal_group_test.sh` | One `fdatasync` covers many durable writes: with 64 MPI ranks writing to one keeper whose RPC pool has 4 streams, a synced group holds more than 4 events. |
 | `keeper_sigterm_stop_test.sh` | A keeper sent one SIGTERM while its last write is unconfirmed: its first stop attempt runs out with the grapher's confirmation still pending, and it exits by itself once the grapher confirms, inside `shutdown_confirm_timeout_secs`, with no second SIGTERM. |
 | `rpc_bulk_timeout_test.sh` | Runs the `Communication_RpcBulkLifetime_`, `RpcBulkReceiver_`, `RpcPlayerResponse_` and `RpcClientBulk_` cases one at a time on both transports. Deploys no daemons. |
@@ -387,7 +405,7 @@ Between scripts it stops any daemon left running from `WORK_DIR`'s `bin/`, and p
 | `visor_reboot_test.sh` | A full restart of every component keeps the visor's chronicles and stories from its catalog, with every written event replayed once. A destroyed story stays destroyed across another restart, a `--clean` refused by a keeper WAL directory leaves the catalog, and a `--clean` that runs removes it. It also checks the catalog path in the conf, that the catalog stays after `--stop` with no `-wal` file, and that the visor logs no NFS warning. It runs `deploy_local.sh --clean` on `WORK_DIR` three times (at its start and in checks 14 and 15), which deletes that tree's archive, generated confs, logs and catalog. It refuses to start when `WORK_DIR/wal` exists or daemons of `WORK_DIR` are running. `run_integration_tests.sh` runs every `*_test.sh`, so it wipes the tree too. It needs `BUILD_DIR`, and `H5DUMP` when the source tree has no `.spack-env`. |
 | `visor_restart_test.sh` | The visor alone is killed with SIGKILL and relaunched with `deploy_local.sh --restart-visor` while the keepers, graphers, players and clients keep running, and later restarted twice more, once while running. The relaunched visor rebuilds its holds, leases, client records, rosters, pending stops and pending destroys from its catalog: every daemon registers again, a writer's calls during the outage succeed and a replay returns every acknowledged event once, a hold nobody renews and a stopped client's record expire after one lease, a destroy sent while a grapher is not registered blocks the name until that grapher registers and finishes it, and a stop owed to a keeper that was down reaches it when it registers. It runs with each transport. Like `visor_reboot_test.sh` it runs `deploy_local.sh --clean` on `WORK_DIR` and refuses to start when daemons of `WORK_DIR` run or `WORK_DIR/wal` exists. It needs `BUILD_DIR` for its probe. |
 
-Run them one at a time; each deploys its own cluster on the same ports. Each restores the configuration it patched and stops its daemons on exit. If one is interrupted, check for leftover daemons and for a `*.backup` file in `~/chronolog-install/chronolog/conf/`.
+Run them one at a time; each deploys its own cluster on the same ports. Each stops its daemons on exit, and each that patches the installed configuration restores it. If one is interrupted, check for leftover daemons and for a `*.backup` file in `~/chronolog-install/chronolog/conf/`.
 
 ---
 

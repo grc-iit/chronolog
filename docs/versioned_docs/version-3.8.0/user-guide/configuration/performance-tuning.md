@@ -25,7 +25,7 @@ How long (in seconds) a chunk remains open, accumulating events, before it is se
 | ChronoGrapher | `30` |
 | ChronoPlayer | `60` |
 
-On ChronoKeeper with `ingest_window_mode` `reject`, a chunk seals once the [seal bound](../architecture/chronokeeper.md#sealing-follows-the-admission-floor) passes its end, so this key and `ingest_late_bound_secs` set how soon it seals.
+On ChronoKeeper with `ingest_window_mode` `reject`, the periodic sealing pass seals a chunk once the [seal bound](../architecture/chronokeeper.md#sealing-follows-the-admission-floor) reaches its end, so in normal operation this key and `ingest_late_bound_secs` set how soon it seals. A pipeline that retires seals its remaining chunks without waiting for the bound, and with `off` the pass seals by the decay grace instead (see [`off` mode](../architecture/chronokeeper.md#off-mode)).
 
 **Effect**: shorter durations reduce end-to-end latency from write to persistent storage at the cost of more frequent RPC round-trips. Longer durations improve batching efficiency. The ChronoKeeper value is the most latency-sensitive; the ChronoGrapher/ChronoPlayer values affect how quickly data becomes queryable.
 
@@ -43,13 +43,13 @@ How long (in seconds) after its end a chunk stays open before it is sealed or wr
 
 - **ChronoGrapher**: how long a merged grapher chunk waits for keeper partial chunks after its end before it is written to the archive. A longer wait lets later ones join the same window and delays the archive.
 - **ChronoPlayer**: applies only to the player's own in-memory story chunks. The grapher writes the archive, so raising it does not delay archival.
-- **ChronoKeeper**: the decay grace with `ingest_window_mode` `off`; with `reject`, the default, only the minimum time a stopped story's pipeline is kept.
+- **ChronoKeeper**: the decay grace with `ingest_window_mode` `off`; with `reject`, the default, the sealing pass does not use it, and it is only a minimum wait before a story's pipeline retires, such as after the story stops.
 
 ### Ingest window settings
 
 `ingest_window_mode`, `ingest_late_bound_secs` and `ingest_early_bound_secs` are ChronoKeeper keys; see [Server Configuration → Ingest window](./server-configuration.md#ingest-window).
 
-**Effect**: a larger `ingest_late_bound_secs` admits events that reach the keeper later, including durable retries and events from a client whose clock is behind, and delays every seal by the same amount. A larger `ingest_early_bound_secs` tolerates a client clock further ahead; it does not delay sealing, but a released story stays longer on its keepers.
+**Effect**, with `reject`: a larger `ingest_late_bound_secs` admits events that reach the keeper later, including durable retries and events from a client whose clock is behind, and shifts the nominal periodic seal of each chunk later by the same amount. Admissions in progress, pending events, or an admission floor above the clock-derived floor (after a backward clock step or a restored floor reservation) can change that effect: at keeper time 120 s with the oldest pending event at 109 s, raising the late bound from 5 s to 10 s moves the clock-derived floor from 115 s to 110 s, but the seal bound stays at 109 s. A larger `ingest_early_bound_secs` tolerates a client clock further ahead. It moves the stop cutoff later, so it can keep a released story longer on its keepers, but it does not directly set when the periodic pass seals a chunk. With `off` neither bound affects sealing.
 
 ### `inactive_story_delay_secs`
 

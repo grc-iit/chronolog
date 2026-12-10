@@ -20,6 +20,22 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_admission_window_test DESTINATION tests)
 endif()
 
+add_executable(keeper_admission_floor_file_test
+    chrono_keeper_admission_floor_file_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionFloorFile.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/WalFileSink.cpp
+)
+target_include_directories(keeper_admission_floor_file_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_admission_floor_file_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+set_target_properties(keeper_admission_floor_file_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-admission-floor-file)
+gtest_discover_tests(keeper_admission_floor_file_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 20)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_admission_floor_file_test DESTINATION tests)
+endif()
+
 add_executable(keeper_pending_events_test
     chrono_keeper_pending_events_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
@@ -46,6 +62,48 @@ set_target_properties(keeper_frontier_seal_test PROPERTIES OUTPUT_NAME chronolog
 gtest_discover_tests(keeper_frontier_seal_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 30)
 if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(keeper_frontier_seal_test DESTINATION tests)
+endif()
+
+add_executable(keeper_sealed_frontier_test
+    chrono_keeper_sealed_frontier_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_sealed_frontier_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include)
+target_link_libraries(keeper_sealed_frontier_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+set_target_properties(keeper_sealed_frontier_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-sealed-frontier)
+gtest_discover_tests(keeper_sealed_frontier_test TEST_PREFIX "Unit_ChronoKeeper_" PROPERTIES TIMEOUT 30)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_sealed_frontier_test DESTINATION tests)
+endif()
+
+# HotRangeResponse::final_below and frontier_state, and
+# KeeperRecordingService::story_range_fetch (GTest) — wire serialization round
+# trip, sampling before the retention snapshot, truncation, mode Off, restart
+# gate, and concurrent sealing/retirement.
+add_executable(keeper_final_below_test
+    chrono_keeper_final_below_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
+)
+target_include_directories(keeper_final_below_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+target_link_libraries(keeper_final_below_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+)
+set_target_properties(keeper_final_below_test PROPERTIES OUTPUT_NAME chronolog-test-keeper-final-below)
+gtest_discover_tests(keeper_final_below_test TEST_PREFIX "Unit_ChronoKeeper_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(keeper_final_below_test DESTINATION tests)
 endif()
 
 # KeeperRecordingService's admission check (GTest) — record_event refuses an

@@ -38,7 +38,7 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   {/* Arrow: Timeline -> KeeperChunkRetentionStore */}
   <line x1="250" y1="180" x2="250" y2="198" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
   <polygon points="250,200 246,194 254,194" fill="#c3e04d" fillOpacity="0.6"/>
-  <text x="256" y="192" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">seal once the admission floor passes</text>
+  <text x="256" y="192" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">periodic seal (reject mode): seal bound reaches chunk end</text>
 
   {/* KeeperChunkRetentionStore (Per-Story Tail Index) */}
   <rect x="36" y="202" width="428" height="56" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
@@ -87,6 +87,12 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   <text x="482" y="176" textAnchor="middle" fill="#4a90a4" fontSize="6" fontStyle="italic">live_tail_read</text>
 
 </svg>
+
+The figure shows the default `reject` mode, where the keeper's periodic sealing pass seals a keeper
+partial chunk once the seal bound reaches its end. With `off` the pass seals by the decay grace instead
+(see [`off` mode](./chronokeeper.md#off-mode)), and a pipeline that retires seals its remaining chunks
+even when the bound has not reached their ends (see
+[Sealing follows the admission floor](./chronokeeper.md#sealing-follows-the-admission-floor)).
 
 ---
 
@@ -340,7 +346,7 @@ Archival no longer waits for the tail: every chunk is sent to ChronoGrapher as s
 
 ## 5. Live Tail from Unsealed Chunks (`live_tail_read`)
 
-By default, events become visible in `playback()` once their chunk seals (about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts, so normally 5–16 s after an event's timestamp with the template). For latency-critical streaming applications, ChronoKeeper provides the optional **`live_tail_read`** setting.
+By default, events become visible in `playback()` once their chunk seals (with `ingest_window_mode` `reject`, about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts, so normally 5–16 s after an event's timestamp with the template). For latency-critical streaming applications, ChronoKeeper provides the optional **`live_tail_read`** setting.
 
 - **Mechanism**: `KeeperStoryPipeline` implements the `ActiveTailSource` interface, registering with `KeeperChunkRetentionStore`. When enabled, `getTailSequences` unions the sealed tail with the unsealed active timeline (`storyTimelineMap`), and `getTailEvents` falls back to `findActiveEvent()` under `sequencingMutex`.
 - **Visibility Latency**: Send-to-visible latency drops from around 10 seconds to **~0.5 s on average, bounded by ~1 s**. An event becomes readable only once `collectIngestedEvents()` merges it into `storyTimelineMap`, and that maintenance tick runs once per second, so the tick interval — not the RPC — sets this floor.

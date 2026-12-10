@@ -6,10 +6,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <utility>
+#include <AdmissionFloorFile.h>
 #include <AdmissionWindow.h>
 #include <KeeperRecordingService.h>
 #include <KeeperDurableWriter.h>
@@ -145,7 +148,9 @@ static void log_wal_replay(std::string const& dir,
 static std::unique_ptr<chl::KeeperWal> start_keeper_wal(chl::WalConf const& wal_conf,
                                                         std::string const& keeper_endpoint,
                                                         chl::KeeperChunkRetentionStore& tail_store,
-                                                        chl::KeeperDataStore& data_store)
+                                                        chl::KeeperDataStore& data_store,
+                                                        chl::AdmissionFloorFile& floor_file,
+                                                        chl::AdmissionWindow& admission)
 {
     auto const started_at = std::chrono::steady_clock::now();
     auto wal = std::make_unique<chl::KeeperWal>(wal_conf, keeper_endpoint, chl::makePosixWalFileSink());
@@ -184,6 +189,32 @@ static std::unique_ptr<chl::KeeperWal> start_keeper_wal(chl::WalConf const& wal_
         LOG_CRITICAL("[ChronoKeeperInstance] WAL recovery failed: {}. Exiting.", error);
         return nullptr;
     }
+    // A later startup failure must join the writer before the local WAL closes.
+    struct StopWriterOnFailure
+    {
+        chl::AdmissionFloorFile* file = nullptr;
+        ~StopWriterOnFailure()
+        {
+            if(file)
+                file->stop();
+        }
+    } floorWriter;
+    if(admission.mode() == chl::IngestWindowMode::Reject)
+    {
+        if(!floor_file.restore(wal->fileSink(), admission))
+            return nullptr;
+        data_store.setFrontierCeiling(floor_file.ceiling(chl::AdmissionFloorFile::Clock::now()));
+        try
+        {
+            floor_file.start(wal->fileSink(), admission, wal_conf.dir);
+        }
+        catch(std::exception const& error)
+        {
+            LOG_ERROR("[ChronoKeeperInstance] Cannot start the admission floor writer: {}", error.what());
+            return nullptr;
+        }
+        floorWriter.file = &floor_file;
+    }
 
     // The WAL starts and becomes the observer before the replay, so an event
     // the replay cannot place is released like any other discarded event.
@@ -195,6 +226,7 @@ static std::unique_ptr<chl::KeeperWal> start_keeper_wal(chl::WalConf const& wal_
     tail_store.setWalObserver(wal.get());
     std::size_t const chunks = data_store.replayRecoveredEvents(recovered);
     log_wal_replay(wal_conf.dir, recovered, chunks, std::chrono::steady_clock::now() - started_at);
+    floorWriter.file = nullptr;
     return wal;
 }
 
@@ -300,6 +332,7 @@ struct KeeperData
     // The WAL for durable writes, when WAL.enabled. Declared before the
     // retention store, which keeps a pointer to it as its WalObserver.
     std::unique_ptr<chl::KeeperWal> wal;
+    chl::AdmissionFloorFile admissionFloorFile;
     chl::StoryChunkExtractionModule<chl::ChronoKeeperExtractionChain> extraction;
     chl::KeeperChunkRetentionStore retained;
     chl::IngestionQueue ingestion;
@@ -310,7 +343,7 @@ struct KeeperData
     std::array<std::shared_ptr<rpc::LifecycleStep>, 4> initialized;
     std::shared_ptr<rpc::LifecycleStep> walStart, start, stopCollection, durable, stopExtraction, walStop,
             publisherPermit;
-    explicit KeeperData(chl::KeeperConfiguration const& c)
+    KeeperData(chl::KeeperConfiguration const& c, chl::AdmissionFloorFile::Clock::time_point started_at)
         : conf(c)
         , id(c.RECORDING_GROUP,
              chl::ServiceId(c.KEEPER_RECORDING_SERVICE_CONF.RPC_CONF.PROTO_CONF,
@@ -324,6 +357,8 @@ struct KeeperData
         , admission(c.DATA_STORE_CONF.ingest_window_mode,
                     nanosecondsOf(c.DATA_STORE_CONF.ingest_late_bound_secs),
                     nanosecondsOf(c.DATA_STORE_CONF.ingest_early_bound_secs))
+        , admissionFloorFile(c.WAL_CONF.enabled,
+                             started_at + std::chrono::seconds(c.DATA_STORE_CONF.ingest_late_bound_secs))
         , extraction(c.EXTRACTION_MODULE_CONF.extraction_stream_count)
         , retained(extraction.getExtractionQueue(),
                    c.DATA_STORE_CONF.tail_capacity,
@@ -339,7 +374,9 @@ struct KeeperData
                 c.DATA_STORE_CONF.inactive_story_delay_secs,
                 c.DATA_STORE_CONF.watermark_resend_timeout_secs,
                 &admission)
-    {}
+    {
+        store.setFrontierCeiling(0);
+    }
 };
 std::string address(chl::RPCProviderConf const& conf)
 {
@@ -367,10 +404,20 @@ int main(int argc, char** argv)
                                        conf.LOG_CONF.LOGFILENUM,
                                        conf.LOG_CONF.FLUSHLEVEL) != 0)
         return 1;
+    std::optional<int64_t> testClockOffset;
+    if(!chl::configureKeeperTestClockOffset(testClockOffset))
+    {
+        LOG_ERROR("[ChronoKeeperInstance] {} must be a signed integer in seconds", chl::KEEPER_TEST_CLOCK_OFFSET_ENV);
+        return 1;
+    }
+    if(testClockOffset)
+        LOG_WARNING("[ChronoKeeperInstance] {} is set. Shifting the keeper ingest clock by {} s.",
+                    chl::KEEPER_TEST_CLOCK_OFFSET_ENV,
+                    *testClockOffset);
     auto publisher = rpc::LifecyclePublisher::Create(config);
     rpc::LifecycleRecord lifecycle;
     auto startup = rpc::RpcDeadline::fromStart(startupEntered, std::chrono::milliseconds(conf.RPC_POLICY.startup_ms));
-    auto data = std::make_shared<KeeperData>(conf);
+    auto data = std::make_shared<KeeperData>(conf, startupEntered);
     LOG_INFO("[ChronoKeeperInstance] Ingest window: mode {}, late bound {} s, early bound {} s, admission floor {}",
              chl::getIngestWindowModeString(conf.DATA_STORE_CONF.ingest_window_mode),
              conf.DATA_STORE_CONF.ingest_late_bound_secs,
@@ -440,23 +487,28 @@ int main(int argc, char** argv)
         // stay pending until the grapher confirms them. It needs Argobots, so
         // it runs after the first native instance is up. Recovery reads at
         // most WAL.max_bytes and counts against startup_ms.
-        startupStatus = rpc::startLifecycleStep(
-                *runtimes[0],
-                startup,
-                data->walStart,
-                data,
-                [data]
-                {
-                    std::string endpoint;
-                    data->id.getRecordingServiceId().get_service_as_string(endpoint);
-                    data->wal = start_keeper_wal(data->conf.WAL_CONF, endpoint, data->retained, data->store);
-                    return data->wal ? int(chl::CL_SUCCESS) : int(chl::CL_ERR_UNKNOWN);
-                });
+        startupStatus = rpc::startLifecycleStep(*runtimes[0],
+                                                startup,
+                                                data->walStart,
+                                                data,
+                                                [data]
+                                                {
+                                                    std::string endpoint;
+                                                    data->id.getRecordingServiceId().get_service_as_string(endpoint);
+                                                    data->wal = start_keeper_wal(data->conf.WAL_CONF,
+                                                                                 endpoint,
+                                                                                 data->retained,
+                                                                                 data->store,
+                                                                                 data->admissionFloorFile,
+                                                                                 data->admission);
+                                                    return data->wal ? int(chl::CL_SUCCESS) : int(chl::CL_ERR_UNKNOWN);
+                                                });
         if(startupStatus == chl::CL_SUCCESS)
             startupStatus = rpc::waitLifecycleStep(data->walStart, startup, &stop_requests);
     }
     if(startupStatus == chl::CL_SUCCESS)
     {
+        data->store.setFrontierCeiling(data->admissionFloorFile.ceiling(chl::AdmissionFloorFile::Clock::now()));
         startupStatus = rpc::startLifecycleStep(*runtimes[0],
                                                 startup,
                                                 data->start,
@@ -533,7 +585,9 @@ int main(int argc, char** argv)
                                    [writer = data->durableWriter.get()](chl::ChronicleName const& chronicle,
                                                                         chl::StoryName const& story,
                                                                         chl::LogEvent const& event)
-                                   { return writer->write(chronicle, story, event); })
+                                   { return writer->write(chronicle, story, event); },
+                                   {},
+                                   [store = &data->store](chl::StoryId story) { return store->sealedFrontier(story); })
                                    ? chl::CL_SUCCESS
                                    : chl::CL_ERR_UNKNOWN;
                 },
@@ -602,6 +656,7 @@ int main(int argc, char** argv)
                 nextStats = rpc::RpcDeadline::Clock::now() + 10s;
             }
             auto const now = rpc::RpcDeadline::Clock::now();
+            data->store.setFrontierCeiling(data->admissionFloorFile.ceiling(now));
             if(now >= nextIngestSummary)
             {
                 auto snapshot = data->ingestion.ingestCounters().snapshot();
@@ -617,6 +672,7 @@ int main(int argc, char** argv)
             std::this_thread::sleep_for(100ms);
         }
     }
+    bool waitingForWalStop = false;
     auto stop = [&](rpc::RpcDeadline const& deadline)
     {
         owners[1]->quiesce();
@@ -649,7 +705,12 @@ int main(int argc, char** argv)
             {
                 int admitted = rpc::startLifecycleStep(*runtimes[1], deadline, record, data, action);
                 if(admitted == chl::CL_SUCCESS)
-                    return rpc::waitLifecycleStep(record, deadline) == chl::CL_SUCCESS;
+                {
+                    int const status = rpc::waitLifecycleStep(record, deadline);
+                    if(&record == &data->walStop && status == chl::CL_ERR_SHUTDOWN_INCOMPLETE)
+                        waitingForWalStop = true;
+                    return status == chl::CL_SUCCESS;
+                }
                 if(admitted != chl::CL_ERR_RPC_CAPACITY)
                     return false;
                 std::this_thread::sleep_for(1ms);
@@ -691,17 +752,18 @@ int main(int argc, char** argv)
                                                return chl::CL_SUCCESS;
                                            }))
             return false;
-        // Nothing reaches the WAL any more: every durable handler has answered
-        // (public entries are idle), every chunk is archive-confirmed and
-        // extraction is joined. Commit and answer what is queued, leave the
-        // exit summary with the events the grapher did not confirm, which a
-        // keeper started on the directory replays, and free the WAL while
-        // Argobots is still up.
+        // Every durable handler has answered (public entries are idle),
+        // extraction is joined, and the grapher has confirmed each chunk or
+        // the confirmation wait expired. Join the floor writer before closing
+        // the WAL directory. Commit and answer what is queued, leave the exit
+        // summary with the events the grapher did not confirm, and free the
+        // WAL while Argobots is still up. A restart replays those events.
         if(data->walStart && !phase(data->walStop,
                                     [data]
                                     {
                                         if(data->wal)
                                         {
+                                            data->admissionFloorFile.stop();
                                             stop_keeper_wal(*data->wal);
                                             data->retained.setWalObserver(nullptr);
                                             data->wal.reset();
@@ -791,8 +853,12 @@ int main(int argc, char** argv)
                                &data->stopExtraction,
                                &data->walStop,
                                &data->publisherPermit})
-            if(*step && !(*step)->done.load(std::memory_order_acquire))
+            // Keep a timed-out WAL stop even if the writer joined just after
+            // the stop checked it.
+            if(*step &&
+               (!(*step)->done.load(std::memory_order_acquire) || (step == &data->walStop && waitingForWalStop)))
                 steps.push_back(*step);
+        waitingForWalStop = false;
         return steps;
     };
     sig_atomic_t observed = 0;

@@ -3,7 +3,10 @@
 #include <abt.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 #include <thread>
 
 namespace chronolog
@@ -11,13 +14,7 @@ namespace chronolog
 namespace
 {
 
-uint64_t systemClockNanoseconds()
-{
-    auto elapsed = std::chrono::system_clock::now().time_since_epoch();
-    return elapsed <= decltype(elapsed)::zero()
-                   ? 0
-                   : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-}
+std::atomic<int64_t> testClockOffsetSeconds{0};
 
 void yieldForSlot()
 {
@@ -32,11 +29,57 @@ void yieldForSlot()
 
 } // namespace
 
+bool configureKeeperTestClockOffset(std::optional<int64_t>& seconds)
+{
+    seconds.reset();
+    auto const* value = std::getenv(KEEPER_TEST_CLOCK_OFFSET_ENV);
+    if(!value)
+    {
+        testClockOffsetSeconds.store(0, std::memory_order_relaxed);
+        return true;
+    }
+
+    std::string_view input(value);
+    if(!input.empty() && input.front() == '+')
+    {
+        input.remove_prefix(1);
+        if(input.empty() || input.front() == '-')
+            return false;
+    }
+    int64_t parsed;
+    auto const* end = input.data() + input.size();
+    auto const result = std::from_chars(input.data(), end, parsed);
+    if(result.ec != std::errc{} || result.ptr != end)
+        return false;
+    seconds = parsed;
+    testClockOffsetSeconds.store(parsed, std::memory_order_relaxed);
+    return true;
+}
+
+uint64_t keeperWallTimeNs()
+{
+    auto const elapsed = std::chrono::system_clock::now().time_since_epoch();
+    uint64_t const now =
+            elapsed <= decltype(elapsed)::zero()
+                    ? 0
+                    : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    auto const offset = testClockOffsetSeconds.load(std::memory_order_relaxed);
+    constexpr uint64_t nsPerSecond = 1'000'000'000;
+    if(offset < 0)
+    {
+        uint64_t const magnitude = uint64_t{0} - static_cast<uint64_t>(offset);
+        return magnitude > now / nsPerSecond ? 0 : now - magnitude * nsPerSecond;
+    }
+    if(static_cast<uint64_t>(offset) > (std::numeric_limits<uint64_t>::max() - now) / nsPerSecond)
+        return std::numeric_limits<uint64_t>::max();
+    return now + static_cast<uint64_t>(offset) * nsPerSecond;
+}
+
 AdmissionWindow::AdmissionWindow(IngestWindowMode mode, uint64_t late_ns, uint64_t early_ns, Clock clock_source)
     : ingestMode(mode)
     , lateNs(late_ns)
     , earlyNs(early_ns)
-    , clock(clock_source ? std::move(clock_source) : Clock(systemClockNanoseconds))
+    , clock(clock_source ? std::move(clock_source) : Clock(keeperWallTimeNs))
     , admissionFloor(clockFloor(clock()))
 {}
 
@@ -141,6 +184,8 @@ uint64_t AdmissionWindow::lowestRegistered() const
 }
 
 uint64_t AdmissionWindow::floor() const { return admissionFloor.load(std::memory_order_seq_cst); }
+
+uint64_t AdmissionWindow::clockFloor() const { return clockFloor(clock()); }
 
 void AdmissionWindow::raiseFloor(uint64_t at_least) { raiseFloorAtLeast(floor(), at_least); }
 

@@ -72,7 +72,7 @@ public:
     // Time of the last merge in Unix nanoseconds, or 0 before the first merge.
     uint64_t lastEventArrival() const { return lastArrival.load(); }
 
-    uint64_t TimelineStart() const { return (*storyTimelineMap.begin()).first; } // storyTimelineMap is never left empty
+    uint64_t TimelineStart() const;
 
     uint64_t TimelineEnd() const
     {
@@ -88,6 +88,14 @@ public:
 
 
 private:
+    // Caller holds sequencingMutex, or is constructing the pipeline.
+    uint64_t timelineStartLocked() const { return storyTimelineMap.begin()->first; }
+    // Caller holds sequencingMutex. Erases the head chunk, keeps at least two
+    // chunks in the timeline, and hands the chunk to the retention store
+    // before the caller releases the lock: TimelineStart() takes the lock, so
+    // a sealed frontier read from the next chunk's start never claims a chunk
+    // that a fetch of the retention store cannot see yet.
+    void sealHeadChunkLocked();
     void discardEvent(LogEvent const& event, bool late_merge = false);
 
     StoryChunkExtractionQueue& theExtractionQueue;
@@ -95,7 +103,6 @@ private:
     StoryId storyId;
     ChronicleName chronicleName;
     StoryName storyName;
-    uint64_t timelineStart;
     //uint64_t timelineEnd;
     uint64_t chunkGranularity;
     uint64_t acceptanceWindow;
@@ -118,7 +125,7 @@ private:
 
     // mutex used to protect Story sequencing operations
     // from concurrent access by the DataStore Sequencing threads
-    std::mutex sequencingMutex;
+    mutable std::mutex sequencingMutex;
 
     // map of storyChunks ordered by StoryChunck.startTime
     std::map<chrono_time, StoryChunk*> storyTimelineMap;

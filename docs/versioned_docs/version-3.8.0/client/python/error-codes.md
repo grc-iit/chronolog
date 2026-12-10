@@ -48,11 +48,12 @@ Codes `-16` and `-17` are reserved and not assigned.
 
 A keeper admits only events inside its
 [ingest window](../../user-guide/architecture/chronokeeper.md#ingest-window). Both accepted and durable
-writes can get these codes.
+writes can get these codes. See also the
+[ingest window terms](../../user-guide/architecture/ingest-window-terms.md).
 
 | Value | Was the event stored? | What to do |
 |------:|-----------------------|------------|
-| -14 | Not by this attempt (see below for durable retries) | The timestamp is older than the keeper's admission floor: the event was delayed, or the client's clock is behind. A new `log_event` call gets a fresh timestamp. |
+| -14 | Not by this attempt (see below for durable retries) | The timestamp is older than the keeper's admission floor: the event was delayed, the client's clock is behind, or the keeper's floor is ahead of its clock after a backward clock step or a restored floor reservation. A new `log_event` call gets a fresh timestamp. |
 | -15 | Not by this attempt (see below for durable retries) | The timestamp is more than `ingest_early_bound_secs` ahead of the keeper's clock. The client does not retry. A new call takes a fresh timestamp, which is refused too while the client's clock is more than the early bound ahead: fix the clock. |
 
 The client does not retry these codes and does not take a new timestamp.
