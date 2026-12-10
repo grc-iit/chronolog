@@ -24,7 +24,7 @@ A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer serv
 
 3.7.0 raises `CLIENT_PROTOCOL_VERSION` to 4: the Connect and Acquire replies carry the client's lease. A 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
-3.9.0 raises `CLIENT_PROTOCOL_VERSION` to 5. A replay reply serializes `complete_through` and `holding_back` after `complete`. A 3.9.0 visor answers the `Connect()` of a protocol 4 client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers, graphers, players and clients together.
+3.9.0 raises `CLIENT_PROTOCOL_VERSION` to 6. `ReplayStory` and [`TailStory`](#tailstory) share one reply format. Protocol 5, which no release used, added `complete_through` and `holding_back` after `complete`; protocol 6 appends `next`, `frontier` and `status`. A replay reply carries the last three at their defaults (`FromStart`, 0 and 0). A 3.9.0 visor answers the `Connect()` of a 3.8.0 client (protocol 4) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. It answers a client built from a development snapshot that used protocol 5 the same way. Mixed versions are not supported. Upgrade the visor, keepers, graphers, players and clients together.
 :::
 
 ---
@@ -233,11 +233,232 @@ Streaming overload: invoke `callback` once per event in `[start, end)`, with no 
 - Scope note: this overload removes the client-side vector materialization, but the wire-level response is unchanged — the Player still ships one `PlaybackQueryResponse` per query and events are fully deserialized into a server-supplied buffer before the callback loop runs. Player-side chunked delivery is tracked as a follow-up.
 - Returns the same error codes as the vector overload. This overload does not fill a `ReplayInfo`. The reply on the wire still carries `complete_through` and `holding_back`; this call discards them.
 
+### Story Tail
+
+A tail is a read of one story that can be repeated from where it stopped. Each call returns the
+events after a resume position and within the delivery bound, each once, in event order, and the
+position to resume from. The delivery bound is the lower, in event order, of the story bound and,
+when the call read the archive, the time where the archive read stopped. It is either a time, and
+the call returns the events below it, or, when a keeper's reply was cut at `max_events` and that
+keeper sets the story bound, the last event that keeper served, and the call returns the events up
+to and including it. A time with no identity orders before every event at that time, so an archive
+stop at the bound event's time lowers the bound below every event at that time. For example, with a
+story bound at the event (40, client 2, index 0), an archive stop at 40 returns no event at time 40,
+and a stop at 41 leaves the bound at that event. Repeating the call from that position never misses or repeats an event,
+within the limits in [Limits of a tail](../../user-guide/architecture/chronoplayer.md#limits-of-a-tail).
+The terms are on [Ingest Window Terms](../../user-guide/architecture/ingest-window-terms.md#tail).
+How the player answers is [Tail reads](../../user-guide/architecture/chronoplayer.md#tail-reads).
+`StoryHandle::playback` is not a tail; see [`StoryHandle` Class](#storyhandle-class).
+
+#### `TailPosition`
+
+```cpp
+struct TailPosition
+{
+    chrono_time time = 0;
+    bool has_id = false;
+    ClientId client_id = 0;   // only meaningful when has_id is set
+    chrono_index index = 0;   // only meaningful when has_id is set
+
+    static TailPosition FromStart();
+    static TailPosition FromTime(chrono_time event_time);
+    static TailPosition After(Event const& event);
+};
+```
+
+Defined in `TailPosition.h`, which `chronolog_client.h` includes. Event order is timestamp, then
+client id, then event index, the order a replay returns.
+
+- `FromStart()` is time 0 with no identity: the tail starts at the story's first event.
+- `FromTime(t)` is time `t` with no identity. A time with no identity orders before every event at
+  that time, so the tail starts with the first event at or after `t`.
+- `After(event)` is that event's identity. The tail starts with the next event in event order, also
+  when several events share the event's timestamp.
+
+`==` and `!=` compare positions in event order. A position with no identity ignores `client_id` and
+`index`. To save a position, store its four fields; to restore it, set them.
+
+#### `TailStory`
+
+```cpp
+int Client::TailStory(std::string const& chronicle,
+                      std::string const& story,
+                      TailPosition const& after,
+                      std::size_t max_events,
+                      std::vector<Event>& event_series,
+                      TailInfo& info);
+```
+
+Returns the events of the story after `after` and within the delivery bound, in event order, at
+most `max_events`, and fills `info`. When the call consumes a reply, `event_series` is replaced by
+its events (none for a status other than `CL_SUCCESS`), not appended to. A return without consuming
+a reply leaves `event_series` as it was, so clear it before the call if you reuse it. A reply that
+arrives after the call's deadline is not consumed: the call returns `CL_ERR_QUERY_TIMED_OUT` and the
+vector keeps its earlier contents. `StoryTail::next` clears its
+vector on entry.
+
+- Reader mode, with the same admission, budget and capacity as `ReplayStory`: one `replay_ms` budget
+  (180 s by default), and at most two replay or tail queries at a time per process.
+- The story must be acquired by this client with `AcquireStory`. Otherwise the call returns
+  `CL_ERR_NOT_ACQUIRED` and sends no request. `AcquireStory` creates a story that does not exist and
+  returns `CL_ERR_NOT_EXIST` only when the chronicle does not exist, so a misspelled story name gives
+  an empty tail, not an error. The player never answers `CL_ERR_NOT_EXIST` to a tail.
+- `max_events` 0 returns `CL_ERR_INVALID_ARG` and sends no request. A value above 2^32-1 is sent as
+  2^32-1. The player clamps the limit to [1, 262144]. A reply can still hold no events, for example
+for a story with no events yet, or a stall.
+- On a reply, the call returns the reply's status: `CL_SUCCESS`, or `CL_ERR_FRONTIER_UNAVAILABLE`
+  (-31) when a keeper of the story answers the player's fetch with `ingest_window_mode` `off` and so
+  reports no frontier. A keeper in `off` mode that does not answer in time is `NO_ANSWER`, and the
+  call can then be a successful stall. With
+  -31 there are no events, `info.next` is `after`, `info.frontier` is 0 and `holding_back` lists the
+  keeper with `MODE_OFF`. A tail reply is never `CL_ERR_PARTIAL_RESULT`: a keeper that did not answer,
+  a keeper reply cut at `max_events` or an archive read that failed shows in `next` and
+  `holding_back` instead.
+- A stall is a reply whose delivery bound is at or before `after`. It returns `CL_SUCCESS`, no
+  events, `info.next` equal to `after`, and a non-empty `holding_back` naming what holds the bound.
+  A reply with no events is not always a stall: from `FromTime(10)` with a delivery bound of
+  `FromTime(100)` and no events between, the reply is empty and `info.next` is `FromTime(100)`.
+- When the call returns without consuming a reply, `info.status` is the returned status, `info.next` stays `after`,
+  `info.frontier` is 0 and `info.holding_back` is empty. The statuses are those of `ReplayStory`
+  with `ReplayInfo`: `CL_ERR_NOT_READER_MODE`, `CL_ERR_NO_PLAYERS` (not connected, or a failed
+  submission), `CL_ERR_DEADLINE_EXCEEDED` or `CL_ERR_RPC_CAPACITY` (reader admission),
+  `CL_ERR_NOT_ACQUIRED` and `CL_ERR_QUERY_TIMED_OUT`.
+
+#### `TailInfo`
+
+```cpp
+struct TailInfo
+{
+    int status = CL_ERR_UNKNOWN;
+    TailPosition next{};
+    uint64_t frontier = 0;
+    std::vector<HoldingBack> holding_back;
+};
+```
+
+Defined in `chronolog_client.h`.
+
+- `status` equals the returned status.
+- `next` is where the next call resumes. It is never before `after`.
+  - When the delivery bound is at or before `after` (a stall, for example `after` at
+    `FromTime(100)` with a delivery bound of 80), the reply has no events and `next` is `after`.
+  - When the cut at `max_events` left out an eligible event, `next` is the identity of the last
+    event returned.
+  - Otherwise, including when exactly `max_events` events were eligible, `next` is the delivery
+    bound: a time with no identity, or a keeper's last served event when a truncated keeper reply
+    set the bound.
+- `frontier` is the time of the story bound: how far the story is complete now. An event at that
+  time can be in the reply when a truncated keeper's last served event sets the bound.
+- `StoryTail` retries a reply with no events at once only when `next` moved past `after` and
+  `next.time < frontier`; otherwise it waits a poll interval. This is a polling rule for empty
+  replies, not a test of whether another call can return events: with `max_events` 1 and two events
+  at time 60 from one keeper, a reply can have `next.time == frontier == 60` and the next call still
+  returns the second event. `next.time < frontier` alone is not the retry rule either: an archive
+  read that failed leaves `next` at `after` with `frontier` at the keepers' bound, and calling again
+  at once can hit the same failure.
+- `holding_back` lists each keeper, or the archive, that holds the story bound where it is, with the
+  reason, as for [`HoldingBack`](#holdingback). An archive read that failed adds an empty-keeper
+  entry with `ARCHIVE_UNREADABLE`; the reply then has no events and `next` stays at `after`.
+
+#### `StoryTail`
+
+```cpp
+#include <StoryTail.h>
+
+StoryTail(Client& client,
+          std::string chronicle,
+          std::string story,
+          TailPosition position = TailPosition::FromStart(),
+          std::size_t max_events = 4096,
+          std::chrono::milliseconds poll_interval = std::chrono::seconds(1));
+
+int StoryTail::next(std::vector<Event>& events, std::chrono::milliseconds max_wait);
+TailPosition StoryTail::position() const;
+```
+
+Polls `TailStory` for one story and keeps the resume position. `StoryTail.h` is not included by
+`chronolog_client.h`. A `StoryTail` keeps a pointer to the `Client`, which must outlive it. It is
+neither copyable nor movable, and one `StoryTail` must not be used from two threads. A poll interval
+below 1 ms is raised to 1 ms.
+
+`next()` calls `TailStory` from `position()`:
+
+- It returns `CL_SUCCESS` as soon as a call returns events, and `position()` moves to that reply's
+  `next`. `events` then holds exactly this call's events; earlier contents are replaced. On any
+  other return `events` is empty.
+- With no events, it calls again at once only when the reply moved `next` past the position the call
+  was made with and `next.time` is still below `frontier`. A stall (delivery bound at or before the
+  position, so `next` is unchanged, including after an archive read that failed) and a reply that has caught up with the frontier wait one poll
+  interval, then call again.
+- `CL_ERR_RPC_CAPACITY` waits one poll interval and tries again.
+- When `max_wait` runs out while `next()` is polling with no batch, it returns with no events, and
+  the status depends on the last call: `CL_SUCCESS` after a reply with no events, with `position()` at that reply's `next`, and
+  `CL_ERR_RPC_CAPACITY` when the last call found no free slot. `CL_ERR_RPC_CAPACITY` is transient:
+  call `next()` again. The first call always runs, and a call already in flight can still return
+  events after `max_wait` has run out: `next(events, std::chrono::milliseconds(0))` makes one call
+  and returns its events if it has any. A zero or negative `max_wait` does not wait between calls.
+- `max_wait` bounds the waits between calls, not the length of `next()`. `max_wait` is checked
+  only between calls, and a call is not cancelled, so a call that starts just before `max_wait`
+  runs out can take up to its own `replay_ms` budget (180 s by default) more.
+- Any other error returns at once. The failed call does not move `position()`; it keeps what earlier
+  replies with no events in the same `next()` advanced.
+
+`position()` returns the position to save. Save it only after the events of a batch are handled and
+their output is confirmed: a crash between handling and saving repeats that batch on the next run
+and never skips one. If the output fails, do not save, so the next run repeats the batch.
+
+```cpp
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+#include <chronolog_client.h>
+#include <StoryTail.h>
+
+// Follows my_chronicle/my_story from the position saved in tail.pos.
+// client is connected in reader mode and has acquired the story.
+int follow(chronolog::Client& client)
+{
+    chronolog::TailPosition position = chronolog::TailPosition::FromStart();
+    if(std::ifstream in{"tail.pos"})
+        in >> position.time >> position.has_id >> position.client_id >> position.index;
+
+    chronolog::StoryTail tail(client, "my_chronicle", "my_story", position);
+    std::vector<chronolog::Event> events;
+    for(;;)
+    {
+        int ret = tail.next(events, std::chrono::seconds(5));
+        if(ret == chronolog::CL_ERR_RPC_CAPACITY)
+            continue;
+        if(ret != chronolog::CL_SUCCESS)
+        {
+            std::cerr << chronolog::to_string_client(ret) << "\n";
+            return 1;
+        }
+        for(auto const& event: events) std::cout << event.time() << " " << event.log_record() << "\n";
+        if(!std::cout.flush())
+            return 1; // the batch was not written: keep the saved position
+
+        chronolog::TailPosition const p = tail.position();
+        {
+            std::ofstream out{"tail.pos.tmp"};
+            out << p.time << " " << p.has_id << " " << p.client_id << " " << p.index << "\n";
+            if(!out.flush())
+                return 1;
+        }
+        if(std::rename("tail.pos.tmp", "tail.pos") != 0)
+            return 1;
+    }
+}
+```
+
 ---
 
 ## `StoryHandle` Class
 
-`StoryHandle` is obtained from `Client::AcquireStory` and provides write access as well as low-latency on-demand tail reading for a story. It is owned by the `Client` and must not be deleted by the caller.
+`StoryHandle` is obtained from `Client::AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story. It is owned by the `Client` and must not be deleted by the caller.
 
 ```cpp
 uint64_t StoryHandle::log_event(std::string const& event_record);
@@ -387,10 +608,10 @@ Its default implementation sends Accepted through `log_event(record)` and answer
 the two `log_event` overloads adds `using StoryHandle::log_event;` so it does not hide the other.
 The new virtual changes the client library's ABI: code built against an earlier `libchronolog_client`
 that calls `log_event`, including the plugins, needs a rebuild but no source change.
-The durable write did not change `CLIENT_PROTOCOL_VERSION`. 3.9.0 raises it to 5 for the replay reply; see [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
+The durable write did not change `CLIENT_PROTOCOL_VERSION`. 3.9.0 raises it to 6 for the replay and tail replies; see [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
 keeper does not register. The client returns `CL_ERR_DURABILITY_UNAVAILABLE` for the resulting
 `HG_NO_MATCH` only while that keeper has never answered a durable call from this client and still
-answers a tail read of no story; otherwise it counts as an unanswered attempt (see [Durability error codes](./error-codes.md#durability-error-codes)).
+answers a playback of no story; otherwise it counts as an unanswered attempt (see [Durability error codes](./error-codes.md#durability-error-codes)).
 
 ```cpp
 chronolog::LogEventOptions options;
@@ -424,12 +645,13 @@ else
 int StoryHandle::playback(size_t n, std::vector<Event>& events);
 ```
 
-- **On-Demand Tail Read**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
+- **On-Demand Playback**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
+- **Not a tail**: `playback` returns the last `n` events in keeper memory, with no resume position and no completeness claim. Two calls can overlap or leave a gap between them. To read every event of a story once, in order, use [`TailStory` or `StoryTail`](#story-tail).
 - **Two-Phase Scatter/Gather**: Scatters sequence queries across all assigned keepers, selects the global last-$n$, and fetches only winning payloads over the wire. The keepers are asked in waves of as many as the client has free RPC slots (two), so a story with more than two keepers is read two at a time. Both phases share one `tail_ms` budget (5 s by default).
 - **Ordering**: Events in `events` are populated in ascending `EventSequence` order (`(chrono_time, clientId, index)`).
 - **Writer-Mode Supported**: Works with clients instantiated with `ClientPortalServiceConf` only (no `ClientQueryServiceConf` needed).
 - **Return Values**:
-  - `CL_SUCCESS` (`0`): Tail read succeeded. If the story has fewer than `n` events in keeper memory, returns all available tail events.
+  - `CL_SUCCESS` (`0`): Playback succeeded. If the story has fewer than `n` events in keeper memory, returns all of them.
   - `CL_ERR_NO_KEEPERS` (`-7`): No keepers are assigned to this story.
   - `CL_ERR_QUERY_TIMED_OUT` (`-12`): Keeper RPC timed out during phase 1 or phase 2.
   - `CL_ERR_RPC_CAPACITY` (`-24`): no RPC slot was free; nothing was sent.
