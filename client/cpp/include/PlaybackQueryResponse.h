@@ -40,13 +40,16 @@ struct PlaybackQueryResponse
     std::vector<HoldingBack> holding_back;
     // A tail's reply (story_tail_request) also carries where the next call
     // resumes and the story bound's time (TailCut.h in the player); a replay
-    // leaves them at FromStart and 0. Serialized after holding_back.
+    // leaves them at FromStart and 0. Serialized after holding_back since
+    // CLIENT_PROTOCOL_VERSION 6. complete and complete_through are not
+    // meaningful on a tail reply; the client reads status instead.
     TailPosition next;
     uint64_t frontier = 0;
     // CL_SUCCESS for a replay and for a tail the player answers;
     // CL_ERR_FRONTIER_UNAVAILABLE for a tail when a keeper of the story runs
     // ingest_window_mode off (no events, next is the position, frontier 0).
-    // A replay's status still comes from complete. Serialized after frontier.
+    // A replay's status still comes from complete. Serialized after frontier
+    // since CLIENT_PROTOCOL_VERSION 6.
     int32_t status = 0;
 
     template <typename SerArchiveT>

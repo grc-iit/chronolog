@@ -24,6 +24,14 @@ public:
                                                          ServiceId const& receiver,
                                                          PlaybackQuery const&,
                                                          uint64_t attemptMs) const;
+    rpc::RpcResult<uint32_t> send_story_tail_request(ClientRpcContext&,
+                                                     rpc::OperationContext&,
+                                                     rpc::RpcCallState&,
+                                                     ServiceId const& receiver,
+                                                     PlaybackQuery const&,
+                                                     TailPosition const&,
+                                                     uint32_t maxEvents,
+                                                     uint64_t attemptMs) const;
 
 private:
     explicit PlaybackQueryRpcClient(ServiceId const& service)
