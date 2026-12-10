@@ -1,6 +1,7 @@
 #ifndef CHRONOLOG_CLIENT_H
 #define CHRONOLOG_CLIENT_H
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <tuple>
@@ -13,6 +14,7 @@
 #include "ChronologEvent.h"
 #include "ClientConfiguration.h"
 #include "HoldingBack.h"
+#include "TailPosition.h"
 #include "chronolog_types.h"
 #include "client_errcode.h"
 
@@ -27,7 +29,10 @@ namespace chronolog
 // (RenewAcquisitions); a version 3 client never renews.
 // Version 5: PlaybackQueryResponse serializes complete_through and
 // holding_back after complete.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 5;
+// Version 6: a tail reply also serializes TailPosition next, the story
+// frontier and int32_t status after holding_back. Mixed client and server
+// versions are unsupported.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 6;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the
@@ -202,6 +207,18 @@ struct ReplayInfo
     std::vector<HoldingBack> holding_back;
 };
 
+// Outcome of TailStory. status is the call's return value. next is where the
+// next call resumes. frontier is the story bound's time. holding_back names
+// who holds that bound where it is. A reply's complete and complete_through
+// are not part of a tail and are ignored.
+struct TailInfo
+{
+    int status = CL_ERR_UNKNOWN;
+    TailPosition next{};
+    uint64_t frontier = 0;
+    std::vector<HoldingBack> holding_back;
+};
+
 class ChronologClientImpl;
 
 // Top-level Chronolog Client. Implementation details in ChronologClientImpl.
@@ -354,6 +371,35 @@ public:
                     uint64_t start,
                     uint64_t end,
                     EventCallback callback);
+
+    // Events of one story after `after` and below the story frontier, in event
+    // order, and where the next call resumes. Reader mode, with the same
+    // admission, acquire and release path as ReplayStory.
+    //
+    // max_events 0 is refused with CL_ERR_INVALID_ARG and sends no request.
+    // Any other value is sent as a uint32_t (values above 2^32-1 as that
+    // maximum). The player serves at most 262144 events and at least 1, and
+    // clamps the value.
+    //
+    // On a reply, returns the reply's status (CL_SUCCESS, or
+    // CL_ERR_FRONTIER_UNAVAILABLE when a keeper of the story runs
+    // ingest_window_mode off) and fills `info` from that status, next,
+    // frontier and holding_back. complete and complete_through on the reply
+    // are ignored, so a reply the player marks incomplete is still
+    // CL_SUCCESS when its status is. A status other than CL_SUCCESS returns
+    // no events. A stall is CL_SUCCESS, no events, next equal to `after`,
+    // and a non-empty holding_back.
+    //
+    // When no reply arrives (not reader mode, not connected, not acquired,
+    // capacity, a bad acknowledgement, timeout, and the other client-side
+    // statuses), `info.status` is that status, `info.next` stays `after`,
+    // `info.frontier` is 0 and `info.holding_back` is empty.
+    int TailStory(std::string const& chronicle,
+                  std::string const& story,
+                  TailPosition const& after,
+                  std::size_t max_events,
+                  std::vector<Event>& event_series,
+                  TailInfo& info);
 
 private:
     std::shared_ptr<ChronologClientImpl> chronologClientImpl;

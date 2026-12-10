@@ -25,6 +25,7 @@ add_library(chronolog_client
     src/ClientQueryService.cpp
     src/ChronologClient.cpp
     src/ChronologClientImpl.cpp
+    src/StoryTail.cpp
     src/ClientRpcContext.cpp
     src/LeaseRenewal.h
     src/LeaseRenewal.cpp
@@ -94,6 +95,7 @@ set(PUBLIC_HEADER_FILES
     include/chronolog_types.h
     include/EventOrder.h
     include/TailPosition.h
+    include/StoryTail.h
     include/HoldingBack.h
     include/ClientConfiguration.h
     include/RpcPolicy.h

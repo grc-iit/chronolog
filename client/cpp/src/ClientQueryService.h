@@ -23,6 +23,12 @@ namespace chronolog
 class PlaybackQueryRpcClient;
 struct PlaybackQueryResponse;
 
+struct TailQueryArgs
+{
+    TailPosition after{};
+    uint32_t maxEvents = 0;
+    TailInfo* info = nullptr;
+};
 struct ReplayEntry
 {
     ClientRpcContext::NativeLease native;
@@ -79,6 +85,14 @@ struct PlaybackQuery
     ChronicleName chronicleName;
     StoryName storyName;
     chrono_time startTime, endTime;
+    // Set for TailStory. A tail reply's status is replyStatus; complete and
+    // complete_through are ignored. next and frontier come from the reply.
+    bool tail = false;
+    TailPosition after{};
+    uint32_t maxEvents = 0;
+    TailPosition next{};
+    uint64_t frontier = 0;
+    int32_t replyStatus = 0;
     PlaybackQuery(uint32_t query,
                   std::chrono::steady_clock::time_point timeout,
                   StoryId story,
@@ -147,6 +161,14 @@ public:
                      Client::EventCallback,
                      rpc::RpcDeadline const&,
                      std::shared_ptr<ReplayEntry>);
+    int tail_story(ChronicleName const&,
+                   StoryName const&,
+                   TailPosition const&,
+                   uint32_t maxEvents,
+                   std::vector<Event>&,
+                   TailInfo&,
+                   rpc::RpcDeadline const&,
+                   std::shared_ptr<ReplayEntry>);
 
 private:
     friend struct ClientQueryServiceTestAccess;
@@ -167,6 +189,7 @@ private:
                std::vector<Event>*,
                Client::EventCallback,
                ReplayInfo*,
+               TailQueryArgs*,
                rpc::RpcDeadline const&,
                std::shared_ptr<ReplayEntry>);
     int dispatch_query(std::shared_ptr<PlaybackQuery> const&,

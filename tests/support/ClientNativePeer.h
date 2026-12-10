@@ -78,6 +78,28 @@ struct PeerState
     std::atomic<unsigned> replayHoldingBackCount{0};
     std::atomic<unsigned> replayCalls{0};
     PeerHoldingBack replayHoldingBack[8];
+    // story_tail_request. The reply's events, status, next and frontier come
+    // from the tail* fields. complete, complete_through and holding_back come
+    // from the replay fields above; a tail caller ignores complete and
+    // complete_through.
+    std::atomic<unsigned> tailCalls{0};
+    // Incremented after the scalar ACK, before a held bulk response.
+    std::atomic<unsigned> tailAcks{0};
+    std::atomic<unsigned> tailEventCount{0};
+    std::atomic<int> tailStatus{0};
+    std::atomic<uint64_t> tailFrontier{0};
+    std::atomic<uint64_t> tailNextTime{0};
+    std::atomic<uint64_t> tailNextClient{0};
+    std::atomic<unsigned> tailNextIndex{0};
+    std::atomic<bool> tailNextHasId{false};
+    std::atomic<unsigned> tailMaxEvents{0};
+    std::atomic<uint64_t> tailAfterTime{0};
+    std::atomic<uint64_t> tailAfterClient{0};
+    std::atomic<unsigned> tailAfterIndex{0};
+    std::atomic<bool> tailAfterHasId{false};
+    std::atomic<bool> tailHoldResponse{false};
+    std::atomic<bool> tailDropResponse{false};
+    std::atomic<bool> tailBadAck{false};
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<int>::is_always_lock_free);
