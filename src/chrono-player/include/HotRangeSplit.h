@@ -48,11 +48,12 @@ struct HotRangeSplit
     // deduplicated across keepers, in EventSequence order
     std::vector<LogEvent> hotEvents;
     // the hot side reaches back to start (B <= start); planReplay still reads
-    // the archive when a keeper did not answer or one reports known_W 0
+    // the archive when a keeper did not answer, or, for a nonempty range, when
+    // one reports known_W 0
     bool complete = false;
     // a keeper that answered reports known_W 0: it may have restarted, and
-    // freed archived events above the boundary before that; planReplay then
-    // reads the whole range from the archive
+    // freed archived events above the boundary before that; for a nonempty
+    // range planReplay then reads the whole range from the archive
     bool answeredWithoutWatermark = false;
 };
 
@@ -72,23 +73,24 @@ struct ReplayPlan
     bool complete = true;
 };
 
-// A keeper that did not answer leaves its watermark unknown, so the events it
-// has already freed can lie anywhere below the boundary the others reported.
-// The archive read then covers the whole range instead of stopping at B, and
-// the reply is short of whatever that keeper still held unwritten. A truncated
-// answer costs the newest events the keeper holds. The archive cannot serve
-// those it has not written, so truncation marks the reply incomplete. A
-// whole-range read (here and below) also returns the archived events a
-// keeper's cap left out, but the reply stays marked incomplete all the same.
+// A keeper that did not answer leaves its watermark unknown, and it may be
+// above the B the others report, so the events it has already freed can lie
+// anywhere in the range, above B as well as below it. The archive read then
+// covers the whole range instead of stopping at B, and the reply is short of
+// whatever that keeper still held unwritten. A truncated answer costs the
+// newest events the keeper holds. The archive cannot serve those it has not
+// written, so truncation marks the reply incomplete. A whole-range read (here
+// and below) also returns the archived events a keeper's cap left out, but
+// the reply stays marked incomplete all the same.
 //
 // A keeper keeps its known watermark in memory only. After a restart it
 // reports known_W 0 until the grapher's next report, and before the restart it
 // may have freed archived events above the B the other keepers give. So when
-// an answered keeper reports known_W 0, the archive read covers the whole
-// range as well; the keeper answered, so this does not make the reply
-// incomplete. An empty range is not read: there is nothing in it, and the
-// archive reading request refuses start >= end, which would cost the reply
-// its completeness.
+// an answered keeper reports known_W 0, the archive read of a nonempty range
+// covers the whole range as well; the keeper answered, so this does not make
+// the reply incomplete. An empty range is not read: there is nothing in it,
+// and the archive reading request refuses start >= end, which would cost the
+// reply its completeness.
 //
 // When every answered keeper reports a watermark, the read stops at B. That
 // holds while the grapher keeps running: a keeper frees a chunk only once its
