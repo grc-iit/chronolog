@@ -90,8 +90,10 @@ endif()
 # Define the header files to be copied
 set(PUBLIC_HEADER_FILES
     include/chronolog_client.h
+    include/ChronologEvent.h
     include/chronolog_types.h
     include/EventOrder.h
+    include/TailPosition.h
     include/HoldingBack.h
     include/ClientConfiguration.h
     include/RpcPolicy.h
