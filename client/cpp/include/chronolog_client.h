@@ -390,16 +390,18 @@ public:
     // [start, complete_through) that will ever be readable is in
     // `event_series` (every event admitted and still held by a keeper, or in
     // the archive, and no keeper will admit another below it). It is clamped
-    // to `end`, and is 0 when no bound can be claimed or when no reply arrived
-    // (timeout, capacity, submission error, or not connected).
+    // to `end`, and is 0 when no bound can be claimed or for any status that
+    // comes without a reply (not reader mode, not connected, reader admission,
+    // not acquired, capacity, submission error, or timeout).
     //
     // `info.holding_back` lists each keeper whose bound holds
     // `complete_through` where it is (with its reason), an empty-keeper entry
     // with HoldingBackReason::NO_ROSTER when the player knows no roster for
     // the story, and an empty-keeper entry with
     // HoldingBackReason::ARCHIVE_UNREADABLE when the replay's archive read
-    // failed (which caps `complete_through` at `start`). When no reply
-    // arrived, `info.holding_back` is empty and `info.status` says why.
+    // failed, capping `complete_through` at `start` (1 when `start` is 0).
+    // When no reply arrived, `info.holding_back` is empty and `info.status`
+    // says why.
     int ReplayStory(std::string const& chronicle,
                     std::string const& story,
                     uint64_t start,

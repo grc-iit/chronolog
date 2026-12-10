@@ -44,7 +44,7 @@ struct QueryResponseAgentTestAccess
     static int stash(QueryResponseAgent& agent,
                      ClientQueryId query,
                      std::shared_ptr<PlaybackQueryResponse> response,
-                     chrono_time start = 0)
+                     chrono_time start)
     {
         return agent.stashOwnedQueryResponse(query, response, false, start);
     }

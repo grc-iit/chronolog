@@ -83,6 +83,13 @@ private:
     class Work;
     ChronologClientImpl(std::shared_ptr<ClientRpcContext>, std::shared_ptr<rpc::RpcRuntime>, bool);
     Reply invoke(Action, std::string const&, std::string const&, Clock::time_point);
+    int replay_story_vector(ChronicleName const&,
+                            StoryName const&,
+                            uint64_t,
+                            uint64_t,
+                            std::vector<Event>&,
+                            ReplayInfo*,
+                            Clock::time_point);
     static MetadataOperationState::Kind mutationKind(Action);
     static std::mutex factoryMutex_;
     static std::weak_ptr<ClientRpcContext> instance_;
