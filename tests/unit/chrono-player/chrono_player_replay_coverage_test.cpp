@@ -804,9 +804,11 @@ TEST(ReplayCoverage, EveryKeeperWithAWatermarkKeepsTheArchiveReadAtB)
     EXPECT_TRUE(inReply(outcome, 200, 1, 0));
 }
 
-// The player cannot tell a keeper that holds nothing for the story, and so
-// never heard a watermark for it, from a restarted one: the archive is read
-// over the whole range for it too.
+// A keeper that has never heard a watermark for the story, such as one that
+// never held any of it, reports known_W 0 like a restarted one, and the player
+// cannot tell them apart: the archive is read over the whole range for it too.
+// (A keeper that has freed its last chunk holds nothing but still reports its
+// known_W.)
 TEST(ReplayCoverage, KeeperHoldingNothingWithoutAWatermarkReadsTheArchiveOverTheWholeRange)
 {
     StoryModel story;

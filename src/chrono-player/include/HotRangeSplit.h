@@ -26,8 +26,11 @@ namespace chronolog
 // freed events to nobody.
 //
 // When no keeper reports a watermark, B is the lowest hot floor instead. A
-// keeper that retains nothing, or whose fetch failed, reports known_W = 0 and
-// hot_floor = UINT64_MAX and moves neither of them. A keeper also reports
+// keeper that has heard no watermark for the story reports known_W = 0, and
+// one that retains no chunk of it reports hot_floor = UINT64_MAX; a keeper
+// that has freed its last chunk retains none but still reports its known_W. A
+// fetch that failed reports known_W = 0 and hot_floor = UINT64_MAX and moves
+// neither the highest watermark nor the lowest floor. A keeper also reports
 // known_W = 0 after a restart, and it may have freed archived chunks above B
 // before that. planReplay covers both: for a failed fetch it reads the whole
 // range from the archive and marks the replay incomplete, since that keeper
@@ -44,7 +47,8 @@ struct HotRangeSplit
     // keeper events at or above the boundary plus unconfirmed ones,
     // deduplicated across keepers, in EventSequence order
     std::vector<LogEvent> hotEvents;
-    // the hot side reaches back to start: no archive read needed
+    // the hot side reaches back to start (B <= start); planReplay still reads
+    // the archive when a keeper did not answer or one reports known_W 0
     bool complete = false;
     // a keeper that answered reports known_W 0: it may have restarted, and
     // freed archived events above the boundary before that; planReplay then
@@ -72,8 +76,10 @@ struct ReplayPlan
 // has already freed can lie anywhere below the boundary the others reported.
 // The archive read then covers the whole range instead of stopping at B, and
 // the reply is short of whatever that keeper still held unwritten. A truncated
-// answer costs the newest events, which the archive cannot serve, so it only
-// marks the reply incomplete.
+// answer costs the newest events the keeper holds. The archive cannot serve
+// those it has not written, so truncation marks the reply incomplete. A
+// whole-range read (here and below) also returns the archived events a
+// keeper's cap left out, but the reply stays marked incomplete all the same.
 //
 // A keeper keeps its known watermark in memory only. After a restart it
 // reports known_W 0 until the grapher's next report, and before the restart it
