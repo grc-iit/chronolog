@@ -1,6 +1,7 @@
 #!/bin/bash
 # Integration test for range-read completeness (complete_through and
-# holding_back in ReplayInfo) against real daemons: complete_through rises
+# holding_back in ReplayInfo) and for the gap-free tail (TailStory) against
+# real daemons: complete_through rises
 # past written events within chunk + late bound + 5 s and every event below it
 # is returned once by identity; a stopped keeper stalls complete_through and
 # is named with NO_ANSWER until resumed; truncated fetches from every keeper
@@ -9,7 +10,13 @@
 # holds complete_through below the event until it answers and then replays it
 # once; events stamped below a reported complete_through are refused
 # CL_ERR_EVENT_TOO_LATE and never replayed; and the old vector ReplayStory
-# overload matches ReplayInfo.status and events in every case.
+# overload matches ReplayInfo.status and events in every case. A tail reader
+# with max_events 7 receives every acknowledged event exactly once and in
+# event order: with writers on several processes over both keepers, with the
+# grapher stopped, with a keeper stopped long enough for the grapher's W to
+# pass its unsealed chunk, across a keeper SIGKILL and WAL restart, across
+# kills of the reader itself, and from the start of a story whose older events
+# are only in the archive.
 #
 # Deployment: 1 visor, 1 grapher, 1 player and 2 keepers in one recording
 # group, WAL on (deploy_local.sh --wal), in a private deploy directory under
@@ -26,9 +33,13 @@
 # watermark_resend_timeout_secs, shutdown_confirm_timeout_secs and grapher
 # windows so post-Check-3 archival and teardown finish quickly. Replays while
 # a keeper is stopped or dead wait out the player's keeper fetch deadline
-# (attempt_ms) once per overload (two overloads per --replay-info call).
+# (attempt_ms) once per overload (two overloads per --replay-info call). The
+# tail checks also read the grapher's story_chunk_duration_secs and
+# acceptance_window_secs (chrono-grapher-conf-1.json) and the keeper's
+# archive_visibility_delay_secs; a tail must pass an event within chunk +
+# late bound + 5 s + two polls.
 #
-# Checks, per protocol (6 checks per protocol, 12 across both transports):
+# Checks, per protocol (12 checks per protocol, 24 across both transports):
 #   1. Normal progression: acquire StoryNormal, write accepted and durable
 #      events, and poll --replay-info until complete_through rises past the
 #      last event's timestamp within story_chunk_duration_secs +
@@ -85,6 +96,79 @@
 #      range while the state is held, returns the same status as
 #      ReplayInfo.status and the exact same events.
 #
+# Checks 7-12 run chronolog-test-durable-probe --tail: TailStory in a loop
+# with max_events 7 and a 1 s poll, printing each call, each batch and each
+# saved position. Writers are three client processes (durable log_event)
+# and direct durable sends to each keeper whose events come in runs of 10
+# sharing one time, so a batch of 7 must be cut between two events of one
+# time. The analyzer (tail_analyze.py in the run directory) takes every
+# batch the reader saved, in order, and checks each acknowledged identity
+# exactly once, in strictly increasing event order, with each batch starting
+# where the previous one ended. A batch printed but not saved before a kill
+# counts only when the restarted reader starts from its end; when it starts
+# from the batch's beginning the batch is dropped and must open the next
+# run's events. Nothing is excused for lying below a keeper's W.
+#   7. Tail: a reader on TailMain from FromStart while three client writers
+#      and one sender per keeper write; each sender's runs of equal-time
+#      events span ten client ids, so a page boundary inside one falls
+#      between two clients. Every acknowledged event once, in order, at
+#      least one cut between two clients at one time.
+#   8. Grapher SIGSTOP: on TailGrapher, write, stop the grapher, write to
+#      both keepers (a client writer and a direct sender on each keeper, each
+#      with events acknowledged during the stop); every event written before
+#      SIGCONT comes back from a call that returned while the grapher was
+#      still stopped; after SIGCONT more writes; all once, in order.
+#   9. Keeper SIGSTOP: on TailKeeper, write to both keepers, and once every
+#      writer has exited stop keeper 2 for grapher chunk + acceptance window
+#      + 5 s while keeper 1 takes an event every 200 ms. Before keeper 2
+#      resumes, keeper 1's known_W must be past keeper 2's last event, the
+#      grapher is stopped, and the archive files, read by identity, hold none
+#      of keeper 2's events (they cannot change until SIGCONT). The tail
+#      stalls (a call with no events, next equal to after, keeper 2 named
+#      no_answer) and delivers none of keeper 2's events before SIGCONT.
+#      After it, keeper 2 serves them as unconfirmed events (a late chunk
+#      below the player's W, keeper 1's known_W), and the tail must deliver
+#      all of them while the grapher is still stopped, so the archive cannot
+#      have them and keeper 2 learns no new W; then the grapher resumes and
+#      the tail has all events once. A second reader from FromTime(keeper
+#      2's first event) then receives every event at or after it once. The
+#      check reports whether keeper 2 freed its late chunk within grapher
+#      chunk + acceptance window + visibility delay + 60 s, but does not fail
+#      on it (see Limits).
+#  10. Keeper SIGKILL: on TailCrash, write durable events (some straight to
+#      keeper 2), SIGKILL keeper 2 within 2 s of its last acknowledged send,
+#      wait out a fetch deadline (a stall naming keeper 2 no_answer), restart
+#      it with its WAL, which must succeed. Keeper 2's events stamped within
+#      the ingest late bound before the kill (no reader and no archive could
+#      have them) must come back after the restart; every acknowledged
+#      durable event once, in order.
+#  11. Reader kill: three readers on TailMain sharing one position file: the
+#      first is killed (SIGKILL) while paused between printing its third
+#      batch and saving it, the second while paused after saving its fourth,
+#      the third runs until it has every event. A reader is killed only after
+#      its pause marker, never with a TailStory call in flight; a missing
+#      marker, or one after a page with no events, fails the check. The
+#      first run's unsaved batch is checked like any other page and must
+#      open the second run's events; every check 7 event once, in order.
+#  12. FromStart over the archive: once neither keeper's story_range_fetch
+#      returns check 7's events, start a reader from FromStart, stop the
+#      grapher, write new events to TailMain; the reader must get them while
+#      the grapher is stopped (only the keepers have them). Check 7's events
+#      then the new ones, each once, no gap.
+#
+#      Writes with an uncertain outcome (no answer, durability unknown,
+#      outcome unconfirmed) may show up under the full identity the writer
+#      stamped; a write that never left the client or that the keeper
+#      refused must never show up. Every page must also stay within the
+#      frontier its call reported. A writer or reader that times out or
+#      exits non-zero fails its check.
+#
+# Limits: in check 9, a send keeper 2 had in flight to the stopped grapher
+# can hold keeper 2's send capacity for minutes after SIGCONT (seen on
+# ofi+tcp, about 8.5 min), so its late chunk may stay unfreed. The check
+# reports that and does not wait for it; the second reader may then get
+# keeper 2's events from keeper 2 rather than from the archive.
+#
 # Locking and process hygiene: this script does NOT take
 # /tmp/chronolog-daemons.lock itself; callers hold the lock around the script.
 # Before deploying, it refuses to start if any ChronoLog daemon is already
@@ -113,6 +197,8 @@ INSTALL_TEMPLATE="$WORK_DIR/conf/default-chrono-conf.json"
 INSTALL_CLIENT_CONF="$WORK_DIR/conf/default-chrono-client-conf.json"
 DEPLOY="$WORK_DIR/tools/deploy/deploy_local.sh"
 PROBE="$BUILD_DIR/tests/integration/keeper-wal/chronolog-test-durable-probe"
+REPO_ROOT="$(realpath "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../")"
+H5DUMP="${H5DUMP:-$REPO_ROOT/.spack-env/view/bin/h5dump}"
 
 KEEPERS=2
 CHRONICLE=TailGapFree
@@ -127,6 +213,22 @@ TRUNC_EVENTS_PER_WORKER=66000
 LATE_EVENTS_PER_MODE=5
 KILL_WITHIN_SECS=2
 PLAYER_CAP=262144
+
+TAIL_MAIN=TailMain
+TAIL_GRAPHER=TailGrapher
+TAIL_KEEPER=TailKeeper
+TAIL_CRASH=TailCrash
+TAIL_MAX_EVENTS=7
+TAIL_POLL_MS=1000
+# Allowance per TailStory call that returns a page. A call with an archive
+# part waits for the player's archive reading agent, which polls its queue
+# once a second, so a page takes about 1 s.
+TAIL_CALL_SECS=2
+TAIL_SAME_TIME=10
+TAIL_WRITE_EVENTS=40
+TAIL_SEND_EVENTS=30
+# deadline for a check's writers to exit
+TAIL_WRITER_SECS=120
 
 G_CHUNK_SECS=10
 G_ACCEPT_SECS=10
@@ -150,6 +252,8 @@ COMPLETED=0
 STARTED=()
 BG_PIDS=()
 PAUSED_PIDS=()
+WRITERS=()
+TROUBLE=""
 MY_SID=$(ps -o sid= -p $$ | tr -d ' ')
 
 say() { echo -e "[tail_gapfree_test $(date +%H:%M:%S)] $*"; }
@@ -315,7 +419,7 @@ cleanup_deploy() {
     kill_probes || status=1
     if [ $DEPLOYED -eq 1 ]; then
         record_daemons
-        "$DEPLOY" -s -w "$DEPLOY_DIR" > /dev/null 2>&1 || true
+        "$DEPLOY" -s -w "$DEPLOY_DIR" > "$RUN_DIR/stop.out" 2>&1 || true
         DEPLOYED=0
     fi
     if ! reap_daemons; then
@@ -442,6 +546,1038 @@ probe_trouble() {
 
 json_field() { # $1 = json file, $2 = python expression using `d`
     python3 -I -c "import json, sys; d = json.load(open(sys.argv[1])); print($2)" "$1" 2> /dev/null
+}
+
+# ------------------------------------------------------------ tail helpers ----
+# The tail checks' analyzer, written into RUN_ROOT once and imported by each
+# check. It reads the --tail reader's output (START, CALL, BATCH, E, SAVED,
+# PAUSED, END lines) of one or more runs of a reader, in order.
+#
+# Every batch is first checked on its own, whether it counts or not: it
+# matches the CALL line before it, holds at most max_events events in
+# strictly increasing order inside (after, next], and stays within that
+# call's frontier. Which batches count: a batch with its SAVED line counts. Only a run's last
+# batch can lack one (the reader saves before its next call), when the run
+# was killed. The next run's START then decides: START equal to the batch's
+# after means the position file still held the old position, so the batch is
+# dropped and must come again as the start of the next run's events; START
+# equal to its next means the file was renamed before the kill, so the batch
+# counts. Any other START, a missing restart, or a batch that does not
+# continue from the last counted position is a failure. Every identity in the
+# counted batches is then checked once: strictly increasing in event order
+# (which also rules out a repeat), every acknowledged event present, and no
+# event that no writer sent. Nothing is excused because it lies below a
+# keeper's watermark.
+write_analyzer() {
+    echo "MAX_EVENTS = $TAIL_MAX_EVENTS" > "$RUN_ROOT/tail_analyze.py"
+    cat >> "$RUN_ROOT/tail_analyze.py" << 'PY'
+import sys
+
+
+def pos_key(text):
+    parts = text.split(":")
+    if len(parts) == 2 and parts[1] == "-":
+        return (int(parts[0]), 0, 0, 0)
+    t, c, i = parts
+    return (int(t), 1, int(c), int(i))
+
+
+def ev_key(e):
+    return (e[0], 1, e[1], e[2])
+
+
+def pos_text(k):
+    return f"{k[0]}:-" if k[1] == 0 else f"{k[0]}:{k[2]}:{k[3]}"
+
+
+def load_ids(path):
+    out = set()
+    try:
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) == 3:
+                    out.add(tuple(int(x) for x in p))
+    except OSError:
+        pass
+    return out
+
+
+def load_maybe(*paths):
+    """Writes whose outcome is not known, each by its full identity: only a
+    write that may have reached a keeper, with the time it was stamped."""
+    out = set()
+    for path in paths:
+        out |= load_ids(path)
+    return out
+
+
+def acked_in(path):
+    """Identities a keeper acknowledged in one writer's output: the "t c i"
+    lines of --write and the SENT CL_SUCCESS lines of --send."""
+    out = set()
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                p = line.split()
+                if len(p) == 3 and all(x.isdigit() for x in p):
+                    out.add(tuple(int(x) for x in p))
+                elif len(p) >= 5 and p[0] == "SENT" and p[1] == "CL_SUCCESS":
+                    out.add((int(p[2]), int(p[3]), int(p[4])))
+    except OSError:
+        pass
+    return out
+
+
+def parse_run(path):
+    run = {"path": path, "start": None, "start_src": None, "batches": [], "calls": [], "end": None,
+           "paused": None, "paused_saved": None, "bad": []}
+    cur = None
+    last_call = None
+    last_wall = 0
+    try:
+        f = open(path, errors="replace")
+    except OSError:
+        run["bad"].append("no output")
+        return run
+    with f:
+        for raw in f:
+            p = raw.split()
+            if not p:
+                continue
+            tag = p[0]
+            try:
+                if tag == "START":
+                    if len(p) == 3:
+                        run["start"], run["start_src"] = pos_key(p[1]), p[2]
+                    else:
+                        run["bad"].append(raw.strip())
+                elif tag == "CALL" and len(p) == 9:
+                    hb = [] if p[8] == "-" else [tuple(h.rsplit("|", 1)) for h in p[8].split(",")]
+                    call = {"wall": int(p[1]), "ret": int(p[2]), "status": p[3], "n": int(p[4]),
+                            "after": pos_key(p[5]), "next": pos_key(p[6]), "frontier": int(p[7]), "hb": hb}
+                    run["calls"].append(call)
+                    last_call = call
+                    # an event is delivered when the call that carries it returns
+                    last_wall = call["ret"]
+                elif tag == "BATCH" and len(p) == 5:
+                    # a batch is the page of the CALL line just before it
+                    cur = {"seq": int(p[1]), "n": int(p[2]), "after": pos_key(p[3]), "next": pos_key(p[4]),
+                           "events": [], "saved": False, "wall": last_wall, "call": last_call}
+                    last_call = None
+                    run["batches"].append(cur)
+                elif tag == "E" and len(p) == 4 and cur is not None:
+                    cur["events"].append((int(p[1]), int(p[2]), int(p[3])))
+                elif tag == "SAVED" and len(p) == 3:
+                    if cur is not None and cur["seq"] == int(p[1]) and pos_key(p[2]) == cur["next"]:
+                        cur["saved"] = True
+                    else:
+                        run["bad"].append(raw.strip())
+                elif tag in ("PAUSED", "PAUSED_SAVED") and len(p) == 2:
+                    # which batch the reader paused after, and what it held
+                    run["paused" if tag == "PAUSED" else "paused_saved"] = {
+                        "k": int(p[1]), "seq": cur["seq"] if cur else None,
+                        "n": len(cur["events"]) if cur else 0, "saved": bool(cur and cur["saved"])}
+                elif tag == "END":
+                    run["end"] = p[1:]
+            except ValueError:
+                run["bad"].append(raw.strip())
+    return run
+
+
+def page_problems(b):
+    """What is wrong with one page on its own, counted or not: it must match
+    the CALL line that returned it, hold at most max_events events in strictly
+    increasing event order inside (after, next], and stay within the frontier
+    that call reported. TailInfo carries only the story bound's time, so next
+    must not pass that time. The bound covers its own time only when it is a
+    truncated keeper's last served event (a claim covers only times below
+    it), so an event at that time, or a next with an identity at it, needs a
+    keeper holding back with reason truncated."""
+    out = []
+    c, ev, nxt = b["call"], b["events"], b["next"]
+    if c is None:
+        return ["no CALL line before it"]
+    if c["status"] != "CL_SUCCESS" or (c["n"], c["after"], c["next"]) != (b["n"], b["after"], nxt):
+        out.append("does not match its CALL line")
+    if b["n"] != len(ev):
+        out.append(f"lists {len(ev)} of {b['n']} events")
+    if len(ev) > MAX_EVENTS:
+        out.append(f"has {len(ev)} events, more than max_events {MAX_EVENTS}")
+    if not nxt > b["after"]:
+        out.append(f"next {pos_text(nxt)} not past its after")
+    keys = [ev_key(e) for e in ev]
+    if any(not x < y for x, y in zip(keys, keys[1:])):
+        out.append("events not in strictly increasing event order")
+    if keys and not (b["after"] < keys[0] and keys[-1] <= nxt):
+        out.append("an event outside (after, next]")
+    f = c["frontier"]
+    if nxt[0] > f:
+        out.append(f"next {pos_text(nxt)} past frontier {f}")
+    inclusive = any(r == "truncated" for _, r in c["hb"])
+    if nxt[0] == f and nxt[1] == 1 and not inclusive:
+        out.append(f"next {pos_text(nxt)} at frontier {f}, which no truncated keeper holds back")
+    beyond = [e for e in ev if e[0] > f or (e[0] == f and not inclusive)]
+    if beyond:
+        out.append(f"event {beyond[0]} not below frontier {f}")
+    return out
+
+
+def stream(paths, initial=(0, 0, 0, 0)):
+    """The counted batches of the runs in `paths`, in order, with every
+    problem found in how they chain."""
+    runs = [parse_run(p) for p in paths]
+    problems, counted, dropped = [], [], []
+    run_events = []  # counted events of each run, for the refetch check
+    cursor = initial
+    for ri, run in enumerate(runs):
+        name = f"run {ri + 1}"
+        problems += [f"{name}: bad line '{b}'" for b in run["bad"]]
+        if run["start"] is None:
+            problems.append(f"{name}: no START")
+            run_events.append([])
+            break
+        if run["start"] != cursor:
+            problems.append(f"{name}: START {pos_text(run['start'])} is not the last saved position {pos_text(cursor)}")
+            cursor = run["start"]
+        mine = []
+        for c in run["calls"]:
+            if c["n"] > MAX_EVENTS:
+                problems.append(f"{name}: a call returned {c['n']} events, more than max_events {MAX_EVENTS}")
+            if c["status"] != "CL_SUCCESS" and c["n"] != 0:
+                problems.append(f"{name}: a call with {c['status']} returned {c['n']} events")
+        for bi, b in enumerate(run["batches"]):
+            # every page is checked before deciding whether it counts, the
+            # unsaved one a restart drops included
+            problems += [f"{name}: batch {b['seq']}: {m}" for m in page_problems(b)]
+            if not b["saved"]:
+                if bi != len(run["batches"]) - 1:
+                    problems.append(f"{name}: batch {b['seq']} not saved but not the last")
+                    continue
+                if ri + 1 >= len(runs):
+                    problems.append(f"{name}: last batch {b['seq']} not saved and no restart")
+                    continue
+                nstart = runs[ri + 1]["start"]
+                if nstart == b["after"]:
+                    dropped.append((ri, b))
+                    continue
+                if nstart != b["next"]:
+                    problems.append(f"{name}: unsaved batch {b['seq']}: restart at "
+                                    f"{pos_text(nstart) if nstart else None}, neither its after nor its next")
+                    continue
+            if b["after"] != cursor:
+                problems.append(f"{name}: batch {b['seq']} starts at {pos_text(b['after'])}, "
+                                f"not at {pos_text(cursor)}")
+            counted.append(b)
+            mine += b["events"]
+            cursor = b["next"]
+        run_events.append(mine)
+    refetch_bad = 0
+    for ri, b in dropped:
+        later = run_events[ri + 1] if ri + 1 < len(run_events) else []
+        if later[:len(b["events"])] != b["events"]:
+            refetch_bad += 1
+            problems.append(f"run {ri + 1}: dropped batch {b['seq']} does not start the restarted run's events")
+    events = [e for b in counted for e in b["events"]]
+    wall = {}
+    for b in counted:
+        for e in b["events"]:
+            wall.setdefault(e, b["wall"])
+    return {"runs": runs, "problems": problems, "counted": counted, "dropped": dropped, "events": events,
+            "wall": wall, "refetch_bad": refetch_bad}
+
+
+def equal_time_cuts(counted):
+    """Batches cut between two events of one time (next is the batch's last
+    event and the next counted event has the same time), and how many of
+    those cuts fall between two clients."""
+    n = clients = 0
+    flat = [(b, e) for b in counted for e in b["events"]]
+    for i in range(len(flat) - 1):
+        b, e = flat[i]
+        nb, ne = flat[i + 1]
+        if nb is not b and b["next"] == ev_key(e) and ne[0] == e[0]:
+            n += 1
+            clients += ne[1] != e[1]
+    return n, clients
+
+
+def verify(paths, acked, maybe=frozenset(), initial=(0, 0, 0, 0), end="stop_file"):
+    """Every acknowledged identity once and in order in the counted batches,
+    nothing no writer may have stored, and the last run ended with `end`."""
+    s = stream(paths, initial)
+    ev = s["events"]
+    seen = set(ev)
+    dups = len(ev) - len(seen)
+    disorder = sum(1 for a, b in zip(ev, ev[1:]) if not ev_key(a) < ev_key(b))
+    missing = acked - seen
+    unexpected = seen - acked - maybe
+    calls = [c for r in s["runs"] for c in r["calls"]]
+    errors = sum(1 for c in calls if c["status"] not in ("CL_SUCCESS", "CL_ERR_RPC_CAPACITY"))
+    lat = [s["wall"][e] - e[0] for e in acked & seen if s["wall"].get(e)]
+    cuts, client_cuts = equal_time_cuts(s["counted"])
+    last_end = s["runs"][-1]["end"] if s["runs"] else None
+    end_ok = end is None or (bool(last_end) and last_end[0] == end)
+    if not end_ok:
+        s["problems"].append(f"last run ended {' '.join(last_end) if last_end else 'with no END line'}, not {end}")
+    s.update(dups=dups, disorder=disorder, missing=missing, unexpected=unexpected, calls=calls, errors=errors,
+             max_latency=(max(lat) / 1e9 if lat else 0.0), cuts=cuts, client_cuts=client_cuts)
+    s["ok"] = not s["problems"] and dups == 0 and disorder == 0 and not missing and not unexpected and bool(acked)
+    s["msg"] = (f"acked={len(acked)}, delivered={len(ev)}, missing={len(missing)}, dups={dups}, "
+                f"out_of_order={disorder}, unexpected={len(unexpected)}, batches={len(s['counted'])}, "
+                f"calls={len(calls)}, errors={errors}, equal_time_cuts={cuts} ({client_cuts} between clients), "
+                f"max_delivery={s['max_latency']:.1f}s" +
+                (f", problems={s['problems'][:3]}" if s["problems"] else ""))
+    return s
+
+
+def stalls(calls, keeper, t0, t1):
+    """Successful calls made in [t0, t1) that returned nothing, left next at
+    after, and named `keeper` with no_answer."""
+    return [c for c in calls if t0 <= c["wall"] < t1 and c["status"] == "CL_SUCCESS" and c["n"] == 0 and
+            c["next"] == c["after"] and (keeper, "no_answer") in c["hb"]]
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "present":
+        # present <acked ids> <reader output>...: acknowledged identities seen
+        # in any E line so far, and how many there are
+        acked = load_ids(sys.argv[2])
+        seen = set()
+        for path in sys.argv[3:]:
+            try:
+                with open(path, errors="replace") as f:
+                    for line in f:
+                        p = line.split()
+                        if len(p) == 4 and p[0] == "E" and all(x.isdigit() for x in p[1:]):
+                            seen.add((int(p[1]), int(p[2]), int(p[3])))
+            except OSError:
+                pass
+        print(len(acked & seen), len(acked))
+    elif sys.argv[1] == "fetch":
+        # fetch <ids> <FETCH line fields...>: how many of the identities the
+        # reply holds, its event count and known_W
+        ids = load_ids(sys.argv[2])
+        f = sys.argv[3:]
+        if len(f) != 9 or f[0] != "FETCH":
+            print(0, len(ids), -1, -1)
+        else:
+            got = set()
+            if f[4] != "-":
+                for x in f[4].split(","):
+                    t, c, i = x.split(":")
+                    got.add((int(t), int(c), int(i)))
+            print(len(ids & got), len(ids), f[3], f[6])
+PY
+}
+
+# start_reader <label> <story> <query port> <position file> [probe args...]
+# Starts a --tail reader in the background (output $RUN_DIR/<label>.out) and
+# waits for its START line; READER_PID is its process group.
+start_reader() {
+    local label=$1 story=$2 qport=$3 pos=$4
+    shift 4
+    client_conf "$label" "$qport"
+    bg "$PROBE" --config "$RUN_DIR/${label}_client_conf.json" --chronicle "$CHRONICLE" --story "$story" \
+        --tail --position-file "$pos" --max-events "$TAIL_MAX_EVENTS" --poll-ms "$TAIL_POLL_MS" "$@" \
+        > "$RUN_DIR/$label.out" 2>&1
+    READER_PID=$BG_PID
+    local deadline=$((SECONDS + 30))
+    while [ $SECONDS -lt $deadline ]; do
+        grep -q '^START [0-9]' "$RUN_DIR/$label.out" && return 0
+        running "$READER_PID" || break
+        sleep 0.1
+    done
+    say "reader $label did not start: $(head -5 "$RUN_DIR/$label.out")"
+    return 1
+}
+
+# trouble <message>: a writer or reader of the running check timed out or
+# failed. Each check clears TROUBLE first and fails when it is not empty.
+trouble() {
+    say "$*"
+    TROUBLE="${TROUBLE:+$TROUBLE; }$*"
+}
+
+# wait_reader_end <label> <pid> <secs>: waits up to <secs> for the reader to
+# exit, release its story and disconnect; fails, with the reason in
+# READER_END, when it had to be killed, exited non-zero or printed no END.
+wait_reader_end() {
+    local deadline=$((SECONDS + $3)) status
+    READER_END=""
+    while [ $SECONDS -lt $deadline ] && running "$2"; do sleep 0.2; done
+    if running "$2"; then
+        kill -KILL -- "-$2" 2> /dev/null
+        wait "$2" 2> /dev/null
+        READER_END="still running after ${3}s: killed"
+        return 1
+    fi
+    wait "$2" 2> /dev/null
+    status=$?
+    if [ $status -ne 0 ]; then
+        READER_END="exited $status"
+    elif ! grep -q '^END ' "$RUN_DIR/$1.out"; then
+        READER_END="printed no END"
+    fi
+    [ -z "$READER_END" ]
+}
+
+# stop_reader <label> <pid> <stop file>: one TailStory call may wait out a
+# stopped keeper's fetch deadline, so allow two of them and a poll
+stop_reader() {
+    touch "$3"
+    wait_reader_end "$1" "$2" $((2 * attempt_secs + 2 * TAIL_POLL_MS / 1000 + 15)) ||
+        trouble "reader $1 $READER_END"
+}
+
+# wait_marker <label> <regex> <secs>: waits for a line of the reader's output
+# to match; fails when the reader exits or the time runs out
+wait_marker() {
+    local deadline=$((SECONDS + $3))
+    while [ $SECONDS -lt $deadline ]; do
+        grep -qE "$2" "$RUN_DIR/$1.out" && return 0
+        running "$READER_PID" || break
+        sleep 0.1
+    done
+    grep -qE "$2" "$RUN_DIR/$1.out"
+}
+
+# kill_reader <pid>: SIGKILL the reader's process group and reap it
+kill_reader() {
+    kill -KILL -- "-$1" 2> /dev/null
+    wait "$1" 2> /dev/null
+}
+
+# tail_write <label> <story> <query port> <n>: a client writer in the
+# background (durable writes through AcquireStory and log_event); it exits
+# non-zero unless a keeper acknowledged every event
+tail_write() {
+    client_conf "$1" "$3"
+    bg "$PROBE" --config "$RUN_DIR/$1_client_conf.json" --chronicle "$CHRONICLE" --story "$2" \
+        --write "$4" --mode durable > "$RUN_DIR/$1.out" 2>&1
+    WRITERS+=("$1:$BG_PID")
+}
+
+# wait_writers <secs>: waits up to <secs> in all for every writer started
+# since the last call, kills the process group of one still running, and
+# reports through trouble each one that had to be killed or exited non-zero
+wait_writers() {
+    local deadline=$((SECONDS + $1)) entry label pid status rc=0
+    for entry in "${WRITERS[@]}"; do
+        label=${entry%%:*}
+        pid=${entry#*:}
+        while [ $SECONDS -lt $deadline ] && running "$pid"; do sleep 0.2; done
+        if running "$pid"; then
+            kill -KILL -- "-$pid" 2> /dev/null
+            wait "$pid" 2> /dev/null
+            trouble "writer $label still running after ${1}s: killed"
+            rc=1
+            continue
+        fi
+        wait "$pid" 2> /dev/null
+        status=$?
+        if [ $status -ne 0 ]; then
+            trouble "writer $label exited $status"
+            rc=1
+        fi
+    done
+    WRITERS=()
+    return $rc
+}
+
+# tail_send <label> <story> <keeper> <client id> <n> [probe args...]: durable
+# events straight to one keeper in the background, each run of
+# TAIL_SAME_TIME sharing one time
+tail_send() {
+    local label=$1 story=$2 k=$3 cid=$4 n=$5 kargs
+    shift 5
+    kargs=$(keeper_args "$k")
+    # shellcheck disable=SC2086
+    bg "$PROBE" --chronicle "$CHRONICLE" --story "$story" --send "$n" --mode durable --client-id "$cid" \
+        --same-time "$TAIL_SAME_TIME" $kargs "$@" > "$RUN_DIR/$label.out" 2>&1
+    WRITERS+=("$label:$BG_PID")
+}
+
+# acked_ids <writer outputs...>: "<time> <client id> <index>" of every event a
+# keeper acknowledged, from --write ("t c i") and --send ("SENT CL_SUCCESS")
+acked_ids() {
+    cat "$@" 2> /dev/null |
+        awk '/^[0-9]+ [0-9]+ [0-9]+$/ { print; next } $1 == "SENT" && $2 == "CL_SUCCESS" { print $3, $4, $5 }' |
+        sort -u
+}
+
+# maybe_ids <writer outputs...>: "<time> <client id> <index>" of each write
+# that may have reached a keeper without an answer that settles it: an
+# UNCERTAIN line of --write (the client returned the time it stamped), and a
+# SENT line of --send with no answer or an answer that says the event may be
+# stored. A write that never left the client, or that a keeper refused
+# (CL_ERR_EVENT_TOO_LATE and every other error), is not listed: the reader
+# must never see it. An UNCERTAIN line whose index the probe could not tell
+# ("-") is not listed either, so such an event, if stored, fails the check.
+TAIL_UNCERTAIN='^(NO_ANSWER|CL_ERR_DURABILITY_UNKNOWN|CL_ERR_OUTCOME_UNCONFIRMED|CL_ERR_UNKNOWN)$'
+maybe_ids() {
+    cat "$@" 2> /dev/null |
+        awk -v re="$TAIL_UNCERTAIN" '$1 == "UNCERTAIN" && NF == 5 && $5 ~ /^[0-9]+$/ { print $3, $4, $5 }
+            $1 == "SENT" && $2 ~ re { print $3, $4, $5 }' | sort -u
+}
+
+# archive_ids <story>: "<time> <client id> <index>" of every event in the
+# story's archive files; prints ARCHIVE_UNREADABLE when h5dump fails on one
+archive_ids() {
+    local f
+    for f in "$DEPLOY_DIR/output/$CHRONICLE/$1"/*.h5; do
+        [ -f "$f" ] || continue
+        "$H5DUMP" -d /story_chunks/data.vlen_bytes "$f" 2> /dev/null || echo ARCHIVE_UNREADABLE
+    done | awk '/^ARCHIVE_UNREADABLE$/ { print; next }
+                /^ *\([0-9]+\): \{/ { n = 1; next }
+                n >= 1 && n <= 4 { gsub(/[ ,]/, ""); v[n] = $0; n++
+                                   if(n == 5) { print v[2], v[3], v[4]; n = 0 } }' | sort -u
+}
+
+# wait_delivered <acked ids> <seconds> <reader outputs...>: waits until every
+# identity in <acked ids> is in an E line, for <seconds> plus
+# TAIL_CALL_SECS per page of TAIL_MAX_EVENTS events
+wait_delivered() {
+    local ids=$1 deadline got want
+    want=$(wc -l < "$ids")
+    deadline=$((SECONDS + $2 + (want / TAIL_MAX_EVENTS + 1) * TAIL_CALL_SECS))
+    shift 2
+    while :; do
+        read -r got want <<< "$(python3 -I "$RUN_ROOT/tail_analyze.py" present "$ids" "$@")"
+        [ "${want:-0}" -gt 0 ] && [ "$got" = "$want" ] && return 0
+        [ $SECONDS -ge "$deadline" ] && return 1
+        sleep 0.5
+    done
+}
+
+# fetch_once <keeper> <story> <start ns> <end ns>: one story_range_fetch to
+# the keeper, its FETCH line (empty when the probe printed none); the probe
+# runs for about a second
+fetch_once() {
+    local kargs
+    kargs=$(keeper_args "$1")
+    # shellcheck disable=SC2086
+    "$PROBE" --chronicle "$CHRONICLE" --story "$2" --fetch-watch --range-start "$3" --range-end "$4" \
+        --until-ns $(($(now_ns) + NS)) --interval-ms 1000 $kargs 2> /dev/null | grep '^FETCH ' | head -1
+}
+
+# fetch_has <ids file> <FETCH line>: "<ids held> <ids> <events> <known_W>"
+fetch_has() {
+    # shellcheck disable=SC2086
+    python3 -I "$RUN_ROOT/tail_analyze.py" fetch "$1" $2
+}
+
+# --------------------------------------------------------- tail checks ----
+# run_tail_checks runs checks 7-12 on the deployment run_scenario set up; it
+# reads run_scenario's locals (chunk_secs, late_secs, attempt_secs, k1_id,
+# k2_id). Each check reports PASS or FAIL and the next one still runs.
+run_tail_checks() {
+    local proto=$1
+    local g_chunk_secs g_accept_secs visibility_secs poll_secs
+    g_chunk_secs=$(jq -r '.chrono_grapher.DataStoreInternals.story_chunk_duration_secs' "$DEPLOY_DIR/conf/chrono-grapher-conf-1.json")
+    g_accept_secs=$(jq -r '.chrono_grapher.DataStoreInternals.acceptance_window_secs' "$DEPLOY_DIR/conf/chrono-grapher-conf-1.json")
+    visibility_secs=$(jq -r '.chrono_keeper.DataStoreInternals.archive_visibility_delay_secs' "$DEPLOY_DIR/conf/chrono-keeper-conf-1.json")
+    poll_secs=$(((TAIL_POLL_MS + 999) / 1000))
+    # the time a tail needs to pass an event: chunk + late bound + 5 s, as
+    # complete_through in check 1, plus two polls
+    local deliver_secs=$((chunk_secs + late_secs + 5 + 2 * poll_secs))
+    say "$proto: tail checks: max_events=$TAIL_MAX_EVENTS, poll ${TAIL_POLL_MS}ms; grapher conf story_chunk_duration_secs=${g_chunk_secs}, acceptance_window_secs=${g_accept_secs}; keeper archive_visibility_delay_secs=${visibility_secs}"
+
+    local ok_flag msg p
+    WRITERS=()
+    # -------------------------------------------------------------- check 7 ----
+    local c7_start=$SECONDS
+    TROUBLE=""
+    say "$proto: check 7 (tail delivers every acknowledged event once, in event order)"
+    if start_reader tail7 "$TAIL_MAIN" 5601 "$RUN_DIR/tail7.pos" --stop-file "$RUN_DIR/stop_tail7"; then
+        local r7=$READER_PID
+        tail_write t7_w1 "$TAIL_MAIN" 5602 "$TAIL_WRITE_EVENTS"
+        tail_write t7_w2 "$TAIL_MAIN" 5603 "$TAIL_WRITE_EVENTS"
+        tail_write t7_w3 "$TAIL_MAIN" 5604 "$TAIL_WRITE_EVENTS"
+        # each run of equal-time events spans TAIL_SAME_TIME clients, so a
+        # page boundary inside one falls between two clients at one time
+        tail_send t7_s1 "$TAIL_MAIN" 1 7100 "$TAIL_SEND_EVENTS" --client-cycle "$TAIL_SAME_TIME"
+        tail_send t7_s2 "$TAIL_MAIN" 2 7200 "$TAIL_SEND_EVENTS" --client-cycle "$TAIL_SAME_TIME"
+        wait_writers "$TAIL_WRITER_SECS"
+        acked_ids "$RUN_DIR"/t7_*.out > "$RUN_DIR/tail7_acked.ids"
+        maybe_ids "$RUN_DIR"/t7_*.out > "$RUN_DIR/tail7_maybe.ids"
+        wait_delivered "$RUN_DIR/tail7_acked.ids" "$deliver_secs" "$RUN_DIR/tail7.out"
+        stop_reader tail7 "$r7" "$RUN_DIR/stop_tail7"
+        read -r ok_flag msg <<< "$(python3 -I - "$RUN_ROOT" "$RUN_DIR" "$((3 * TAIL_WRITE_EVENTS + 2 * TAIL_SEND_EVENTS))" \
+            "$((3 + 2 * TAIL_SAME_TIME))" "$TROUBLE" << 'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import tail_analyze as ta
+d, want, want_writers, trouble = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+acked = ta.load_ids(f"{d}/tail7_acked.ids")
+s = ta.verify([f"{d}/tail7.out"], acked, ta.load_maybe(f"{d}/tail7_maybe.ids"))
+writers = {e[1] for e in acked}
+good = s["ok"] and len(acked) == want and s["client_cuts"] >= 1 and len(writers) == want_writers and not trouble
+print(1 if good else 0, f"writers={len(writers)}, {s['msg']}" + (f", trouble: {trouble}" if trouble else ""))
+PY
+)"
+        [ -n "${msg:-}" ] || msg="analyzer printed nothing"
+        if [ "${ok_flag:-0}" -eq 1 ]; then
+            ok "$proto: check 7 (tail exactly once, $((SECONDS - c7_start))s): $msg"
+        else
+            bad "$proto: check 7 (tail exactly once, $((SECONDS - c7_start))s): $msg"
+        fi
+    else
+        bad "$proto: check 7: reader did not start"
+    fi
+
+    # -------------------------------------------------------------- check 8 ----
+    local c8_start=$SECONDS
+    TROUBLE=""
+    say "$proto: check 8 (grapher SIGSTOP: the tail keeps up from the keepers, then continues after SIGCONT)"
+    local gp ab8_ok=0
+    gp=$(grapher_pid)
+    if [ -z "$gp" ]; then
+        bad "$proto: check 8: grapher pid not found"
+    elif start_reader tail8 "$TAIL_GRAPHER" 5611 "$RUN_DIR/tail8.pos" --stop-file "$RUN_DIR/stop_tail8"; then
+        local r8=$READER_PID
+        tail_write t8a_w1 "$TAIL_GRAPHER" 5612 "$TAIL_WRITE_EVENTS"
+        tail_send t8a_s1 "$TAIL_GRAPHER" 1 8001 "$TAIL_SEND_EVENTS"
+        wait_writers "$TAIL_WRITER_SECS"
+        pause_pid "$gp"
+        local stop8_ns
+        stop8_ns=$(now_ns)
+        # a client writer and a direct sender on each keeper while it is stopped
+        tail_write t8b_w1 "$TAIL_GRAPHER" 5613 "$TAIL_WRITE_EVENTS"
+        tail_send t8b_s1 "$TAIL_GRAPHER" 1 8002 "$TAIL_SEND_EVENTS"
+        tail_send t8b_s2 "$TAIL_GRAPHER" 2 8003 "$TAIL_SEND_EVENTS"
+        wait_writers "$TAIL_WRITER_SECS"
+        acked_ids "$RUN_DIR"/t8a_*.out "$RUN_DIR"/t8b_*.out > "$RUN_DIR/tail8_ab.ids"
+        # the grapher stays stopped until the tail has every event written
+        # before and during the stop, or the deadline passes
+        wait_delivered "$RUN_DIR/tail8_ab.ids" "$deliver_secs" "$RUN_DIR/tail8.out" && ab8_ok=1
+        local cont8_ns grapher_state
+        grapher_state=$(sed 's/.*) //' "/proc/$gp/stat" 2> /dev/null | awk '{ print $1 }')
+        cont8_ns=$(now_ns)
+        resume_pid "$gp"
+        local stopped8_secs=$(((cont8_ns - stop8_ns) / NS))
+        tail_write t8c_w1 "$TAIL_GRAPHER" 5614 "$TAIL_WRITE_EVENTS"
+        tail_send t8c_s1 "$TAIL_GRAPHER" 2 8004 "$TAIL_SEND_EVENTS"
+        wait_writers "$TAIL_WRITER_SECS"
+        acked_ids "$RUN_DIR"/t8?_*.out > "$RUN_DIR/tail8_acked.ids"
+        maybe_ids "$RUN_DIR"/t8?_*.out > "$RUN_DIR/tail8_maybe.ids"
+        wait_delivered "$RUN_DIR/tail8_acked.ids" "$deliver_secs" "$RUN_DIR/tail8.out"
+        stop_reader tail8 "$r8" "$RUN_DIR/stop_tail8"
+        read -r ok_flag msg <<< "$(python3 -I - "$RUN_ROOT" "$RUN_DIR" "$cont8_ns" "$stopped8_secs" "${grapher_state:-?}" \
+            "$ab8_ok" "$TROUBLE" << 'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import tail_analyze as ta
+d, cont_ns, stopped_s, state, ab_ok = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
+trouble = sys.argv[7]
+acked = ta.load_ids(f"{d}/tail8_acked.ids")
+ab = ta.load_ids(f"{d}/tail8_ab.ids")
+s = ta.verify([f"{d}/tail8.out"], acked, ta.load_maybe(f"{d}/tail8_maybe.ids"))
+# every writer that ran while the grapher was stopped (the client writer and
+# the direct sender on each keeper) had events acknowledged then
+during = {w: len(ta.acked_in(f"{d}/t8b_{w}.out")) for w in ("w1", "s1", "s2")}
+# every event written before SIGCONT came back from a call that returned
+# while the grapher was still stopped
+late = [e for e in ab if s["wall"].get(e, cont_ns) >= cont_ns]
+after = len(acked - ab)
+good = (s["ok"] and ab_ok == 1 and state == "T" and not late and after > 0 and all(during.values()) and
+        not trouble)
+print(1 if good else 0, f"grapher_state_at_sigcont={state}, stopped={stopped_s}s, acked_while_stopped="
+      f"{'/'.join(f'{w}:{n}' for w, n in during.items())}, before_sigcont={len(ab) - len(late)}/{len(ab)}"
+      f" (wait {'met' if ab_ok else 'timed out'}), after_sigcont={after}, {s['msg']}" +
+      (f", trouble: {trouble}" if trouble else ""))
+PY
+)"
+        [ -n "${msg:-}" ] || msg="analyzer printed nothing"
+        if [ "${ok_flag:-0}" -eq 1 ]; then
+            ok "$proto: check 8 (grapher SIGSTOP, $((SECONDS - c8_start))s): $msg"
+        else
+            bad "$proto: check 8 (grapher SIGSTOP, $((SECONDS - c8_start))s): $msg"
+        fi
+    else
+        bad "$proto: check 8: reader did not start"
+    fi
+
+    # -------------------------------------------------------------- check 9 ----
+    local c9_start=$SECONDS
+    TROUBLE=""
+    # the grapher seals a merged chunk acceptance_window_secs after its end,
+    # so stopping keeper 2 for a grapher chunk + acceptance window + 5 s lets
+    # W pass every event keeper 2 holds in a chunk it has not sealed
+    local stop9_secs=$((g_chunk_secs + g_accept_secs + 5))
+    say "$proto: check 9 (keeper 2 SIGSTOP for ${stop9_secs}s: the tail stalls naming it, then catches up through its late chunk before the archive has it)"
+    local k2p gp9
+    k2p=$(keeper_pid 2)
+    gp9=$(grapher_pid)
+    if [ -z "$k2p" ] || [ -z "$gp9" ]; then
+        bad "$proto: check 9: keeper 2 or grapher pid not found"
+    elif start_reader tail9 "$TAIL_KEEPER" 5621 "$RUN_DIR/tail9.pos" --stop-file "$RUN_DIR/stop_tail9"; then
+        local r9=$READER_PID
+        tail_write t9a_w1 "$TAIL_KEEPER" 5622 "$TAIL_WRITE_EVENTS"
+        tail_send t9a_s1 "$TAIL_KEEPER" 1 9001 "$TAIL_SEND_EVENTS"
+        tail_send t9a_k2 "$TAIL_KEEPER" 2 9002 "$TAIL_SEND_EVENTS"
+        # every writer has exited before keeper 2 stops
+        wait_writers "$TAIL_WRITER_SECS"
+        pause_pid "$k2p"
+        local stop9_ns cont9_ns
+        stop9_ns=$(now_ns)
+        acked_ids "$RUN_DIR/t9a_k2.out" > "$RUN_DIR/tail9_k2.ids"
+        local k2_first k2_last
+        k2_first=$(awk '{ print $1 }' "$RUN_DIR/tail9_k2.ids" | sort -n | head -1)
+        k2_last=$(awk '{ print $1 }' "$RUN_DIR/tail9_k2.ids" | sort -n | tail -1)
+        # keeper 1 keeps taking events for the whole stop
+        tail_send t9b_s1 "$TAIL_KEEPER" 1 9003 $((stop9_secs * 5 + 50)) --interval-ms 200 \
+            --until-ns $((stop9_ns + stop9_secs * NS))
+        sleep "$stop9_secs"
+        # keeper 1's known_W must be past keeper 2's last held event before
+        # keeper 2 resumes; wait up to 20 s more for it
+        local w1_line w1 deadline9=$((SECONDS + 20))
+        while :; do
+            w1_line=$(fetch_once 1 "$TAIL_KEEPER" "${k2_first:-1}" $((${k2_last:-1} + 1)))
+            w1=$(echo "$w1_line" | awk '{ print $7 }')
+            [ -n "$w1" ] && [ "$w1" -gt "${k2_last:-0}" ] 2> /dev/null && break
+            [ $SECONDS -ge $deadline9 ] && break
+            sleep 1
+        done
+        wait_writers "$TAIL_WRITER_SECS"
+        # The grapher stops before keeper 2 resumes, so keeper 2's late chunk
+        # cannot reach the archive and keeper 2 learns no new W: it serves
+        # those events as unconfirmed, and the player's W (the highest
+        # keeper's known_W, keeper 1's) is already past them. With the
+        # grapher stopped the archive files cannot change, so reading them
+        # now, by identity, shows whether keeper 2 shipped any of its events
+        # before it stopped; none may be there. The reader can then only get
+        # them from keeper 2's unconfirmed events below W.
+        local arch9_dir="$DEPLOY_DIR/output/$CHRONICLE/$TAIL_KEEPER" arch9_before arch9_after
+        pause_pid "$gp9"
+        arch9_before=$(find "$arch9_dir" -type f 2> /dev/null | wc -l)
+        archive_ids "$TAIL_KEEPER" > "$RUN_DIR/tail9_archive_at_resume.ids"
+        cont9_ns=$(now_ns)
+        resume_pid "$k2p"
+        local k2_line k2_held=0 k2_w=0 late_seen=0 late_secs_seen=-1 deadline=$((SECONDS + 20)) held_n want_n ev_n
+        while [ $SECONDS -lt $deadline ]; do
+            k2_line=$(fetch_once 2 "$TAIL_KEEPER" "${k2_first:-1}" $((${k2_last:-1} + 1)))
+            read -r held_n want_n ev_n k2_w <<< "$(fetch_has "$RUN_DIR/tail9_k2.ids" "$k2_line")"
+            if [ "${want_n:-0}" -gt 0 ] && [ "$held_n" = "$want_n" ]; then
+                late_seen=1
+                late_secs_seen=$((($(now_ns) - cont9_ns) / NS))
+                break
+            fi
+            sleep 0.5
+        done
+        local k2_9_ok=0 gstate9 gcont9_ns
+        wait_delivered "$RUN_DIR/tail9_k2.ids" $((deliver_secs + 2 * attempt_secs)) "$RUN_DIR/tail9.out" && k2_9_ok=1
+        arch9_after=$(find "$arch9_dir" -type f 2> /dev/null | wc -l)
+        gstate9=$(sed 's/.*) //' "/proc/$gp9/stat" 2> /dev/null | awk '{ print $1 }')
+        gcont9_ns=$(now_ns)
+        resume_pid "$gp9"
+        acked_ids "$RUN_DIR"/t9?_*.out > "$RUN_DIR/tail9_acked.ids"
+        maybe_ids "$RUN_DIR"/t9?_*.out > "$RUN_DIR/tail9_maybe.ids"
+        wait_delivered "$RUN_DIR/tail9_acked.ids" $((deliver_secs + 2 * attempt_secs)) "$RUN_DIR/tail9.out"
+        local caught9_secs=$((($(now_ns) - cont9_ns) / NS))
+        stop_reader tail9 "$r9" "$RUN_DIR/stop_tail9"
+        # Give keeper 2 one sealing and visibility cycle to free the late
+        # chunk, then read the story again from before keeper 2's events.
+        # The freeing is reported, not required (see Limits in the header):
+        # the reread is correct whether keeper 2 or the archive serves them.
+        local freed=0 freed_secs=-1 free_wait=$((g_chunk_secs + g_accept_secs + visibility_secs + 60))
+        deadline=$((SECONDS + free_wait))
+        while [ $SECONDS -lt $deadline ]; do
+            k2_line=$(fetch_once 2 "$TAIL_KEEPER" "${k2_first:-1}" $((${k2_last:-1} + 1)))
+            read -r held_n want_n ev_n k2_w <<< "$(fetch_has "$RUN_DIR/tail9_k2.ids" "$k2_line")"
+            if [ "${ev_n:--1}" = 0 ]; then
+                freed=1
+                freed_secs=$((($(now_ns) - cont9_ns) / NS))
+                break
+            fi
+            sleep 1
+        done
+        echo "${k2_first:-0} 0 0 0" > "$RUN_DIR/tail9b.pos"
+        # bash compares the nanosecond times exactly (awk would round them)
+        local t c i
+        while read -r t c i; do
+            [ "$t" -ge "${k2_first:-0}" ] && echo "$t $c $i"
+        done < "$RUN_DIR/tail9_acked.ids" > "$RUN_DIR/tail9b_acked.ids"
+        if start_reader tail9b "$TAIL_KEEPER" 5623 "$RUN_DIR/tail9b.pos" --stop-file "$RUN_DIR/stop_tail9b"; then
+            local r9b=$READER_PID
+            wait_delivered "$RUN_DIR/tail9b_acked.ids" "$deliver_secs" "$RUN_DIR/tail9b.out"
+            stop_reader tail9b "$r9b" "$RUN_DIR/stop_tail9b"
+        fi
+        read -r ok_flag msg <<< "$(python3 -I - "$RUN_ROOT" "$RUN_DIR" "$stop9_ns" "$cont9_ns" "$k2_id" \
+            "${k2_first:-0}" "${w1:-0}" "${k2_last:-0}" "$late_seen" "$late_secs_seen" "$caught9_secs" \
+            "$freed" "$freed_secs" "$free_wait" "$k2_9_ok" "$gcont9_ns" "${gstate9:-?}" "${arch9_before:-0}" "${arch9_after:-0}" \
+            "${k2_w:-0}" "$TROUBLE" << 'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import tail_analyze as ta
+d = sys.argv[2]
+stop_ns, cont_ns, k2_id, k2_first = int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
+w1, k2_last = int(sys.argv[7] or 0), int(sys.argv[8])
+late_seen, late_s, caught_s, freed, freed_s, free_wait, k2_ok, gcont_ns = (int(x) for x in sys.argv[9:17])
+gstate, arch_before, arch_after, k2_w = sys.argv[17], int(sys.argv[18]), int(sys.argv[19]), int(sys.argv[20] or 0)
+trouble = sys.argv[21]
+acked = ta.load_ids(f"{d}/tail9_acked.ids")
+k2 = ta.load_ids(f"{d}/tail9_k2.ids")
+# the archive read with the grapher stopped, before keeper 2 resumed
+with open(f"{d}/tail9_archive_at_resume.ids") as f:
+    arch_lines = f.read().split("\n")
+arch_readable = "ARCHIVE_UNREADABLE" not in arch_lines
+in_archive = k2 & ta.load_ids(f"{d}/tail9_archive_at_resume.ids")
+maybe = ta.load_maybe(f"{d}/tail9_maybe.ids")
+s = ta.verify([f"{d}/tail9.out"], acked, maybe)
+st = ta.stalls(s["calls"], k2_id, stop_ns, cont_ns)
+# nothing keeper 2 held came back from a call that returned before it resumed
+early = [e for e in k2 if s["wall"].get(e, cont_ns) < cont_ns]
+# and all of it came back while the grapher, stopped before keeper 2 resumed,
+# could not have archived it
+before_archive = [e for e in k2 if e in s["wall"] and s["wall"][e] < gcont_ns]
+b_acked = ta.load_ids(f"{d}/tail9b_acked.ids")
+sb = ta.verify([f"{d}/tail9b.out"], b_acked, maybe, initial=(k2_first, 0, 0, 0))
+good = (s["ok"] and len(st) >= 1 and not early and w1 > k2_last and late_seen == 1 and k2_ok == 1 and
+        len(before_archive) == len(k2) > 0 and gstate == "T" and arch_after == arch_before and sb["ok"]
+        and arch_readable and not in_archive and not trouble)
+# reported only: a held send capacity can delay the freeing for minutes
+freed_msg = (f"freed its late chunk {freed_s}s after SIGCONT" if freed == 1 else
+             f"not freed within {free_wait}s: keeper send capacity held, see the limits")
+print(1 if good else 0,
+      f"k2_in_archive_before_resume={len(in_archive)}/{len(k2)} (archive {'read' if arch_readable else 'UNREADABLE'}), "
+      f"stall_calls={len(st)} naming keeper 2 no_answer, keeper1_known_W_past_k2_last={(w1 - k2_last) / 1e9:.1f}s, "
+      f"keeper 2 serving all its events={late_seen} ({late_s}s after SIGCONT; its own known_W "
+      f"{'past' if k2_w > k2_last else 'below'} them), "
+      f"k2_delivered_while_grapher_stopped={len(before_archive)}/{len(k2)} (grapher state {gstate}, archive files "
+      f"{arch_before}->{arch_after}), caught_up={caught_s}s after SIGCONT, k2_events_before_sigcont={len(early)}; "
+      f"tail: {s['msg']}; keeper 2 {freed_msg}, reread from before it: {sb['msg']}" +
+      (f"; trouble: {trouble}" if trouble else ""))
+PY
+)"
+        [ -n "${msg:-}" ] || msg="analyzer printed nothing"
+        if [ "${ok_flag:-0}" -eq 1 ]; then
+            ok "$proto: check 9 (keeper SIGSTOP stall and late chunk, $((SECONDS - c9_start))s): $msg"
+        else
+            bad "$proto: check 9 (keeper SIGSTOP stall and late chunk, $((SECONDS - c9_start))s): $msg"
+        fi
+    else
+        bad "$proto: check 9: reader did not start"
+    fi
+
+    # ------------------------------------------------------------- check 10 ----
+    local c10_start=$SECONDS
+    TROUBLE=""
+    say "$proto: check 10 (keeper 2 SIGKILL after durable acks, WAL restart: every durable event delivered once)"
+    if start_reader tail10 "$TAIL_CRASH" 5631 "$RUN_DIR/tail10.pos" --stop-file "$RUN_DIR/stop_tail10"; then
+        local r10=$READER_PID
+        tail_write t10_w1 "$TAIL_CRASH" 5632 "$TAIL_WRITE_EVENTS"
+        tail_send t10_s1 "$TAIL_CRASH" 1 10001 "$TAIL_SEND_EVENTS"
+        tail_send t10_k2 "$TAIL_CRASH" 2 10002 "$TAIL_SEND_EVENTS"
+        wait_writers "$TAIL_WRITER_SECS"
+        k2p=$(keeper_pid 2)
+        local kill10_ns restart10_ns gap10_ms=-1 restart10_ok=0
+        if [ -z "$k2p" ]; then
+            bad "$proto: check 10: keeper 2 not running before SIGKILL"
+            kill_reader "$r10"
+        else
+            kill -9 "$k2p"
+            kill10_ns=$(now_ns)
+            local last_k2_sent
+            last_k2_sent=$(awk '$1 == "SENT" && $2 == "CL_SUCCESS" { print $7 }' "$RUN_DIR/t10_k2.out" | sort -n | tail -1)
+            gap10_ms=$(((kill10_ns - ${last_k2_sent:-0}) / 1000000))
+            for p in $(seq 1 50); do kill -0 "$k2p" 2> /dev/null || break; sleep 0.1; done
+            # long enough for at least one tail call to wait out keeper 2's deadline
+            sleep $((attempt_secs + 2 * poll_secs + 2))
+            restart10_ns=$(now_ns)
+            if "$DEPLOY" --restart-keeper 2 -w "$DEPLOY_DIR" > "$RUN_DIR/restart_k2_tail.out" 2>&1; then
+                restart10_ok=1
+            else
+                say "$proto: check 10: --restart-keeper 2 failed: $(tail -3 "$RUN_DIR/restart_k2_tail.out")"
+            fi
+            record_daemons
+            [ -n "$(keeper_pid 2)" ] || restart10_ok=0
+            acked_ids "$RUN_DIR"/t10_*.out > "$RUN_DIR/tail10_acked.ids"
+            acked_ids "$RUN_DIR/t10_k2.out" > "$RUN_DIR/tail10_k2.ids"
+            maybe_ids "$RUN_DIR"/t10_*.out > "$RUN_DIR/tail10_maybe.ids"
+            wait_delivered "$RUN_DIR/tail10_acked.ids" $((deliver_secs + 2 * attempt_secs + 10)) "$RUN_DIR/tail10.out"
+            local caught10_secs=$((($(now_ns) - restart10_ns) / NS))
+            stop_reader tail10 "$r10" "$RUN_DIR/stop_tail10"
+            read -r ok_flag msg <<< "$(python3 -I - "$RUN_ROOT" "$RUN_DIR" "$kill10_ns" "$restart10_ns" "$k2_id" \
+                "$gap10_ms" "$caught10_secs" "$restart10_ok" "$late_secs" "$TROUBLE" << 'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import tail_analyze as ta
+d, kill_ns, restart_ns, k2_id, gap_ms, caught_s = (sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5],
+                                                   int(sys.argv[6]), int(sys.argv[7]))
+restart_ok, late_s, trouble = int(sys.argv[8]), int(sys.argv[9]), sys.argv[10]
+acked = ta.load_ids(f"{d}/tail10_acked.ids")
+k2 = ta.load_ids(f"{d}/tail10_k2.ids")
+s = ta.verify([f"{d}/tail10.out"], acked, ta.load_maybe(f"{d}/tail10_maybe.ids"))
+st = ta.stalls(s["calls"], k2_id, kill_ns, restart_ns)
+# Keeper 2's events stamped within the ingest late bound before the kill:
+# the frontier had not passed them (so no reader had them) and keeper 2 had
+# not sealed their chunk (so the archive did not), so only its WAL held them.
+# Each must come back from a call that returned after the restart began.
+wal_only = {e for e in k2 if e[0] > kill_ns - late_s * 10**9}
+after_restart = {e for e in wal_only if s["wall"].get(e, 0) >= restart_ns}
+good = (s["ok"] and restart_ok == 1 and len(st) >= 1 and len(wal_only) > 0 and after_restart == wal_only and
+        0 <= gap_ms < 2000 and not trouble)
+print(1 if good else 0, f"restart_ok={restart_ok}, kill_gap={gap_ms}ms after keeper 2's last acknowledged send, "
+      f"stall_calls={len(st)} naming keeper 2 no_answer, keeper 2 events={len(k2)}, only in its WAL at the kill="
+      f"{len(wal_only)} (delivered after the restart: {len(after_restart)}), caught_up={caught_s}s after restart; "
+      f"{s['msg']}" + (f"; trouble: {trouble}" if trouble else ""))
+PY
+)"
+            [ -n "${msg:-}" ] || msg="analyzer printed nothing"
+            if [ "${ok_flag:-0}" -eq 1 ]; then
+                ok "$proto: check 10 (keeper SIGKILL and WAL restart, $((SECONDS - c10_start))s): $msg"
+            else
+                bad "$proto: check 10 (keeper SIGKILL and WAL restart, $((SECONDS - c10_start))s): $msg"
+            fi
+        fi
+    else
+        bad "$proto: check 10: reader did not start"
+    fi
+
+    # ------------------------------------------------------------- check 11 ----
+    local c11_start=$SECONDS
+    TROUBLE=""
+    say "$proto: check 11 (reader killed between printing a batch and saving it, then after saving one; restarted from its saved position)"
+    # A reader is killed only once it printed its pause marker, so never with
+    # a TailStory call in flight; without the marker it is stopped and the
+    # check fails.
+    local flow11=""
+    if ! start_reader tail11a "$TAIL_MAIN" 5641 "$RUN_DIR/tail11.pos" --pause-before-save 3 \
+        --stop-file "$RUN_DIR/stop_tail11a"; then
+        flow11="reader A did not start"
+    elif ! wait_marker tail11a '^PAUSED 3$' "$deliver_secs"; then
+        flow11="reader A printed no PAUSED 3 in ${deliver_secs}s"
+        stop_reader tail11a "$READER_PID" "$RUN_DIR/stop_tail11a"
+    else
+        kill_reader "$READER_PID"
+        if ! start_reader tail11b "$TAIL_MAIN" 5642 "$RUN_DIR/tail11.pos" --pause-after-save 4 \
+            --stop-file "$RUN_DIR/stop_tail11b"; then
+            flow11="reader B did not start"
+        elif ! wait_marker tail11b '^PAUSED_SAVED 4$' "$deliver_secs"; then
+            flow11="reader B printed no PAUSED_SAVED 4 in ${deliver_secs}s"
+            stop_reader tail11b "$READER_PID" "$RUN_DIR/stop_tail11b"
+        else
+            kill_reader "$READER_PID"
+            if start_reader tail11c "$TAIL_MAIN" 5643 "$RUN_DIR/tail11.pos" --stop-file "$RUN_DIR/stop_tail11"; then
+                local r11=$READER_PID
+                wait_delivered "$RUN_DIR/tail7_acked.ids" "$deliver_secs" "$RUN_DIR"/tail11?.out
+                stop_reader tail11c "$r11" "$RUN_DIR/stop_tail11"
+            else
+                flow11="reader C did not start"
+            fi
+        fi
+    fi
+    if [ -n "$flow11" ]; then
+        bad "$proto: check 11 (reader kill and resume, $((SECONDS - c11_start))s): $flow11"
+    else
+        read -r ok_flag msg <<< "$(python3 -I - "$RUN_ROOT" "$RUN_DIR" "$TROUBLE" << 'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import tail_analyze as ta
+d, trouble = sys.argv[2], sys.argv[3]
+acked = ta.load_ids(f"{d}/tail7_acked.ids")
+paths = [f"{d}/tail11{x}.out" for x in "abc"]
+s = ta.verify(paths, acked, ta.load_maybe(f"{d}/tail7_maybe.ids"))
+runs = s["runs"]
+# each pause marker follows the page it names, and that page has events, so
+# the kill falls after a real page: before saving it (A), after saving it (B)
+pa, pb = runs[0]["paused"], runs[1]["paused_saved"]
+paused = (bool(pa) and (pa["k"], pa["seq"]) == (3, 3) and pa["n"] > 0 and not pa["saved"] and
+          bool(pb) and (pb["k"], pb["seq"]) == (4, 4) and pb["n"] > 0 and pb["saved"])
+first_dropped = any(ri == 0 and b["seq"] == 3 for ri, b in s["dropped"])
+ends = [r["end"][0] if r["end"] else "killed" for r in runs]
+good = (s["ok"] and paused and first_dropped and s["refetch_bad"] == 0 and ends[:2] == ["killed", "killed"] and
+        not trouble)
+print(1 if good else 0, f"runs={ends}, starts={[r['start_src'] for r in runs]}, paused after pages of "
+      f"{pa['n'] if pa else '-'} and {pb['n'] if pb else '-'} events, dropped_batches="
+      f"{[(ri + 1, b['seq'], len(b['events'])) for ri, b in s['dropped']]} (each the start of the next run's events: "
+      f"{s['refetch_bad'] == 0}), {s['msg']}" + (f", trouble: {trouble}" if trouble else ""))
+PY
+)"
+        [ -n "${msg:-}" ] || msg="analyzer printed nothing"
+        if [ "${ok_flag:-0}" -eq 1 ]; then
+            ok "$proto: check 11 (reader kill and resume, $((SECONDS - c11_start))s): $msg"
+        else
+            bad "$proto: check 11 (reader kill and resume, $((SECONDS - c11_start))s): $msg"
+        fi
+    fi
+
+    # ------------------------------------------------------------- check 12 ----
+    local c12_start=$SECONDS
+    TROUBLE=""
+    say "$proto: check 12 (FromStart over archived events, then hot ones the archive cannot have, no gap)"
+    local old_first old_last line1 line2 n1 n2 archived=0
+    old_first=$(awk '{ print $1 }' "$RUN_DIR/tail7_acked.ids" | sort -n | head -1)
+    old_last=$(awk '{ print $1 }' "$RUN_DIR/tail7_acked.ids" | sort -n | tail -1)
+    # both keepers must have freed check 7's events, so only the archive has them
+    local deadline12=$((SECONDS + g_chunk_secs + g_accept_secs + visibility_secs + 60))
+    while [ $SECONDS -lt $deadline12 ]; do
+        line1=$(fetch_once 1 "$TAIL_MAIN" "${old_first:-1}" $((${old_last:-1} + 1)))
+        line2=$(fetch_once 2 "$TAIL_MAIN" "${old_first:-1}" $((${old_last:-1} + 1)))
+        n1=$(echo "$line1" | awk '{ print $4 }')
+        n2=$(echo "$line2" | awk '{ print $4 }')
+        if [ "$n1" = 0 ] && [ "$n2" = 0 ]; then
+            archived=1
+            break
+        fi
+        sleep 1
+    done
+    local archived_wait=$((SECONDS - c12_start)) gp12
+    gp12=$(grapher_pid)
+    if [ -z "$gp12" ]; then
+        bad "$proto: check 12: grapher pid not found"
+    elif start_reader tail12 "$TAIL_MAIN" 5651 "$RUN_DIR/tail12.pos" --stop-file "$RUN_DIR/stop_tail12"; then
+        local r12=$READER_PID new12_ok=0 gstate12 gcont12_ns
+        # the grapher stays stopped from before the new writes until the reader
+        # has them, so the reader can only get them from the keepers
+        pause_pid "$gp12"
+        tail_write t12_w1 "$TAIL_MAIN" 5652 "$TAIL_WRITE_EVENTS"
+        tail_send t12_s1 "$TAIL_MAIN" 2 12001 "$TAIL_SEND_EVENTS"
+        wait_writers "$TAIL_WRITER_SECS"
+        acked_ids "$RUN_DIR"/t12_*.out > "$RUN_DIR/tail12_new.ids"
+        sort -u "$RUN_DIR/tail7_acked.ids" "$RUN_DIR/tail12_new.ids" > "$RUN_DIR/tail12_acked.ids"
+        maybe_ids "$RUN_DIR"/t12_*.out > "$RUN_DIR/tail12_maybe.ids"
+        wait_delivered "$RUN_DIR/tail12_acked.ids" "$deliver_secs" "$RUN_DIR/tail12.out" && new12_ok=1
+        gstate12=$(sed 's/.*) //' "/proc/$gp12/stat" 2> /dev/null | awk '{ print $1 }')
+        gcont12_ns=$(now_ns)
+        resume_pid "$gp12"
+        stop_reader tail12 "$r12" "$RUN_DIR/stop_tail12"
+        read -r ok_flag msg <<< "$(python3 -I - "$RUN_ROOT" "$RUN_DIR" "$archived" "$archived_wait" "$new12_ok" \
+            "$gcont12_ns" "${gstate12:-?}" "$TROUBLE" << 'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import tail_analyze as ta
+d, archived, waited, new_ok, gcont_ns, gstate = (sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]),
+                                                 int(sys.argv[6]), sys.argv[7])
+trouble = sys.argv[8]
+old = ta.load_ids(f"{d}/tail7_acked.ids")
+old_maybe = ta.load_maybe(f"{d}/tail7_maybe.ids")
+new = ta.load_ids(f"{d}/tail12_new.ids")
+s = ta.verify([f"{d}/tail12.out"], old | new, ta.load_maybe(f"{d}/tail7_maybe.ids", f"{d}/tail12_maybe.ids"))
+ev = s["events"]
+# no gap at the boundary: check 7's events (acknowledged or maybe stored)
+# come first, then the new ones
+is_old = [e in old or e in old_maybe for e in ev]
+boundary = next((i for i, o in enumerate(is_old) if not o), len(ev))
+split_ok = not any(is_old[boundary:])
+hot = [e for e in new if e in s["wall"] and s["wall"][e] < gcont_ns]
+good = (s["ok"] and archived == 1 and len(new) > 0 and split_ok and new_ok == 1 and len(hot) == len(new) and
+        gstate == "T" and not trouble)
+print(1 if good else 0, f"old_events_only_in_archive={archived} (waited {waited}s), old={len(old)}, new={len(new)}, "
+      f"new_delivered_while_grapher_stopped={len(hot)}/{len(new)} (grapher state {gstate}), old_then_new={split_ok}, "
+      f"{s['msg']}" + (f", trouble: {trouble}" if trouble else ""))
+PY
+)"
+        [ -n "${msg:-}" ] || msg="analyzer printed nothing"
+        if [ "${ok_flag:-0}" -eq 1 ]; then
+            ok "$proto: check 12 (FromStart archive then hot, $((SECONDS - c12_start))s): $msg"
+        else
+            bad "$proto: check 12 (FromStart archive then hot, $((SECONDS - c12_start))s): $msg"
+        fi
+    else
+        bad "$proto: check 12: reader did not start"
+    fi
 }
 
 # ------------------------------------------------------------ scenario ----
@@ -977,12 +2113,15 @@ PY
     else
         bad "$proto: check 6 (old overload parity, $((SECONDS - c6_start))s): $c6_msg"
     fi
+
+    run_tail_checks "$proto"
 }
 
 # -------------------------------------------------------------------- main ----
 command -v jq > /dev/null || { echo "jq not found"; exit 2; }
 command -v python3 > /dev/null || { echo "python3 not found"; exit 2; }
 [ -x "$PROBE" ] || { say "probe not found at $PROBE"; exit 2; }
+[ -x "$H5DUMP" ] || { say "h5dump not found at $H5DUMP"; exit 2; }
 [ -x "$DEPLOY" ] || { say "deploy script not found at $DEPLOY"; exit 2; }
 [ -d "$WORK_DIR/bin" ] && [ -d "$WORK_DIR/lib" ] || { say "$WORK_DIR has no bin or lib directory"; exit 2; }
 [ -d "$RUN_PARENT" ] && [ -w "$RUN_PARENT" ] || { say "RUN_PARENT $RUN_PARENT is not a writable directory"; exit 2; }
@@ -1014,6 +2153,7 @@ fi
 
 RUN_ROOT=$(mktemp -d "$RUN_PARENT/tail_gapfree_test.XXXXXX") ||
     { say "cannot create a run directory in $RUN_PARENT"; exit 2; }
+write_analyzer
 trap finish EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
