@@ -151,6 +151,21 @@ int insertStatus(int rc, int exists_status)
 // names a stored group. A pending stop is owed to a process whatever happens
 // to the story, so it references nothing.
 char const* const SCHEMA_V2_TABLES[] = {
+        // A name hashes to the same story id after destroy and recreate. Keep a
+        // separate creation number, including for stories from older catalogs.
+        "CREATE TABLE IF NOT EXISTS story_roster_catalog("
+        " singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+        " identity TEXT NOT NULL,"
+        " visor_run INTEGER NOT NULL)",
+        "INSERT INTO story_roster_catalog(singleton, identity, visor_run) VALUES(1, lower(hex(randomblob(16))), 1)"
+        " ON CONFLICT(singleton) DO UPDATE SET visor_run=visor_run+1",
+        "CREATE TABLE IF NOT EXISTS story_incarnations("
+        " incarnation INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " story_id INTEGER NOT NULL UNIQUE REFERENCES stories(id) ON DELETE CASCADE)",
+        "CREATE TRIGGER IF NOT EXISTS assign_story_incarnation AFTER INSERT ON stories BEGIN "
+        "INSERT INTO story_incarnations(story_id) VALUES(NEW.id); END",
+        "INSERT INTO story_incarnations(story_id) SELECT id FROM stories s WHERE NOT EXISTS "
+        "(SELECT 1 FROM story_incarnations i WHERE i.story_id=s.id)",
         "CREATE TABLE IF NOT EXISTS recording_groups(group_id INTEGER PRIMARY KEY)",
         "CREATE TABLE IF NOT EXISTS clients(client_id INTEGER PRIMARY KEY, lease_secs INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS acquisitions("
@@ -429,9 +444,11 @@ int SqliteCatalogStore::load(CatalogSnapshot& out)
         }
     }
     {
-        Statement select(db_,
-                         "SELECT s.id, c.name, s.name, s.destroy_pending, s.chronicle_id"
-                         " FROM stories s LEFT JOIN chronicles c ON c.id = s.chronicle_id");
+        Statement select(
+                db_,
+                "SELECT s.id, c.name, s.name, s.destroy_pending, s.chronicle_id, i.incarnation, r.identity, r.visor_run"
+                " FROM stories s LEFT JOIN chronicles c ON c.id = s.chronicle_id"
+                " LEFT JOIN story_incarnations i ON i.story_id=s.id CROSS JOIN story_roster_catalog r");
         int rc = select.prepared() ? select.step() : select.rc();
         for(; rc == SQLITE_ROW; rc = select.step())
         {
@@ -446,6 +463,11 @@ int SqliteCatalogStore::load(CatalogSnapshot& out)
                 return CL_ERR_INVALID_CONF;
             }
             CatalogStory story{fromSql(select.column(0)), select.columnText(1), select.columnText(2)};
+            if(select.column(5) <= 0 || select.columnText(6).empty() || select.column(7) <= 0)
+                return CL_ERR_INVALID_CONF;
+            story.incarnation = {select.columnText(6),
+                                 static_cast<uint64_t>(select.column(5)),
+                                 static_cast<uint64_t>(select.column(7))};
             if(!destroyPendingOf(select.column(3), story.destroyPending))
             {
                 LOG_ERROR("[SqliteCatalogStore] Story '{}' of chronicle '{}' has an unknown destroy_pending {}. "
@@ -673,6 +695,23 @@ int SqliteCatalogStore::insertChronicle(ChronicleId id, std::string const& name)
     int const status = insertStatus(rc, CL_ERR_CHRONICLE_EXISTS);
     LOG_ERROR("[SqliteCatalogStore] Cannot insert chronicle '{}' (id {}): {}", name, id, sqlite3_errmsg(db_));
     return status;
+}
+
+int SqliteCatalogStore::storyIncarnation(StoryId id, StoryIncarnation& incarnation)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!db_)
+        return CL_ERR_UNKNOWN;
+    Statement select(db_,
+                     "SELECT identity, incarnation, visor_run FROM story_incarnations"
+                     " CROSS JOIN story_roster_catalog WHERE story_id=?1");
+    if(!select.prepared() || select.integer(1, toSql(id)).step() != SQLITE_ROW || select.columnText(0).empty() ||
+       select.column(1) <= 0 || select.column(2) <= 0)
+        return CL_ERR_UNKNOWN;
+    incarnation = {select.columnText(0),
+                   static_cast<uint64_t>(select.column(1)),
+                   static_cast<uint64_t>(select.column(2))};
+    return CL_SUCCESS;
 }
 
 int SqliteCatalogStore::insertStory(StoryId id,

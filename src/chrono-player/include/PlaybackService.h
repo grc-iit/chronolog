@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iostream>
 #include <mutex>
+#include <tuple>
 #include <thallium.hpp>
 
 #include <chrono_monitor.h>
@@ -95,8 +96,13 @@ private:
     PlaybackService(PlaybackService const&) = delete;
     PlaybackService& operator=(PlaybackService const&) = delete;
 
-    // Lazily created client of a keeper's story_range_fetch, cached by
-    // endpoint. Returns nullptr if the keeper cannot be looked up.
+    // A keeper's whole ServiceId: protocol, ip, port and provider id. Keeper
+    // providers can share an address, and each answers for itself only.
+    using KeeperServiceKey = std::tuple<std::string, uint32_t, uint16_t, uint16_t>;
+
+    // Lazily created client of a keeper's story_range_fetch, cached by the
+    // keeper's whole ServiceId. Returns nullptr if the keeper cannot be
+    // looked up.
     KeeperHotFetchClient* getHotFetchClient(ServiceId const& keeper_service_id);
 
     std::weak_ptr<PlaybackRpcOwner> owner_;
@@ -107,7 +113,7 @@ private:
     std::map<service_endpoint, QueryResponseAgent*> responseSenders;
     // guards the hot-fetch client cache only; never held across RPCs
     std::mutex hotFetchMutex;
-    std::map<service_endpoint, KeeperHotFetchClient*> hotFetchClients;
+    std::map<KeeperServiceKey, KeeperHotFetchClient*> hotFetchClients;
     // Private fault observer; empty in production. It replaces no registration.
     RegistrationObserver registrationObserver_;
 };

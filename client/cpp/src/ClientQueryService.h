@@ -71,6 +71,8 @@ struct PlaybackQuery
     void endCallback() noexcept { callbackState.fetch_and(~CallbackActive, std::memory_order_acq_rel); }
     void closeCallbacks() noexcept;
     bool complete = true;
+    uint64_t complete_through = 0;
+    std::vector<HoldingBack> holding_back;
     uint32_t queryId;
     std::chrono::steady_clock::time_point deadline;
     StoryId storyId;
@@ -134,6 +136,14 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     std::vector<Event>&,
+                     ReplayInfo&,
+                     rpc::RpcDeadline const&,
+                     std::shared_ptr<ReplayEntry>);
+    int replay_story(ChronicleName const&,
+                     StoryName const&,
+                     uint64_t,
+                     uint64_t,
                      Client::EventCallback,
                      rpc::RpcDeadline const&,
                      std::shared_ptr<ReplayEntry>);
@@ -156,6 +166,7 @@ private:
                uint64_t,
                std::vector<Event>*,
                Client::EventCallback,
+               ReplayInfo*,
                rpc::RpcDeadline const&,
                std::shared_ptr<ReplayEntry>);
     int dispatch_query(std::shared_ptr<PlaybackQuery> const&,

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -11,6 +12,7 @@
 #include <PlaybackService.h>
 #include <PlayerDataStore.h>
 #include <QueryResponseTransferAgent.h>
+#include <ReplayCoverage.h>
 
 namespace tl = thallium;
 namespace chl = chronolog;
@@ -68,9 +70,14 @@ chronolog::PlaybackService::~PlaybackService()
 
 chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(chl::ServiceId const& keeper_service_id)
 {
+    // a client is bound to the provider id of the ServiceId it was made for
+    KeeperServiceKey const key{keeper_service_id.getProtocol(),
+                               keeper_service_id.getIPaddr(),
+                               keeper_service_id.getPort(),
+                               keeper_service_id.getProviderId()};
     {
         std::lock_guard<std::mutex> lock(hotFetchMutex);
-        auto client_iter = hotFetchClients.find(keeper_service_id.get_service_endpoint());
+        auto client_iter = hotFetchClients.find(key);
         if(client_iter != hotFetchClients.end())
         {
             return client_iter->second;
@@ -86,7 +93,7 @@ chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(c
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(hotFetchMutex);
-    auto emplaced = hotFetchClients.emplace(keeper_service_id.get_service_endpoint(), client);
+    auto emplaced = hotFetchClients.emplace(key, client);
     if(!emplaced.second)
     {
         // another thread won the race; keep the cached one
@@ -323,7 +330,8 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
             responseSenders.emplace(receiver.get_service_endpoint(), created.release());
         }
     }
-    auto keepers = theActiveDataStore.getStoryKeepers(story);
+    auto storyRoster = theActiveDataStore.getStoryRoster(story);
+    auto const& keepers = storyRoster.keepers;
     auto hotDeadline = KeeperHotFetchClient::fanoutDeadline(deadline,
                                                             rpc::RpcDeadline::Clock::now(),
                                                             std::chrono::milliseconds(owner->policy.attempt_ms));
@@ -333,6 +341,10 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     // its fetches together. A keeper not fetched before the deadline makes the
     // reply partial, as one that does not answer does.
     std::vector<HotRangeResponse> hot;
+    // hot[replyOf[k]] is the reply of keepers[k]; kNotFetched for a keeper the
+    // loop never reached or had no client for
+    constexpr size_t kNotFetched = SIZE_MAX;
+    std::vector<size_t> replyOf(keepers.size(), kNotFetched);
     bool allAnswered = true, anyTruncated = false;
     for(size_t next = 0; next < keepers.size();)
     {
@@ -373,11 +385,16 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
             break;
         }
         std::vector<KeeperHotFetchClient*> clients;
+        std::vector<size_t> fetched; // the roster index of each client
         for(size_t i = 0; i < want; ++i)
         {
-            auto* client = getHotFetchClient(keepers[next + i]);
+            auto index = storyRoster.fetchOrder[next + i];
+            auto* client = getHotFetchClient(keepers[index]);
             if(client)
+            {
                 clients.push_back(client);
+                fetched.push_back(index);
+            }
             else
                 allAnswered = false;
         }
@@ -393,26 +410,45 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
                                                 262144,
                                                 barrier,
                                                 std::optional<rpc::BulkPermits::Permit>(std::move(hotPermits[i]))));
-        for(auto& child: pending)
+        for(size_t i = 0; i < pending.size(); ++i)
         {
-            hot.push_back(child.first->waitForRange(child.second));
+            replyOf[fetched[i]] = hot.size();
+            hot.push_back(pending[i].first->waitForRange(pending[i].second));
             allAnswered &= hot.back().answered;
             anyTruncated |= hot.back().truncated;
         }
         next += want;
     }
+    // The coverage reads the replies' last events, which splitHotRange moves
+    // out of them, so it comes first.
+    StoryCoverage coverage;
+    {
+        std::vector<KeeperReply> roster;
+        roster.reserve(keepers.size());
+        for(size_t k = 0; k < keepers.size(); ++k)
+        {
+            roster.push_back(KeeperReply{chronolog::to_string(keepers[k]),
+                                         (replyOf[k] == kNotFetched) ? nullptr : &hot[replyOf[k]]});
+        }
+        coverage = storyCoverage(roster, start, end);
+    }
     auto split = splitHotRange(hot, start, end);
-    LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {}",
+    LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {} "
+              "complete_through {} holding_back {}",
               query,
               story,
               start,
               end,
               keepers.size(),
               split.boundary,
-              split.hotEvents.size());
+              split.hotEvents.size(),
+              coverage.complete_through,
+              coverage.holding_back.size());
     auto plan = planReplay(split, start, end, allAnswered, anyTruncated);
     response = std::make_shared<PlaybackQueryResponse>(query);
     response->complete = plan.complete;
+    response->complete_through = coverage.complete_through;
+    response->holding_back = std::move(coverage.holding_back);
     for(auto const& event: split.hotEvents)
         response->events.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
     LOG_DEBUG("[PlaybackService] query {} for story_id {} got {} hot events from {} keeper(s)",
@@ -420,7 +456,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
               story,
               response->events.size(),
               keepers.size());
-    if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded) != CL_SUCCESS)
+    if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
         return nullptr;
     if(plan.archiveNeeded)
     {

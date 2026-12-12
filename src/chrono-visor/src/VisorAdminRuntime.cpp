@@ -11,7 +11,7 @@ namespace chronolog
 namespace
 {
 constexpr char const* names[] = {"start_story_recording",
-                                 "start_story_recording_with_keepers",
+                                 "start_story_recording_with_roster",
                                  "stop_story_recording",
                                  "destroy_story",
                                  "destroy_chronicle",

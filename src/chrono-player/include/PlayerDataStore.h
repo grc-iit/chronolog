@@ -1,18 +1,23 @@
 #ifndef PLAYER_DATA_STORE_H
 #define PLAYER_DATA_STORE_H
 
+#include <algorithm>
+#include <numeric>
 #include <string>
 #include <cstdint>
 #include <vector>
 #include <list>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <mutex>
 #include <thallium.hpp>
 #include <LifecycleRecord.h>
 
 #include <StoryChunkIngestionQueue.h>
 #include <StoryPipeline.h>
+#include <StoryIncarnation.h>
 #include <ServiceId.h>
 
 
@@ -75,24 +80,71 @@ public:
                                 uint64_t end_time,
                                 std::vector<Event>& events);
 
-    // Keeper roster for the story (recording-service identities), delivered
-    // by the visor with every story start and replaced wholesale each time.
-    // The playback service fans replay hot fetches out over it. Mid-story
-    // keeper membership changes do not refresh the roster until the next
-    // story start — documented limitation; a missing keeper only shrinks the
-    // hot set (the archive covers everything below the remaining keepers'
-    // floors).
-    void setStoryKeepers(StoryId const& story_id, std::vector<ServiceId> const& keeper_services)
+    struct StoryKeeperRoster
+    {
+        uint64_t incarnation = 0;
+        std::pair<uint64_t, uint64_t> latestStart; // visor run and recording generation
+        std::vector<ServiceId> keepers;            // first appearance, used for holding_back
+        std::vector<size_t> fetchOrder;            // indices of current keepers, then historical ones
+    };
+
+    bool setStoryKeepers(StoryId story_id,
+                         std::vector<ServiceId> const& current,
+                         StoryIncarnation const& incarnation = {},
+                         uint64_t generation = 0)
     {
         std::lock_guard<std::mutex> lock(storyKeeperMutex);
-        storyKeepers[story_id] = keeper_services;
+        if(incarnation.catalog != rosterCatalog)
+        {
+            if(retiredRosterCatalogs.count(incarnation.catalog))
+                return false;
+            auto replacement = incarnation.catalog;
+            retiredRosterCatalogs.insert(rosterCatalog);
+            rosterCatalog = std::move(replacement);
+            storyKeepers.clear();
+        }
+        auto& stored = storyKeepers[story_id];
+        if(incarnation.number < stored.incarnation)
+            return false;
+
+        // Build both vectors before publishing them as one roster.
+        auto roster = incarnation.number == stored.incarnation ? stored : StoryKeeperRoster{};
+        roster.incarnation = incarnation.number;
+        for(auto const& keeper: current)
+        {
+            auto matches = [&](ServiceId const& entry) { return entry == keeper; };
+            if(std::none_of(roster.keepers.begin(), roster.keepers.end(), matches))
+            {
+                roster.fetchOrder.push_back(roster.keepers.size());
+                roster.keepers.push_back(keeper);
+            }
+        }
+        // A delayed start can add a keeper that still holds events. Only the
+        // latest recording can change which keepers get the first fetches.
+        auto start = std::make_pair(incarnation.visorRun, generation);
+        if(start >= roster.latestStart)
+        {
+            roster.latestStart = start;
+            std::iota(roster.fetchOrder.begin(), roster.fetchOrder.end(), size_t{0});
+            std::stable_partition(roster.fetchOrder.begin(),
+                                  roster.fetchOrder.end(),
+                                  [&](size_t index)
+                                  {
+                                      return std::any_of(current.begin(),
+                                                         current.end(),
+                                                         [&](ServiceId const& keeper)
+                                                         { return keeper == roster.keepers[index]; });
+                                  });
+        }
+        stored = std::move(roster);
+        return true;
     }
 
-    std::vector<ServiceId> getStoryKeepers(StoryId const& story_id) const
+    StoryKeeperRoster getStoryRoster(StoryId story_id) const
     {
         std::lock_guard<std::mutex> lock(storyKeeperMutex);
-        auto roster_iter = storyKeepers.find(story_id);
-        return (roster_iter == storyKeepers.end()) ? std::vector<ServiceId>{} : roster_iter->second;
+        auto it = storyKeepers.find(story_id);
+        return it == storyKeepers.end() ? StoryKeeperRoster{} : it->second;
     }
 
 private:
@@ -118,7 +170,9 @@ private:
     uint32_t inactive_pipeline_delay_secs;
 
     mutable std::mutex storyKeeperMutex;
-    std::unordered_map<StoryId, std::vector<ServiceId>> storyKeepers;
+    std::string rosterCatalog;
+    std::unordered_set<std::string> retiredRosterCatalogs;
+    std::unordered_map<StoryId, StoryKeeperRoster> storyKeepers;
 };
 
 } // namespace chronolog

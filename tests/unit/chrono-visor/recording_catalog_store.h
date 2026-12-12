@@ -44,6 +44,10 @@ public:
     {
         return change("insertChronicle " + name, [&] { return inner.insertChronicle(id, name); });
     }
+    int storyIncarnation(StoryId id, StoryIncarnation& incarnation) override
+    {
+        return inner.storyIncarnation(id, incarnation);
+    }
     int insertStory(StoryId id, ChronicleId cid, std::string const& chronicle, std::string const& story) override
     {
         return change("insertStory " + chronicle + "/" + story,

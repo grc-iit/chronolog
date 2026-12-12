@@ -1,0 +1,42 @@
+---
+title: "Release notes"
+---
+
+# ChronoLog 3.9.0
+
+## A range read reports how far it is complete
+
+A replay reply now carries `complete_through` and `holding_back` after `complete`.
+`complete_through` is the time below which every event of `[start, complete_through)` that will ever
+be readable is in the reply: every event a keeper admitted and still holds, or that the archive has,
+and no keeper will admit another below it. It is clamped to the call's end. `holding_back` names
+each keeper that holds that time where it is, with a reason (`no_answer`, `mode_off`,
+`restart_gate`, `no_roster`, `archive_unreadable`, `claim`, `truncated`). A failed archive read caps
+the value at the replay's start.
+
+`Client::ReplayStory` gains an overload that fills a `ReplayInfo` with the status, `complete_through`
+and `holding_back`. The two older overloads keep their signatures and their status codes. When every
+keeper answered and one reports no persisted watermark, those overloads also return archived events
+a restarted keeper had freed, which a 3.8.0 player could miss while still returning `CL_SUCCESS`.
+
+Python `Client.ReplayStoryInfo` returns `(status, EventList, complete_through, holding_back)`, and
+`holding_back` is a list of `(keeper, HoldingBackReason)`. The example is
+[Replay with coverage](client/python/examples.md#replay-with-coverage-replaystoryinfo).
+
+The player keeps the union of every keeper roster a story has been given, and does not drop a keeper
+while the player process runs. A replay asks every keeper in that union.
+
+`CLIENT_PROTOCOL_VERSION` is 5. A 3.9.0 visor rejects an older client at `Connect` with
+`CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers,
+graphers, players and clients together, and install the Python client built with them. No error code
+was added.
+
+`StoryHandle::playback` is unchanged.
+
+Limits, including a keeper that joins with a lagging clock or a larger late bound, a departed keeper
+that stays in the union, the whole-range archive read after a keeper restart, and a keeper
+restarting with its grapher, are in
+[Limits of a range read](user-guide/architecture/chronoplayer.md#limits-of-a-range-read).
+
+See [ReplayInfo](client/cpp/api.md#replayinfo) and
+[Range reads](user-guide/architecture/chronoplayer.md#range-reads).

@@ -28,6 +28,25 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_identity_test DESTINATION tests)
 endif()
 
+# EventOrderPoint (a point in event order) and HoldingBack; header-only
+add_executable(chronolog_client_event_order_test
+    event_order_test.cpp
+)
+
+target_include_directories(chronolog_client_event_order_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(chronolog_client_event_order_test PRIVATE
+    GTest::gtest_main
+)
+
+set_target_properties(chronolog_client_event_order_test PROPERTIES OUTPUT_NAME chronolog-test-client-event-order)
+gtest_discover_tests(chronolog_client_event_order_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_event_order_test DESTINATION tests)
+endif()
+
 # Address a reader-mode client's query service listens on
 add_executable(chronolog_client_query_service_address_test
     query_service_address_test.cpp
@@ -145,6 +164,18 @@ add_executable(replay_deadline_test replay_deadline_test.cpp)
 target_include_directories(replay_deadline_test PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src)
 target_link_libraries(replay_deadline_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
 gtest_discover_tests(replay_deadline_test TEST_PREFIX "Unit_ChronologClient_" PROPERTIES TIMEOUT 30)
+
+add_executable(replay_info_test replay_info_test.cpp)
+target_include_directories(replay_info_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/src
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(replay_info_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(replay_info_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(replay_info_test client_native_peer)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(replay_info_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
 
 # Durability error codes
 add_executable(chronolog_client_errcode_durability_test
@@ -287,5 +318,15 @@ if(TARGET py_chronolog_client)
                 $<TARGET_FILE:py_client_fake_keeper_host>)
     set_tests_properties(Unit_PyClient_IngestWindow PROPERTIES
         TIMEOUT 30
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
+    # Python binding of Client.ReplayStoryInfo against the fake player in
+    # py_client_fake_keeper_host. The old ReplayStory binding is called on the
+    # same replies.
+    add_test(NAME Unit_PyClient_ReplayStoryInfo
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_replay_story_info_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_ReplayStoryInfo PROPERTIES
+        TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 endif()

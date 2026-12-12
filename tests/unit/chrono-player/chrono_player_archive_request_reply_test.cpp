@@ -41,9 +41,12 @@ namespace chronolog
 // The stash PlaybackService makes before it queues an archive read.
 struct QueryResponseAgentTestAccess
 {
-    static int stash(QueryResponseAgent& agent, ClientQueryId query, std::shared_ptr<PlaybackQueryResponse> response)
+    static int stash(QueryResponseAgent& agent,
+                     ClientQueryId query,
+                     std::shared_ptr<PlaybackQueryResponse> response,
+                     chrono_time start)
     {
-        return agent.stashOwnedQueryResponse(query, response, false);
+        return agent.stashOwnedQueryResponse(query, response, false, start);
     }
 };
 } // namespace chronolog
@@ -102,12 +105,16 @@ protected:
 
     // What PlaybackService does when the reply needs an archive read: the
     // response is stashed as not ready, and the request goes on the queue.
-    void startArchivedQuery(chl::ClientQueryId query_id, uint64_t start, uint64_t end)
+    void startArchivedQuery(chl::ClientQueryId query_id,
+                            uint64_t start,
+                            uint64_t end,
+                            std::shared_ptr<chl::PlaybackQueryResponse> response = nullptr)
     {
-        ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent,
-                                                           query_id,
-                                                           std::make_shared<chl::PlaybackQueryResponse>(query_id)),
-                  chl::CL_SUCCESS);
+        if(!response)
+        {
+            response = std::make_shared<chl::PlaybackQueryResponse>(query_id);
+        }
+        ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query_id, response, start), chl::CL_SUCCESS);
         requestQueue.pushReadingRequest(
                 new chl::ArchiveReadingRequest(agent.get(), query_id, "chronicle", "story", start, end));
     }
@@ -158,6 +165,112 @@ TEST_F(ArchiveRequestReply, UsableRequestAnswersComplete)
     ASSERT_NE(response, nullptr);
     EXPECT_TRUE(response->complete);
     EXPECT_TRUE(response->events.empty());
+}
+
+// An archive read failure caps complete_through at the replay's start and
+// appends one HoldingBack{"", ARCHIVE_UNREADABLE}, keeping existing entries.
+TEST_F(ArchiveRequestReply, ArchiveFailureCapsCompleteThroughAtStartAndAppendsArchiveEntry)
+{
+    std::filesystem::remove_all(archiveDir);
+
+    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(21);
+    stashed->complete = true;
+    stashed->complete_through = 900;
+    stashed->holding_back.push_back(
+            chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
+    startArchivedQuery(21, 500, 1000, stashed);
+
+    auto response = waitReady(21, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_FALSE(response->complete);
+    EXPECT_EQ(response->complete_through, 500u);
+    ASSERT_EQ(response->holding_back.size(), 2u);
+    EXPECT_EQ(response->holding_back[0].keeper, "ServiceId{ofi+sockets:127.0.0.1:6666:21}");
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+    EXPECT_TRUE(response->holding_back[1].keeper.empty());
+    EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
+}
+
+// An archive read failure never raises complete_through when a keeper already
+// held it below the replay's start, and still appends the archive entry.
+TEST_F(ArchiveRequestReply, ArchiveFailureDoesNotRaiseCompleteThroughBelowStart)
+{
+    std::filesystem::remove_all(archiveDir);
+
+    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(22);
+    stashed->complete = true;
+    stashed->complete_through = 200;
+    stashed->holding_back.push_back(
+            chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
+    startArchivedQuery(22, 500, 1000, stashed);
+
+    auto response = waitReady(22, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_FALSE(response->complete);
+    EXPECT_EQ(response->complete_through, 200u);
+    ASSERT_EQ(response->holding_back.size(), 2u);
+    EXPECT_TRUE(response->holding_back[1].keeper.empty());
+    EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
+}
+
+// A refused ArchiveReadingRequest (!is_valid()) takes the same failure path:
+// caps complete_through at the replay's start and appends the archive entry.
+TEST_F(ArchiveRequestReply, RefusedArchiveRequestCapsCompleteThroughAtStartAndAppendsArchiveEntry)
+{
+    // Refused because start >= end, with positive start.
+    {
+        auto stashed = std::make_shared<chl::PlaybackQueryResponse>(23);
+        stashed->complete = true;
+        stashed->complete_through = 900;
+        stashed->holding_back.push_back(
+                chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
+        startArchivedQuery(23, 500, 500, stashed);
+
+        auto response = waitReady(23, std::chrono::seconds(10));
+        ASSERT_NE(response, nullptr);
+        EXPECT_FALSE(response->complete);
+        EXPECT_EQ(response->complete_through, 500u);
+        ASSERT_EQ(response->holding_back.size(), 2u);
+        EXPECT_EQ(response->holding_back[0].keeper, "ServiceId{ofi+sockets:127.0.0.1:6666:21}");
+        EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
+        EXPECT_TRUE(response->holding_back[1].keeper.empty());
+        EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
+    }
+
+    // Refused because start == 0.
+    {
+        auto stashed = std::make_shared<chl::PlaybackQueryResponse>(24);
+        stashed->complete = true;
+        stashed->complete_through = 900;
+        startArchivedQuery(24, 0, 1000, stashed);
+
+        auto response = waitReady(24, std::chrono::seconds(10));
+        ASSERT_NE(response, nullptr);
+        EXPECT_FALSE(response->complete);
+        EXPECT_EQ(response->complete_through, 0u);
+        ASSERT_EQ(response->holding_back.size(), 1u);
+        EXPECT_TRUE(response->holding_back[0].keeper.empty());
+        EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
+    }
+}
+
+// A successful archive read changes neither complete_through nor holding_back.
+TEST_F(ArchiveRequestReply, SuccessfulArchiveReadLeavesCompleteThroughAndHoldingBackAlone)
+{
+    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(25);
+    stashed->complete = true;
+    stashed->complete_through = 900;
+    stashed->holding_back.push_back(
+            chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
+    startArchivedQuery(25, 500, 1000, stashed);
+
+    auto response = waitReady(25, std::chrono::seconds(10));
+    ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(response->complete_through, 900u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back[0].keeper, "ServiceId{ofi+sockets:127.0.0.1:6666:21}");
+    EXPECT_EQ(response->holding_back[0].reason, chl::HoldingBackReason::CLAIM);
 }
 
 // Deleting one QueryResponseAgent leaves the other agents of the same engine

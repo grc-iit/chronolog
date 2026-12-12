@@ -116,7 +116,7 @@ protected:
     // catalog first, as a restarted visor does.
     virtual bool registerAtSetUp() const { return true; }
     // The stories each peer was sent start_story_recording or
-    // start_story_recording_with_keepers for, in order (under rosterMutex).
+    // start_story_recording_with_roster for, in order (under rosterMutex).
     std::vector<StoryId> startedStories[5];
     std::vector<StoryId> started(int i)
     {
@@ -161,13 +161,15 @@ protected:
             };
             procedures.push_back(peers->define("start_story_recording", start, static_cast<uint16_t>(i + 1)));
             procedures.push_back(peers->define(
-                    "start_story_recording_with_keepers",
+                    "start_story_recording_with_roster",
                     [this, i](tl::request const& req,
                               std::string const&,
                               std::string const&,
                               StoryId id,
                               uint64_t,
-                              std::vector<ServiceId> const& roster)
+                              std::vector<ServiceId> const& roster,
+                              StoryIncarnation const&,
+                              uint64_t)
                     {
                         {
                             std::lock_guard<std::mutex> lock(rosterMutex);

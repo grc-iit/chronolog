@@ -212,3 +212,111 @@ TEST(HotRangeSplit, UnacknowledgedEventsBelowTheBoundaryAreKept)
     EXPECT_EQ(split.boundary, 200u);
     EXPECT_EQ(eventTimes(split), (std::vector<uint64_t>{120, 130, 210}));
 }
+
+// A keeper keeps its known watermark in memory only. After a restart it
+// reports known_W 0 until the grapher's next report, and before the restart it
+// may have freed archived events above the B the other keepers give. When an
+// answered keeper reports known_W 0, the archive is read over the whole range.
+// This covers a keeper restart while the grapher keeps running; a keeper and
+// its grapher restarting together is a documented limit (HotRangeSplit.h).
+
+TEST(HotRangeSplit, ReportsAnAnsweredKeeperWithoutAWatermark)
+{
+    chl::HotRangeResponse with_watermark = keeperResponse(150, {150});
+    with_watermark.known_W = 200;
+    chl::HotRangeResponse without_watermark = keeperResponse(UINT64_MAX, {}); // restarted, or holds nothing
+    chl::HotRangeResponse unanswered;
+    unanswered.answered = false;
+
+    std::vector<chl::HotRangeResponse> responses{with_watermark, without_watermark};
+    EXPECT_TRUE(chl::splitHotRange(responses, kStart, kEnd).answeredWithoutWatermark);
+    responses = {with_watermark, with_watermark};
+    EXPECT_FALSE(chl::splitHotRange(responses, kStart, kEnd).answeredWithoutWatermark);
+    // a keeper that did not answer reports no watermark either, but its reply
+    // makes the archive read the whole range anyway
+    responses = {with_watermark, unanswered};
+    EXPECT_FALSE(chl::splitHotRange(responses, kStart, kEnd).answeredWithoutWatermark);
+    responses.clear();
+    EXPECT_FALSE(chl::splitHotRange(responses, kStart, kEnd).answeredWithoutWatermark);
+}
+
+TEST(ReplayPlan, AnsweredKeeperWithoutAWatermarkReadsTheArchiveOverTheWholeRange)
+{
+    chl::HotRangeSplit split;
+    split.boundary = 100;
+    split.complete = false;
+    split.answeredWithoutWatermark = true;
+
+    chl::ReplayPlan plan = chl::planReplay(split, 1, 1000, true, false);
+    EXPECT_TRUE(plan.archiveNeeded);
+    EXPECT_EQ(plan.archiveEnd, 1000u);
+    EXPECT_TRUE(plan.complete); // every keeper answered: complete is not lowered
+
+    // a truncated reply still only marks the reply incomplete
+    plan = chl::planReplay(split, 1, 1000, true, true);
+    EXPECT_TRUE(plan.archiveNeeded);
+    EXPECT_EQ(plan.archiveEnd, 1000u);
+    EXPECT_FALSE(plan.complete);
+}
+
+TEST(ReplayPlan, EveryAnsweredKeeperWithAWatermarkKeepsTheArchiveReadAtB)
+{
+    chl::HotRangeSplit split;
+    split.boundary = 100;
+    split.complete = false;
+    split.answeredWithoutWatermark = false;
+
+    chl::ReplayPlan plan = chl::planReplay(split, 1, 1000, true, false);
+    EXPECT_TRUE(plan.archiveNeeded);
+    EXPECT_EQ(plan.archiveEnd, 100u);
+    EXPECT_TRUE(plan.complete);
+}
+
+TEST(ReplayPlan, AnsweredKeeperWithoutAWatermarkPlansAnArchiveReadEvenWhenTheHotSideReachesStart)
+{
+    chl::HotRangeSplit split;
+    split.boundary = 100;
+    split.complete = true;
+    split.answeredWithoutWatermark = true;
+
+    chl::ReplayPlan plan = chl::planReplay(split, 100, 1000, true, false);
+    EXPECT_TRUE(plan.archiveNeeded);
+    EXPECT_EQ(plan.archiveEnd, 1000u);
+    EXPECT_TRUE(plan.complete);
+    split.answeredWithoutWatermark = false;
+    plan = chl::planReplay(split, 100, 1000, true, false);
+    EXPECT_FALSE(plan.archiveNeeded);
+}
+
+// An empty range has nothing to read, and the archive reading request
+// refuses start >= end: queued, it would be answered short and cost the
+// reply its completeness.
+TEST(ReplayPlan, EmptyRangeWithAnAnsweredKeeperWithoutAWatermarkPlansNoArchiveRead)
+{
+    std::vector<chl::HotRangeResponse> responses{keeperResponse(UINT64_MAX, {})}; // known_W 0
+    chl::HotRangeSplit split = chl::splitHotRange(responses, 100, 100);
+    ASSERT_TRUE(split.answeredWithoutWatermark);
+    chl::ReplayPlan plan = chl::planReplay(split, 100, 100, true, false);
+    EXPECT_FALSE(plan.archiveNeeded);
+    EXPECT_TRUE(plan.complete);
+
+    // nor an inverted one
+    responses = {keeperResponse(UINT64_MAX, {})};
+    split = chl::splitHotRange(responses, 100, 50);
+    plan = chl::planReplay(split, 100, 50, true, false);
+    EXPECT_FALSE(plan.archiveNeeded);
+    EXPECT_TRUE(plan.complete);
+}
+
+TEST(ReplayPlan, KeeperThatDidNotAnswerStillReadsTheWholeRange)
+{
+    chl::HotRangeSplit split;
+    split.boundary = 100;
+    split.complete = false;
+    split.answeredWithoutWatermark = true;
+
+    chl::ReplayPlan plan = chl::planReplay(split, 1, 1000, false, false);
+    EXPECT_TRUE(plan.archiveNeeded);
+    EXPECT_EQ(plan.archiveEnd, 1000u);
+    EXPECT_FALSE(plan.complete);
+}

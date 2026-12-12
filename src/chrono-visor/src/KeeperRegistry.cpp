@@ -1151,6 +1151,8 @@ void KeeperRegistry::startHeldStories(std::vector<HeldStart> held)
                             item.recording->id,
                             start,
                             std::move(item.roster)};
+        args.incarnation = item.recording->incarnation;
+        args.rosterGeneration = item.recording->generation;
         adminRuntime->runtime
                 .submit<int>(std::move(item.reservation),
                              std::make_shared<AdminWork>(std::move(item.client),
@@ -1387,7 +1389,8 @@ int KeeperRegistry::notifyRecordingGroupOfStoryRecordingStart(ChronicleName cons
                                                               ServiceId& player,
                                                               rpc::RpcDeadline const* supplied,
                                                               bool* locally_rejected_before_setup,
-                                                              std::function<int(RecordingGroupId)> const& before_start)
+                                                              std::function<int(RecordingGroupId)> const& before_start,
+                                                              StoryIncarnation const& incarnation)
 {
     if(locally_rejected_before_setup)
         *locally_rejected_before_setup = false;
@@ -1560,6 +1563,7 @@ int KeeperRegistry::notifyRecordingGroupOfStoryRecordingStart(ChronicleName cons
         recording->chronicle = chronicle;
         recording->story = story;
         recording->generation = ++nextGeneration;
+        recording->incarnation = incarnation;
         recording->group = group->groupId;
         recording->clients.push_back(group->grapherProcess->adminClient);
         recording->processes.push_back(CatalogPendingStop{id, group->groupId, StopRoleGrapher, ""});
@@ -1693,6 +1697,8 @@ int KeeperRegistry::notifyRecordingGroupOfStoryRecordingStart(ChronicleName cons
             for(auto const& k: recording->confirmedKeepers) services.push_back(k.getRecordingServiceId());
             auto i = recording->clients.size() - 1;
             AdminArguments args{AdminAction::StartPlayer, chronicle, story, id, start, std::move(services)};
+            args.incarnation = recording->incarnation;
+            args.rosterGeneration = recording->generation;
             pending.push_back(adminRuntime->runtime.submit<int>(std::move(reservations[i]),
                                                                 std::make_shared<AdminWork>(recording->clients[i],
                                                                                             std::move(args),
@@ -2676,6 +2682,7 @@ void KeeperRegistry::restoreHeldRecordings(CatalogSnapshot const& snapshot)
         recording->id = row.story;
         recording->chronicle = name->second->chronicle;
         recording->story = name->second->story;
+        recording->incarnation = name->second->incarnation;
         recording->generation = ++nextGeneration;
         recording->group = row.group;
         recording->confirmedKeepers = row.keepers;
