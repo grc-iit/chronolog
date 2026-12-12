@@ -186,17 +186,17 @@ int main(int argc, char** argv)
     if(threeKeepers)
     {
         state->release = true;
-        state->store.setStoryKeepers(
+        state->store.addStoryKeepers(
                 19,
                 {serviceId(*state->keepers, 31), serviceId(*state->keepers, 32), serviceId(*state->keepers, 33)});
     }
     else if(roundTrip)
     {
         state->release = true;
-        state->store.setStoryKeepers(19, {serviceId(*state->keepers, 31)});
+        state->store.addStoryKeepers(19, {serviceId(*state->keepers, 31)});
     }
     else
-        state->store.setStoryKeepers(19, {serviceId(*state->keepers, 31), serviceId(*state->keepers, 32)});
+        state->store.addStoryKeepers(19, {serviceId(*state->keepers, 31), serviceId(*state->keepers, 32)});
     auto receive = state->client->define(
             "receive_query_response",
             [state](tl::request const& request, tl::bulk& source)

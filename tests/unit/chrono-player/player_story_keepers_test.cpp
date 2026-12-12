@@ -86,8 +86,8 @@ TEST(PlayerStoryKeepers, SecondRosterUnionsInFirstAppearanceOrder)
     auto const first = keeper(1);
     auto const second = keeper(2);
     auto const added = keeper(3);
-    data_store.setStoryKeepers(kStory, {first, second});
-    data_store.setStoryKeepers(kStory, {second, added});
+    data_store.addStoryKeepers(kStory, {first, second});
+    data_store.addStoryKeepers(kStory, {second, added});
 
     auto roster = data_store.getStoryRoster(kStory).keepers;
     ASSERT_EQ(roster.size(), 3u);
@@ -104,9 +104,9 @@ TEST(PlayerStoryKeepers, RepeatingARosterChangesNothing)
     chl::PlayerDataStore data_store(ingestion_queue);
 
     std::vector<chl::ServiceId> roster{keeper(1), keeper(2), keeper(3)};
-    data_store.setStoryKeepers(kStory, roster);
+    data_store.addStoryKeepers(kStory, roster);
     auto stored = data_store.getStoryRoster(kStory).keepers;
-    data_store.setStoryKeepers(kStory, roster);
+    data_store.addStoryKeepers(kStory, roster);
 
     EXPECT_TRUE(sameRoster(data_store.getStoryRoster(kStory).keepers, stored));
 }
@@ -134,7 +134,7 @@ TEST(PlayerStoryKeepers, ConcurrentOverlappingRostersLoseNoKeeper)
                     {
                         roster.push_back(keeper(static_cast<uint16_t>(10 + thread_index * kPerThread + offset)));
                     }
-                    for(int repeat = 0; repeat < 20; ++repeat) { data_store.setStoryKeepers(kStory, roster); }
+                    for(int repeat = 0; repeat < 20; ++repeat) { data_store.addStoryKeepers(kStory, roster); }
                 });
     }
     for(auto& thread: threads) { thread.join(); }
@@ -157,11 +157,11 @@ TEST(PlayerStoryKeepers, AnotherStoryRosterIsUnaffected)
     chl::StoryChunkIngestionQueue ingestion_queue;
     chl::PlayerDataStore data_store(ingestion_queue);
 
-    data_store.setStoryKeepers(kOtherStory, {keeper(7), keeper(8)});
+    data_store.addStoryKeepers(kOtherStory, {keeper(7), keeper(8)});
     auto other = data_store.getStoryRoster(kOtherStory).keepers;
 
-    data_store.setStoryKeepers(kStory, {keeper(1), keeper(2)});
-    data_store.setStoryKeepers(kStory, {keeper(2), keeper(3)});
+    data_store.addStoryKeepers(kStory, {keeper(1), keeper(2)});
+    data_store.addStoryKeepers(kStory, {keeper(2), keeper(3)});
 
     EXPECT_TRUE(sameRoster(data_store.getStoryRoster(kOtherStory).keepers, other));
 }
@@ -172,9 +172,9 @@ TEST(PlayerStoryKeepers, RecreatedStoryDropsOldKeepersAndRejectsDelayedStart)
     thallium::abt argobots;
     chl::StoryChunkIngestionQueue queue;
     chl::PlayerDataStore store(queue);
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(1)}, {"catalog", 7, 1}));
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(2)}, {"catalog", 8, 1}));
-    EXPECT_FALSE(store.setStoryKeepers(kStory, {keeper(1)}, {"catalog", 7, 1}));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(1)}, {"catalog", 7, 1}));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(2)}, {"catalog", 8, 1}));
+    EXPECT_FALSE(store.addStoryKeepers(kStory, {keeper(1)}, {"catalog", 7, 1}));
     EXPECT_TRUE(sameRoster(store.getStoryRoster(kStory).keepers, {keeper(2)}));
 }
 
@@ -184,9 +184,9 @@ TEST(PlayerStoryKeepers, ReplacedCatalogCanReuseStoryNumberAndItsPredecessorCann
     thallium::abt argobots;
     chl::StoryChunkIngestionQueue queue;
     chl::PlayerDataStore store(queue);
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(1)}, {"old", 7, 2}));
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(2)}, {"new", 1, 1}));
-    EXPECT_FALSE(store.setStoryKeepers(kStory, {keeper(1)}, {"old", 7, 2}));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(1)}, {"old", 7, 2}));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(2)}, {"new", 1, 1}));
+    EXPECT_FALSE(store.addStoryKeepers(kStory, {keeper(1)}, {"old", 7, 2}));
     EXPECT_TRUE(sameRoster(store.getStoryRoster(kStory).keepers, {keeper(2)}));
 }
 
@@ -196,10 +196,10 @@ TEST(PlayerStoryKeepers, DelayedStartsAddKeepersWithoutReplacingLatestFetchOrder
     thallium::abt argobots;
     chl::StoryChunkIngestionQueue queue;
     chl::PlayerDataStore store(queue);
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(1), keeper(2)}, {"catalog", 7, 1}, 5));
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(2), keeper(3)}, {"catalog", 7, 2}, 2));
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(1), keeper(4)}, {"catalog", 7, 1}, 6));
-    ASSERT_TRUE(store.setStoryKeepers(kStory, {keeper(5)}, {"catalog", 7, 2}, 1));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(1), keeper(2)}, {"catalog", 7, 1}, 5));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(2), keeper(3)}, {"catalog", 7, 2}, 2));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(1), keeper(4)}, {"catalog", 7, 1}, 6));
+    ASSERT_TRUE(store.addStoryKeepers(kStory, {keeper(5)}, {"catalog", 7, 2}, 1));
     auto roster = store.getStoryRoster(kStory);
     EXPECT_TRUE(sameRoster(roster.keepers, {keeper(1), keeper(2), keeper(3), keeper(4), keeper(5)}));
     EXPECT_EQ(roster.fetchOrder, (std::vector<size_t>{1, 2, 0, 3, 4}));

@@ -111,7 +111,7 @@ public:
                  story_name,
                  story_id,
                  keeper_services.size());
-        if(!theDataStore.setStoryKeepers(story_id, keeper_services, incarnation, roster_generation))
+        if(!theDataStore.addStoryKeepers(story_id, keeper_services, incarnation, roster_generation))
         {
             rpc::respond(request, CL_ERR_NOT_EXIST);
             return;

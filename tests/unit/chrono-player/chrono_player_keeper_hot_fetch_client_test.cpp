@@ -461,7 +461,7 @@ TEST_P(KeeperHotFetchC6, ActivationAfterClosureAndActualCallbackStartNoQueryOrHo
     };
     auto data = std::make_shared<Data>();
     playerOwner->dependencies = data;
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kHungKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kHungKeeperProvider)});
     ASSERT_TRUE(playerOwner->quiesceQueries(chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100))));
     auto* service = chl::PlaybackService::CreatePlaybackService(playerOwner, 91, data->store, data->requests);
     ASSERT_NE(service, nullptr);
@@ -587,7 +587,7 @@ protected:
 
 TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
 {
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -613,7 +613,7 @@ TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
 // it reports a watermark, the read stops at B again.
 TEST_P(PlaybackCoverage, KeeperWithoutAWatermarkReadsTheArchiveOverTheWholeRange)
 {
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -637,7 +637,7 @@ TEST_P(PlaybackCoverage, KeeperWithoutAWatermarkReadsTheArchiveOverTheWholeRange
 // and the client gets CL_SUCCESS with no events.
 TEST_P(PlaybackCoverage, EmptyRangeWithAKeeperWithoutAWatermarkQueuesNoArchiveRead)
 {
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
 
     auto response = prepare(1, 100, 100);
     ASSERT_NE(response, nullptr);
@@ -656,7 +656,7 @@ TEST_P(PlaybackCoverage, EmptyRangeWithAKeeperWithoutAWatermarkQueuesNoArchiveRe
 TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
 {
     chl::ServiceId const silent = startSilentKeeper();
-    data->store.setStoryKeepers(kStory, {silent, keeperServiceId(kLiveKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {silent, keeperServiceId(kLiveKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -677,8 +677,8 @@ TEST_P(PlaybackCoverage, CurrentRosterAnswersBeforeAnOmittedKeeperTimesOut)
     auto live = keeperServiceId(kLiveKeeperProvider);
     auto added = keeperServiceId(kOtherKeeperProvider);
     otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
-    data->store.setStoryKeepers(kStory, {silent, live});
-    data->store.setStoryKeepers(kStory, {live, added});
+    data->store.addStoryKeepers(kStory, {silent, live});
+    data->store.addStoryKeepers(kStory, {live, added});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -696,7 +696,7 @@ TEST_P(PlaybackCoverage, CurrentRosterAnswersBeforeAnOmittedKeeperTimesOut)
 TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselves)
 {
     otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), keeperServiceId(kOtherKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), keeperServiceId(kOtherKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -714,7 +714,7 @@ TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselves)
 TEST_P(PlaybackCoverage, KeepersAtOneAddressEachAnswerForThemselvesInTheOtherOrder)
 {
     otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kOtherKeeperProvider), keeperServiceId(kLiveKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kOtherKeeperProvider), keeperServiceId(kLiveKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -736,7 +736,7 @@ TEST_P(PlaybackCoverage, TwoProvidersAtOneAddressHaveDistinctKeeperEntries)
     otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
     chl::ServiceId const first = keeperServiceId(kLiveKeeperProvider);
     chl::ServiceId const second = keeperServiceId(kOtherKeeperProvider);
-    data->store.setStoryKeepers(kStory, {first, second});
+    data->store.addStoryKeepers(kStory, {first, second});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -755,7 +755,7 @@ TEST_P(PlaybackCoverage, TwoProvidersAtOneAddressHaveDistinctKeeperEntries)
 // answer, and the live keeper's reply must not stand in for it.
 TEST_P(PlaybackCoverage, KeeperAtOneAddressThatDoesNotAnswerIsNotCoveredByAnother)
 {
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), keeperServiceId(kHungKeeperProvider)});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), keeperServiceId(kHungKeeperProvider)});
 
     auto response = prepare(1, 1, 1000);
     ASSERT_NE(response, nullptr);
@@ -774,7 +774,7 @@ TEST_P(PlaybackCoverage, KeeperAtOneAddressThatDoesNotAnswerIsNotCoveredByAnothe
 TEST_P(PlaybackCoverage, KeepersTheFanOutNeverReachedAreListedAsNoAnswer)
 {
     chl::ServiceId const unreached(GetParam(), "127.0.0.1", 1, kLiveKeeperProvider);
-    data->store.setStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), unreached});
+    data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider), unreached});
     auto first = playerOwner->hotPermits.acquire();
     auto second = playerOwner->hotPermits.acquire();
     ASSERT_TRUE(first && second);

@@ -88,7 +88,10 @@ public:
         std::vector<size_t> fetchOrder;            // indices of current keepers, then historical ones
     };
 
-    bool setStoryKeepers(StoryId story_id,
+    // Add keepers to the story roster. A newer incarnation starts a new roster,
+    // and a new catalog clears all rosters. An older incarnation or retired catalog
+    // returns false. An empty list for the current incarnation leaves its keepers as they are.
+    bool addStoryKeepers(StoryId story_id,
                          std::vector<ServiceId> const& current,
                          StoryIncarnation const& incarnation = {},
                          uint64_t generation = 0)
