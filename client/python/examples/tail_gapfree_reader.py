@@ -27,7 +27,7 @@
 # --expect-manifest names a file of "<time> <payload>" lines, one per event
 # the writer stored. After those events have been read, one more next()
 # runs, long enough for StoryTail to reach the frontier or to stall for
-# one poll. Any event that call returns fails the run. The run also exits
+# one poll. Any event or error from that call fails the run. The run also exits
 # 1 unless the printed events are that list in that order, each once. A
 # repeated (time, client id, index) fails as well. Without the option the
 # exit status is unchanged, and the reader does not keep the events.
@@ -293,7 +293,7 @@ def main():
                     wait_ms = min(wait_ms, remaining_ms)
             called = time.monotonic()
             status, events = tail.next(wait_ms)
-            if status != 0 and status != CL_ERR_RPC_CAPACITY:
+            if status != 0 and (probing or status != CL_ERR_RPC_CAPACITY):
                 save_position(args.position_file, tail.position())
                 print("StoryTail.next returned", status, file=sys.stderr)
                 return 1
