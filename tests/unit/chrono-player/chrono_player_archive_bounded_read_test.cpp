@@ -489,8 +489,9 @@ TEST_F(ArchiveBoundedRead, RepeatedBoundedReadsAdvanceAndCoverSameEventsAsFullRe
     EXPECT_EQ(paged, expected);
 }
 
-TEST_F(ArchiveBoundedRead, LaterPlanningBatchesKeepTheInitialManifestView)
+TEST_F(ArchiveBoundedRead, LaterPlanningBatchesExcludeFilesAddedAfterTheFirstRefresh)
 {
+    // Covers additions only; manifest deletions still apply to later planning batches.
     for(uint64_t start = 60; start <= 630; start += 30) { publish(window(start, start + 10, {start * NS + 1})); }
     publish(window(540, 550, {540 * NS + 2}), "2");
 
