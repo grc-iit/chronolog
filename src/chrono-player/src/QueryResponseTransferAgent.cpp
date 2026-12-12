@@ -1,18 +1,27 @@
 #include <algorithm>
 #include <QueryResponseTransferAgent.h>
 #include <ReplayEventMerge.h>
+#include <TailCut.h>
 #include <private/RpcBulkSerialization.h>
 namespace chronolog
 {
-int QueryResponseAgent::stashOwnedQueryResponse(ClientQueryId query,
+int QueryResponseAgent::stashOwnedQueryResponse(PlaybackQueryId const& query,
                                                 std::shared_ptr<PlaybackQueryResponse> const& response,
                                                 bool ready,
                                                 chrono_time start)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return queries_.emplace(query, Record{ready, response, start}).second ? CL_SUCCESS : CL_ERR_RPC_CAPACITY;
+    return queries_.emplace(query, Record{ready, response, start, std::nullopt}).second ? CL_SUCCESS
+                                                                                        : CL_ERR_RPC_CAPACITY;
 }
-std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(ClientQueryId query)
+int QueryResponseAgent::stashOwnedTailResponse(PlaybackQueryId const& query,
+                                               std::shared_ptr<PlaybackQueryResponse> const& response,
+                                               TailQueryState const& tail)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queries_.emplace(query, Record{false, response, 0, tail}).second ? CL_SUCCESS : CL_ERR_RPC_CAPACITY;
+}
+std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(PlaybackQueryId const& query)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = queries_.find(query);
@@ -22,9 +31,10 @@ std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(ClientQuery
     queries_.erase(found);
     return response;
 }
-int QueryResponseAgent::addArchivedEventsToQueryResponse(ClientQueryId const& query,
+int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& query,
                                                          std::list<StoryChunk*> const& chunks,
-                                                         int status)
+                                                         int status,
+                                                         uint64_t stop_point)
 {
     std::vector<Event> archived;
     for(auto* chunk: chunks) chunk->extractEventSeries(archived);
@@ -33,6 +43,29 @@ int QueryResponseAgent::addArchivedEventsToQueryResponse(ClientQueryId const& qu
     if(found == queries_.end())
         return CL_ERR_UNKNOWN;
     auto& response = *found->second.response;
+    if(found->second.tail)
+    {
+        // A tail: the response holds the keepers' events; the cut keeps those
+        // and the archived events below the delivery bound (TailCut.h). A
+        // failed read holds the tail at its position, and the archive is
+        // named holding it back.
+        auto const& tail = *found->second.tail;
+        auto cut = cutTail(tail.after,
+                           tail.max_events,
+                           tail.story_bound,
+                           false,
+                           TailArchivePart{true, status, stop_point},
+                           std::move(response.events),
+                           std::move(archived));
+        response.status = cut.status;
+        response.events = std::move(cut.events);
+        response.next = cut.next;
+        response.frontier = cut.frontier;
+        if(cut.archive_holding_back)
+            response.holding_back.push_back(HoldingBack{std::string(), HoldingBackReason::ARCHIVE_UNREADABLE});
+        found->second.ready = true;
+        return CL_SUCCESS;
+    }
     if(status != CL_SUCCESS)
     {
         response.complete = false;

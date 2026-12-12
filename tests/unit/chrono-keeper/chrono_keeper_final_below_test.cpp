@@ -38,6 +38,7 @@
 
 #include <ChunkReceipt.h>
 #include <HotRangeResponse.h>
+#include <TailPosition.h>
 #include <StoryChunk.h>
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
@@ -162,7 +163,7 @@ struct FetchKeeper
                                 uint64_t max_events = 4096,
                                 chl::StoryId id = kStory)
     {
-        return fetchRpc->on(*keeperHandle)(id, start, end, max_events);
+        return fetchRpc->on(*keeperHandle)(id, start, end, max_events, chl::TailPosition{});
     }
 
     chl::HotRangeResponse fetchFromEmptyFrontierService(uint64_t start = 0,
@@ -170,7 +171,7 @@ struct FetchKeeper
                                                         uint64_t max_events = 4096,
                                                         chl::StoryId id = kStory)
     {
-        return fetchRpc->on(*emptyFrontierHandle)(id, start, end, max_events);
+        return fetchRpc->on(*emptyFrontierHandle)(id, start, end, max_events, chl::TailPosition{});
     }
 
     std::atomic<uint64_t> now{kStart + kLate};

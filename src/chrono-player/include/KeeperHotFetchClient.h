@@ -4,6 +4,7 @@
 #include <RpcFanout.h>
 #include <HotRangeResponse.h>
 #include <ServiceId.h>
+#include <TailPosition.h>
 #include <thallium/serialization/stl/vector.hpp>
 #include <thallium/serialization/stl/tuple.hpp>
 namespace chronolog
@@ -19,7 +20,10 @@ public:
     {
         return new KeeperHotFetchClient(owner, route, cap);
     }
-    HotRangeResponse fetchRange(StoryId story, uint64_t start, uint64_t end, uint64_t max)
+    // start_after with has_id set asks the keeper for events strictly after
+    // that identity. The default, and every replay, sends no identity.
+    HotRangeResponse
+    fetchRange(StoryId story, uint64_t start, uint64_t end, uint64_t max, TailPosition start_after = {})
     {
         auto deadline = rpc::RpcDeadline::after(cap_);
         auto owner = owner_.lock();
@@ -29,7 +33,7 @@ public:
         auto reservation = runtime->reserve(deadline);
         if(!reservation)
             return unansweredResponse();
-        auto pending = fetchRangeAsync(std::move(reservation), story, start, end, max);
+        auto pending = fetchRangeAsync(std::move(reservation), story, start, end, max, {}, {}, std::move(start_after));
         return waitForRange(pending);
     }
     rpc::RpcPending<HotRangeResponse> fetchRangeAsync(rpc::RpcReservation reservation,
@@ -38,7 +42,8 @@ public:
                                                       uint64_t end,
                                                       uint64_t max,
                                                       std::shared_ptr<rpc::FanoutIssueBarrier> barrier = {},
-                                                      std::optional<rpc::BulkPermits::Permit> permit = {})
+                                                      std::optional<rpc::BulkPermits::Permit> permit = {},
+                                                      TailPosition start_after = {})
     {
         auto owner = owner_.lock();
         auto runtime = owner ? owner->runtime.lock() : nullptr;
@@ -52,10 +57,17 @@ public:
         }
         if(!permit)
             return {};
-        return runtime->submit<HotRangeResponse>(
-                std::move(reservation),
-                std::make_shared<
-                        Fetch>(owner, route_, cap_, story, start, end, max, std::move(barrier), std::move(*permit)));
+        return runtime->submit<HotRangeResponse>(std::move(reservation),
+                                                 std::make_shared<Fetch>(owner,
+                                                                         route_,
+                                                                         cap_,
+                                                                         story,
+                                                                         start,
+                                                                         end,
+                                                                         max,
+                                                                         std::move(barrier),
+                                                                         std::move(*permit),
+                                                                         std::move(start_after)));
     }
     HotRangeResponse waitForRange(rpc::RpcPending<HotRangeResponse>& pending)
     {
@@ -96,7 +108,8 @@ private:
               uint64_t end,
               uint64_t max,
               std::shared_ptr<rpc::FanoutIssueBarrier> barrier,
-              rpc::BulkPermits::Permit permit)
+              rpc::BulkPermits::Permit permit,
+              TailPosition start_after)
             : permit_(std::move(permit))
             , barrier_(std::move(barrier))
             , owner_(std::move(owner))
@@ -106,6 +119,7 @@ private:
             , start_(start)
             , end_(end)
             , max_(max)
+            , start_after_(std::move(start_after))
         {}
         rpc::RpcResult<HotRangeResponse> run(rpc::OperationContext& operation) override
         {
@@ -140,7 +154,7 @@ private:
                 // Nothing between the issue and wait() throws, so leaving this
                 // scope means wait() has returned and Mercury is done with it.
                 rpc::SettledOnExit settled{operation};
-                pending_.emplace(call_->timed_async(*timeout, story_, start_, end_, max_));
+                pending_.emplace(call_->timed_async(*timeout, story_, start_, end_, max_, start_after_));
                 arrived = true;
                 if(barrier_)
                     barrier_->arriveAndWait(operation.deadline());
@@ -163,6 +177,7 @@ private:
         std::chrono::milliseconds cap_;
         StoryId story_;
         uint64_t start_, end_, max_;
+        TailPosition start_after_;
         std::optional<thallium::endpoint> endpoint_;
         std::optional<thallium::provider_handle> peer_;
         using Call = decltype(std::declval<thallium::remote_procedure>().on(std::declval<thallium::provider_handle>()));

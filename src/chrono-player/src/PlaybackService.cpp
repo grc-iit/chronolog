@@ -13,6 +13,7 @@
 #include <PlayerDataStore.h>
 #include <QueryResponseTransferAgent.h>
 #include <ReplayCoverage.h>
+#include <TailCut.h>
 
 namespace tl = thallium;
 namespace chl = chronolog;
@@ -38,6 +39,7 @@ void chronolog::PlaybackService::registerProcedures()
     if(registrationObserver_)
         registrationObserver_(*this, true);
     define("story_playback_request", &PlaybackService::story_playback_request);
+    define("story_tail_request", &PlaybackService::story_tail_request);
 
 
     std::stringstream ss;
@@ -117,13 +119,14 @@ public:
                       rpc::BulkPermits::Permit sourcePermit,
                       tl::request const& request,
                       ServiceId receiver,
-                      uint32_t query,
+                      PlaybackQueryId const& query,
                       StoryId story,
                       std::string chronicle,
                       std::string name,
                       uint64_t start,
                       uint64_t end,
-                      rpc::RpcDeadline ackDeadline)
+                      rpc::RpcDeadline ackDeadline,
+                      std::optional<PlaybackService::TailRequest> tail = std::nullopt)
         : queryPermit_(std::move(queryPermit))
         , sourcePermit_(std::move(sourcePermit))
         , owner_(std::move(owner))
@@ -137,6 +140,7 @@ public:
         , start_(start)
         , end_(end)
         , ackDeadline_(ackDeadline)
+        , tail_(std::move(tail))
         , request_(request)
     {}
     rpc::RpcResult<int> run(rpc::OperationContext& operation) override
@@ -145,17 +149,26 @@ public:
             return {CL_ERR_DEADLINE_EXCEEDED, false, 0};
         try
         {
-            request_->respond(query_); // Exact v3 scalar ACK: query accepted.
-            request_.reset();          // Only after a known native answer, on worker.
-            auto* agent = service_->prepareQuery(receiver_,
-                                                 query_,
-                                                 story_,
-                                                 chronicle_,
-                                                 name_,
-                                                 start_,
-                                                 end_,
-                                                 operation.deadline(),
-                                                 response_);
+            request_->respond(query_.id); // Exact v3 scalar ACK: query accepted.
+            request_.reset();             // Only after a known native answer, on worker.
+            auto* agent = tail_ ? service_->prepareTail(receiver_,
+                                                        query_,
+                                                        story_,
+                                                        chronicle_,
+                                                        name_,
+                                                        tail_->after,
+                                                        tail_->max_events,
+                                                        operation.deadline(),
+                                                        response_)
+                                : service_->prepareQuery(receiver_,
+                                                         query_,
+                                                         story_,
+                                                         chronicle_,
+                                                         name_,
+                                                         start_,
+                                                         end_,
+                                                         operation.deadline(),
+                                                         response_);
             if(!agent)
                 return {CL_ERR_RPC_CAPACITY, true, {}};
             while(!agent->takeReady(query_))
@@ -195,11 +208,13 @@ private:
     PlaybackService* service_;
     rpc::RpcReservation child_;
     ServiceId receiver_;
-    uint32_t query_;
+    PlaybackQueryId query_;
     StoryId story_;
     std::string chronicle_, name_;
     uint64_t start_, end_;
     rpc::RpcDeadline ackDeadline_;
+    // set for story_tail_request; start_ and end_ are then unused
+    std::optional<PlaybackService::TailRequest> tail_;
     std::shared_ptr<PlaybackQueryResponse> response_;
     std::optional<tl::request> request_;
 };
@@ -256,12 +271,45 @@ void chronolog::PlaybackService::playback_service_available(tl::request const& r
 }
 void chronolog::PlaybackService::story_playback_request(tl::request const& request,
                                                         ServiceId const& receiver,
-                                                        uint32_t query,
+                                                        PlaybackQueryId const& query,
                                                         StoryId const& story,
                                                         ChronicleName const& chronicle,
                                                         StoryName const& name,
                                                         chrono_time const& start,
                                                         chrono_time const& end)
+{
+    // a replay that starts at 0 starts at the earliest event time; see
+    // replayStartTime
+    submitQuery(request, receiver, query, story, chronicle, name, replayStartTime(start), end, std::nullopt);
+}
+void chronolog::PlaybackService::story_tail_request(tl::request const& request,
+                                                    ServiceId const& receiver,
+                                                    PlaybackQueryId const& query,
+                                                    StoryId const& story,
+                                                    ChronicleName const& chronicle,
+                                                    StoryName const& name,
+                                                    TailPosition const& after,
+                                                    uint32_t const& max_events)
+{
+    submitQuery(request,
+                receiver,
+                query,
+                story,
+                chronicle,
+                name,
+                replayStartTime(after.time),
+                UINT64_MAX,
+                TailRequest{after, tailMaxEvents(max_events)});
+}
+void chronolog::PlaybackService::submitQuery(tl::request const& request,
+                                             ServiceId const& receiver,
+                                             PlaybackQueryId const& query,
+                                             StoryId const& story,
+                                             ChronicleName const& chronicle,
+                                             StoryName const& name,
+                                             chrono_time start,
+                                             chrono_time end,
+                                             std::optional<TailRequest> tail)
 {
     auto started = rpc::RpcDeadline::Clock::now();
     auto owner = owner_.lock();
@@ -289,11 +337,10 @@ void chronolog::PlaybackService::story_playback_request(tl::request const& reque
                                                         story,
                                                         chronicle,
                                                         name,
-                                                        // a replay that starts at 0 starts at the
-                                                        // earliest event time; see replayStartTime
-                                                        replayStartTime(start),
+                                                        start,
                                                         end,
-                                                        ackDeadline);
+                                                        ackDeadline,
+                                                        std::move(tail));
         runtime->submit<int>(std::move(admission->coordinator), std::move(work)).releaseToRuntime();
     }
     catch(...)
@@ -301,7 +348,7 @@ void chronolog::PlaybackService::story_playback_request(tl::request const& reque
 }
 chronolog::QueryResponseAgent*
 chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
-                                         uint32_t query,
+                                         PlaybackQueryId const& query,
                                          StoryId const& story,
                                          ChronicleName const& chronicle,
                                          StoryName const& name,
@@ -314,23 +361,78 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     auto runtime = owner ? owner->runtime.lock() : nullptr;
     if(!owner || !runtime)
         return nullptr;
-    QueryResponseAgent* agent = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(playbackServiceMutex);
-        auto found = responseSenders.find(receiver.get_service_endpoint());
-        if(found != responseSenders.end())
-            agent = found->second;
-        else
-        {
-            auto created =
-                    std::unique_ptr<QueryResponseAgent>(QueryResponseAgent::CreateQueryResponseAgent(owner, receiver));
-            if(!created)
-                return nullptr;
-            agent = created.get();
-            responseSenders.emplace(receiver.get_service_endpoint(), created.release());
-        }
-    }
+    QueryResponseAgent* agent = responseAgentFor(owner, receiver);
+    if(!agent)
+        return nullptr;
     auto storyRoster = theActiveDataStore.getStoryRoster(story);
+    auto const& keepers = storyRoster.keepers;
+    // No start identity: a replay still fetches the whole [start, end).
+    HotFanout fanout = fetchHotRanges(owner, runtime, storyRoster, story, start, end, 262144, TailPosition{}, deadline);
+    auto& hot = fanout.hot;
+    bool const allAnswered = fanout.allAnswered, anyTruncated = fanout.anyTruncated;
+    // The coverage reads the replies' last events, which splitHotRange moves
+    // out of them, so it comes first.
+    StoryCoverage coverage = storyCoverage(rosterReplies(keepers, fanout), start, end);
+    auto split = splitHotRange(hot, start, end);
+    LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {} "
+              "complete_through {} holding_back {}",
+              query.id,
+              story,
+              start,
+              end,
+              keepers.size(),
+              split.boundary,
+              split.hotEvents.size(),
+              coverage.complete_through,
+              coverage.holding_back.size());
+    auto plan = planReplay(split, start, end, allAnswered, anyTruncated);
+    response = std::make_shared<PlaybackQueryResponse>(query);
+    response->complete = plan.complete;
+    response->complete_through = coverage.complete_through;
+    response->holding_back = std::move(coverage.holding_back);
+    for(auto const& event: split.hotEvents)
+        response->events.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
+    LOG_DEBUG("[PlaybackService] query {} for story_id {} got {} hot events from {} keeper(s)",
+              query.id,
+              story,
+              response->events.size(),
+              keepers.size());
+    if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
+        return nullptr;
+    if(plan.archiveNeeded)
+    {
+        auto request = std::make_unique<ArchiveReadingRequest>(agent, query, chronicle, name, start, plan.archiveEnd);
+        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+        request.release();
+    }
+    return agent;
+}
+
+chronolog::QueryResponseAgent*
+chronolog::PlaybackService::responseAgentFor(std::shared_ptr<PlaybackRpcOwner> const& owner, ServiceId const& receiver)
+{
+    std::lock_guard<std::mutex> lock(playbackServiceMutex);
+    auto found = responseSenders.find(receiver.get_service_endpoint());
+    if(found != responseSenders.end())
+        return found->second;
+    auto created = std::unique_ptr<QueryResponseAgent>(QueryResponseAgent::CreateQueryResponseAgent(owner, receiver));
+    if(!created)
+        return nullptr;
+    auto* agent = created.get();
+    responseSenders.emplace(receiver.get_service_endpoint(), created.release());
+    return agent;
+}
+chronolog::PlaybackService::HotFanout
+chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> const& owner,
+                                           std::shared_ptr<rpc::RpcRuntime> const& runtime,
+                                           PlayerDataStore::StoryKeeperRoster const& storyRoster,
+                                           StoryId const& story,
+                                           uint64_t start,
+                                           uint64_t end,
+                                           uint64_t max_events,
+                                           TailPosition const& start_after,
+                                           rpc::RpcDeadline const& deadline)
+{
     auto const& keepers = storyRoster.keepers;
     auto hotDeadline = KeeperHotFetchClient::fanoutDeadline(deadline,
                                                             rpc::RpcDeadline::Clock::now(),
@@ -340,12 +442,10 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     // the hot deadline, until it holds all its permits and slots, then issues
     // its fetches together. A keeper not fetched before the deadline makes the
     // reply partial, as one that does not answer does.
-    std::vector<HotRangeResponse> hot;
-    // hot[replyOf[k]] is the reply of keepers[k]; kNotFetched for a keeper the
-    // loop never reached or had no client for
-    constexpr size_t kNotFetched = SIZE_MAX;
-    std::vector<size_t> replyOf(keepers.size(), kNotFetched);
-    bool allAnswered = true, anyTruncated = false;
+    HotFanout fanout;
+    // fanout.hot[replyOf[k]] is the reply of keepers[k]; kNotFetched for a
+    // keeper the loop never reached or had no client for
+    fanout.replyOf.assign(keepers.size(), kNotFetched);
     for(size_t next = 0; next < keepers.size();)
     {
         size_t const want = std::min<size_t>(2, keepers.size() - next);
@@ -381,7 +481,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
         }
         if(reserved.size() < want)
         {
-            allAnswered = false;
+            fanout.allAnswered = false;
             break;
         }
         std::vector<KeeperHotFetchClient*> clients;
@@ -396,7 +496,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
                 fetched.push_back(index);
             }
             else
-                allAnswered = false;
+                fanout.allAnswered = false;
         }
         auto barrier = std::make_shared<rpc::FanoutIssueBarrier>(static_cast<unsigned>(clients.size()));
         std::vector<std::pair<KeeperHotFetchClient*, rpc::RpcPending<HotRangeResponse>>> pending;
@@ -407,62 +507,119 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
                                                 story,
                                                 start,
                                                 end,
-                                                262144,
+                                                max_events,
                                                 barrier,
-                                                std::optional<rpc::BulkPermits::Permit>(std::move(hotPermits[i]))));
+                                                std::optional<rpc::BulkPermits::Permit>(std::move(hotPermits[i])),
+                                                start_after));
         for(size_t i = 0; i < pending.size(); ++i)
         {
-            replyOf[fetched[i]] = hot.size();
-            hot.push_back(pending[i].first->waitForRange(pending[i].second));
-            allAnswered &= hot.back().answered;
-            anyTruncated |= hot.back().truncated;
+            fanout.replyOf[fetched[i]] = fanout.hot.size();
+            fanout.hot.push_back(pending[i].first->waitForRange(pending[i].second));
+            fanout.allAnswered &= fanout.hot.back().answered;
+            fanout.anyTruncated |= fanout.hot.back().truncated;
         }
         next += want;
     }
+    return fanout;
+}
+std::vector<chronolog::KeeperReply> chronolog::PlaybackService::rosterReplies(std::vector<ServiceId> const& keepers,
+                                                                              HotFanout const& fanout)
+{
+    std::vector<KeeperReply> roster;
+    roster.reserve(keepers.size());
+    for(size_t k = 0; k < keepers.size(); ++k)
+    {
+        roster.push_back(KeeperReply{chronolog::to_string(keepers[k]),
+                                     (fanout.replyOf[k] == kNotFetched) ? nullptr : &fanout.hot[fanout.replyOf[k]]});
+    }
+    return roster;
+}
+chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId const& receiver,
+                                                                       PlaybackQueryId const& query,
+                                                                       StoryId const& story,
+                                                                       ChronicleName const& chronicle,
+                                                                       StoryName const& name,
+                                                                       TailPosition const& after,
+                                                                       uint32_t max_events,
+                                                                       rpc::RpcDeadline const& deadline,
+                                                                       std::shared_ptr<PlaybackQueryResponse>& response)
+{
+    auto owner = owner_.lock();
+    auto runtime = owner ? owner->runtime.lock() : nullptr;
+    if(!owner || !runtime)
+        return nullptr;
+    QueryResponseAgent* agent = responseAgentFor(owner, receiver);
+    if(!agent)
+        return nullptr;
+    uint32_t const max = tailMaxEvents(max_events);
+    // Every event after `after` lies at or after its time, and no event has
+    // time 0. The keepers serve the events strictly after `after` (a time with
+    // no identity sends none).
+    uint64_t const start = replayStartTime(after.time);
+    auto storyRoster = theActiveDataStore.getStoryRoster(story);
+    auto const& keepers = storyRoster.keepers;
+    HotFanout fanout = fetchHotRanges(owner, runtime, storyRoster, story, start, UINT64_MAX, max, after, deadline);
     // The coverage reads the replies' last events, which splitHotRange moves
     // out of them, so it comes first.
-    StoryCoverage coverage;
-    {
-        std::vector<KeeperReply> roster;
-        roster.reserve(keepers.size());
-        for(size_t k = 0; k < keepers.size(); ++k)
-        {
-            roster.push_back(KeeperReply{chronolog::to_string(keepers[k]),
-                                         (replyOf[k] == kNotFetched) ? nullptr : &hot[replyOf[k]]});
-        }
-        coverage = storyCoverage(roster, start, end);
-    }
-    auto split = splitHotRange(hot, start, end);
-    LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {} "
-              "complete_through {} holding_back {}",
-              query,
-              story,
-              start,
-              end,
-              keepers.size(),
-              split.boundary,
-              split.hotEvents.size(),
-              coverage.complete_through,
-              coverage.holding_back.size());
-    auto plan = planReplay(split, start, end, allAnswered, anyTruncated);
+    StoryCoverage coverage = storyCoverage(rosterReplies(keepers, fanout), start, UINT64_MAX);
+    bool modeOff = false;
+    for(auto const& reply: fanout.hot) modeOff |= (reply.answered && reply.frontier_state == FrontierState::MODE_OFF);
+    auto split = splitHotRange(fanout.hot, start, UINT64_MAX);
+    // a keeper reporting known_W 0 sends the archive read to the story bound's
+    // end, but only when every keeper answered
+    auto plan = planTailArchiveRead(after,
+                                    coverage.bound,
+                                    split.boundary,
+                                    fanout.allAnswered && split.answeredWithoutWatermark);
+
     response = std::make_shared<PlaybackQueryResponse>(query);
-    response->complete = plan.complete;
-    response->complete_through = coverage.complete_through;
+    // A tail reports a stall, a keeper that did not answer or an unreadable
+    // archive through next and holding_back, not as a partial reply.
+    response->complete = true;
     response->holding_back = std::move(coverage.holding_back);
+    std::vector<Event> hot;
+    hot.reserve(split.hotEvents.size());
     for(auto const& event: split.hotEvents)
-        response->events.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
-    LOG_DEBUG("[PlaybackService] query {} for story_id {} got {} hot events from {} keeper(s)",
-              query,
+        hot.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
+    LOG_DEBUG("[PlaybackService] tail query_id {} story_id {} after {} max_events {} keepers {} story_bound {} "
+              "hot_boundary {} hot_events {} mode_off {} archive [{}, {}) needed {}",
+              query.id,
               story,
-              response->events.size(),
-              keepers.size());
-    if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
-        return nullptr;
-    if(plan.archiveNeeded)
+              chronolog::to_string(eventOrderPoint(after)),
+              max,
+              keepers.size(),
+              chronolog::to_string(coverage.bound),
+              split.boundary,
+              hot.size(),
+              modeOff,
+              plan.start,
+              plan.end,
+              plan.needed);
+    if(modeOff || !plan.needed)
     {
-        auto request = std::make_unique<ArchiveReadingRequest>(agent, query, chronicle, name, start, plan.archiveEnd);
-        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-        request.release();
+        // Nothing to wait for: the cut is made now. Mode off gives status
+        // CL_ERR_FRONTIER_UNAVAILABLE, no events, next = after and frontier 0,
+        // with the keeper listed in holding_back as mode_off.
+        auto cut = cutTail(after, max, coverage.bound, modeOff, TailArchivePart{}, std::move(hot), {});
+        response->status = cut.status;
+        response->events = std::move(cut.events);
+        response->next = cut.next;
+        response->frontier = cut.frontier;
+        return agent->stashOwnedQueryResponse(query, response, true, start) == CL_SUCCESS ? agent : nullptr;
     }
+    // The archive part is read asynchronously; the reading agent hands its
+    // events and stop point to the agent, which makes the cut (TailCut.h).
+    response->events = std::move(hot);
+    if(agent->stashOwnedTailResponse(query, response, TailQueryState{after, max, coverage.bound}) != CL_SUCCESS)
+        return nullptr;
+    auto request = std::make_unique<ArchiveReadingRequest>(agent,
+                                                           query,
+                                                           chronicle,
+                                                           name,
+                                                           plan.start,
+                                                           plan.end,
+                                                           ArchiveReadBound::after(after, max));
+    theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+    request.release();
     return agent;
 }

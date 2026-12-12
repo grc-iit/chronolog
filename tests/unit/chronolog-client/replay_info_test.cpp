@@ -70,7 +70,7 @@ uint16_t pickFreeLoopbackPort()
 
 TEST(PlaybackQueryResponseSerialization, RoundTripPreservesCompleteThroughAndEveryReasonInWireOrder)
 {
-    PlaybackQueryResponse original(77);
+    PlaybackQueryResponse original(PlaybackQueryId{77, {1, 2, 3, 4}});
     original.events.emplace_back(100, 11, 0, "alpha");
     original.events.emplace_back(200, 12, 1, "beta");
     original.complete = false;
@@ -85,12 +85,16 @@ TEST(PlaybackQueryResponseSerialization, RoundTripPreservesCompleteThroughAndEve
             {"ServiceId{ofi+tcp:127.0.0.1:6666:5}", HoldingBackReason::CLAIM},
             {"ServiceId{ofi+tcp:127.0.0.1:6666:6}", HoldingBackReason::TRUNCATED},
     };
+    original.next = TailPosition::After(Event(200, 12, 1));
+    original.frontier = 123456789ull;
+    original.status = CL_ERR_FRONTIER_UNAVAILABLE;
 
     auto const bytes = rpc::serializeBulk(original);
     PlaybackQueryResponse decoded;
     ASSERT_TRUE(rpc::deserializeBulk(bytes.data(), bytes.size(), decoded));
 
     EXPECT_EQ(decoded.query_id, original.query_id);
+    EXPECT_EQ(decoded.session, original.session);
     EXPECT_EQ(decoded.complete, original.complete);
     EXPECT_EQ(decoded.complete_through, original.complete_through);
     ASSERT_EQ(decoded.events.size(), original.events.size());
@@ -105,8 +109,13 @@ TEST(PlaybackQueryResponseSerialization, RoundTripPreservesCompleteThroughAndEve
         EXPECT_EQ(decoded.holding_back[i].keeper, original.holding_back[i].keeper);
         EXPECT_EQ(decoded.holding_back[i].reason, original.holding_back[i].reason);
     }
+    EXPECT_EQ(decoded.next, original.next);
+    EXPECT_TRUE(decoded.next.has_id);
+    EXPECT_EQ(decoded.frontier, original.frontier);
+    EXPECT_EQ(decoded.status, CL_ERR_FRONTIER_UNAVAILABLE);
 
-    // Verify wire order: query_id, events, complete, complete_through, holding_back, EOF.
+    // Verify wire order: query_id, events, complete, complete_through, holding_back, next, frontier, status,
+    // session, EOF.
     rpc::BulkInputBuffer buffer(bytes.data(), bytes.size());
     std::istream stream(&buffer);
     cereal::BinaryInputArchive archive(stream);
@@ -115,8 +124,24 @@ TEST(PlaybackQueryResponseSerialization, RoundTripPreservesCompleteThroughAndEve
     bool wire_complete = true;
     uint64_t wire_complete_through = 0;
     std::vector<HoldingBack> wire_holding_back;
-    archive(wire_query_id, wire_events, wire_complete, wire_complete_through, wire_holding_back);
+    TailPosition wire_next;
+    uint64_t wire_frontier = 0;
+    int32_t wire_status = 0;
+    archive(wire_query_id,
+            wire_events,
+            wire_complete,
+            wire_complete_through,
+            wire_holding_back,
+            wire_next,
+            wire_frontier,
+            wire_status);
+    ReaderSessionId wire_session{};
+    for(auto& word: wire_session) archive(word);
+    EXPECT_EQ(wire_session, original.session);
     EXPECT_EQ(stream.peek(), std::char_traits<char>::eof());
+    EXPECT_EQ(wire_next, original.next);
+    EXPECT_EQ(wire_frontier, original.frontier);
+    EXPECT_EQ(wire_status, original.status);
     EXPECT_EQ(wire_query_id, original.query_id);
     EXPECT_EQ(wire_events.size(), original.events.size());
     EXPECT_EQ(wire_complete, original.complete);

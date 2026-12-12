@@ -154,6 +154,86 @@ int main(int argc, char** argv)
             peer.state().replayHoldingBackCount = count + 1;
             std::cout << "OK" << std::endl;
         }
+        else if(cmd == "tail_events")
+        {
+            unsigned count = 0;
+            if(!(in >> count))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().tailEventCount = count;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "tail_status")
+        {
+            int status = 0;
+            if(!(in >> status))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().tailStatus = status;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "tail_frontier")
+        {
+            unsigned long long frontier = 0;
+            if(!(in >> frontier))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().tailFrontier = frontier;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "tail_next")
+        {
+            unsigned long long event_time = 0;
+            unsigned has_id = 0;
+            unsigned long long client_id = 0;
+            unsigned index = 0;
+            if(!(in >> event_time >> has_id >> client_id >> index) || has_id > 1)
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().tailNextTime = event_time;
+            peer.state().tailNextHasId = has_id != 0;
+            peer.state().tailNextClient = client_id;
+            peer.state().tailNextIndex = index;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "tail_delay_ms")
+        {
+            unsigned delay_ms = 0;
+            if(!(in >> delay_ms))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().tailReplyDelayMs = delay_ms;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "tail_empty_replies")
+        {
+            unsigned count = 0;
+            unsigned long long next_time = 0;
+            if(!(in >> count >> next_time))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().tailEmptyNextTime = next_time;
+            peer.state().tailEmptyReplies = count;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "tail_query")
+        {
+            std::cout << "TAIL " << peer.state().tailCalls.load() << " " << peer.state().tailMaxEvents.load() << " "
+                      << peer.state().tailAfterTime.load() << " " << (peer.state().tailAfterHasId.load() ? 1 : 0) << " "
+                      << peer.state().tailAfterClient.load() << " " << peer.state().tailAfterIndex.load() << std::endl;
+        }
         else if(cmd == "quit")
         {
             std::cout << "BYE" << std::endl;

@@ -7,9 +7,10 @@ title: "ChronoPlayer"
 
 **ChronoPlayer** is the component responsible for the "story reading" side of the ChronoLog services, as it reads back the recorded data and serves the client applications' queries into the recorded events.
 
-ChronoLog provides two complementary event consumption mechanisms:
-- **On-Demand Tail Read (`StoryHandle::playback`)**: Directly queries the in-memory `KeeperChunkRetentionStore` on ChronoKeeper compute nodes for the most recent $N$ events with millisecond-scale latency (~0.4 ms median, 1–5 ms at p90–p99), bypassing ChronoPlayer and HDF5 storage entirely. See [On-Demand Tail Read](./on-demand-tail-read.md).
+ChronoLog provides three event consumption mechanisms:
+- **On-Demand Playback (`StoryHandle::playback`)**: Directly queries the in-memory `KeeperChunkRetentionStore` on ChronoKeeper compute nodes for the most recent $N$ events with millisecond-scale latency (~0.4 ms median, 1–5 ms at p90–p99), bypassing ChronoPlayer and HDF5 storage entirely. It returns the last $N$ events in keeper memory, with no resume position and no completeness claim. See [On-Demand Playback](./on-demand-tail-read.md).
 - **Historical Story Replay (`Client::ReplayStory`)**: Queries **ChronoPlayer** for events across an arbitrary time range `[start, end)`. ChronoPlayer reads the part of the range that is already persisted from the HDF5 archives and fetches the rest from the story's ChronoKeepers (see [Durable Chunk Retention](./durable-retention.md#replay)). The reply also says how far that range is complete; see [Range reads](#range-reads).
+- **Story Tail (`Client::TailStory`, `StoryTail`)**: Queries **ChronoPlayer** for the events of a story after a resume position, each once, in event order, with the position to resume from. It is how a reader follows a story as it grows without missing or repeating an event. See [Tail reads](#tail-reads).
 
 <svg viewBox="0 0 720 710" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="710" rx="10" fill="#1e2330"/>
@@ -250,8 +251,8 @@ ChronoLog provides two complementary event consumption mechanisms:
 | **Player Registry Client**                  | The client side of RPC communication between the ChronoPlayer process and ChronoVisor's ProcessRegistryService. Used to send register/unregister and periodic heartbeat/statistics messages to ChronoVisor.                                                                                                                   |
 | **Player Data Store Admin Service**         | Listens to Start/Stop Story recording notifications from ChronoVisor. These notifications trigger instantiation or dismantling of the appropriate active StoryPipelines based on client data access requests.                                                                                                                 |
 | **Player Recording Service**                | The RPC service that receives StoryChunks pushed by ChronoKeepers configured with `dual_endpoint_rdma_extractor`. The shipped configuration no longer pushes to ChronoPlayer: replay fetches recent events from the keepers on demand. |
-| **Player Data Store**                       | Tracks the active stories and, for each one, the union of every keeper roster ChronoVisor has sent for the current incarnation of the story since this player process started. Recreating a destroyed story starts a fresh roster. Replay queries for recent events use that union. See [Range reads](#range-reads). When chunks are pushed to ChronoPlayer it also merges them the way ChronoGrapher does. |
-| **Playback/Replay Service**                 | Listens to replay queries from client applications and serves responses. It fetches the story's recent events from its ChronoKeepers (`story_range_fetch`), in waves of two keepers, all within one deadline of the player's `attempt_ms` (5 s) and the replay's remaining `replay_ms`; a keeper not fetched or not answering by then makes the reply partial. It splits the range at the highest persisted watermark the keepers report, except when an answered keeper reports no watermark, and reads the archive part from the HDF5 files; see [Durable Chunk Retention](./durable-retention.md#replay) and [Range reads](#range-reads). The reply carries `complete_through` and `holding_back`. |
+| **Player Data Store**                       | Tracks the active stories and, for each one, the union of every keeper roster ChronoVisor has sent for the current incarnation of the story since this player process started. Recreating a destroyed story starts a fresh roster. Replay and tail queries use that union. See [Range reads](#range-reads). When chunks are pushed to ChronoPlayer it also merges them the way ChronoGrapher does. |
+| **Playback/Replay Service**                 | Listens to replay queries from client applications and serves responses. It fetches the story's recent events from its ChronoKeepers (`story_range_fetch`), in waves of two keepers, all within one deadline of the player's `attempt_ms` (5 s) and the replay's remaining `replay_ms`; a keeper not fetched or not answering by then makes the reply partial. It splits the range at the highest persisted watermark the keepers report, except when an answered keeper reports no watermark, and reads the archive part from the HDF5 files; see [Durable Chunk Retention](./durable-retention.md#replay) and [Range reads](#range-reads). The reply carries `complete_through` and `holding_back`. It also answers tail queries (`story_tail_request`); see [Tail reads](#tail-reads). |
 | **Playback/Replay Response Transfer Agent** | The RPC client responsible for bulk transfer of the range query response event series back to the requesting client application. Instantiated by the Playback Service for each client query, using the client's response-receiving service credentials provided in the query request.                                         |
 | **Archive Reading Agent**                   | Reads Chronicle and Story data persisted in HDF5 Archives, extracts the subset of events relevant to the requested range query as StoryChunks for use by the Playback Service. It finds a story's files through the archive manifest the ChronoGraphers keep, reading what the manifest gained before each query; see [HDF5 Archive](./hdf5-archive.md). A failed read caps `complete_through` at the replay's start. |
 
@@ -335,7 +336,7 @@ reply also stays partial, including when the archive is read over the whole rang
 answered keeper reports a watermark above 0, the read still stops at the highest of those
 watermarks.
 
-`StoryHandle::playback` is unchanged. It does not report `complete_through`.
+`StoryHandle::playback` is unchanged. It does not report `complete_through`. A read that follows a story as it grows is a [tail](#tail-reads).
 
 ## Limits of a range read
 
@@ -377,3 +378,120 @@ watermarks.
   `no_roster` until the next acquire. The player still reads a nonempty range from the archive, and
   the older `ReplayStory` overloads return `CL_SUCCESS` with those events. Events that were only
   still in keeper memory are missing, and those overloads do not say so. `ReplayInfo` does.
+
+## Tail reads
+
+A tail call (`Client::TailStory`, procedure `story_tail_request`) carries a resume position `after`
+and `max_events`. The player admits and answers it as it does a replay, within the same `replay_ms`
+budget. It caps `max_events` at 262144, and raises 0 to 1. The reply shares the replay reply's format.
+A tail fills in `next`, `frontier` and `status`. It returns at most `max_events` after `after`
+and within the delivery bound (step 5), each once and in event order.
+
+In protocol 7, the player distinguishes pending replies at the same receiver address by reader
+session ID and query number. The client checks the session ID before matching a reply to a query.
+A reader that restarts at the same address can therefore reject a delayed reply even if it has
+reused the query number.
+
+The player builds the reply this way:
+
+1. It fetches every keeper of the roster union, as a replay does, from `after` on: each keeper
+   serves only the events strictly after `after`, at most `max_events`. A keeper never spends its
+   `max_events` on events the reader already has, so a call that has an event to deliver delivers
+   at least one.
+2. It computes each keeper bound and the story bound as in [Range reads](#range-reads). If an
+   answered keeper reports `frontier_state` `mode_off`, the reply is `CL_ERR_FRONTIER_UNAVAILABLE`
+   (-31), with no events, `next` equal to `after`, `frontier` 0, and the keeper listed in
+   `holding_back` with `mode_off`.
+3. It splits the hot range as a replay does, starting at `after`'s time, which gives the boundary
+   B ([Replay](./durable-retention.md#replay)). When the story bound is past `after`, it reads the
+   archive from `after`'s time (1 at least) up to the lower of B and the end of the story bound.
+   When every keeper answered and one reports `known_W` 0, the read goes to the end of the story
+   bound instead of B.
+4. The archive read is bounded. It finds the same files as a replay, with the same look-back before
+   the start, and reads them in start-time order, each file whole and the files that share a start
+   time together. It copies the paths to read in batches. It stops once it has read `max_events`
+   events after `after` and has read every file that starts at or before the read's start.
+   It returns the
+   stop point X: the start of the first file it did not read, or the end of the read when it read
+   them all. The archive bound is X as a time with no identity.
+5. The delivery bound is the lower, in event order, of the story bound and the archive bound. It is
+   a time with no identity, which delivers every event below that time, or a truncated keeper's
+   last served event that sets the story bound, which delivers every event up to and including it.
+   A time with no identity orders before every event at that time: with a story bound at the event
+   (40, client 2, index 0), an archive stop at 40 delivers no event at time 40, and a stop at 41
+   leaves the bound at that event.
+6. The events are the keepers' events (at or above B, and every unconfirmed one, including a late
+   chunk below B) and the archive's, each once, after `after` and within the delivery bound, sorted
+   in event order and cut at `max_events`.
+7. `next` is the identity of the last event returned when the cut left out an eligible event.
+   Otherwise, including when exactly `max_events` events were eligible, it is the delivery bound. When the delivery bound is at or before `after`, the reply has no events and
+   `next` is `after`. `next` is never before `after`.
+8. `frontier` is the story bound's time (a bound that names an event at time t counts as t, so the
+   reply can hold an event at time `frontier`). `StoryTail` retries a reply with no events at once
+   when `next` moved past `after` and `next.time` is below `frontier`, and otherwise waits a poll
+   interval. This is a polling rule for empty replies, not a test of whether another call can
+   return events: with `max_events` 1 and two events at time 60 from one keeper, a reply can have
+   `next.time` equal to `frontier` (60) and the next call returns the second event. `next.time`
+   below `frontier` alone is not the rule either: after a failed archive read `next` stays at
+   `after` while `frontier` is the keepers' bound.
+
+`holding_back` lists the keepers that hold the story bound, as for a range read. When the archive
+read fails, the archive bound is `after`'s time: the reply has no events, `next` stays at `after`,
+the archive is listed in `holding_back` as `archive_unreadable`, and `frontier` is still the keepers'
+story bound. The next call reads the archive again.
+
+A tail reply is not partial. `complete` is always true and `complete_through` is not part of a tail;
+the client ignores both. A keeper that did not answer, a keeper reply cut at `max_events` and an
+archive read that failed show in `next` and `holding_back`. A stall is a reply whose delivery
+bound is at or before `after`: `CL_SUCCESS`, no events, `next` equal to `after`, and a non-empty
+`holding_back`. A reply with no events is not always a stall: from `FromTime(10)` with a delivery
+bound of `FromTime(100)` and no events between, the reply is empty and `next` is `FromTime(100)`. The player never
+answers `CL_ERR_NOT_EXIST`; a story it knows no keeper for is a stall with `no_roster`.
+
+The archive part is read asynchronously. The response transfer agent makes the cut and `next` once
+the archive's events and stop point arrive, from the keepers' events and bounds kept with the query.
+
+An event is returned about 5 to 16 seconds after its timestamp with the template, the lag of the
+story bound, plus up to one poll interval of `StoryTail` (1 s by default).
+
+## Limits of a tail
+
+The tail has the limits of a range read, as a tail sees them:
+
+- A keeper that does not answer, or that left the recording group, holds the story bound at 0, so
+  the tail stalls with that keeper listed as `no_answer` until it answers again. A departed keeper
+  stays in the player's roster union until the player restarts or receives a roster for a new
+  incarnation; see
+  [Limits of a range read](#limits-of-a-range-read).
+- After a player restart, the restored roster of a held story can omit an earlier keeper that
+  still holds unarchived events. A tail can advance past those events.
+- After a player restart, a story nobody holds has no roster. A tail of it stalls with an
+  empty-keeper `no_roster` entry until the next acquire. It is a stall, not an error.
+- Accepted (not durable) events of a keeper that crashes can vanish below a position the tail has
+  already passed. A keeper with the WAL off is gap-free only above the frontier after a restart. A
+  keeper clock that steps back can break the frontier. See
+  [What it does not promise](./chronokeeper.md#what-it-does-not-promise).
+- A keeper that joins a story's roster with a clock behind the others, or with a larger
+  `ingest_late_bound_secs`, can admit events below a frontier already reported. Keepers of one
+  recording group need synchronized clocks and one late bound.
+- A keeper and its grapher restarting together can make the tail miss archived events between the
+  new grapher's watermark and the one the keeper had, as for a range read.
+- A failed archive read does not move the tail. The reply has no events, `next` stays at the
+  position, the archive is listed as `archive_unreadable`, and `frontier` is still the keepers'
+  story bound. This includes a missing file that the manifest still lists. A manifest deletion
+  removes the file from the read. A stale manifest on an archive mounted with `nocto` or a long
+  attribute cache can still hide a file the player has never seen. A correct mount is a deployment
+  requirement; see
+  [Archive on a Shared File System](../deployment/multi-node.md#archive-on-a-shared-file-system).
+- A story destroyed and created again under the same name between two calls is followed into the
+  new story without notice. The story id comes from the names, and the position is a point in event
+  order, so nothing after the position is skipped.
+- A keeper of the story in `ingest_window_mode` `off` gives no frontier. A tail call returns
+  `CL_ERR_FRONTIER_UNAVAILABLE` (-31) when that keeper answers the fetch. When it does not answer
+  in time, the player sees `no_answer`, and the call can be a successful stall instead.
+- A client killed while a `TailStory` or `ReplayStory` call is in flight can keep the player from
+  answering other clients' queries until that dead query's deadline passes (`replay_ms`, 180 s with
+  the template). Those calls can return `CL_ERR_QUERY_TIMED_OUT`.
+- A tail behind the keepers' hot range reads the archive at about one call, of up to `max_events`
+  events, per second. The player's archive reader checks its queue once a second when it is idle,
+  and each tail call that needs the archive waits for it.

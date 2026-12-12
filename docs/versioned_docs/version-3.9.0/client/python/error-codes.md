@@ -23,11 +23,11 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized |
 | `CL_ERR_NO_PLAYERS` | -10 | No ChronoPlayer nodes available |
 | `CL_ERR_NOT_READER_MODE` | -11 | Client is in WRITER_MODE; read operations unavailable |
-| `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay query or tail-read RPC timed out |
+| `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay, tail or playback RPC timed out |
 | `CL_ERR_PROTOCOL_VERSION_MISMATCH` | -13 | Client and server disagree on the wire-protocol version |
 | `CL_ERR_EVENT_TOO_LATE` | -14 | The keeper refused the event: its timestamp is older than the keeper's admission floor |
 | `CL_ERR_EVENT_TOO_EARLY` | -15 | The keeper refused the event: its timestamp is more than `ingest_early_bound_secs` ahead of the keeper's clock |
-| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for a tail read, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
+| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for playback, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
 | `CL_ERR_DURABILITY_UNAVAILABLE` | -19 | Durable write: the keeper has no WAL, its WAL failed, it is shutting down, or it lacks the durable RPC. Nothing was stored |
 | `CL_ERR_DURABILITY_FULL` | -20 | Durable write: the keeper's WAL file system is below its reserve, or the keeper holds more unconfirmed data than `durable_cap_mb`. Nothing was stored |
 | `CL_ERR_DURABILITY_UNKNOWN` | -21 | Durable write: the event may be stored. `event_time` holds its timestamp |
@@ -39,6 +39,7 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_SHUTDOWN_INCOMPLETE` | -27 | A stop ran out of its budget while work it owns was still running |
 | `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` | -28 | `Connect`: Argobots or Margo was already initialized in this process. Permanent for the process; nothing was sent |
 | `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
+| `CL_ERR_FRONTIER_UNAVAILABLE` | -31 | A tail call: a keeper of the story answered that it runs `ingest_window_mode` `off` and reports no frontier, so the tail cannot say which events are complete. No events are returned and the position does not move. Retrying does not help until every keeper of the story runs `reject` (see [TailStory](./api.md#clienttailstory)) |
 
 :::note Reserved range
 Codes `-16` and `-17` are reserved and not assigned.
@@ -125,6 +126,7 @@ ERROR_NAMES = {
     -27: "CL_ERR_SHUTDOWN_INCOMPLETE",
     -28: "CL_ERR_NATIVE_RUNTIME_UNSUPPORTED",
     -30: "CL_ERR_DESTROY_PENDING",
+    -31: "CL_ERR_FRONTIER_UNAVAILABLE",
 }
 
 

@@ -95,6 +95,32 @@ endif()
 
 #------------------------------------------------------------------------------
 
+# TailCut (GTest) — a tail's archive read, delivery bound, cut at max_events
+# and next, with a brute-force property test; header-only, no network
+add_executable(tail_cut_test
+    chrono_player_tail_cut_test.cpp
+)
+
+target_include_directories(tail_cut_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(tail_cut_test PRIVATE
+    GTest::gtest_main
+    chronolog_client
+    thallium
+)
+
+set_target_properties(tail_cut_test PROPERTIES OUTPUT_NAME chronolog-test-player-tail-cut)
+gtest_discover_tests(tail_cut_test TEST_PREFIX "Unit_ChronoPlayer_" PROPERTIES TIMEOUT 120)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(tail_cut_test DESTINATION tests)
+endif()
+
+#------------------------------------------------------------------------------
+
 # KeeperHotFetchClient (GTest) — the hot fetch against the keeper's real
 # recording service and against a keeper that never answers, over
 # ofi+sockets on 127.0.0.1
@@ -340,6 +366,37 @@ set_target_properties(archive_manifest_index_test PROPERTIES OUTPUT_NAME chronol
 gtest_discover_tests(archive_manifest_index_test TEST_PREFIX "Unit_ChronoPlayer_" PROPERTIES TIMEOUT 60)
 if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(archive_manifest_index_test DESTINATION tests)
+endif()
+
+#------------------------------------------------------------------------------
+
+# Bounded archive reads (GTest): reads a story's archived ranges in start-time
+# order up to max_events and returns the next unread start time
+add_executable(archive_bounded_read_test
+    chrono_player_archive_bounded_read_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/src/HDF5ArchiveReadingAgent.cpp
+)
+
+target_include_directories(archive_bounded_read_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+    ${HDF5_INCLUDE_DIRS}
+)
+
+target_link_directories(archive_bounded_read_test PRIVATE ${HDF5_LIBRARY_DIRS})
+target_link_libraries(archive_bounded_read_test PRIVATE
+    GTest::gtest_main
+    chrono_common
+    chronolog_client
+    thallium
+    ${HDF5_LIBRARIES}
+)
+
+set_target_properties(archive_bounded_read_test PROPERTIES OUTPUT_NAME chronolog-test-player-archive-bounded-read)
+gtest_discover_tests(archive_bounded_read_test TEST_PREFIX "Unit_ChronoPlayer_" PROPERTIES TIMEOUT 60)
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(archive_bounded_read_test DESTINATION tests)
 endif()
 
 #------------------------------------------------------------------------------

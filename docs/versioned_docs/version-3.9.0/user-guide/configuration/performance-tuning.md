@@ -159,7 +159,7 @@ ChronoVisor's `delayed_data_admin_exit_in_secs` (template `3`) is not a data set
 
 ## RPC Deadlines
 
-Every RPC has a budget from the component's `RpcPolicy` (see [RPC Deadlines](./network-and-rpc.md#rpc-deadlines)). The defaults (5 s for writes, metadata calls and tail reads, 180 s for a replay) leave room on an idle host. A host whose cores are taken by other work, for example MPI ranks that busy-poll, can push calls past them; calls then fail with `CL_ERR_OUTCOME_UNCONFIRMED` or, once slots fill, `CL_ERR_RPC_CAPACITY`. Freeing CPU for the daemons helps more than raising the budgets; see [MPI Applications](../../client/cpp/mpi.md#ranks-that-wait-by-polling).
+Every RPC has a budget from the component's `RpcPolicy` (see [RPC Deadlines](./network-and-rpc.md#rpc-deadlines)). The defaults (5 s for writes, metadata calls and playback, 180 s for a replay) leave room on an idle host. A host whose cores are taken by other work, for example MPI ranks that busy-poll, can push calls past them; calls then fail with `CL_ERR_OUTCOME_UNCONFIRMED` or, once slots fill, `CL_ERR_RPC_CAPACITY`. Freeing CPU for the daemons helps more than raising the budgets; see [MPI Applications](../../client/cpp/mpi.md#ranks-that-wait-by-polling).
 
 ## Summary of Tuning Recommendations
 

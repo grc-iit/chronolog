@@ -9,7 +9,7 @@ namespace
 {
 PlaybackQuery query(std::chrono::steady_clock::time_point deadline, Client::EventCallback callback)
 {
-    return PlaybackQuery(1, deadline, 19, "chron", "story", 100, 200, std::move(callback));
+    return PlaybackQuery(PlaybackQueryId{1}, deadline, 19, "chron", "story", 100, 200, std::move(callback));
 }
 } // namespace
 TEST(ReplayCallbacks, ExpiredAdmissionNeverCallsUserCode)

@@ -1,13 +1,15 @@
-# ChronoLog tail-read example: StoryHandle.playback(n, events)
+# ChronoLog playback example: StoryHandle.playback(n, events)
 #
-# playback() returns the most recent `n` events of a story directly from the
-# keepers' in-memory tail (sealed-but-not-yet-archived chunks), without going
-# through the player/archive path used by Client.ReplayStory().
+# playback() returns the most recent `n` events of a story from the keepers'
+# memory (sealed-but-not-yet-extracted events), without going through the
+# player or the archive. It has no resume position and makes no completeness
+# claim. A resumable read is Client.TailStory and StoryTail; see
+# tail_gapfree_reader.py.
 #
 # Two things to know about playback():
 #   1. It is a writer-mode API: a Client constructed with only the portal
 #      configuration (no query service configuration) can use it.
-#   2. Events become visible in the tail once their story chunk seals. Under
+#   2. Events become visible to playback once their story chunk seals. Under
 #      reject (the default) that is about story_chunk_duration_secs +
 #      ingest_late_bound_secs after the chunk starts (~15 s with the template).
 #      Under off it is story_chunk_duration_secs + acceptance_window_secs
@@ -21,15 +23,19 @@
 # The writer and the reader can also run as separate processes, which is how the
 # CI pipeline exercises this path across two containers:
 #
-#     # container A -- write, then hold the story so the chunks stay in the tail
+#     # container A -- write, then hold the story so the chunks stay in memory
 #     python3 tail_reader_client.py --config <client.json> --mode write --hold 150
+#
+# --manifest, with --mode write, records each stored event as "<time> <payload>"
+# and exits 1 if log_event returns time 0. The file is flushed before the hold.
+# Without --manifest the write loop does not check the return value.
 #
 #     # container B -- acquire the same story and read it back
 #     python3 tail_reader_client.py --config <client.json> --mode read --expect-min 1
 #
 # The writer HOLDS the story rather than releasing it: releasing retires the
 # story pipeline, and a retired pipeline hands its chunks straight to the
-# extraction queue instead of the tail, so playback() would find nothing.
+# extraction queue instead of staying in memory, so playback() would find nothing.
 #
 # See writer_client.py for the post-installation steps (PYTHONPATH /
 # LD_LIBRARY_PATH / py_chronolog_client.so symlink) needed to import the
@@ -42,7 +48,7 @@ import time
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="ChronoLog tail-read (playback) example")
+    parser = argparse.ArgumentParser(description="ChronoLog playback example (last n events in keeper memory)")
     parser.add_argument(
         "--config",
         help="ChronoLog client config JSON; its VisorClientPortalService block "
@@ -75,6 +81,11 @@ def parse_args():
         help="write mode: seconds to keep the story acquired after writing, so a "
         "separate reader can play the events back before the pipeline retires",
     )
+    parser.add_argument(
+        "--manifest",
+        help="write mode: file of '<time> <payload>' lines, one per stored event, "
+        "flushed before the hold. A log_event that returns time 0 exits 1.",
+    )
     parser.add_argument("--playback-n", type=int, default=10)
     parser.add_argument(
         "--expect-min",
@@ -95,7 +106,10 @@ def parse_args():
         "the story's newest tail_capacity events and the story is still recorded "
         "on the keeper.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.manifest and args.mode != "write":
+        parser.error("--manifest is for --mode write")
+    return args
 
 
 def portal_conf_from(args, py_chronolog_client):
@@ -119,7 +133,7 @@ def portal_conf_from(args, py_chronolog_client):
 
 def tail_reader_client():
     args = parse_args()
-    print("Basic test for py_chronolog_client tail read (playback), mode =", args.mode)
+    print("Basic test for py_chronolog_client playback, mode =", args.mode)
 
     import py_chronolog_client
 
@@ -150,8 +164,26 @@ def tail_reader_client():
 
     if args.mode in ("both", "write"):
         print("\n logging", args.events, "events for", args.story, "using the StoryHandle")
-        for i in range(args.events):
-            story_handle.log_event("py_tail_event.{}".format(i))
+        manifest = None
+        if args.manifest:
+            manifest = open(args.manifest, "w")
+        try:
+            for i in range(args.events):
+                payload = "py_tail_event.{}".format(i)
+                event_time = story_handle.log_event(payload)
+                if manifest is None:
+                    continue
+                if not event_time:
+                    print("\n FAIL: log_event returned no timestamp for", payload)
+                    exit_code = 1
+                    break
+                manifest.write("%d %s\n" % (int(event_time), payload))
+                manifest.flush()
+        finally:
+            if manifest is not None:
+                manifest.close()
+        if manifest is not None and exit_code == 0:
+            print("\n recorded", args.events, "events in", args.manifest)
 
     if args.mode == "both":
         # keep the story acquired while the chunks seal into the keeper tail
@@ -159,7 +191,7 @@ def tail_reader_client():
         print("\n holding the story acquired for", args.settle, "seconds so the events seal...")
         time.sleep(args.settle)
 
-    if args.mode == "write" and args.hold > 0:
+    if args.mode == "write" and args.hold > 0 and exit_code == 0:
         # hold the story so a reader elsewhere can play these events back: a
         # released story retires, and a retired pipeline bypasses the tail
         print("\n holding the story acquired for", args.hold, "seconds for a separate reader...")

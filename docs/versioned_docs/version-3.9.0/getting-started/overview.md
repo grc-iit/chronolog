@@ -109,7 +109,7 @@ ChronoLog is a scalable, high-performance distributed shared log store designed 
 - **Durable Writes (3.4+):** A write made with `Durability::Durable` returns `CL_SUCCESS` only once ChronoKeeper has written the event to its write-ahead log and synced it, so an acknowledged event survives a keeper crash: a restarted keeper reads its log back and ships the events to the archive. The log is off by default, and writes without the option keep their path and cost. See [Keeper WAL](../user-guide/architecture/keeper-wal.md).
 - **Manifest-Indexed Archive (3.3+):** ChronoGrapher archives each story in a directory of its own and records every file it writes or deletes in its manifest log, which ChronoPlayer reads to find the files, so a replay sees new files on NFS without waiting for a directory listing, and any chronicle or story name can be archived. See [HDF5 Archive](../user-guide/architecture/hdf5-archive.md).
 - **Durable Chunk Retention (3.2+):** A ChronoKeeper keeps every sealed chunk until ChronoGrapher confirms it written to the archive, and a replay reads the events not yet archived directly from the keepers, so an event is never held only in one component's memory on its way to storage. See [Durable Chunk Retention](../user-guide/architecture/durable-retention.md).
-- **On-Demand In-Memory Tail Reads (3.1+):** High-speed millisecond-scale retrieval of the most recent $N$ events directly from ChronoKeeper RAM (`playback`), bypassing the persistent archive path for real-time monitoring and streaming.
+- **On-Demand In-Memory Playback (3.1+):** High-speed millisecond-scale retrieval of the most recent $N$ events directly from ChronoKeeper RAM (`playback`), bypassing the persistent archive path for real-time monitoring and streaming.
 - **High Concurrency:** Supports multiple writers and multiple readers (MWMR) for efficient concurrent access to the log.
 - **Partial Data Retrieval:** Enables efficient range queries for partial log processing, enhancing data exploration capabilities.
 - **Total Ordering:** Guarantees strict ordering of log entries across distributed environments, eliminating the need for costly synchronization.
@@ -131,7 +131,7 @@ ChronoLog is designed to address the challenges of modern applications that gene
 ## Key Innovations
 
 - **Physical Time-Based Ordering:** A novel approach to achieving total ordering in distributed systems without synchronization overhead.
-- **Two-Phase In-Memory Tail Reading:** Zero-copy scattered sequence gathering across distributed keepers, bounding network payload transfer to exactly $N$ events.
+- **Two-Phase In-Memory Playback:** Zero-copy scattered sequence gathering across distributed keepers, bounding network payload transfer to exactly $N$ events.
 - **3D Log Distribution:** A unique model that distributes log data horizontally across nodes and vertically across storage tiers.
 - **Decoupled Server-Pull Architecture:** Separates event ingestion from event persistence for enhanced performance and scalability.
 

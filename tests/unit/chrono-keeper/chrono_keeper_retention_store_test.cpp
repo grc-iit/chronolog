@@ -23,6 +23,7 @@
 
 #include <chrono_monitor.h>
 #include <StoryChunk.h>
+#include <TailPosition.h>
 
 #include <KeeperChunkRetentionStore.h>
 #include <StoryChunkExtractionQueue.h>
@@ -1163,6 +1164,291 @@ TEST(KeeperChunkRetentionStore, FetchRangeLeavesArchivedEventsBelowItsWatermarkO
     EXPECT_EQ(response.events.front().getRecord(), "B#0");
     EXPECT_TRUE(response.unconfirmed_events.empty());
     EXPECT_EQ(response.known_W, 200u);
+}
+
+// Several events share one timestamp. A start identity is one of them; the
+// reply begins at the next event in (time, client id, index) order.
+static chl::TailPosition afterEvent(uint64_t time, chl::ClientId client, chl::chrono_index index)
+{
+    return chl::TailPosition::After(chl::Event(time, client, index, "position"));
+}
+
+static void ingestEqualTimeEvents(chl::KeeperChunkRetentionStore& store, chl::StoryId sid)
+{
+    auto* chunk = new chl::StoryChunk("chron", "story", sid, 400, 700, 64);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 400, 1, 0, "earlier")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 1, 0, "c1i0")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 1, 1, "c1i1")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 2, 0, "c2i0")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 3, 0, "c3i0")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 600, 1, 0, "later")), 1);
+    store.ingestSealedChunk(sid, chunk);
+}
+
+TEST(KeeperChunkRetentionStore, FetchRangeWithAStartIdentityStartsAtTheNextEventAtThatTime)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+    ingestEqualTimeEvents(store, sid);
+
+    // after (500, client 1, index 0): the same client's next index, then the
+    // larger client ids, then the later time. The identified event and the
+    // event before it are not in the reply.
+    auto response = store.fetchRange(sid, 0, 1000, 1000, afterEvent(500, 1, 0));
+    EXPECT_TRUE(response.events.empty());
+    ASSERT_EQ(response.unconfirmed_events.size(), 4u);
+    EXPECT_EQ(response.unconfirmed_events[0].getRecord(), "c1i1");
+    EXPECT_EQ(response.unconfirmed_events[0].time(), 500u);
+    EXPECT_EQ(response.unconfirmed_events[0].getClientId(), 1u);
+    EXPECT_EQ(response.unconfirmed_events[0].index(), 1u);
+    EXPECT_EQ(response.unconfirmed_events[1].getRecord(), "c2i0");
+    EXPECT_EQ(response.unconfirmed_events[2].getRecord(), "c3i0");
+    EXPECT_EQ(response.unconfirmed_events[3].getRecord(), "later");
+    EXPECT_FALSE(response.truncated);
+    EXPECT_EQ(response.hot_floor, 400u);
+}
+
+// The identity sits in one chunk and the next event at that time in another.
+// Events the archive already serves, below known_W, stay out of the reply and
+// do not count toward max_events.
+TEST(KeeperChunkRetentionStore, FetchRangeWithAStartIdentitySpansChunksAndSkipsArchivedEvents)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+
+    auto* archived = new chl::StoryChunk("chron", "story", sid, 100, 200, 64);
+    ASSERT_EQ(archived->insertEvent(chl::LogEvent(sid, 100, 1, 0, "arch-1")), 1);
+    ASSERT_EQ(archived->insertEvent(chl::LogEvent(sid, 100, 2, 0, "arch-2")), 1);
+    store.ingestSealedChunk(sid, archived);
+    ASSERT_NE(drainOne(q, store, /*transfer_ok=*/true), nullptr);
+    store.confirmPersisted(sid, 150);
+
+    auto* hot = new chl::StoryChunk("chron", "story", sid, 100, 200, 64);
+    ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 100, 3, 0, "hot-3")), 1);
+    ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 100, 4, 0, "hot-4")), 1);
+    ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 100, 4, 1, "hot-4b")), 1);
+    store.ingestSealedChunk(sid, hot);
+
+    // arch-2 is the identity. It is archive-visible and below W, so it is not
+    // sent; the next event is hot-3, in the other chunk.
+    auto response = store.fetchRange(sid, 0, 1000, 1000, afterEvent(100, 2, 0));
+    EXPECT_TRUE(response.events.empty());
+    ASSERT_EQ(response.unconfirmed_events.size(), 3u);
+    EXPECT_EQ(response.unconfirmed_events[0].getRecord(), "hot-3");
+    EXPECT_EQ(response.unconfirmed_events[1].getRecord(), "hot-4");
+    EXPECT_EQ(response.unconfirmed_events[2].getRecord(), "hot-4b");
+    EXPECT_FALSE(response.truncated);
+    EXPECT_EQ(response.known_W, 150u);
+    EXPECT_EQ(response.hot_floor, 100u);
+
+    // the next index of the same client, still in the second chunk
+    auto from_index = store.fetchRange(sid, 0, 1000, 1000, afterEvent(100, 4, 0));
+    ASSERT_EQ(from_index.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(from_index.unconfirmed_events[0].getRecord(), "hot-4b");
+    EXPECT_EQ(from_index.unconfirmed_events[0].index(), 1u);
+    EXPECT_FALSE(from_index.truncated);
+}
+
+// The cap counts only events strictly after the identity. Events at or before
+// it do not fill max_events, and the reply is still a prefix of what follows.
+TEST(KeeperChunkRetentionStore, FetchRangeWithAStartIdentityTruncatesAfterThatEvent)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+    ingestEqualTimeEvents(store, sid);
+
+    auto response = store.fetchRange(sid, 0, 1000, 2, afterEvent(500, 1, 0));
+    EXPECT_TRUE(response.events.empty());
+    ASSERT_EQ(response.unconfirmed_events.size(), 2u);
+    EXPECT_EQ(response.unconfirmed_events[0].getRecord(), "c1i1");
+    EXPECT_EQ(response.unconfirmed_events[1].getRecord(), "c2i0");
+    EXPECT_TRUE(response.truncated);
+
+    // one event remains after the identity, so the cap is not what stopped
+    // the reply; the four events at or before it did not count
+    auto last = store.fetchRange(sid, 0, 1000, 1, afterEvent(500, 3, 0));
+    ASSERT_EQ(last.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(last.unconfirmed_events[0].getRecord(), "later");
+    EXPECT_FALSE(last.truncated);
+
+    auto none_left = store.fetchRange(sid, 0, 1000, 1, afterEvent(600, 1, 0));
+    EXPECT_TRUE(none_left.unconfirmed_events.empty());
+    EXPECT_TRUE(none_left.events.empty());
+    EXPECT_FALSE(none_left.truncated);
+}
+
+static void expectSameEvents(std::vector<chl::LogEvent> const& left, std::vector<chl::LogEvent> const& right)
+{
+    ASSERT_EQ(left.size(), right.size());
+    for(std::size_t i = 0; i < left.size(); ++i)
+    {
+        EXPECT_EQ(left[i].time(), right[i].time());
+        EXPECT_EQ(left[i].getClientId(), right[i].getClientId());
+        EXPECT_EQ(left[i].index(), right[i].index());
+        EXPECT_EQ(left[i].getRecord(), right[i].getRecord());
+    }
+}
+
+static void expectSameFetch(chl::HotRangeResponse const& left, chl::HotRangeResponse const& right)
+{
+    expectSameEvents(left.events, right.events);
+    expectSameEvents(left.unconfirmed_events, right.unconfirmed_events);
+    EXPECT_EQ(left.truncated, right.truncated);
+    EXPECT_EQ(left.hot_floor, right.hot_floor);
+    EXPECT_EQ(left.known_W, right.known_W);
+    EXPECT_EQ(left.final_below, right.final_below);
+    EXPECT_EQ(left.frontier_state, right.frontier_state);
+}
+
+// No start identity, including a time with client id and index filled in but
+// has_id clear, is the same reply fetchRange gave before the argument existed.
+TEST(KeeperChunkRetentionStore, FetchRangeWithoutAStartIdentityMatchesTheUnfilteredRange)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+    auto* chunk = new chl::StoryChunk("chron", "story", sid, 400, 700, 64);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 400, 1, 0, "earlier")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 0, 0, "zero")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 1, 0, "c1i0")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 1, 1, "c1i1")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 600, 1, 0, "later")), 1);
+    store.ingestSealedChunk(sid, chunk);
+
+    auto plain = store.fetchRange(sid, 0, 1000, 1000);
+    ASSERT_EQ(plain.unconfirmed_events.size(), 5u);
+    EXPECT_EQ(plain.unconfirmed_events[0].getRecord(), "earlier");
+    EXPECT_EQ(plain.unconfirmed_events[1].getRecord(), "zero");
+    EXPECT_EQ(plain.unconfirmed_events[2].getRecord(), "c1i0");
+    EXPECT_EQ(plain.unconfirmed_events[3].getRecord(), "c1i1");
+    EXPECT_EQ(plain.unconfirmed_events[4].getRecord(), "later");
+    EXPECT_FALSE(plain.truncated);
+
+    auto none = store.fetchRange(sid, 0, 1000, 1000, chl::TailPosition{});
+    expectSameFetch(plain, none);
+
+    // has_id is false, so the time and the filled-in client id and index are
+    // not an identity. The event at (500, 0, 0) stays in the reply.
+    chl::TailPosition idless{500, false, 0, 0};
+    auto at_time = store.fetchRange(sid, 0, 1000, 1000, idless);
+    expectSameFetch(plain, at_time);
+
+    chl::TailPosition filled{500, false, 9, 3};
+    auto ignored = store.fetchRange(sid, 0, 1000, 1000, filled);
+    expectSameFetch(plain, ignored);
+}
+
+// The identity is not a key the store holds. The reply still starts strictly
+// after it in (time, client id, index) order, as it would if that event were
+// retained.
+TEST(KeeperChunkRetentionStore, FetchRangeWithAStartIdentityThatIsNotHeldStartsAfterIt)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+    auto* chunk = new chl::StoryChunk("chron", "story", sid, 400, 700, 64);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 1, 0, "c1i0")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 1, 1, "c1i1")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 500, 2, 0, "c2i0")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 600, 1, 0, "later")), 1);
+    store.ingestSealedChunk(sid, chunk);
+
+    // (500, client 1, index 5) is after both of client 1's events and before
+    // client 2. No retained event has that key.
+    auto response = store.fetchRange(sid, 0, 1000, 1000, afterEvent(500, 1, 5));
+    EXPECT_TRUE(response.events.empty());
+    ASSERT_EQ(response.unconfirmed_events.size(), 2u);
+    EXPECT_EQ(response.unconfirmed_events[0].time(), 500u);
+    EXPECT_EQ(response.unconfirmed_events[0].getClientId(), 2u);
+    EXPECT_EQ(response.unconfirmed_events[0].index(), 0u);
+    EXPECT_EQ(response.unconfirmed_events[0].getRecord(), "c2i0");
+    EXPECT_EQ(response.unconfirmed_events[1].getRecord(), "later");
+    EXPECT_FALSE(response.truncated);
+}
+
+// A time below start cannot drop an event of [start, end). A time at or after
+// end drops all of them, and the cap does not fire on events that were not
+// requested.
+TEST(KeeperChunkRetentionStore, FetchRangeWithAStartIdentityOutsideTheRequestedRange)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+
+    auto* acknowledged = new chl::StoryChunk("chron", "story", sid, 400, 600, 64);
+    ASSERT_EQ(acknowledged->insertEvent(chl::LogEvent(sid, 450, 1, 0, "before")), 1);
+    ASSERT_EQ(acknowledged->insertEvent(chl::LogEvent(sid, 500, 1, 0, "ack")), 1);
+    store.ingestSealedChunk(sid, acknowledged);
+    ASSERT_NE(drainOne(q, store, /*transfer_ok=*/true), nullptr);
+
+    auto* hot = new chl::StoryChunk("chron", "story", sid, 600, 800, 64);
+    ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 600, 1, 0, "hot")), 1);
+    ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 750, 1, 0, "after")), 1);
+    store.ingestSealedChunk(sid, hot);
+
+    auto plain = store.fetchRange(sid, 500, 700, 1000);
+    ASSERT_EQ(plain.events.size(), 1u);
+    EXPECT_EQ(plain.events[0].getRecord(), "ack");
+    ASSERT_EQ(plain.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(plain.unconfirmed_events[0].getRecord(), "hot");
+    EXPECT_FALSE(plain.truncated);
+
+    // identity time 400 is below start 500, so the range is unchanged
+    auto below = store.fetchRange(sid, 500, 700, 1000, afterEvent(400, 9, 9));
+    expectSameFetch(plain, below);
+
+    // at end, and past end. max_events is 1: counting the in-range events the
+    // identity excludes would set truncated.
+    auto at_end = store.fetchRange(sid, 500, 700, 1, afterEvent(700, 0, 0));
+    EXPECT_TRUE(at_end.events.empty());
+    EXPECT_TRUE(at_end.unconfirmed_events.empty());
+    EXPECT_FALSE(at_end.truncated);
+    EXPECT_EQ(at_end.hot_floor, plain.hot_floor);
+
+    auto past_end = store.fetchRange(sid, 500, 700, 1, afterEvent(800, 1, 0));
+    EXPECT_TRUE(past_end.events.empty());
+    EXPECT_TRUE(past_end.unconfirmed_events.empty());
+    EXPECT_FALSE(past_end.truncated);
+    EXPECT_EQ(past_end.hot_floor, plain.hot_floor);
+}
+
+// One EventSequence stored in two chunks is one event. Naming it drops that
+// single copy; the next event, also stored in both chunks, is served once.
+TEST(KeeperChunkRetentionStore, FetchRangeDropsAStartIdentityHeldInTwoChunksOnce)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 100);
+    chl::StoryId sid = 7;
+
+    auto* first = new chl::StoryChunk("chron", "story", sid, 400, 700, 64);
+    ASSERT_EQ(first->insertEvent(chl::LogEvent(sid, 500, 1, 0, "id-first")), 1);
+    ASSERT_EQ(first->insertEvent(chl::LogEvent(sid, 500, 1, 1, "next-first")), 1);
+    store.ingestSealedChunk(sid, first);
+
+    auto* second = new chl::StoryChunk("chron", "story", sid, 400, 700, 64);
+    ASSERT_EQ(second->insertEvent(chl::LogEvent(sid, 500, 1, 0, "id-second")), 1);
+    ASSERT_EQ(second->insertEvent(chl::LogEvent(sid, 500, 1, 1, "next-second")), 1);
+    store.ingestSealedChunk(sid, second);
+
+    auto response = store.fetchRange(sid, 0, 1000, 1000, afterEvent(500, 1, 0));
+    EXPECT_TRUE(response.events.empty());
+    ASSERT_EQ(response.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(response.unconfirmed_events[0].time(), 500u);
+    EXPECT_EQ(response.unconfirmed_events[0].getClientId(), 1u);
+    EXPECT_EQ(response.unconfirmed_events[0].index(), 1u);
+    std::string const& record = response.unconfirmed_events[0].getRecord();
+    EXPECT_TRUE(record == "next-first" || record == "next-second");
+    EXPECT_FALSE(response.truncated);
 }
 
 TEST(KeeperChunkRetentionStore, VisibilityDelayStartsWhenTheChunkIsWritten)

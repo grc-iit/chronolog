@@ -170,9 +170,9 @@ Actual timestamps and client IDs will differ on each run.
 
 ---
 
-## On-Demand Tail Read Example (`playback`)
+## On-Demand Playback Example (`playback`)
 
-This example demonstrates how to perform millisecond-scale on-demand tail reads of the most recent $N$ events directly from ChronoKeeper in-memory buffers using `StoryHandle::playback`.
+This example demonstrates how to play back the most recent $N$ events directly from ChronoKeeper in-memory buffers using `StoryHandle::playback`. `playback` returns the last $N$ events in keeper memory, with no resume position and no completeness claim. To read every event of a story once, in order, and resume from a saved position, see [Story Tail](./api.md#story-tail).
 
 ```cpp
 #include <chrono>
@@ -197,8 +197,8 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    std::string chronicle_name = "TailChronicle";
-    std::string story_name = "TailStory";
+    std::string chronicle_name = "PlaybackChronicle";
+    std::string story_name = "PlaybackStory";
 
     client.CreateChronicle(chronicle_name);
     auto [rc, story_handle] = client.AcquireStory(chronicle_name, story_name);
@@ -217,13 +217,13 @@ int main(int argc, char** argv)
     std::cout << "Logged 20 events.\n";
 
     // Playback the last 5 events from keeper memory
-    std::vector<chronolog::Event> tail_events;
-    int playback_rc = story_handle->playback(5, tail_events);
+    std::vector<chronolog::Event> playback_events;
+    int playback_rc = story_handle->playback(5, playback_events);
 
     if(playback_rc == chronolog::CL_SUCCESS)
     {
-        std::cout << "Successfully retrieved " << tail_events.size() << " tail event(s):\n";
-        for(auto const& ev : tail_events)
+        std::cout << "Successfully retrieved " << playback_events.size() << " event(s):\n";
+        for(auto const& ev : playback_events)
         {
             std::cout << "  [" << ev.time() << "] " << ev.log_record() << "\n";
         }

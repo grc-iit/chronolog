@@ -47,6 +47,28 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_event_order_test DESTINATION tests)
 endif()
 
+# TailPosition: a resume position in event order. Header-only; cereal comes
+# from thallium. ChronologEvent.h is the only client type the header needs.
+add_executable(chronolog_client_tail_position_test
+    tail_position_test.cpp
+)
+
+target_include_directories(chronolog_client_tail_position_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(chronolog_client_tail_position_test PRIVATE
+    GTest::gtest_main
+    chronolog_client
+    thallium
+)
+
+set_target_properties(chronolog_client_tail_position_test PROPERTIES OUTPUT_NAME chronolog-test-client-tail-position)
+gtest_discover_tests(chronolog_client_tail_position_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_tail_position_test DESTINATION tests)
+endif()
+
 # Address a reader-mode client's query service listens on
 add_executable(chronolog_client_query_service_address_test
     query_service_address_test.cpp
@@ -175,6 +197,18 @@ target_link_libraries(replay_info_test PRIVATE GTest::gtest_main chronolog_clien
 add_dependencies(replay_info_test client_native_peer)
 # This fixture and its child native peer bind only 127.0.0.1.
 gtest_discover_tests(replay_info_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+
+add_executable(tail_story_test tail_story_test.cpp)
+target_include_directories(tail_story_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/src
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(tail_story_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(tail_story_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(tail_story_test client_native_peer)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(tail_story_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
 
 # Durability error codes
@@ -329,4 +363,20 @@ if(TARGET py_chronolog_client)
     set_tests_properties(Unit_PyClient_ReplayStoryInfo PROPERTIES
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
+    # Python binding of TailStory and StoryTail against the fake player in
+    # py_client_fake_keeper_host.
+    add_test(NAME Unit_PyClient_TailStory
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_tail_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_TailStory PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
+    # tail_gapfree_reader.py's retry after CL_ERR_RPC_CAPACITY, against a
+    # stand-in py_chronolog_client module.
+    add_test(NAME Unit_PyClient_TailGapfreeReader
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_tail_gapfree_reader_test.py
+                ${CMAKE_SOURCE_DIR}/client/python/examples/tail_gapfree_reader.py)
+    set_tests_properties(Unit_PyClient_TailGapfreeReader PROPERTIES TIMEOUT 30)
 endif()

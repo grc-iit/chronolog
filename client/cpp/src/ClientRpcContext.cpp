@@ -28,7 +28,8 @@ constexpr char const* names[] = {"Connect",
                                  "tail_get_sequences",
                                  "tail_get_events",
                                  "playback_service_available",
-                                 "story_playback_request"};
+                                 "story_playback_request",
+                                 "story_tail_request"};
 static_assert(sizeof(names) / sizeof(names[0]) == ClientRpcProcedures::Count, "one name per procedure");
 } // namespace
 ClientRpcProcedures::ClientRpcProcedures(thallium::engine& engine)

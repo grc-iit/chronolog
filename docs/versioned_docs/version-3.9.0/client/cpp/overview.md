@@ -11,8 +11,9 @@ The **C++ Client** is ChronoLog's native client library, providing direct integr
 
 - No serialization overhead — events are passed as plain `std::string` records.
 - Direct memory access to the ChronoLog event pipeline.
-- On-demand in-memory tail reads (`StoryHandle::playback`) for millisecond-scale retrieval of the most recent $N$ events directly from ChronoKeeper RAM.
-- Full API coverage: chronicle and story lifecycle management, event logging, in-memory tail reading, and historical story replay.
+- On-demand in-memory reads of the last $N$ events (`StoryHandle::playback`) directly from ChronoKeeper RAM, in milliseconds, with no resume position and no completeness claim.
+- A resumable story tail (`Client::TailStory`, `StoryTail`) that returns every event once, in event order, with the position to resume from. See [Story Tail](./api.md#story-tail).
+- Full API coverage: chronicle and story lifecycle management, event logging, in-memory playback, the story tail, and historical story replay.
 - Configurable structured logging via [spdlog](https://github.com/gabime/spdlog).
 
 ### Requirements

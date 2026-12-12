@@ -258,7 +258,7 @@ int main(int argc, char** argv)
             "story_playback_request",
             [state, &engine, &receiveQueryResponse](thallium::request const& req,
                                                     ServiceId const& receiver,
-                                                    uint32_t query,
+                                                    PlaybackQueryId const& query,
                                                     StoryId,
                                                     std::string const&,
                                                     std::string const&,
@@ -268,10 +268,10 @@ int main(int argc, char** argv)
                 ++state->replayCalls;
                 if(state->replayBadAck.load())
                 {
-                    req.respond(query + 1);
+                    req.respond(query.id + 1);
                     return;
                 }
-                req.respond(query);
+                req.respond(query.id);
                 if(state->replayDropResponse.load())
                     return;
                 PlaybackQueryResponse response(query);
@@ -296,6 +296,92 @@ int main(int argc, char** argv)
                 {
                     auto target = thallium::provider_handle(engine.lookup(destination), receiver.getProviderId());
                     receiveQueryResponse.on(target)(bulk);
+                }
+                catch(...)
+                {}
+            },
+            provider));
+    calls.push_back(engine.define(
+            "story_tail_request",
+            [state, &engine, &receiveQueryResponse, mid](thallium::request const& req,
+                                                         ServiceId const& receiver,
+                                                         PlaybackQueryId const& query,
+                                                         StoryId,
+                                                         std::string const&,
+                                                         std::string const&,
+                                                         TailPosition const& after,
+                                                         uint32_t const& maxEvents)
+            {
+                ++state->tailCalls;
+                state->tailMaxEvents = maxEvents;
+                state->tailAfterTime = after.time;
+                state->tailAfterClient = after.client_id;
+                state->tailAfterIndex = after.index;
+                state->tailAfterHasId = after.has_id;
+                if(state->tailBadAck.load())
+                {
+                    req.respond(query.id + 1);
+                    return;
+                }
+                req.respond(query.id);
+                ++state->tailAcks;
+                if(state->tailDropResponse.load())
+                    return;
+                while(state->tailHoldResponse.load() && !state->stop.load()) margo_thread_sleep(mid, 1);
+                if(state->stop.load() && state->tailHoldResponse.load())
+                    return;
+                if(state->tailDropResponse.load())
+                    return;
+                if(unsigned const delayMs = state->tailReplyDelayMs.load(); delayMs > 0)
+                    margo_thread_sleep(mid, delayMs);
+                unsigned emptyReplies = state->tailEmptyReplies.load();
+                while(emptyReplies > 0 &&
+                      !state->tailEmptyReplies.compare_exchange_weak(emptyReplies, emptyReplies - 1))
+                {}
+                PlaybackQueryResponse response(query);
+                response.complete = state->replayComplete.load();
+                response.complete_through = state->replayCompleteThrough.load();
+                unsigned const eventCount = emptyReplies > 0 ? 0u : std::min(state->tailEventCount.load(), 16u);
+                for(unsigned i = 0; i < eventCount; ++i)
+                    response.events.emplace_back(150 + i, 1, i, "ev-" + std::to_string(i));
+                unsigned const hbCount = std::min(state->replayHoldingBackCount.load(), 8u);
+                for(unsigned i = 0; i < hbCount; ++i)
+                {
+                    HoldingBack entry;
+                    entry.keeper = state->replayHoldingBack[i].keeper;
+                    entry.reason = static_cast<HoldingBackReason>(state->replayHoldingBack[i].reason);
+                    response.holding_back.push_back(std::move(entry));
+                }
+                response.status = state->tailStatus.load();
+                response.frontier = state->tailFrontier.load();
+                response.next.time = state->tailNextTime.load();
+                response.next.has_id = state->tailNextHasId.load();
+                response.next.client_id = state->tailNextClient.load();
+                response.next.index = state->tailNextIndex.load();
+                if(emptyReplies > 0)
+                    response.next = TailPosition::FromTime(state->tailEmptyNextTime.load());
+                try
+                {
+                    std::string destination;
+                    receiver.get_service_as_string(destination);
+                    auto target = thallium::provider_handle(engine.lookup(destination), receiver.getProviderId());
+                    auto send_page = [&](PlaybackQueryResponse& page)
+                    {
+                        auto bytes = rpc::serializeBulk(page);
+                        auto bulk = engine.expose({{bytes.data(), bytes.size()}}, thallium::bulk_mode::read_only);
+                        receiveQueryResponse.on(target)(bulk);
+                    };
+                    if(state->tailSendStalePageFirst.load())
+                    {
+                        auto old = query;
+                        old.session[0] ^= 1;
+                        PlaybackQueryResponse stale(old);
+                        stale.events.emplace_back(9000, 13, 0, "page from the old reader session");
+                        stale.next = TailPosition::FromTime(9001);
+                        stale.frontier = 9001;
+                        send_page(stale);
+                    }
+                    send_page(response);
                 }
                 catch(...)
                 {}

@@ -100,7 +100,7 @@ A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5
 
 3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
-3.9.0 raises the client protocol to 5. A replay reply carries `complete_through` and `holding_back` after `complete`. A 3.9.0 visor answers the `Connect()` of a protocol 4 client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it.
+3.9.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.9.0 visor answers the `Connect()` of a 3.8.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it.
 :::
 
 ```python
@@ -216,11 +216,114 @@ A `pybind11` enum. Compare with `==` and print by name (`HoldingBackReason.NO_AN
 
 The keeper-side claim is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier). How the player combines the replies, and the limits, are [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
 
+### Story Tail
+
+A tail returns the events of one story after a resume position and within the delivery bound, each
+once, in event order, and the position to resume from. The delivery bound is the lower, in event
+order, of the story bound and, when the call read the archive, the time where the archive read
+stopped. It is a time, and the tail returns the events below it, or the last event a keeper served
+in a reply cut at `max_events` when that keeper sets the story bound, and the tail returns the
+events up to and including it. A time orders before every event at that time, so with a story bound
+at the event (40, client 2, index 0) an archive stop at 40 returns no event at time 40, and a stop
+at 41 leaves the bound at that event. The C++ [Story Tail](../cpp/api.md#story-tail)
+section states the full behaviour; the binding keeps it. The terms are on
+[Ingest Window Terms](../../user-guide/architecture/ingest-window-terms.md#tail), and the limits are
+[Limits of a tail](../../user-guide/architecture/chronoplayer.md#limits-of-a-tail).
+
+#### `TailPosition`
+
+```python
+TailPosition()                      # time 0, no identity, as FromStart()
+TailPosition.FromStart() -> TailPosition
+TailPosition.FromTime(event_time: int) -> TailPosition
+TailPosition.After(event: Event) -> TailPosition
+```
+
+- Fields `time`, `has_id`, `client_id` and `index` can be read and set. Save those four to keep a
+  position and set them to restore it.
+- `FromStart()` starts at the story's first event. `FromTime(t)` starts at the first event at or
+  after `t`. `After(event)` starts at the event after `event` in event order (timestamp, client id,
+  index).
+- `==` and `!=` compare in event order; a position with no identity ignores `client_id` and `index`.
+
+#### `Client.TailStory`
+
+```python
+Client.TailStory(chronicle: str,
+                 story: str,
+                 position: TailPosition,
+                 max_events: int) -> tuple[int, EventList, TailInfo]
+```
+
+- Returns `(status, events, info)`. `events` is a new `EventList` with the events after `position`
+  and within the delivery bound, in event order, at most `max_events`. It can be empty, for example
+  for a story with no events yet, or a stall.
+- The story must be acquired by this client (`AcquireStory`), otherwise `-5`
+  (`CL_ERR_NOT_ACQUIRED`). `AcquireStory` creates a missing story, so a misspelled story name gives
+  an empty tail, not an error.
+- `max_events` 0 returns `-2` (`CL_ERR_INVALID_ARG`). The player clamps the limit to [1, 262144].
+- `status` is `0`, or `-31` (`CL_ERR_FRONTIER_UNAVAILABLE`) when a keeper of the story answers that
+  it runs `ingest_window_mode` `off`: no events, `info.next` equal to `position`, `info.frontier` 0. A stall
+  is a reply whose delivery bound is at or before `position`: `0` with no events, `info.next` equal
+  to `position` and a non-empty `info.holding_back`. An empty reply can still advance `info.next`:
+  from `FromTime(10)` with a delivery bound of `FromTime(100)` and no events between, `info.next`
+  is `FromTime(100)`. A
+  status that comes without a reply (not reader mode, not connected, not acquired, no capacity, a
+  failed submission, a timeout) leaves `info.next` at `position`, `info.frontier` 0 and
+  `info.holding_back` empty.
+- The call can block for the replay budget. The binding releases the GIL around it.
+
+#### `TailInfo`
+
+| Field | Meaning |
+|---|---|
+| `status` | The returned status. |
+| `next` | The `TailPosition` the next call resumes from. Never before `position`. It is `position` on a stall (the delivery bound is at or before `position`), the last returned event when the cut at `max_events` left out an eligible event, and otherwise the delivery bound. |
+| `frontier` | The time of the story bound. `StoryTail` retries a reply with no events at once only when `info.next` moved past `position` and `info.next.time < info.frontier`, and otherwise waits a poll interval. This is a polling rule for empty replies, not a test of whether another call can return events: with `max_events` 1 and two events at time 60 from one keeper, a reply can have `next.time == frontier == 60` and the next call returns the second event. `next.time < frontier` alone is not the rule either: a failed archive read leaves `next` at `position` with `frontier` at the keepers' bound. |
+| `holding_back` | A list of `(keeper, HoldingBackReason)`, as `ReplayStoryInfo` returns. `keeper` is `""` for the archive and for no roster. |
+
+#### `StoryTail`
+
+```python
+StoryTail(client: Client,
+          chronicle: str,
+          story: str,
+          position: TailPosition = TailPosition.FromStart(),
+          max_events: int = 4096,
+          poll_interval_ms: int = 1000)
+
+StoryTail.next(max_wait_ms: int) -> tuple[int, EventList]
+StoryTail.position() -> TailPosition
+```
+
+- `next` polls `TailStory` from `position()`. It returns `(0, events)` as soon as a call returns
+  events and moves `position()` to that reply's `next`. With no events it calls again at once only
+  when the reply moved past the position it was called with and `next.time` is below `frontier`;
+  otherwise it waits one poll interval. `-24` (`CL_ERR_RPC_CAPACITY`) waits one poll interval and
+  tries again.
+- When `max_wait_ms` runs out while `next` is polling with no batch, it returns an empty `EventList`
+  with the last call's status:
+  `(0, events)` after a reply with no events, `(-24, events)` when the last call found no free slot.
+  `-24` is transient: call `next` again. A `-24` return does not mean `position()` did not move:
+  an earlier reply with no events in the same `next` can have advanced it. The first call always
+  runs, and a call in flight can still return events after the wait has run out: `next(0)` makes
+  one call and returns its events if it has any. Any other error returns at once with an empty `EventList`,
+  and the failed call does not move `position()`.
+- `max_wait_ms` bounds the waits between calls, not the length of `next`. A call is not cancelled,
+  so one that starts just before `max_wait_ms` runs out can take up to its `replay_ms` budget
+  (180 s by default) more.
+- The `StoryTail` keeps its `Client` alive. The GIL is released while `next` runs. Calls on one
+  `StoryTail` are serialized: a `position()` call from another thread during `next()` waits until
+  `next()` returns.
+
+The example [Gap-free Tail Reader](./examples.md#gap-free-tail-reader-storytail) saves the position
+to a file and resumes from it.
+
 ---
 
 ## `StoryHandle` Class
 
-`StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand tail reading for a story.
+`StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story.
 
 ```python
 StoryHandle.log_event(event_string: str) -> int
@@ -294,7 +397,8 @@ subclass from Python still reaches its one-argument method directly and raises `
 StoryHandle.playback(n: int, events: EventList) -> int
 ```
 
-- **On-Demand Tail Read**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
+- **On-Demand Playback**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
+- **Not a tail**: `playback` returns the last `n` events in keeper memory, with no resume position and no completeness claim. To read every event of a story once, in order, use [`Client.TailStory` or `StoryTail`](#story-tail).
 - `events` is an `EventList` instance populated in place with the returned `Event` objects in ascending order.
 - Returns `0` (`CL_SUCCESS`) on success, `-7` (`CL_ERR_NO_KEEPERS`), `-12` (`CL_ERR_QUERY_TIMED_OUT`), `-18` (`CL_ERR_PARTIAL_RESULT`), or `-1` (`CL_ERR_UNKNOWN`).
 - Supported in writer-only client mode (`ClientPortalServiceConf` only).
