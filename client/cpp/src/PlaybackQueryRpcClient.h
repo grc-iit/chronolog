@@ -39,6 +39,16 @@ private:
     {
         service.get_service_as_string(address_);
     }
+    template <typename... Args>
+    rpc::RpcResult<uint32_t> sendRequest(ClientRpcContext& owner,
+                                         rpc::OperationContext& operation,
+                                         rpc::RpcCallState& native,
+                                         ClientRpcProcedures::Name procedure,
+                                         ServiceId const& receiver,
+                                         PlaybackQuery const& query,
+                                         uint64_t attemptMs,
+                                         Args const&... args) const;
+
     std::string address_;
     uint16_t const provider_;
 };
