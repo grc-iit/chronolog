@@ -58,10 +58,11 @@ answers that it runs `ingest_window_mode` `off` and reports no frontier.
 
 ## Upgrade
 
-`CLIENT_PROTOCOL_VERSION` is 6; 3.8.0 used 4. Protocol 5, which no release used, added
-`complete_through` and `holding_back` after `complete` in the reply format that `ReplayStory` and
-`TailStory` share, and protocol 6 appends `next`, `frontier` and `status`; a replay reply carries
-those three at their defaults. A 3.9.0 visor rejects an older client at
+`CLIENT_PROTOCOL_VERSION` is 7. Version 3.8.0 used protocol 4. Replay and tail replies now include
+`complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply leaves the last
+three at their defaults. Replay and tail requests and replies also carry a reader session ID so a
+reader that restarts on the same address can reject delayed replies from its previous session.
+A 3.9.0 visor rejects an older client at
 `Connect` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the
 visor, keepers, graphers, players and clients together, and install the Python client built with
 them.

@@ -51,7 +51,7 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
             // still completes it, short: dropping it would leave the client waiting for its timeout.
             LOG_WARNING("[ReadingAgent] archive read for query {} Chronicle={}, Story={}, TimeRange=[{}, {}) is not "
                         "a valid request; the replay is answered without its archived events",
-                        readingRequest->queryId,
+                        readingRequest->queryId.id,
                         readingRequest->chronicleName,
                         readingRequest->storyName,
                         readingRequest->startTime,
@@ -98,7 +98,7 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
             // the response still goes out; it is short by whatever those files held
             LOG_WARNING("[ReadingAgent] archive read for query {} Chronicle={}, Story={} failed on at least one file "
                         "({}); a replay is missing its events, a tail holds at its position",
-                        readingRequest->queryId,
+                        readingRequest->queryId.id,
                         readingRequest->chronicleName,
                         readingRequest->storyName,
                         read_status);
@@ -107,7 +107,7 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
         LOG_DEBUG("[ReadingAgent] Read {} StoryChunks for query {} Chronicle={}, Story={}, TimeRange=[{}, {}) "
                   "bounded {} stop_point {}",
                   listOfChunks.size(),
-                  readingRequest->queryId,
+                  readingRequest->queryId.id,
                   readingRequest->chronicleName,
                   readingRequest->storyName,
                   readingRequest->startTime,

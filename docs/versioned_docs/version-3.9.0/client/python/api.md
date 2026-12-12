@@ -100,7 +100,7 @@ A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5
 
 3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
-3.9.0 raises the client protocol to 6. `ReplayStory` and `TailStory` share one reply format. Protocol 5, which no release used, added `complete_through` and `holding_back` after `complete`; protocol 6 appends `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. A 3.9.0 visor answers the `Connect()` of a 3.8.0 client (protocol 4), or of one built from a development snapshot with protocol 5, with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it.
+3.9.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.9.0 visor answers the `Connect()` of a 3.8.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it.
 :::
 
 ```python

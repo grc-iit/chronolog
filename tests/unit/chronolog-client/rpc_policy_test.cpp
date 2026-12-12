@@ -145,7 +145,7 @@ TEST(RpcPolicy, PreservesExistingClientConstructorAndSetterSignatures)
                                  int (chronolog::Client::*)(chronolog::RpcTimeoutPolicy const&)>);
     chronolog::ClientPortalServiceConf legacy{"ofi+sockets", "127.0.0.1", 5555, 55};
     EXPECT_EQ(legacy.RPC_POLICY.append_ms, 5000u);
-    EXPECT_EQ(chronolog::CLIENT_PROTOCOL_VERSION, 6u);
+    EXPECT_EQ(chronolog::CLIENT_PROTOCOL_VERSION, 7u);
 }
 
 

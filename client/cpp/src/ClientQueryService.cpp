@@ -1,6 +1,7 @@
 #include "ClientQueryService.h"
 #include "PlaybackQueryRpcClient.h"
 #include <PlaybackQueryResponse.h>
+#include <random>
 #include <chrono_monitor.h>
 #include <private/RpcBulkSerialization.h>
 #include <thread>
@@ -12,6 +13,12 @@ namespace chronolog
 {
 namespace
 {
+ReaderSessionId newReaderSession()
+{
+    std::random_device random;
+    return {random(), random(), random(), random()};
+}
+
 struct QueryConsumption
 {
     std::shared_ptr<PlaybackQuery> query;
@@ -21,7 +28,7 @@ struct QueryConsumption
     {
         query->closeCallbacks();
         query->consumed.store(true, std::memory_order_release);
-        cleanup(service, query->queryId);
+        cleanup(service, query->queryId.id);
     }
 };
 struct QueryOwnership
@@ -63,7 +70,8 @@ public:
                                                                          receiver_,
                                                                          *query_,
                                                                          attempt_);
-        int status = result.reply ? (*result.reply == query_->queryId ? CL_SUCCESS : CL_ERR_NO_PLAYERS) : result.status;
+        int status =
+                result.reply ? (*result.reply == query_->queryId.id ? CL_SUCCESS : CL_ERR_NO_PLAYERS) : result.status;
         query_->submissionStatus = status;
         query_->submissionKnown = result.reply.has_value() || !result.may_have_dispatched;
         query_->submissionReady.store(true, std::memory_order_release);
@@ -120,6 +128,7 @@ ClientQueryService::ClientQueryService(thallium::engine& engine,
     , context_(std::move(context))
     , queryServiceEngine(engine)
     , queryServiceId(id)
+    , theSession(newReaderSession())
 {}
 void ClientQueryService::registerProcedures(std::function<void(ClientQueryService&, bool)> const& observer)
 {
@@ -296,7 +305,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                 break;
         }
         auto retained = std::make_shared<QueryOwnership>(entry, std::move(*permit));
-        query = std::make_shared<PlaybackQuery>(static_cast<uint32_t>(index + 1),
+        query = std::make_shared<PlaybackQuery>(PlaybackQueryId{static_cast<uint32_t>(index + 1), theSession},
                                                 deadline.expiresAt(),
                                                 found->second.first,
                                                 chronicle,
@@ -313,7 +322,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
             query->maxEvents = tail->maxEvents;
         }
         route = found->second.second;
-        activeQueryMap.emplace(query->queryId, query);
+        activeQueryMap.emplace(query->queryId.id, query);
     }
     // This guard cannot allocate after the query has been published.
     QueryConsumption handoff{query, this, [](ClientQueryService* service, uint32_t id) { service->stop_query(id); }};
@@ -478,6 +487,11 @@ void ClientQueryService::receive_query_response(tl::request const& request, tl::
             return;
         }
         if(!rpc::deserializeBulk(context->bytes.data(), context->bytes.size(), context->response))
+        {
+            context->answer(uint64_t{0});
+            return;
+        }
+        if(context->response.session != theSession)
         {
             context->answer(uint64_t{0});
             return;

@@ -231,6 +231,25 @@ TEST_P(TailStoryClient, StallReturnsSuccessWithNoEventsAndNextUnchanged)
     EXPECT_EQ(info.holding_back[0].reason, HoldingBackReason::ARCHIVE_UNREADABLE);
 }
 
+TEST_P(TailStoryClient, RejectsAnOldSessionPageWithTheSameQueryNumber)
+{
+    createReaderClient();
+    connectAndAcquire();
+    state().tailSendStalePageFirst = true;
+    state().tailEventCount = 1;
+    auto const next = TailPosition::FromTime(151);
+    setTailNext(state(), next);
+    state().tailFrontier = next.time;
+
+    std::vector<Event> events;
+    TailInfo info;
+    ASSERT_EQ(client->TailStory("chron", "a", TailPosition::FromTime(100), 7, events, info), CL_SUCCESS);
+    EXPECT_EQ(info.next, next);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().time(), 150u);
+    EXPECT_EQ(events.front().log_record(), "ev-0");
+}
+
 TEST_P(TailStoryClient, FrontierUnavailableReturnsStatusAndNoEvents)
 {
     createReaderClient();

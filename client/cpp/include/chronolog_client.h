@@ -32,7 +32,9 @@ namespace chronolog
 // Version 6: a tail reply also serializes TailPosition next, the story
 // frontier and int32_t status after holding_back. Mixed client and server
 // versions are unsupported.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 6;
+// Version 7: replay and tail requests and responses carry a reader session
+// identifier to distinguish query numbers reused after a reader restart.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 7;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the

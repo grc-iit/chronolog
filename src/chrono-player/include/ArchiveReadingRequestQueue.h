@@ -10,6 +10,7 @@
 
 #include <chronolog_types.h>
 #include <EventOrder.h>
+#include <PlaybackQueryId.h>
 #include <TailPosition.h>
 
 namespace chronolog
@@ -41,7 +42,7 @@ class ArchiveReadingRequest
 {
 public:
     QueryResponseAgent* queryResponseAgent;
-    uint32_t queryId;
+    PlaybackQueryId queryId;
     ChronicleName chronicleName;
     StoryName storyName;
     chrono_time startTime;
@@ -50,7 +51,7 @@ public:
     std::optional<ArchiveReadBound> bound;
 
     ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
-                          uint32_t query_id,
+                          PlaybackQueryId query_id,
                           ChronicleName const& chronicle,
                           StoryName const& story,
                           chrono_time const& start,
@@ -64,7 +65,7 @@ public:
     {}
 
     ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
-                          uint32_t query_id,
+                          PlaybackQueryId query_id,
                           ChronicleName const& chronicle,
                           StoryName const& story,
                           chrono_time const& start,
@@ -77,7 +78,7 @@ public:
 
     bool is_valid() const
     {
-        return (queryResponseAgent != nullptr) && (queryId > 0) && !chronicleName.empty() && !storyName.empty() &&
+        return (queryResponseAgent != nullptr) && (queryId.id > 0) && !chronicleName.empty() && !storyName.empty() &&
                (startTime > 0) && (startTime < endTime);
     }
 };

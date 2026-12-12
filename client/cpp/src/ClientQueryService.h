@@ -12,6 +12,7 @@
 
 #include <chronolog_types.h>
 #include <ServiceId.h>
+#include <PlaybackQueryId.h>
 #include <chronolog_client.h>
 #include "ClientRpcContext.h"
 
@@ -79,7 +80,7 @@ struct PlaybackQuery
     bool complete = true;
     uint64_t complete_through = 0;
     std::vector<HoldingBack> holding_back;
-    uint32_t queryId;
+    PlaybackQueryId queryId;
     std::chrono::steady_clock::time_point deadline;
     StoryId storyId;
     ChronicleName chronicleName;
@@ -93,7 +94,7 @@ struct PlaybackQuery
     TailPosition next{};
     uint64_t frontier = 0;
     int32_t replyStatus = 0;
-    PlaybackQuery(uint32_t query,
+    PlaybackQuery(PlaybackQueryId query,
                   std::chrono::steady_clock::time_point timeout,
                   StoryId story,
                   ChronicleName chronicle,
@@ -202,9 +203,9 @@ private:
     std::weak_ptr<ClientRpcContext> context_;
     thallium::engine queryServiceEngine;
     ServiceId queryServiceId;
+    ReaderSessionId const theSession;
     std::timed_mutex queryServiceMutex;
-    // The unchanged response wire has no native-context generation. Preserve
-    // IDs across context retirement/reconnect while this library stays loaded.
+    // Keep scalar acknowledgement IDs increasing while this library stays loaded.
     inline static std::atomic<uint64_t> queryIndex{0};
     std::map<uint32_t, std::shared_ptr<PlaybackQuery>> activeQueryMap; // map of active queries by queryId
     std::map<std::pair<ChronicleName, StoryName>, std::pair<StoryId, std::shared_ptr<PlaybackQueryRpcClient>>>

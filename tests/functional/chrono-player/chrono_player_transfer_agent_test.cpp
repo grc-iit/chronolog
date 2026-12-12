@@ -84,7 +84,7 @@ int main()
         std::cout << "TransferAgent is running" << std::endl;
         transferAgent->is_receiver_available();
 
-        chl::ClientQueryId queryId = 7;
+        chl::PlaybackQueryId const queryId{7};
 
         chl::StoryChunk storyChunk("Chronicle",
                                    "Story",

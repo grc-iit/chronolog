@@ -5,7 +5,7 @@
 #include <private/RpcBulkSerialization.h>
 namespace chronolog
 {
-int QueryResponseAgent::stashOwnedQueryResponse(ClientQueryId query,
+int QueryResponseAgent::stashOwnedQueryResponse(PlaybackQueryId const& query,
                                                 std::shared_ptr<PlaybackQueryResponse> const& response,
                                                 bool ready,
                                                 chrono_time start)
@@ -14,14 +14,14 @@ int QueryResponseAgent::stashOwnedQueryResponse(ClientQueryId query,
     return queries_.emplace(query, Record{ready, response, start, std::nullopt}).second ? CL_SUCCESS
                                                                                         : CL_ERR_RPC_CAPACITY;
 }
-int QueryResponseAgent::stashOwnedTailResponse(ClientQueryId query,
+int QueryResponseAgent::stashOwnedTailResponse(PlaybackQueryId const& query,
                                                std::shared_ptr<PlaybackQueryResponse> const& response,
                                                TailQueryState const& tail)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return queries_.emplace(query, Record{false, response, 0, tail}).second ? CL_SUCCESS : CL_ERR_RPC_CAPACITY;
 }
-std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(ClientQueryId query)
+std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(PlaybackQueryId const& query)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = queries_.find(query);
@@ -31,7 +31,7 @@ std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(ClientQuery
     queries_.erase(found);
     return response;
 }
-int QueryResponseAgent::addArchivedEventsToQueryResponse(ClientQueryId const& query,
+int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& query,
                                                          std::list<StoryChunk*> const& chunks,
                                                          int status,
                                                          uint64_t stop_point)

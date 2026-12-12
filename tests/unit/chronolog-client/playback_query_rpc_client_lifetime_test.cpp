@@ -69,7 +69,7 @@ struct FakePlaybackService
                 "story_playback_request",
                 [this](tl::request const& request,
                        chl::ServiceId const&,
-                       uint32_t query,
+                       chl::PlaybackQueryId const& query,
                        chl::StoryId const&,
                        chl::ChronicleName const&,
                        chl::StoryName const&,
@@ -77,7 +77,7 @@ struct FakePlaybackService
                        chl::chrono_time const&)
                 {
                     ++requests;
-                    request.respond(query);
+                    request.respond(query.id);
                 },
                 kPlaybackProvider);
     }
@@ -135,7 +135,7 @@ protected:
         // where the player would send its response; the fake never does
         chl::ServiceId const receiver(kProtocol, "127.0.0.1", portOf(context->engine->self()), 57);
         auto playback =
-                std::make_shared<chl::PlaybackQuery>(query,
+                std::make_shared<chl::PlaybackQuery>(chl::PlaybackQueryId{query},
                                                      std::chrono::steady_clock::now() + std::chrono::seconds(10),
                                                      7,
                                                      "chronicle",

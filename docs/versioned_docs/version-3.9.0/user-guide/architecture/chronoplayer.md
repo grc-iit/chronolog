@@ -383,10 +383,14 @@ watermarks.
 
 A tail call (`Client::TailStory`, procedure `story_tail_request`) carries a resume position `after`
 and `max_events`. The player admits and answers it as it does a replay, within the same `replay_ms`
-budget. It caps `max_events` at 262144, and raises 0 to 1. The reply has the replay reply's format,
-which since protocol 6 includes `next`, `frontier` and `status` (a replay leaves them at their
-defaults); a tail fills them in. Its events are the events after `after` and within the
-delivery bound (step 5), each once, in event order, at most `max_events`.
+budget. It caps `max_events` at 262144, and raises 0 to 1. The reply shares the replay reply's format.
+A tail fills in `next`, `frontier` and `status`. It returns at most `max_events` after `after`
+and within the delivery bound (step 5), each once and in event order.
+
+In protocol 7, the player distinguishes pending replies at the same receiver address by reader
+session ID and query number. The client checks the session ID before matching a reply to a query.
+A reader that restarts at the same address can therefore reject a delayed reply even if it has
+reused the query number.
 
 The player builds the reply this way:
 

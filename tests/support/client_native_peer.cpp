@@ -258,7 +258,7 @@ int main(int argc, char** argv)
             "story_playback_request",
             [state, &engine, &receiveQueryResponse](thallium::request const& req,
                                                     ServiceId const& receiver,
-                                                    uint32_t query,
+                                                    PlaybackQueryId const& query,
                                                     StoryId,
                                                     std::string const&,
                                                     std::string const&,
@@ -268,10 +268,10 @@ int main(int argc, char** argv)
                 ++state->replayCalls;
                 if(state->replayBadAck.load())
                 {
-                    req.respond(query + 1);
+                    req.respond(query.id + 1);
                     return;
                 }
-                req.respond(query);
+                req.respond(query.id);
                 if(state->replayDropResponse.load())
                     return;
                 PlaybackQueryResponse response(query);
@@ -305,7 +305,7 @@ int main(int argc, char** argv)
             "story_tail_request",
             [state, &engine, &receiveQueryResponse, mid](thallium::request const& req,
                                                          ServiceId const& receiver,
-                                                         uint32_t query,
+                                                         PlaybackQueryId const& query,
                                                          StoryId,
                                                          std::string const&,
                                                          std::string const&,
@@ -320,10 +320,10 @@ int main(int argc, char** argv)
                 state->tailAfterHasId = after.has_id;
                 if(state->tailBadAck.load())
                 {
-                    req.respond(query + 1);
+                    req.respond(query.id + 1);
                     return;
                 }
-                req.respond(query);
+                req.respond(query.id);
                 ++state->tailAcks;
                 if(state->tailDropResponse.load())
                     return;
@@ -360,14 +360,28 @@ int main(int argc, char** argv)
                 response.next.index = state->tailNextIndex.load();
                 if(emptyReplies > 0)
                     response.next = TailPosition::FromTime(state->tailEmptyNextTime.load());
-                auto bytes = rpc::serializeBulk(response);
-                auto bulk = engine.expose({{bytes.data(), bytes.size()}}, thallium::bulk_mode::read_only);
-                std::string destination;
-                receiver.get_service_as_string(destination);
                 try
                 {
+                    std::string destination;
+                    receiver.get_service_as_string(destination);
                     auto target = thallium::provider_handle(engine.lookup(destination), receiver.getProviderId());
-                    receiveQueryResponse.on(target)(bulk);
+                    auto send_page = [&](PlaybackQueryResponse& page)
+                    {
+                        auto bytes = rpc::serializeBulk(page);
+                        auto bulk = engine.expose({{bytes.data(), bytes.size()}}, thallium::bulk_mode::read_only);
+                        receiveQueryResponse.on(target)(bulk);
+                    };
+                    if(state->tailSendStalePageFirst.load())
+                    {
+                        auto old = query;
+                        old.session[0] ^= 1;
+                        PlaybackQueryResponse stale(old);
+                        stale.events.emplace_back(9000, 13, 0, "page from the old reader session");
+                        stale.next = TailPosition::FromTime(9001);
+                        stale.frontier = 9001;
+                        send_page(stale);
+                    }
+                    send_page(response);
                 }
                 catch(...)
                 {}
