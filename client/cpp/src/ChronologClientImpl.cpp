@@ -1,5 +1,6 @@
 #include "ChronologClientImpl.h"
 #include "ClientQueryService.h"
+#include "ReplayInfoOutput.h"
 #include "StorytellerClient.h"
 #include "rpcVisorClient.h"
 #include <stdexcept>
@@ -452,30 +453,19 @@ int ChronologClientImpl::replay_story_vector(ChronicleName const& c,
                                              ReplayInfo* info,
                                              Clock::time_point started)
 {
-    auto finish = [info](int status)
-    {
-        if(info)
-            info->status = status;
-        return status;
-    };
-    if(info)
-    {
-        info->status = CL_ERR_UNKNOWN;
-        info->complete_through = 0;
-        info->holding_back.clear();
-    }
+    resetReplayInfo(info);
     auto lease = context_->acquireNative();
     if(!lease)
-        return finish(CL_ERR_RPC_CAPACITY);
+        return finishReplay(info, CL_ERR_RPC_CAPACITY);
     if(!context_->readerMode)
-        return finish(CL_ERR_NOT_READER_MODE);
+        return finishReplay(info, CL_ERR_NOT_READER_MODE);
     auto snapshot = context_->policy->tryAcquire();
     if(!snapshot)
-        return finish(CL_ERR_RPC_CAPACITY);
+        return finishReplay(info, CL_ERR_RPC_CAPACITY);
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(snapshot->policy().replay_ms));
     auto admission = context_->admitReader(deadline);
     if(admission.first != CL_SUCCESS)
-        return finish(admission.first);
+        return finishReplay(info, admission.first);
     auto retained = std::make_shared<ReplayEntry>(std::move(*lease), std::move(*snapshot));
     if(info)
         return admission.second->replay_story(c, s, begin, end, events, *info, deadline, std::move(retained));

@@ -1,5 +1,6 @@
 #include "ClientQueryService.h"
 #include "PlaybackQueryRpcClient.h"
+#include "ReplayInfoOutput.h"
 #include <PlaybackQueryResponse.h>
 #include <chrono_monitor.h>
 #include <private/RpcBulkSerialization.h>
@@ -220,31 +221,20 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                                rpc::RpcDeadline const& deadline,
                                std::shared_ptr<ReplayEntry> entry)
 {
-    auto finish = [info](int status)
-    {
-        if(info)
-            info->status = status;
-        return status;
-    };
-    if(info)
-    {
-        info->status = CL_ERR_UNKNOWN;
-        info->complete_through = 0;
-        info->holding_back.clear();
-    }
+    resetReplayInfo(info);
     if(!output && !callback)
-        return finish(CL_ERR_INVALID_ARG);
+        return finishReplay(info, CL_ERR_INVALID_ARG);
     if(!entry)
-        return finish(CL_ERR_RPC_CAPACITY);
+        return finishReplay(info, CL_ERR_RPC_CAPACITY);
     auto owner = context_.lock();
     if(!owner)
-        return finish(CL_ERR_RPC_CAPACITY);
+        return finishReplay(info, CL_ERR_RPC_CAPACITY);
     std::shared_ptr<PlaybackQuery> query;
     std::shared_ptr<PlaybackQueryRpcClient> route;
     {
         std::unique_lock<std::timed_mutex> lock(queryServiceMutex, std::defer_lock);
         if(!lock.try_lock_until(deadline.expiresAt()) || deadline.expired())
-            return finish(CL_ERR_QUERY_TIMED_OUT);
+            return finishReplay(info, CL_ERR_QUERY_TIMED_OUT);
         for(auto found = activeQueryMap.begin(); found != activeQueryMap.end();)
             if(found->second->consumed.load(std::memory_order_acquire))
                 found = activeQueryMap.erase(found);
@@ -252,17 +242,17 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                 ++found;
         auto found = acquiredStoryMap.find({chronicle, story});
         if(found == acquiredStoryMap.end())
-            return finish(CL_ERR_NOT_ACQUIRED);
+            return finishReplay(info, CL_ERR_NOT_ACQUIRED);
         auto permit = owner->replayQueries.acquire();
         // Keep the signed error half of the uint32 ACK space disjoint from IDs.
         // IDs survive native context replacement, including erased/expired queries.
         if(!permit)
-            return finish(CL_ERR_RPC_CAPACITY);
+            return finishReplay(info, CL_ERR_RPC_CAPACITY);
         auto index = queryIndex.load(std::memory_order_acquire);
         for(;;)
         {
             if(index >= uint64_t(std::numeric_limits<int32_t>::max()))
-                return finish(CL_ERR_RPC_CAPACITY);
+                return finishReplay(info, CL_ERR_RPC_CAPACITY);
             if(queryIndex.compare_exchange_weak(index, index + 1, std::memory_order_acq_rel))
                 break;
         }
@@ -285,7 +275,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
     if((status == CL_SUCCESS || status == CL_ERR_PARTIAL_RESULT) && output)
     {
         if(deadline.expired())
-            return finish(CL_ERR_QUERY_TIMED_OUT);
+            return finishReplay(info, CL_ERR_QUERY_TIMED_OUT);
         *output = std::move(query->events);
         if(info)
         {
@@ -296,7 +286,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
     }
     if(status != CL_SUCCESS && status != CL_ERR_PARTIAL_RESULT)
         query->phase.store(PlaybackQuery::Abandoned, std::memory_order_release);
-    return finish(status);
+    return finishReplay(info, status);
 }
 int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
