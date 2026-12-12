@@ -8,20 +8,20 @@
 
 #include <chronolog_client.h>
 #include <HoldingBack.h>
+#include <PlaybackQueryId.h>
 #include <TailPosition.h>
 
 namespace chronolog
 {
-
-typedef uint32_t ClientQueryId;
 
 // Wire format for the replay query response sent from ChronoPlayer back to a
 // ChronoLog client. Carries a flat, ordered vector of Event records
 
 struct PlaybackQueryResponse
 {
-    PlaybackQueryResponse(ClientQueryId const& client_query_id = 0)
-        : query_id(client_query_id)
+    explicit PlaybackQueryResponse(PlaybackQueryId key = {})
+        : query_id(key.id)
+        , session(key.session)
     {}
 
     ClientQueryId query_id;
@@ -51,6 +51,8 @@ struct PlaybackQueryResponse
     // A replay's status still comes from complete. Serialized after frontier
     // since CLIENT_PROTOCOL_VERSION 6.
     int32_t status = 0;
+    // The responding query's reader session, serialized since protocol 7.
+    ReaderSessionId session{};
 
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)
@@ -63,6 +65,7 @@ struct PlaybackQueryResponse
         serT & next;
         serT & frontier;
         serT & status;
+        for(auto& word: session) serT & word;
     }
 };
 

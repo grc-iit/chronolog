@@ -46,7 +46,7 @@ namespace chronolog
 struct QueryResponseAgentTestAccess
 {
     static int stash(QueryResponseAgent& agent,
-                     ClientQueryId query,
+                     PlaybackQueryId query,
                      std::shared_ptr<PlaybackQueryResponse> response,
                      chrono_time start)
     {
@@ -56,7 +56,7 @@ struct QueryResponseAgentTestAccess
     // The stash PlaybackService makes for a tail whose archive read is
     // pending: the keepers' events in response, the cut's inputs in tail.
     static int stashTail(QueryResponseAgent& agent,
-                         ClientQueryId query,
+                         PlaybackQueryId query,
                          std::shared_ptr<PlaybackQueryResponse> response,
                          TailQueryState const& tail)
     {
@@ -119,7 +119,7 @@ protected:
 
     // What PlaybackService does when the reply needs an archive read: the
     // response is stashed as not ready, and the request goes on the queue.
-    void startArchivedQuery(chl::ClientQueryId query_id,
+    void startArchivedQuery(chl::PlaybackQueryId query_id,
                             uint64_t start,
                             uint64_t end,
                             std::shared_ptr<chl::PlaybackQueryResponse> response = nullptr)
@@ -135,7 +135,7 @@ protected:
 
     // The response once the reading agent has made it ready, or null after
     // timeout.
-    std::shared_ptr<chl::PlaybackQueryResponse> waitReady(chl::ClientQueryId query_id, std::chrono::seconds timeout)
+    std::shared_ptr<chl::PlaybackQueryResponse> waitReady(chl::PlaybackQueryId query_id, std::chrono::seconds timeout)
     {
         auto const until = std::chrono::steady_clock::now() + timeout;
         while(std::chrono::steady_clock::now() < until)
@@ -161,9 +161,9 @@ protected:
 // CL_ERR_PARTIAL_RESULT instead of waiting for its timeout.
 TEST_F(ArchiveRequestReply, UnusableRequestStillAnswersTheQuery)
 {
-    startArchivedQuery(11, 0, 1000);
+    startArchivedQuery({11}, 0, 1000);
 
-    auto response = waitReady(11, std::chrono::seconds(10));
+    auto response = waitReady({11}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr) << "the reading agent dropped the request and the query got no response";
     EXPECT_FALSE(response->complete);
     EXPECT_TRUE(response->events.empty());
@@ -173,9 +173,9 @@ TEST_F(ArchiveRequestReply, UnusableRequestStillAnswersTheQuery)
 // empty, and an empty answer is the whole answer.
 TEST_F(ArchiveRequestReply, UsableRequestAnswersComplete)
 {
-    startArchivedQuery(12, 1, 1000);
+    startArchivedQuery({12}, 1, 1000);
 
-    auto response = waitReady(12, std::chrono::seconds(10));
+    auto response = waitReady({12}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_TRUE(response->complete);
     EXPECT_TRUE(response->events.empty());
@@ -187,14 +187,14 @@ TEST_F(ArchiveRequestReply, ArchiveFailureCapsCompleteThroughAtStartAndAppendsAr
 {
     std::filesystem::remove_all(archiveDir);
 
-    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(21);
+    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(chl::PlaybackQueryId{21});
     stashed->complete = true;
     stashed->complete_through = 900;
     stashed->holding_back.push_back(
             chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
-    startArchivedQuery(21, 500, 1000, stashed);
+    startArchivedQuery({21}, 500, 1000, stashed);
 
-    auto response = waitReady(21, std::chrono::seconds(10));
+    auto response = waitReady({21}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_FALSE(response->complete);
     EXPECT_EQ(response->complete_through, 500u);
@@ -211,14 +211,14 @@ TEST_F(ArchiveRequestReply, ArchiveFailureDoesNotRaiseCompleteThroughBelowStart)
 {
     std::filesystem::remove_all(archiveDir);
 
-    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(22);
+    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(chl::PlaybackQueryId{22});
     stashed->complete = true;
     stashed->complete_through = 200;
     stashed->holding_back.push_back(
             chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
-    startArchivedQuery(22, 500, 1000, stashed);
+    startArchivedQuery({22}, 500, 1000, stashed);
 
-    auto response = waitReady(22, std::chrono::seconds(10));
+    auto response = waitReady({22}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_FALSE(response->complete);
     EXPECT_EQ(response->complete_through, 200u);
@@ -233,14 +233,14 @@ TEST_F(ArchiveRequestReply, RefusedArchiveRequestCapsCompleteThroughAtStartAndAp
 {
     // Refused because start >= end, with positive start.
     {
-        auto stashed = std::make_shared<chl::PlaybackQueryResponse>(23);
+        auto stashed = std::make_shared<chl::PlaybackQueryResponse>(chl::PlaybackQueryId{23});
         stashed->complete = true;
         stashed->complete_through = 900;
         stashed->holding_back.push_back(
                 chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
-        startArchivedQuery(23, 500, 500, stashed);
+        startArchivedQuery({23}, 500, 500, stashed);
 
-        auto response = waitReady(23, std::chrono::seconds(10));
+        auto response = waitReady({23}, std::chrono::seconds(10));
         ASSERT_NE(response, nullptr);
         EXPECT_FALSE(response->complete);
         EXPECT_EQ(response->complete_through, 500u);
@@ -253,12 +253,12 @@ TEST_F(ArchiveRequestReply, RefusedArchiveRequestCapsCompleteThroughAtStartAndAp
 
     // Refused because start == 0.
     {
-        auto stashed = std::make_shared<chl::PlaybackQueryResponse>(24);
+        auto stashed = std::make_shared<chl::PlaybackQueryResponse>(chl::PlaybackQueryId{24});
         stashed->complete = true;
         stashed->complete_through = 900;
-        startArchivedQuery(24, 0, 1000, stashed);
+        startArchivedQuery({24}, 0, 1000, stashed);
 
-        auto response = waitReady(24, std::chrono::seconds(10));
+        auto response = waitReady({24}, std::chrono::seconds(10));
         ASSERT_NE(response, nullptr);
         EXPECT_FALSE(response->complete);
         EXPECT_EQ(response->complete_through, 0u);
@@ -271,14 +271,14 @@ TEST_F(ArchiveRequestReply, RefusedArchiveRequestCapsCompleteThroughAtStartAndAp
 // A successful archive read changes neither complete_through nor holding_back.
 TEST_F(ArchiveRequestReply, SuccessfulArchiveReadLeavesCompleteThroughAndHoldingBackAlone)
 {
-    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(25);
+    auto stashed = std::make_shared<chl::PlaybackQueryResponse>(chl::PlaybackQueryId{25});
     stashed->complete = true;
     stashed->complete_through = 900;
     stashed->holding_back.push_back(
             chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM});
-    startArchivedQuery(25, 500, 1000, stashed);
+    startArchivedQuery({25}, 500, 1000, stashed);
 
-    auto response = waitReady(25, std::chrono::seconds(10));
+    auto response = waitReady({25}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_TRUE(response->complete);
     EXPECT_EQ(response->complete_through, 900u);
@@ -319,7 +319,7 @@ protected:
     void publish(chl::StoryChunk chunk) { ASSERT_FALSE(chl::test::publishWindow(archiveDir, chunk).empty()); }
 
     // What PlaybackService does for a tail whose archive read is needed.
-    void startTail(chl::ClientQueryId query_id,
+    void startTail(chl::PlaybackQueryId query_id,
                    chl::TailPosition const& after,
                    uint32_t max_events,
                    chl::EventOrderPoint const& story_bound,
@@ -352,13 +352,13 @@ TEST_F(ArchiveRequestReplyTail, BoundedReadStopsAtMaxEventsAndNextIsTheStopPoint
     publish(window(2, 3, {2 * NS + 100, 2 * NS + 200}));
     publish(window(3, 4, {3 * NS + 100, 3 * NS + 200}));
 
-    startTail(31,
+    startTail({31},
               chl::TailPosition::FromTime(1 * NS),
               2,
               chl::EventOrderPoint::atTime(10 * NS),
               10 * NS,
               {chl::Event(9 * NS, 2, 0, "hot")});
-    auto response = waitReady(31, std::chrono::seconds(10));
+    auto response = waitReady({31}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{1 * NS + 100, 1 * NS + 200}));
     EXPECT_EQ(response->next, chl::TailPosition::FromTime(2 * NS));
@@ -369,13 +369,13 @@ TEST_F(ArchiveRequestReplyTail, BoundedReadStopsAtMaxEventsAndNextIsTheStopPoint
     EXPECT_TRUE(response->holding_back.empty());
 
     // the next call resumes at the stop point and reads the rest
-    startTail(32,
+    startTail({32},
               response->next,
               10,
               chl::EventOrderPoint::atTime(10 * NS),
               10 * NS,
               {chl::Event(9 * NS, 2, 0, "hot")});
-    response = waitReady(32, std::chrono::seconds(10));
+    response = waitReady({32}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(timesOf(response->events),
               (std::vector<uint64_t>{2 * NS + 100, 2 * NS + 200, 3 * NS + 100, 3 * NS + 200, 9 * NS}));
@@ -391,8 +391,8 @@ TEST_F(ArchiveRequestReplyTail, EventsAtOrBeforeThePositionAreNotCountedOrDelive
 
     // after the first event of the first file; max_events 2 takes the other two
     auto after = chl::TailPosition::After(chl::Event(1 * NS + 100, 5, 0));
-    startTail(33, after, 2, chl::EventOrderPoint::atTime(10 * NS), 10 * NS);
-    auto response = waitReady(33, std::chrono::seconds(10));
+    startTail({33}, after, 2, chl::EventOrderPoint::atTime(10 * NS), 10 * NS);
+    auto response = waitReady({33}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{1 * NS + 200, 1 * NS + 300}));
     EXPECT_EQ(response->next, chl::TailPosition::FromTime(2 * NS));
@@ -404,8 +404,8 @@ TEST_F(ArchiveRequestReplyTail, CutInsideAFileResumesAtTheLastDeliveredEvent)
 {
     publish(window(1, 2, {1 * NS + 100, 1 * NS + 200, 1 * NS + 300}));
 
-    startTail(34, chl::TailPosition::FromStart(), 2, chl::EventOrderPoint::atTime(10 * NS), 10 * NS);
-    auto response = waitReady(34, std::chrono::seconds(10));
+    startTail({34}, chl::TailPosition::FromStart(), 2, chl::EventOrderPoint::atTime(10 * NS), 10 * NS);
+    auto response = waitReady({34}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{1 * NS + 100, 1 * NS + 200}));
     EXPECT_EQ(response->next, chl::TailPosition::After(chl::Event(1 * NS + 200, 5, 1)));
@@ -420,14 +420,14 @@ TEST_F(ArchiveRequestReplyTail, ArchiveFailureHoldsTheTailAtItsPosition)
     std::filesystem::remove_all(archiveDir);
 
     auto after = chl::TailPosition::After(chl::Event(1 * NS, 5, 3));
-    startTail(35,
+    startTail({35},
               after,
               10,
               chl::EventOrderPoint::atTime(10 * NS),
               10 * NS,
               {chl::Event(9 * NS, 2, 0, "hot")},
               {chl::HoldingBack{"ServiceId{ofi+sockets:127.0.0.1:6666:21}", chl::HoldingBackReason::CLAIM}});
-    auto response = waitReady(35, std::chrono::seconds(10));
+    auto response = waitReady({35}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_TRUE(response->events.empty());
     EXPECT_EQ(response->next, after);
@@ -441,6 +441,32 @@ TEST_F(ArchiveRequestReplyTail, ArchiveFailureHoldsTheTailAtItsPosition)
     EXPECT_EQ(response->holding_back[1].reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
 }
 
+TEST_F(ArchiveRequestReplyTail, KeepsRepliesForDifferentReaderSessionsWithTheSameQueryNumber)
+{
+    publish(window(1, 2, {NS + 100, NS + 200, NS + 300}));
+    chl::PlaybackQueryId const first{37, {1, 2, 3, 4}};
+    chl::PlaybackQueryId const second{37, {5, 6, 7, 8}};
+    auto const bound = chl::EventOrderPoint::atTime(10 * NS);
+    auto const after = chl::TailPosition::After(chl::Event(NS + 100, 5, 0));
+
+    startTail(first, chl::TailPosition::FromStart(), 1, bound, 10 * NS);
+    startTail(second, after, 1, bound, 10 * NS);
+
+    auto secondReply = waitReady(second, std::chrono::seconds(10));
+    ASSERT_NE(secondReply, nullptr);
+    EXPECT_EQ(secondReply->query_id, second.id);
+    EXPECT_EQ(secondReply->session, second.session);
+    EXPECT_EQ(timesOf(secondReply->events), (std::vector<uint64_t>{NS + 200}));
+    EXPECT_EQ(secondReply->next, chl::TailPosition::After(chl::Event(NS + 200, 5, 1)));
+
+    auto firstReply = waitReady(first, std::chrono::seconds(10));
+    ASSERT_NE(firstReply, nullptr);
+    EXPECT_EQ(firstReply->query_id, first.id);
+    EXPECT_EQ(firstReply->session, first.session);
+    EXPECT_EQ(timesOf(firstReply->events), (std::vector<uint64_t>{NS + 100}));
+    EXPECT_EQ(firstReply->next, after);
+}
+
 // A replay over the same files sets no bound and reads every file, as before.
 TEST_F(ArchiveRequestReplyTail, ReplayReadsEveryFileWithNoBound)
 {
@@ -448,8 +474,8 @@ TEST_F(ArchiveRequestReplyTail, ReplayReadsEveryFileWithNoBound)
     publish(window(2, 3, {2 * NS + 100, 2 * NS + 200}));
     publish(window(3, 4, {3 * NS + 100, 3 * NS + 200}));
 
-    startArchivedQuery(36, 1 * NS, 10 * NS);
-    auto response = waitReady(36, std::chrono::seconds(10));
+    startArchivedQuery({36}, 1 * NS, 10 * NS);
+    auto response = waitReady({36}, std::chrono::seconds(10));
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(response->events.size(), 6u);
     EXPECT_TRUE(response->complete);
@@ -549,12 +575,14 @@ TEST(QueryResponseAgentLifetime, DeletingAnotherClientsAgentLeavesThisOneWorking
             chl::QueryResponseAgent::CreateQueryResponseAgent(owner, receiverOf(*leavingEngine));
     ASSERT_NE(staying, nullptr);
     ASSERT_NE(leaving, nullptr);
-    ASSERT_EQ(leaving->transferQueryResponseToClient(chl::PlaybackQueryResponse(12)), chl::CL_SUCCESS);
+    ASSERT_EQ(leaving->transferQueryResponseToClient(chl::PlaybackQueryResponse(chl::PlaybackQueryId{12})),
+              chl::CL_SUCCESS);
     ASSERT_TRUE(leavingReceiver.waitFor(12, std::chrono::seconds(10)));
 
     delete leaving;
 
-    EXPECT_EQ(staying->transferQueryResponseToClient(chl::PlaybackQueryResponse(13)), chl::CL_SUCCESS);
+    EXPECT_EQ(staying->transferQueryResponseToClient(chl::PlaybackQueryResponse(chl::PlaybackQueryId{13})),
+              chl::CL_SUCCESS);
     EXPECT_TRUE(stayingReceiver.waitFor(13, std::chrono::seconds(10)))
             << "the response of the agent that stayed did not arrive";
     EXPECT_FALSE(leavingReceiver.received(13));

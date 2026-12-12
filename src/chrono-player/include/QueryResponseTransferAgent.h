@@ -35,7 +35,7 @@ public:
     // Unreserved raw records cannot create retained payload state. Production
     // uses the owned overload under the whole-query admission below.
     int stashQueryResponseRecord(ClientQueryId const&, PlaybackQueryResponse*, bool) { return CL_ERR_RPC_CAPACITY; }
-    int addArchivedEventsToQueryResponse(ClientQueryId const&,
+    int addArchivedEventsToQueryResponse(PlaybackQueryId const&,
                                          std::list<StoryChunk*> const&,
                                          int read_status = CL_SUCCESS,
                                          uint64_t stop_point = 0);
@@ -47,14 +47,19 @@ public:
                                                         rpc::RpcReservation,
                                                         rpc::BulkPermits::Permit,
                                                         rpc::RpcDeadline const& replay);
-    std::shared_ptr<PlaybackQueryResponse> takeReady(ClientQueryId query);
+    std::shared_ptr<PlaybackQueryResponse> takeReady(PlaybackQueryId const& query);
 
 private:
     friend class PlaybackService;
     // tests/unit/chrono-player: stashes a response as PlaybackService does.
     friend struct QueryResponseAgentTestAccess;
-    int stashOwnedQueryResponse(ClientQueryId, std::shared_ptr<PlaybackQueryResponse> const&, bool, chrono_time start);
-    int stashOwnedTailResponse(ClientQueryId, std::shared_ptr<PlaybackQueryResponse> const&, TailQueryState const&);
+    int stashOwnedQueryResponse(PlaybackQueryId const&,
+                                std::shared_ptr<PlaybackQueryResponse> const&,
+                                bool,
+                                chrono_time start);
+    int stashOwnedTailResponse(PlaybackQueryId const&,
+                               std::shared_ptr<PlaybackQueryResponse> const&,
+                               TailQueryState const&);
     QueryResponseAgent(std::shared_ptr<PlaybackRpcOwner> owner, ServiceId route)
         : owner_(owner)
         , route_(std::move(route))
@@ -72,7 +77,7 @@ private:
     std::weak_ptr<PlaybackRpcOwner> owner_;
     ServiceId route_;
     std::mutex mutex_;
-    std::map<ClientQueryId, Record> queries_;
+    std::map<PlaybackQueryId, Record> queries_;
 };
 } // namespace chronolog
 #endif

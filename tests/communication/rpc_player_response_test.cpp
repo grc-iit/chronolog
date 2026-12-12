@@ -55,7 +55,7 @@ int main(int argc, char** argv)
     chl::chrono_monitor::initialize("console", "", chl::LogLevel::err, "player_response");
     if(roundTrip)
     {
-        chl::PlaybackQueryResponse original(42);
+        chl::PlaybackQueryResponse original(chl::PlaybackQueryId{42, {1, 2, 3, 4}});
         original.events.emplace_back(100, 7, 0, "first");
         original.events.emplace_back(250, 9, 3, "second");
         original.complete = false;
@@ -80,8 +80,8 @@ int main(int argc, char** argv)
             std::cerr << "FAIL deserializeBulk failed" << std::endl;
             return 1;
         }
-        bool ok = decoded.query_id == original.query_id && decoded.complete == original.complete &&
-                  decoded.events.size() == original.events.size() &&
+        bool ok = decoded.query_id == original.query_id && decoded.session == original.session &&
+                  decoded.complete == original.complete && decoded.events.size() == original.events.size() &&
                   decoded.complete_through == original.complete_through &&
                   decoded.holding_back.size() == original.holding_back.size() && decoded.next == original.next &&
                   decoded.next.has_id && decoded.frontier == original.frontier &&
@@ -103,7 +103,7 @@ int main(int argc, char** argv)
             return 1;
         }
         // Check exact wire order: query_id, events, complete, complete_through, holding_back, next,
-        // frontier, status, EOF.
+        // frontier, status, session, EOF.
         {
             chl::rpc::BulkInputBuffer buffer(bytes.data(), bytes.size());
             std::istream stream(&buffer);
@@ -124,8 +124,11 @@ int main(int argc, char** argv)
                     wire_next,
                     wire_frontier,
                     wire_status);
+            chl::ReaderSessionId wire_session{};
+            for(auto& word: wire_session) archive(word);
             if(stream.peek() != std::char_traits<char>::eof() || wire_query_id != original.query_id ||
-               wire_complete != original.complete || wire_complete_through != original.complete_through ||
+               wire_session != original.session || wire_complete != original.complete ||
+               wire_complete_through != original.complete_through ||
                wire_holding_back.size() != original.holding_back.size() || wire_next != original.next ||
                wire_frontier != original.frontier || wire_status != original.status)
             {
@@ -284,13 +287,14 @@ int main(int argc, char** argv)
     std::string address;
     destination.get_service_as_string(address);
     auto peer = tl::provider_handle(state->client->lookup(address), 25);
+    chl::ReaderSessionId const session{1, 2, 3, 4};
     bool early = true, ids = true;
     if(tailCall)
     {
         auto tailRemote = state->client->define("story_tail_request");
         uint32_t ack = tailRemote.on(peer).timed(1000ms,
                                                  serviceId(*state->client, 41),
-                                                 uint32_t{8},
+                                                 chl::PlaybackQueryId{8, session},
                                                  chl::StoryId{19},
                                                  std::string("chron"),
                                                  std::string("story"),
@@ -304,11 +308,11 @@ int main(int argc, char** argv)
         archiveStream->join();
         std::unique_lock<std::mutex> lock(state->lastMutex);
         auto const& reply = state->lastResponse;
-        bool ok = ack == 8 && state->received == 1 && reply.query_id == 8 && reply.complete &&
-                  reply.events.size() == 1u && reply.events[0].time() == 160u && reply.events[0].index() == 1u &&
-                  reply.next == chl::TailPosition::FromTime(175) && !reply.next.has_id && reply.frontier == 175u &&
-                  reply.status == chl::CL_SUCCESS && reply.holding_back.size() == 1u &&
-                  reply.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
+        bool ok = ack == 8 && state->received == 1 && reply.query_id == 8 && reply.session == session &&
+                  reply.complete && reply.events.size() == 1u && reply.events[0].time() == 160u &&
+                  reply.events[0].index() == 1u && reply.next == chl::TailPosition::FromTime(175) &&
+                  !reply.next.has_id && reply.frontier == 175u && reply.status == chl::CL_SUCCESS &&
+                  reply.holding_back.size() == 1u && reply.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
         if(!ok)
         {
             std::cerr << "FAIL tail reply ack=" << ack << " received=" << state->received
@@ -322,7 +326,7 @@ int main(int argc, char** argv)
         auto const after = chl::TailPosition::After(chl::Event(150, 4, 0));
         uint32_t refusedAck = tailRemote.on(peer).timed(1000ms,
                                                         serviceId(*state->client, 41),
-                                                        uint32_t{9},
+                                                        chl::PlaybackQueryId{9, session},
                                                         chl::StoryId{19},
                                                         std::string("chron"),
                                                         std::string("story"),
@@ -331,7 +335,7 @@ int main(int argc, char** argv)
         until = Clock::now() + 1s;
         while(state->received < 2 && Clock::now() < until) std::this_thread::sleep_for(1ms);
         lock.lock();
-        bool refused = refusedAck == 9 && state->received == 2 && reply.query_id == 9 &&
+        bool refused = refusedAck == 9 && state->received == 2 && reply.query_id == 9 && reply.session == session &&
                        reply.status == chl::CL_ERR_FRONTIER_UNAVAILABLE && reply.events.empty() &&
                        reply.next == after && reply.next.has_id && reply.frontier == 0u &&
                        reply.holding_back.size() == 1u &&
@@ -351,7 +355,7 @@ int main(int argc, char** argv)
     {
         uint32_t ack = remote.on(peer).timed(1000ms,
                                              serviceId(*state->client, 41),
-                                             uint32_t{7},
+                                             chl::PlaybackQueryId{7, session},
                                              chl::StoryId{19},
                                              std::string("chron"),
                                              std::string("story"),
@@ -366,8 +370,8 @@ int main(int argc, char** argv)
         std::lock_guard<std::mutex> lock(state->lastMutex);
         auto const expectedKeeper = chl::to_string(serviceId(*state->keepers, 31));
         bool ok = ack == 7 && state->received == 1 && state->lastResponse.query_id == 7 &&
-                  state->lastResponse.complete && state->lastResponse.complete_through == 175u &&
-                  state->lastResponse.holding_back.size() == 1u &&
+                  state->lastResponse.session == session && state->lastResponse.complete &&
+                  state->lastResponse.complete_through == 175u && state->lastResponse.holding_back.size() == 1u &&
                   state->lastResponse.holding_back[0].keeper == expectedKeeper &&
                   state->lastResponse.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
         if(!ok)
@@ -383,7 +387,7 @@ int main(int argc, char** argv)
     {
         uint32_t ack = remote.on(peer).timed(1000ms,
                                              serviceId(*state->client, 41),
-                                             uint32_t{1},
+                                             chl::PlaybackQueryId{1, session},
                                              chl::StoryId{19},
                                              std::string("chron"),
                                              std::string("story"),
@@ -408,7 +412,7 @@ int main(int argc, char** argv)
         auto before = Clock::now();
         uint32_t ack = remote.on(peer).timed(600ms,
                                              serviceId(*state->client, 41),
-                                             query,
+                                             chl::PlaybackQueryId{query, session},
                                              chl::StoryId{19},
                                              std::string("chron"),
                                              std::string("story"),

@@ -59,7 +59,15 @@ struct PlaybackServiceTestAccess
                                             rpc::RpcDeadline const& deadline,
                                             std::shared_ptr<PlaybackQueryResponse>& response)
     {
-        return service.prepareQuery(receiver, query, story, "chron", "story", start, end, deadline, response);
+        return service.prepareQuery(receiver,
+                                    PlaybackQueryId{query},
+                                    story,
+                                    "chron",
+                                    "story",
+                                    start,
+                                    end,
+                                    deadline,
+                                    response);
     }
     static QueryResponseAgent* prepareTail(PlaybackService& service,
                                            ServiceId const& receiver,
@@ -70,7 +78,15 @@ struct PlaybackServiceTestAccess
                                            rpc::RpcDeadline const& deadline,
                                            std::shared_ptr<PlaybackQueryResponse>& response)
     {
-        return service.prepareTail(receiver, query, story, "chron", "story", after, max_events, deadline, response);
+        return service.prepareTail(receiver,
+                                   PlaybackQueryId{query},
+                                   story,
+                                   "chron",
+                                   "story",
+                                   after,
+                                   max_events,
+                                   deadline,
+                                   response);
     }
 };
 } // namespace chronolog
@@ -537,14 +553,20 @@ TEST_P(KeeperHotFetchC6, ActivationAfterClosureAndActualCallbackStartNoQueryOrHo
     auto receiver = keeperServiceId(kLiveKeeperProvider);
     // Native test relay invokes the actual production callback with its real
     // request. Its reply acknowledges only this test observation, not a query.
-    auto relay = playerOwner->engine->define(
-            "test_closed_query_callback",
-            [service, data, calls, receiver](tl::request const& request)
-            {
-                service->story_playback_request(request, receiver, 1, kStory, "chron", "story", 0, 1000);
-                ++*calls;
-                request.respond(1);
-            });
+    auto relay = playerOwner->engine->define("test_closed_query_callback",
+                                             [service, data, calls, receiver](tl::request const& request)
+                                             {
+                                                 service->story_playback_request(request,
+                                                                                 receiver,
+                                                                                 chl::PlaybackQueryId{1},
+                                                                                 kStory,
+                                                                                 "chron",
+                                                                                 "story",
+                                                                                 0,
+                                                                                 1000);
+                                                 ++*calls;
+                                                 request.respond(1);
+                                             });
     auto endpoint = playerOwner->engine->lookup(static_cast<std::string>(playerOwner->engine->self()));
     auto deadline = chl::rpc::RpcDeadline::after(std::chrono::seconds(1));
     auto attempt = deadline.cappedAttempt(std::chrono::seconds(1));
@@ -742,7 +764,7 @@ TEST_P(PlaybackCoverage, EmptyRangeWithAKeeperWithoutAWatermarkQueuesNoArchiveRe
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(archiveRequests, 0u);
     ASSERT_NE(lastAgent, nullptr);
-    auto ready = lastAgent->takeReady(1);
+    auto ready = lastAgent->takeReady(chl::PlaybackQueryId{1});
     ASSERT_NE(ready, nullptr); // nothing left to wait for
     EXPECT_TRUE(ready->complete);
     EXPECT_TRUE(ready->events.empty());
@@ -961,7 +983,7 @@ protected:
             for(auto* chunk: chunks) delete chunk;
             delete request;
         }
-        return agent->takeReady(query);
+        return agent->takeReady(chl::PlaybackQueryId{query});
     }
 
     void addKeeperEvents(std::vector<chl::LogEvent> const& events, uint64_t start, uint64_t end)

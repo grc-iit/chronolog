@@ -241,12 +241,11 @@ still held by the keepers as well as events already in the archive, after the
 recording group returns.
 
 Client protocol 4 adds lease information to the Connect and Acquire replies.
-Client protocol 5, which no release used, adds `complete_through` and
-`holding_back` after `complete` in the reply format that replay and tail
-replies share. Client protocol 6, in 3.9.0, appends `next`, `frontier` and
-`status` to that format; a replay reply carries those three at their
-defaults. A 3.9.0 visor rejects an older client at
-Connect with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not
+Client protocol 7, in 3.9.0, adds `complete_through`, `holding_back`,
+`next`, `frontier` and `status` to the reply format that replay and tail
+share. A replay reply carries the last three at their defaults. Replay and
+tail requests and replies also carry a reader session ID. A 3.9.0 visor
+rejects an older client at Connect with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not
 supported. Rebuild applications and install the matching Python client when
 upgrading, and upgrade the visor, keepers, graphers and players together.
 

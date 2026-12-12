@@ -116,7 +116,7 @@ public:
                       rpc::BulkPermits::Permit sourcePermit,
                       tl::request const& request,
                       ServiceId receiver,
-                      uint32_t query,
+                      PlaybackQueryId const& query,
                       StoryId story,
                       std::string chronicle,
                       std::string name,
@@ -146,8 +146,8 @@ public:
             return {CL_ERR_DEADLINE_EXCEEDED, false, 0};
         try
         {
-            request_->respond(query_); // Exact v3 scalar ACK: query accepted.
-            request_.reset();          // Only after a known native answer, on worker.
+            request_->respond(query_.id); // Exact v3 scalar ACK: query accepted.
+            request_.reset();             // Only after a known native answer, on worker.
             auto* agent = tail_ ? service_->prepareTail(receiver_,
                                                         query_,
                                                         story_,
@@ -205,7 +205,7 @@ private:
     PlaybackService* service_;
     rpc::RpcReservation child_;
     ServiceId receiver_;
-    uint32_t query_;
+    PlaybackQueryId query_;
     StoryId story_;
     std::string chronicle_, name_;
     uint64_t start_, end_;
@@ -268,7 +268,7 @@ void chronolog::PlaybackService::playback_service_available(tl::request const& r
 }
 void chronolog::PlaybackService::story_playback_request(tl::request const& request,
                                                         ServiceId const& receiver,
-                                                        uint32_t query,
+                                                        PlaybackQueryId const& query,
                                                         StoryId const& story,
                                                         ChronicleName const& chronicle,
                                                         StoryName const& name,
@@ -281,7 +281,7 @@ void chronolog::PlaybackService::story_playback_request(tl::request const& reque
 }
 void chronolog::PlaybackService::story_tail_request(tl::request const& request,
                                                     ServiceId const& receiver,
-                                                    uint32_t query,
+                                                    PlaybackQueryId const& query,
                                                     StoryId const& story,
                                                     ChronicleName const& chronicle,
                                                     StoryName const& name,
@@ -300,7 +300,7 @@ void chronolog::PlaybackService::story_tail_request(tl::request const& request,
 }
 void chronolog::PlaybackService::submitQuery(tl::request const& request,
                                              ServiceId const& receiver,
-                                             uint32_t query,
+                                             PlaybackQueryId const& query,
                                              StoryId const& story,
                                              ChronicleName const& chronicle,
                                              StoryName const& name,
@@ -345,7 +345,7 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
 }
 chronolog::QueryResponseAgent*
 chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
-                                         uint32_t query,
+                                         PlaybackQueryId const& query,
                                          StoryId const& story,
                                          ChronicleName const& chronicle,
                                          StoryName const& name,
@@ -373,7 +373,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     auto split = splitHotRange(hot, start, end);
     LOG_DEBUG("[PlaybackService] query_id {} story_id {} range {}-{} keepers {} hot_boundary {} hot_events {} "
               "complete_through {} holding_back {}",
-              query,
+              query.id,
               story,
               start,
               end,
@@ -390,7 +390,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     for(auto const& event: split.hotEvents)
         response->events.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
     LOG_DEBUG("[PlaybackService] query {} for story_id {} got {} hot events from {} keeper(s)",
-              query,
+              query.id,
               story,
               response->events.size(),
               keepers.size());
@@ -532,7 +532,7 @@ std::vector<chronolog::KeeperReply> chronolog::PlaybackService::rosterReplies(st
     return roster;
 }
 chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId const& receiver,
-                                                                       uint32_t query,
+                                                                       PlaybackQueryId const& query,
                                                                        StoryId const& story,
                                                                        ChronicleName const& chronicle,
                                                                        StoryName const& name,
@@ -580,7 +580,7 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
         hot.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
     LOG_DEBUG("[PlaybackService] tail query_id {} story_id {} after {} max_events {} keepers {} story_bound {} "
               "hot_boundary {} hot_events {} mode_off {} archive [{}, {}) needed {}",
-              query,
+              query.id,
               story,
               chronolog::to_string(eventOrderPoint(after)),
               max,

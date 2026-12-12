@@ -100,6 +100,7 @@ struct PeerState
     std::atomic<bool> tailHoldResponse{false};
     std::atomic<bool> tailDropResponse{false};
     std::atomic<bool> tailBadAck{false};
+    std::atomic<bool> tailSendStalePageFirst{false};
     // Milliseconds the bulk response waits after the ACK.
     std::atomic<unsigned> tailReplyDelayMs{0};
     // While above zero, a call takes one and its response has no events

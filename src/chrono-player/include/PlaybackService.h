@@ -47,7 +47,7 @@ public:
 
     void story_playback_request(tl::request const& request,
                                 ServiceId const& requesting_service_id,
-                                uint32_t query_id,
+                                PlaybackQueryId const& query_id,
                                 StoryId const& story_id,
                                 ChronicleName const& chronicle_name,
                                 StoryName const& story_name,
@@ -60,7 +60,7 @@ public:
     // acknowledged and answered as story_playback_request is.
     void story_tail_request(tl::request const& request,
                             ServiceId const& requesting_service_id,
-                            uint32_t query_id,
+                            PlaybackQueryId const& query_id,
                             StoryId const& story_id,
                             ChronicleName const& chronicle_name,
                             StoryName const& story_name,
@@ -71,7 +71,7 @@ private:
     friend struct PlaybackServiceTestAccess;
     friend class PlaybackQueryWork;
     QueryResponseAgent* prepareQuery(ServiceId const&,
-                                     uint32_t,
+                                     PlaybackQueryId const&,
                                      StoryId const&,
                                      ChronicleName const&,
                                      StoryName const&,
@@ -80,7 +80,7 @@ private:
                                      rpc::RpcDeadline const&,
                                      std::shared_ptr<PlaybackQueryResponse>&);
     QueryResponseAgent* prepareTail(ServiceId const&,
-                                    uint32_t,
+                                    PlaybackQueryId const&,
                                     StoryId const&,
                                     ChronicleName const&,
                                     StoryName const&,
@@ -96,7 +96,7 @@ private:
     };
     void submitQuery(tl::request const&,
                      ServiceId const&,
-                     uint32_t,
+                     PlaybackQueryId const&,
                      StoryId const&,
                      ChronicleName const&,
                      StoryName const&,
