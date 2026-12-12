@@ -97,7 +97,8 @@ public:
     // or a missing archive directory, returns the error with
     // stop_point = startTime; listOfChunks holds whatever the readable files
     // gave before the failure, while stop_point = startTime claims none of it.
-    // A file removed since it was recorded is skipped and is not an error.
+    // A still-recorded file that is missing is a read error. A manifest
+    // deletion removes the file from the plan.
     BoundedReadResult readArchivedStoryBounded(const ChronicleName& chronicleName,
                                                const StoryName& storyName,
                                                uint64_t startTime,
@@ -115,6 +116,7 @@ private:
     {
         std::string path;
         std::vector<uint32_t> logs;
+        uint64_t indexedAt;
     };
 
     // The files recorded for one start time, and the latest end among them:
@@ -182,6 +184,8 @@ private:
     // log path -> id, and the tail of each log by id
     std::map<std::string, uint32_t> log_ids_;
     std::vector<ArchiveManifestTail> manifest_tails_;
+    // Each bounded read only plans files indexed by its first refresh.
+    uint64_t indexed_file_count_ = 0;
     // (chronicle, story) -> the files recorded for it
     std::map<StoryKey, RecordedStory> recorded_files_;
 };

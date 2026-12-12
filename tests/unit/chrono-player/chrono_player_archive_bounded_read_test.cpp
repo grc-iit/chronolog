@@ -334,20 +334,44 @@ TEST_F(ArchiveBoundedRead, EveryRangeReadReturnsEndAsStopPoint)
     EXPECT_EQ(exact.times, (std::vector<uint64_t>{60 * NS + 1, 60 * NS + 2, 90 * NS + 1}));
 }
 
-TEST_F(ArchiveBoundedRead, DeletedFileIsSkippedWithoutError)
+TEST_F(ArchiveBoundedRead, MissingManifestedFileStallsUntilItReturns)
 {
-    std::string const gone = publish(window(60, 90, {60 * NS + 1, 60 * NS + 2}));
-    publish(window(90, 120, {90 * NS + 1, 90 * NS + 2}));
-    publish(window(120, 150, {120 * NS + 1}));
-
+    fs::path const file = publish(window(60, 90, {60 * NS + 1, 60 * NS + 2}));
+    publish(window(90, 120, {90 * NS + 1}));
     chl::HDF5ArchiveReadingAgent archive(archiveDir.string());
     ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
 
-    fs::remove(gone);
-    ReadOutput const out = readBounded(archive, 0, 200 * NS, 2);
-    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
-    EXPECT_EQ(out.result.stop_point, 120 * NS);
-    EXPECT_EQ(out.times, (std::vector<uint64_t>{90 * NS + 1, 90 * NS + 2}));
+    fs::path const hidden = archiveDir / "hidden.h5";
+    fs::rename(file, hidden);
+    auto const stalled = readBounded(archive, 50 * NS, 200 * NS, 2);
+    EXPECT_EQ(stalled.result.status, chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(stalled.result.stop_point, 50 * NS);
+    EXPECT_TRUE(stalled.times.empty());
+
+    fs::rename(hidden, file);
+    auto const restored = readBounded(archive, 50 * NS, 200 * NS, 2);
+    EXPECT_EQ(restored.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(restored.result.stop_point, 90 * NS);
+    EXPECT_EQ(restored.times, (std::vector<uint64_t>{60 * NS + 1, 60 * NS + 2}));
+}
+
+TEST_F(ArchiveBoundedRead, ManifestDeletionUnblocksAMissingFile)
+{
+    fs::path const file = publish(window(60, 90, {60 * NS + 1}));
+    publish(window(90, 120, {90 * NS + 1}), "2");
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string());
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+
+    ASSERT_TRUE(fs::remove(file));
+    auto const stalled = readBounded(archive, 50 * NS, 200 * NS, 1);
+    EXPECT_EQ(stalled.result.status, chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(stalled.result.stop_point, 50 * NS);
+
+    ASSERT_TRUE(chl::test::recordDeletion(archiveDir, "chron", "story", "1"));
+    auto const deleted = readBounded(archive, 50 * NS, 200 * NS, 1);
+    EXPECT_EQ(deleted.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(deleted.result.stop_point, 200 * NS);
+    EXPECT_EQ(deleted.times, (std::vector<uint64_t>{90 * NS + 1}));
 }
 
 TEST_F(ArchiveBoundedRead, UnreadableFileReturnsErrorAndStartAsStopPoint)
@@ -463,6 +487,38 @@ TEST_F(ArchiveBoundedRead, RepeatedBoundedReadsAdvanceAndCoverSameEventsAsFullRe
 
     EXPECT_EQ(stop_points, (std::vector<uint64_t>{180 * NS, 210 * NS, 300 * NS}));
     EXPECT_EQ(paged, expected);
+}
+
+TEST_F(ArchiveBoundedRead, LaterPlanningBatchesKeepTheInitialManifestView)
+{
+    for(uint64_t start = 60; start <= 630; start += 30) { publish(window(start, start + 10, {start * NS + 1})); }
+    publish(window(540, 550, {540 * NS + 2}), "2");
+
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string());
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    bool added = false;
+    auto const out = readBounded(archive,
+                                 50 * NS,
+                                 700 * NS,
+                                 17,
+                                 [&](chl::LogEvent const&)
+                                 {
+                                     if(!added)
+                                     {
+                                         added = true;
+                                         publish(window(550, 560, {550 * NS + 1}));
+                                         // A second reader refreshes the shared manifest while the
+                                         // original read is between planning batches.
+                                         auto const newer = readBounded(archive, 550 * NS, 560 * NS, 1);
+                                         EXPECT_EQ(newer.result.status, chl::CL_SUCCESS);
+                                         EXPECT_EQ(newer.times, (std::vector<uint64_t>{550 * NS + 1}));
+                                     }
+                                     return true;
+                                 });
+    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 570 * NS);
+    ASSERT_EQ(out.times.size(), 18u);
+    EXPECT_EQ(out.times.back(), 540 * NS + 2);
 }
 
 TEST_F(ArchiveBoundedRead, MaxEventsZeroReadsOnlyRangesAtOrBelowStart)
