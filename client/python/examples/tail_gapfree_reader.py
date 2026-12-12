@@ -28,8 +28,8 @@
 # the writer stored. After those events have been read, one more next()
 # runs, long enough for StoryTail to reach the frontier or to stall for
 # one poll. Any event or error from that call fails the run. The run also exits
-# 1 unless the printed events are that list in that order, each once. A
-# repeated (time, client id, index) fails as well. Without the option the
+# 1 unless the printed events match the list in order and their
+# (time, client id, index) identities strictly increase. Without the option the
 # exit status is unchanged, and the reader does not keep the events.
 #
 # See writer_client.py for PYTHONPATH, LD_LIBRARY_PATH and the
@@ -81,7 +81,8 @@ def parse_args():
     parser.add_argument(
         "--expect-manifest",
         help="file of '<time> <payload>' lines, one per event the writer stored. "
-        "Exit 1 unless the printed events are that list in that order, each once.",
+        "Exit 1 unless the printed events match the list in order and their "
+        "(time, client id, index) identities strictly increase.",
     )
     args = parser.parse_args()
     if args.events is None and args.seconds is None:
@@ -180,6 +181,9 @@ def manifest_mismatch(printed, written):
     identities = [(row[0], row[1], row[2]) for row in printed]
     if len(identities) != len(set(identities)):
         return "repeated event identity"
+    for previous, current in zip(identities, identities[1:]):
+        if current <= previous:
+            return "event identities out of order: %s then %s" % (previous, current)
     got = [(row[0], row[3]) for row in printed]
     if got == written:
         return None

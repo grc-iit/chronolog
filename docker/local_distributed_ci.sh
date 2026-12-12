@@ -790,7 +790,7 @@ else
         docker exec --user grc-iit chronolog-c1 tail -20 "${GAP_READ}" 2>/dev/null || true
         echo "--- gap-free writer log ---"
         docker exec --user grc-iit "${WRITER}" tail -40 /tmp/py_gapfree_writer.log 2>/dev/null || true
-        stage_fail "gap-free tail missed or repeated an event (reader exit ${GAP_RC})"
+        stage_fail "gap-free tail check failed (reader exit ${GAP_RC})"
     fi
     docker exec --user grc-iit "${READER}" cat /tmp/py_gapfree_reader.log 2>/dev/null || true
     echo "  ✅ gap-free tail: reader on ${READER} returned each event written on ${WRITER} once"

@@ -236,6 +236,14 @@ a cap: the script prints every event of a batch and then saves the batch's `next
 later than the last event printed. With `--events 1` and ten events in the first batch, the last
 at time 110, and a delivery bound of `FromTime(120)`, it prints all ten and saves `FromTime(120)`.
 
+With `--expect-manifest FILE`, give one `<time> <payload>` line per event the writer stored.
+After printing at least as many events as the file lists, the reader makes one more `next()`
+call. It exits with status 1 if that call returns an event or an error, if the printed
+`(time, payload)` pairs differ from the file's ordered list, or if the `(time, client_id, index)`
+identities do not strictly increase. The reader prints the reason to stderr. It reports the
+status of a failed `next()` call, a repeated identity, the first out-of-order identity pair,
+the counts of missing, repeated and unexpected events, or `read once but not in the order written`.
+
 `$CLIENT_CONF` is the path of a client configuration JSON file. The core of the reader is the short
 script below. It runs from the examples directory, so it can import the helpers `load_position`,
 `save_position` and `record_text` from `tail_gapfree_reader.py`, and it connects to the visor and

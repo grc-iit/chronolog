@@ -13,8 +13,9 @@
 #   directory), and a 250-byte file name still saves.
 # - --expect-manifest names a file of "<time> <payload>" lines. The reader
 #   exits 1 when a printed event is missing, repeated, unexpected, or not
-#   in that order. A matching file exits 0. After the file's events are
-#   read, one more next() runs; an event from that call fails the run.
+#   in that order, or when printed identities do not strictly increase.
+#   After the file's events are read, one more next() runs; an event from
+#   that call fails the run.
 import contextlib
 import importlib.util
 import io
@@ -320,6 +321,18 @@ def check_manifest(reader, directory):
     name, status, _, _, err, _ = once("order", list(reversed(written)), events, [])
     check(status == 1, "%s: reader returned %r, want 1" % (name, status))
     check("order" in err, "%s: stderr was %r" % (name, err))
+
+    same_time = [(10, "one"), (10, "two"), (10, "three")]
+    out_of_order = [Event(10, 3, 0, "one"), Event(10, 2, 0, "two"), Event(10, 1, 0, "three")]
+    name, status, _, _, err, _ = once("decreasing identity", same_time, out_of_order, [])
+    check(status == 1, "%s: reader returned %r, want 1" % (name, status))
+    check("event identities out of order: (10, 3, 0) then (10, 2, 0)" in err,
+          "%s: stderr was %r" % (name, err))
+
+    increasing = [Event(10, 2, 7, "one"), Event(10, 3, 0, "two"), Event(10, 3, 1, "three")]
+    name, status, _, _, err, _ = once("increasing identity", same_time, increasing, [])
+    check(status == 0, "%s: reader returned %r, want 0 (%s)" % (name, status, err.strip()))
+    check("exactly-once: 3 events" in err, "%s: stderr was %r" % (name, err))
 
     write_manifest(manifest, written)
 
