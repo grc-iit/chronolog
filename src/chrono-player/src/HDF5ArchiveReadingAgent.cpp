@@ -357,7 +357,7 @@ void chronolog::HDF5ArchiveReadingAgent::applyRecord(ArchiveManifestRecord const
             return;
         }
     }
-    range.files.push_back(RecordedFile{path, {log}, ++indexed_file_count_});
+    range.files.push_back(RecordedFile{path, {log}, ++theIndexedFileCount});
 }
 
 bool chronolog::HDF5ArchiveReadingAgent::refreshFromManifest(std::size_t* log_count)
@@ -490,7 +490,7 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chro
         {
             return BoundedReadResult{CL_ERR_UNKNOWN, startTime};
         }
-        indexed_through = indexed_file_count_;
+        indexed_through = theIndexedFileCount;
         next_start = plan_ranges(std::nullopt);
     }
 

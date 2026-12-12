@@ -13,22 +13,22 @@ StoryTail::StoryTail(Client& client,
                      TailPosition position,
                      std::size_t max_events,
                      std::chrono::milliseconds poll_interval)
-    : client_(&client)
-    , chronicle_(std::move(chronicle))
-    , story_(std::move(story))
-    , position_(position)
-    , max_events_(max_events)
-    , poll_(poll_interval.count() < 1 ? std::chrono::milliseconds(1) : poll_interval)
+    : theClient(&client)
+    , theChronicle(std::move(chronicle))
+    , theStory(std::move(story))
+    , thePosition(position)
+    , theMaxEvents(max_events)
+    , thePollInterval(poll_interval.count() < 1 ? std::chrono::milliseconds(1) : poll_interval)
 {}
 
 StoryTail::StoryTail(TailCall call,
                      TailPosition position,
                      std::size_t max_events,
                      std::chrono::milliseconds poll_interval)
-    : call_(std::move(call))
-    , position_(position)
-    , max_events_(max_events)
-    , poll_(poll_interval.count() < 1 ? std::chrono::milliseconds(1) : poll_interval)
+    : theCall(std::move(call))
+    , thePosition(position)
+    , theMaxEvents(max_events)
+    , thePollInterval(poll_interval.count() < 1 ? std::chrono::milliseconds(1) : poll_interval)
 {}
 
 // Saturate a max_wait that would pass the steady clock's maximum.
@@ -53,8 +53,8 @@ bool StoryTail::waitForPoll(std::chrono::steady_clock::time_point deadline) cons
     if(remaining.count() <= 0)
         return false;
     // Sleeping the time left uses up max_wait, so this is the last wait.
-    bool const uses_up_wait = remaining <= poll_;
-    auto nap = uses_up_wait ? remaining : poll_;
+    bool const uses_up_wait = remaining <= thePollInterval;
+    auto nap = uses_up_wait ? remaining : thePollInterval;
     if(nap.count() > 0)
         std::this_thread::sleep_for(nap);
     if(uses_up_wait)
@@ -68,11 +68,12 @@ int StoryTail::next(std::vector<Event>& events, std::chrono::milliseconds max_wa
     auto const deadline = deadlineAfter(max_wait);
     for(;;)
     {
-        TailPosition const called_with = position_;
+        TailPosition const called_with = thePosition;
         std::vector<Event> batch;
         TailInfo info;
-        int const status = call_ ? call_(called_with, max_events_, batch, info)
-                                 : client_->TailStory(chronicle_, story_, called_with, max_events_, batch, info);
+        int const status =
+                theCall ? theCall(called_with, theMaxEvents, batch, info)
+                        : theClient->TailStory(theChronicle, theStory, called_with, theMaxEvents, batch, info);
         if(status == CL_ERR_RPC_CAPACITY)
         {
             if(!waitForPoll(deadline))
@@ -82,7 +83,7 @@ int StoryTail::next(std::vector<Event>& events, std::chrono::milliseconds max_wa
         if(status != CL_SUCCESS)
             return status;
 
-        position_ = info.next;
+        thePosition = info.next;
         if(!batch.empty())
         {
             events = std::move(batch);

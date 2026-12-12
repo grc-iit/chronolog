@@ -185,7 +185,7 @@ private:
     std::map<std::string, uint32_t> log_ids_;
     std::vector<ArchiveManifestTail> manifest_tails_;
     // Each bounded read only plans files indexed by its first refresh.
-    uint64_t indexed_file_count_ = 0;
+    uint64_t theIndexedFileCount = 0;
     // (chronicle, story) -> the files recorded for it
     std::map<StoryKey, RecordedStory> recorded_files_;
 };

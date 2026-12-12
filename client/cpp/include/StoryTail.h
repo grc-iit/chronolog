@@ -1,5 +1,5 @@
-#ifndef CHRONOLOG_STORY_TAIL_H
-#define CHRONOLOG_STORY_TAIL_H
+#ifndef CHRONOLOG_CLIENT_STORY_TAIL_H
+#define CHRONOLOG_CLIENT_STORY_TAIL_H
 
 #include <chrono>
 #include <cstddef>
@@ -68,7 +68,7 @@ public:
 
     int next(std::vector<Event>& events, std::chrono::milliseconds max_wait);
 
-    TailPosition position() const { return position_; }
+    TailPosition position() const { return thePosition; }
 
 private:
     friend struct StoryTailTestAccess;
@@ -77,13 +77,13 @@ private:
 
     bool waitForPoll(std::chrono::steady_clock::time_point deadline) const;
 
-    Client* client_ = nullptr;
-    std::string chronicle_;
-    std::string story_;
-    TailCall call_;
-    TailPosition position_{};
-    std::size_t max_events_ = 4096;
-    std::chrono::milliseconds poll_{1000};
+    Client* theClient = nullptr;
+    std::string theChronicle;
+    std::string theStory;
+    TailCall theCall;
+    TailPosition thePosition{};
+    std::size_t theMaxEvents = 4096;
+    std::chrono::milliseconds thePollInterval{1000};
 };
 
 } // namespace chronolog

@@ -1,5 +1,5 @@
-#ifndef CHRONOLOG_TAIL_POSITION_H
-#define CHRONOLOG_TAIL_POSITION_H
+#ifndef CHRONOLOG_CLIENT_TAIL_POSITION_H
+#define CHRONOLOG_CLIENT_TAIL_POSITION_H
 
 #include "ChronologEvent.h"
 #include "EventOrder.h"
@@ -77,4 +77,4 @@ inline bool isAfter(Event const& event, TailPosition const& position)
 
 } // namespace chronolog
 
-#endif // CHRONOLOG_TAIL_POSITION_H
+#endif // CHRONOLOG_CLIENT_TAIL_POSITION_H
