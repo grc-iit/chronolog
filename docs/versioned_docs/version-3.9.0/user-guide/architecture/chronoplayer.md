@@ -405,8 +405,9 @@ The player builds the reply this way:
    bound instead of B.
 4. The archive read is bounded. It finds the same files as a replay, with the same look-back before
    the start, and reads them in start-time order, each file whole and the files that share a start
-   time together. It stops once the events after `after` that it has read reach `max_events`, but
-   not before it has read every file that starts at or before the read's start. It returns the
+   time together. It copies the paths to read in batches. It stops once it has read `max_events`
+   events after `after` and has read every file that starts at or before the read's start.
+   It returns the
    stop point X: the start of the first file it did not read, or the end of the read when it read
    them all. The archive bound is X as a time with no identity.
 5. The delivery bound is the lower, in event order, of the story bound and the archive bound. It is
@@ -473,8 +474,9 @@ The tail has the limits of a range read, as a tail sees them:
   new grapher's watermark and the one the keeper had, as for a range read.
 - A failed archive read does not move the tail. The reply has no events, `next` stays at the
   position, the archive is listed as `archive_unreadable`, and `frontier` is still the keepers'
-  story bound. A file the player cannot yet see because the archive is mounted with `nocto`, or
-  with a long attribute cache, is a miss nobody can detect. A correct mount is a deployment
+  story bound. This includes a missing file that the manifest still lists. A manifest deletion
+  removes the file from the read. A stale manifest on an archive mounted with `nocto` or a long
+  attribute cache can still hide a file the player has never seen. A correct mount is a deployment
   requirement; see
   [Archive on a Shared File System](../deployment/multi-node.md#archive-on-a-shared-file-system).
 - A story destroyed and created again under the same name between two calls is followed into the
