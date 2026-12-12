@@ -327,6 +327,8 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
     // the phase elsewhere and must not touch those fields.
     if(tail && tail->info && query->phase.load(std::memory_order_acquire) == PlaybackQuery::Consuming)
     {
+        if(deadline.expired())
+            return finish(CL_ERR_QUERY_TIMED_OUT);
         if(output)
             *output = std::move(query->events);
         tail->info->next = query->next;

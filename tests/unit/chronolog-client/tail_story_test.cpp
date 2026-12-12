@@ -7,6 +7,7 @@
 // including when the frontier stays above that position.
 // For OFI TCP select its local interface explicitly: FI_TCP_IFACE=lo.
 #include "ClientNativePeer.h"
+#include "ClientQueryService.h"
 #include "ChronologClientImpl.h"
 #include "StoryTail.h"
 #include <gtest/gtest.h>
@@ -28,6 +29,17 @@ using namespace chronolog;
 
 namespace chronolog
 {
+struct ClientQueryServiceTestAccess
+{
+    // Only the test thread inserts or erases a query while the clock is in use.
+    static bool consuming(ClientQueryService const& service)
+    {
+        return std::any_of(service.activeQueryMap.begin(),
+                           service.activeQueryMap.end(),
+                           [](auto const& record) { return record.second->phase.load() == PlaybackQuery::Consuming; });
+    }
+};
+
 struct StoryTailTestAccess
 {
     static std::unique_ptr<StoryTail>
@@ -37,6 +49,32 @@ struct StoryTailTestAccess
     }
 };
 } // namespace chronolog
+
+namespace chronolog::rpc::detail
+{
+struct RpcDeadlineTestAccess
+{
+    static RpcDeadline expireWhenClaimed(ClientQueryService& service)
+    {
+        reader = &service;
+        expiredAfterClaim = false;
+        auto deadline = RpcDeadline::after(std::chrono::seconds(5));
+        deadline.now_ = []() noexcept
+        {
+            if(reader && ClientQueryServiceTestAccess::consuming(*reader))
+            {
+                expiredAfterClaim = true;
+                return RpcDeadline::Clock::time_point::max();
+            }
+            return RpcDeadline::Clock::now();
+        };
+        return deadline;
+    }
+
+    inline static thread_local ClientQueryService* reader = nullptr;
+    inline static thread_local bool expiredAfterClaim = false;
+};
+} // namespace chronolog::rpc::detail
 
 namespace
 {
@@ -201,6 +239,42 @@ TEST_P(TailStoryClient, FillsTailInfoFromReplyAndIgnoresComplete)
     EXPECT_EQ(replayed[0].log_record(), "ev-0");
     EXPECT_EQ(state().replayCalls.load(), 1u);
     EXPECT_EQ(state().tailCalls.load(), 1u);
+}
+
+TEST_P(TailStoryClient, DeadlineAfterClaimLeavesCallerOutputUntouched)
+{
+    createReaderClient();
+    connectAndAcquire();
+
+    auto const after = TailPosition::FromTime(100);
+    setTailNext(state(), TailPosition::After(Event(150, 1, 0)));
+    state().tailFrontier = 9000;
+    state().tailEventCount = 1;
+    state().tailStatus = CL_SUCCESS;
+    setHoldingBack(state(), {{"keeper-7", HoldingBackReason::CLAIM}});
+
+    ASSERT_NE(context->reader, nullptr);
+    auto lease = context->acquireNative();
+    ASSERT_TRUE(lease);
+    auto policy = context->policy->tryAcquire();
+    ASSERT_TRUE(policy);
+    auto entry = std::make_shared<ReplayEntry>(std::move(*lease), std::move(*policy));
+    auto deadline = rpc::detail::RpcDeadlineTestAccess::expireWhenClaimed(*context->reader);
+    std::vector<Event> events{Event(1, 1, 1, "stale")};
+    TailInfo info = staleInfo();
+    int const status = context->reader->tail_story("chron", "a", after, 64, events, info, deadline, std::move(entry));
+    rpc::detail::RpcDeadlineTestAccess::reader = nullptr;
+
+    EXPECT_TRUE(rpc::detail::RpcDeadlineTestAccess::expiredAfterClaim);
+    EXPECT_EQ(CL_ERR_QUERY_TIMED_OUT, status);
+    EXPECT_EQ(CL_ERR_QUERY_TIMED_OUT, info.status);
+    EXPECT_EQ(after, info.next);
+    EXPECT_EQ(0u, info.frontier);
+    EXPECT_TRUE(info.holding_back.empty());
+    ASSERT_EQ(1u, events.size());
+    EXPECT_EQ("stale", events.front().log_record());
+    EXPECT_EQ(1u, state().tailCalls.load());
+    EXPECT_TRUE(context->reader->pruneConsumedQueries());
 }
 
 TEST_P(TailStoryClient, StallReturnsSuccessWithNoEventsAndNextUnchanged)
