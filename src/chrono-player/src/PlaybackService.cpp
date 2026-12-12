@@ -597,11 +597,7 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
         // Nothing to wait for: the cut is made now. Mode off gives status
         // CL_ERR_FRONTIER_UNAVAILABLE, no events, next = after and frontier 0,
         // with the keeper listed in holding_back as mode_off.
-        auto cut = cutTail(after, max, coverage.bound, modeOff, TailArchivePart{}, std::move(hot), {});
-        response->status = cut.status;
-        response->events = std::move(cut.events);
-        response->next = cut.next;
-        response->frontier = cut.frontier;
+        applyTailCut(*response, cutTail(after, max, coverage.bound, modeOff, TailArchivePart{}, std::move(hot), {}));
         return agent->stashOwnedQueryResponse(query, response, true, start) == CL_SUCCESS ? agent : nullptr;
     }
     // The archive part is read asynchronously; the reading agent hands its

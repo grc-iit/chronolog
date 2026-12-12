@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 #include <chronolog_errcode.h>
 #include <ChronologEvent.h>
 #include <EventOrder.h>
+#include <PlaybackQueryResponse.h>
 #include <TailPosition.h>
 
 namespace chronolog
@@ -188,6 +190,16 @@ inline TailCut cutTail(TailPosition const& after,
     }
     cut.events = std::move(merged);
     return cut;
+}
+
+inline void applyTailCut(PlaybackQueryResponse& response, TailCut&& cut)
+{
+    response.status = cut.status;
+    response.events = std::move(cut.events);
+    response.next = cut.next;
+    response.frontier = cut.frontier;
+    if(cut.archive_holding_back)
+        response.holding_back.push_back(HoldingBack{std::string(), HoldingBackReason::ARCHIVE_UNREADABLE});
 }
 
 } // namespace chronolog

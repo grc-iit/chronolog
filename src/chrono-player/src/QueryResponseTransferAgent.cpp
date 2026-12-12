@@ -50,19 +50,14 @@ int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& 
         // failed read holds the tail at its position, and the archive is
         // named holding it back.
         auto const& tail = *found->second.tail;
-        auto cut = cutTail(tail.after,
-                           tail.max_events,
-                           tail.story_bound,
-                           false,
-                           TailArchivePart{true, status, stop_point},
-                           std::move(response.events),
-                           std::move(archived));
-        response.status = cut.status;
-        response.events = std::move(cut.events);
-        response.next = cut.next;
-        response.frontier = cut.frontier;
-        if(cut.archive_holding_back)
-            response.holding_back.push_back(HoldingBack{std::string(), HoldingBackReason::ARCHIVE_UNREADABLE});
+        applyTailCut(response,
+                     cutTail(tail.after,
+                             tail.max_events,
+                             tail.story_bound,
+                             false,
+                             TailArchivePart{true, status, stop_point},
+                             std::move(response.events),
+                             std::move(archived)));
         found->second.ready = true;
         return CL_SUCCESS;
     }
