@@ -342,6 +342,17 @@ def check_manifest(reader, directory):
     check(len(calls) >= 2, "later repeat: reader called next() %d times" % (len(calls),))
     check(elapsed < 2.0, "later repeat: reader ran %.2fs" % (elapsed,))
 
+    status, calls, _, _, err = run_reader(
+        reader,
+        lambda call: (CL_SUCCESS, events) if call == 1 else (CL_ERR_RPC_CAPACITY, []),
+        position_file,
+        ["--events", "2", "--poll-interval", "1", "--max-wait", "1",
+         "--expect-manifest", manifest],
+    )
+    check(status == 1, "busy final probe: reader returned %r, want 1" % (status,))
+    check(len(calls) == 2, "busy final probe: reader called next() %d times" % (len(calls),))
+    check("exactly-once:" not in err, "busy final probe: stderr was %r" % (err,))
+
 
 def main():
     if len(sys.argv) != 2:
