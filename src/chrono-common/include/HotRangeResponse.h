@@ -77,12 +77,13 @@ struct SealedFrontier
 // timestamp strictly below final_below that this keeper holds or will hold,
 // the reply has it, or it is already visible in the archive (fetchRange
 // leaves out archive-visible events below known_W, and the keeper frees a
-// chunk only after that). The exception is a story the grapher destroyed,
-// where dropStory frees chunks that were never written. It says nothing
-// about events outside [start, end). A final_below of 0 with CLAIM claims
-// nothing. A start identity (TailPosition has_id) narrows the same promise
-// to events strictly after that identity: events at or before it were not
-// requested, so their absence does not weaken the claim.
+// keeper partial chunk only after that). The claim does not hold for a story
+// the grapher destroyed. dropStory frees its keeper partial chunks even when
+// they were never written. The claim covers events in [start, end).
+// A final_below of 0 with CLAIM claims nothing. A start identity
+// (TailPosition has_id) narrows the same promise to events strictly after
+// that identity: events at or before it were not requested, so their absence
+// does not weaken the claim.
 //
 // A truncated reply carries the sampled value and state too, and narrows
 // that promise, which covers only this keeper's events, by its last served

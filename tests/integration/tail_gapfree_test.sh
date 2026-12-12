@@ -14,9 +14,9 @@
 # with max_events 7 receives every acknowledged event exactly once and in
 # event order: with writers on several processes over both keepers, with the
 # grapher stopped, with a keeper stopped long enough for the grapher's W to
-# pass its unsealed chunk, across a keeper SIGKILL and WAL restart, across
-# kills of the reader itself, and from the start of a story whose older events
-# are only in the archive.
+# pass its unsealed keeper partial chunk, across a keeper SIGKILL and WAL
+# restart, across kills of the reader itself, and from the start of a story
+# whose older events are only in the archive.
 #
 # Deployment: 1 visor, 1 grapher, 1 player and 2 keepers in one recording
 # group, WAL on (deploy_local.sh --wal), in a private deploy directory under
@@ -36,8 +36,8 @@
 # (attempt_ms) once per overload (two overloads per --replay-info call). The
 # tail checks also read the grapher's story_chunk_duration_secs and
 # acceptance_window_secs (chrono-grapher-conf-1.json) and the keeper's
-# archive_visibility_delay_secs; a tail must pass an event within chunk +
-# late bound + 5 s + two polls.
+# archive_visibility_delay_secs; a tail must pass an event within the keeper
+# partial chunk duration + late bound + 5 s + two polls.
 #
 # Checks, per protocol (12 checks per protocol, 24 across both transports):
 #   1. Normal progression: acquire StoryNormal, write accepted and durable
@@ -119,22 +119,22 @@
 #      SIGCONT comes back from a call that returned while the grapher was
 #      still stopped; after SIGCONT more writes; all once, in order.
 #   9. Keeper SIGSTOP: on TailKeeper, write to both keepers, and once every
-#      writer has exited stop keeper 2 for grapher chunk + acceptance window
-#      + 5 s while keeper 1 takes an event every 200 ms. Before keeper 2
-#      resumes, keeper 1's known_W must be past keeper 2's last event, the
-#      grapher is stopped, and the archive files, read by identity, hold none
-#      of keeper 2's events (they cannot change until SIGCONT). The tail
-#      stalls (a call with no events, next equal to after, keeper 2 named
-#      no_answer) and delivers none of keeper 2's events before SIGCONT.
-#      After it, keeper 2 serves them as unconfirmed events (a late chunk
-#      below the player's W, keeper 1's known_W), and the tail must deliver
+#      writer has exited stop keeper 2 for the merged grapher chunk duration +
+#      acceptance window + 5 s while keeper 1 takes an event every 200 ms.
+#      Before keeper 2 resumes, keeper 1's known_W must be past keeper 2's last
+#      event, the grapher is stopped, and the archive files, read by identity,
+#      hold none of keeper 2's events (they cannot change until SIGCONT). The
+#      tail stalls (a call with no events, next equal to after, keeper 2 named
+#      no_answer) and delivers none of keeper 2's events before SIGCONT. After
+#      it, keeper 2 serves them as unconfirmed events (a late keeper partial
+#      chunk below the player's W, keeper 1's known_W). The tail must deliver
 #      all of them while the grapher is still stopped, so the archive cannot
-#      have them and keeper 2 learns no new W; then the grapher resumes and
-#      the tail has all events once. A second reader from FromTime(keeper
-#      2's first event) then receives every event at or after it once. The
-#      check reports whether keeper 2 freed its late chunk within grapher
-#      chunk + acceptance window + visibility delay + 60 s, but does not fail
-#      on it (see Limits).
+#      have them and keeper 2 learns no new W; then the grapher resumes and the
+#      tail has all events once. A second reader from FromTime(keeper 2's first
+#      event) then receives every event at or after it once. The check reports
+#      whether keeper 2 freed its late keeper partial chunk within the merged
+#      grapher chunk duration + acceptance window + visibility delay + 60 s.
+#      Freeing it is optional for this check (see Limits).
 #  10. Keeper SIGKILL: on TailCrash, write durable events (some straight to
 #      keeper 2), SIGKILL keeper 2 within 2 s of its last acknowledged send,
 #      wait out a fetch deadline (a stall naming keeper 2 no_answer), restart
@@ -165,8 +165,8 @@
 #
 # Limits: in check 9, a send keeper 2 had in flight to the stopped grapher
 # can hold keeper 2's send capacity for minutes after SIGCONT (seen on
-# ofi+tcp, about 8.5 min), so its late chunk may stay unfreed. The check
-# reports that and does not wait for it; the second reader may then get
+# ofi+tcp, about 8.5 min), so its late keeper partial chunk may stay unfreed.
+# The check reports that and does not wait for it; the second reader may get
 # keeper 2's events from keeper 2 rather than from the archive.
 #
 # Locking and process hygiene: this script does NOT take
@@ -1078,8 +1078,8 @@ run_tail_checks() {
     g_accept_secs=$(jq -r '.chrono_grapher.DataStoreInternals.acceptance_window_secs' "$DEPLOY_DIR/conf/chrono-grapher-conf-1.json")
     visibility_secs=$(jq -r '.chrono_keeper.DataStoreInternals.archive_visibility_delay_secs' "$DEPLOY_DIR/conf/chrono-keeper-conf-1.json")
     poll_secs=$(((TAIL_POLL_MS + 999) / 1000))
-    # the time a tail needs to pass an event: chunk + late bound + 5 s, as
-    # complete_through in check 1, plus two polls
+    # the time a tail needs to pass an event: keeper partial chunk duration +
+    # late bound + 5 s, as complete_through in check 1, plus two polls
     local deliver_secs=$((chunk_secs + late_secs + 5 + 2 * poll_secs))
     say "$proto: tail checks: max_events=$TAIL_MAX_EVENTS, poll ${TAIL_POLL_MS}ms; grapher conf story_chunk_duration_secs=${g_chunk_secs}, acceptance_window_secs=${g_accept_secs}; keeper archive_visibility_delay_secs=${visibility_secs}"
 
@@ -1201,9 +1201,9 @@ PY
     # -------------------------------------------------------------- check 9 ----
     local c9_start=$SECONDS
     TROUBLE=""
-    # the grapher seals a merged chunk acceptance_window_secs after its end,
-    # so stopping keeper 2 for a grapher chunk + acceptance window + 5 s lets
-    # W pass every event keeper 2 holds in a chunk it has not sealed
+    # The grapher seals a merged grapher chunk acceptance_window_secs after its
+    # end. Stopping keeper 2 for that chunk duration + acceptance window + 5 s
+    # lets W pass every event in keeper 2's unsealed keeper partial chunks.
     local stop9_secs=$((g_chunk_secs + g_accept_secs + 5))
     say "$proto: check 9 (keeper 2 SIGSTOP for ${stop9_secs}s: the tail stalls naming it, then catches up through its late chunk before the archive has it)"
     local k2p gp9
@@ -1240,14 +1240,14 @@ PY
             sleep 1
         done
         wait_writers "$TAIL_WRITER_SECS"
-        # The grapher stops before keeper 2 resumes, so keeper 2's late chunk
-        # cannot reach the archive and keeper 2 learns no new W: it serves
-        # those events as unconfirmed, and the player's W (the highest
-        # keeper's known_W, keeper 1's) is already past them. With the
-        # grapher stopped the archive files cannot change, so reading them
-        # now, by identity, shows whether keeper 2 shipped any of its events
-        # before it stopped; none may be there. The reader can then only get
-        # them from keeper 2's unconfirmed events below W.
+        # The grapher stops before keeper 2 resumes, so the late keeper partial
+        # chunk cannot reach the archive and keeper 2 learns no new W: it
+        # serves those events as unconfirmed, and the player's W (the highest
+        # keeper's known_W, keeper 1's) is already past them. With the grapher
+        # stopped the archive files cannot change, so reading them now, by
+        # identity, shows whether keeper 2 shipped any of its events before it
+        # stopped; none may be there. The reader can then only get them from
+        # keeper 2's unconfirmed events below W.
         local arch9_dir="$DEPLOY_DIR/output/$CHRONICLE/$TAIL_KEEPER" arch9_before arch9_after
         pause_pid "$gp9"
         arch9_before=$(find "$arch9_dir" -type f 2> /dev/null | wc -l)
@@ -1277,9 +1277,10 @@ PY
         local caught9_secs=$((($(now_ns) - cont9_ns) / NS))
         stop_reader tail9 "$r9" "$RUN_DIR/stop_tail9"
         # Give keeper 2 one sealing and visibility cycle to free the late
-        # chunk, then read the story again from before keeper 2's events.
-        # The freeing is reported, not required (see Limits in the header):
-        # the reread is correct whether keeper 2 or the archive serves them.
+        # keeper partial chunk, then read the story again from before
+        # keeper 2's events. The freeing is reported, not required (see
+        # Limits in the header): the reread is correct whether keeper 2
+        # or the archive serves them.
         local freed=0 freed_secs=-1 free_wait=$((g_chunk_secs + g_accept_secs + visibility_secs + 60))
         deadline=$((SECONDS + free_wait))
         while [ $SECONDS -lt $deadline ]; do

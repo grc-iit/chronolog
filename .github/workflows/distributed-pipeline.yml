@@ -729,9 +729,10 @@ jobs:
           CHRONICLE=py_tail_ci
           STORY=py_tail_story
 
-          # The writer HOLDS the story: releasing it retires the pipeline, and a
-          # retired pipeline hands its chunks straight to the extraction queue
-          # instead of the tail, leaving the reader nothing to find.
+          # The writer HOLDS the story: releasing it retires the pipeline, and
+          # a retired pipeline hands its keeper partial chunks straight to the
+          # extraction queue instead of the tail, leaving the reader nothing to
+          # find.
           echo "--- [1/2] Python writer on ${WRITER} (holds the story) ---"
           docker exec -d --user grc-iit "${WRITER}" bash -c "
             export PYTHONPATH=${WORK_DIR}/lib:\$PYTHONPATH
@@ -742,9 +743,8 @@ jobs:
           "
 
           echo "--- [2/2] Python reader on ${READER} (polls the keeper tail) ---"
-          # Poll rather than read once: an event becomes readable only once its
-          # chunk seals (story_chunk_duration_secs + acceptance_window_secs), so a
-          # single early read finds nothing.
+          # Poll until the keeper partial chunk seals and its events become
+          # readable (story_chunk_duration_secs + acceptance_window_secs).
           RC=0
           docker exec --user grc-iit "${READER}" bash -c "
             export PYTHONPATH=${WORK_DIR}/lib:\$PYTHONPATH

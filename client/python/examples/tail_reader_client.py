@@ -9,8 +9,8 @@
 # Two things to know about playback():
 #   1. It is a writer-mode API: a Client constructed with only the portal
 #      configuration (no query service configuration) can use it.
-#   2. Events become visible to playback once their story chunk seals. Under
-#      reject (the default) that is about story_chunk_duration_secs +
+#   2. Events become visible to playback once their keeper partial chunk seals.
+#      Under reject (the default) that is about story_chunk_duration_secs +
 #      ingest_late_bound_secs after the chunk starts (~15 s with the template).
 #      Under off it is story_chunk_duration_secs + acceptance_window_secs
 #      (~25 s). Events still in the active/open chunk are not returned.
@@ -23,7 +23,8 @@
 # The writer and the reader can also run as separate processes, which is how the
 # CI pipeline exercises this path across two containers:
 #
-#     # container A -- write, then hold the story so the chunks stay in memory
+#     # container A -- write, then hold the story so the keeper partial chunks
+#     # stay in memory
 #     python3 tail_reader_client.py --config <client.json> --mode write --hold 150
 #
 # --manifest, with --mode write, records each stored event as "<time> <payload>"

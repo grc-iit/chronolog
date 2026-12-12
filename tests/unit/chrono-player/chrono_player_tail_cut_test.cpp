@@ -304,7 +304,7 @@ TEST(TailCut, ModeOffGivesFrontierUnavailableAndNoEvents)
 
 TEST(TailCut, HotAndArchivedCopiesOfAnEventAreDeliveredOnce)
 {
-    // a keeper still serves a chunk the archive already shows
+    // The keeper still serves events from a keeper partial chunk that reached the archive.
     auto cut = chl::cutTail(TailPosition::FromStart(),
                             100,
                             EventOrderPoint::atTime(100),
@@ -517,8 +517,8 @@ Model makeModel(std::mt19937_64& random)
         model.chunks[found->second].events.push_back(i);
     }
 
-    // the grapher's W: nondecreasing, free to pass chunks not confirmed yet
-    // (those are late chunks); each keeper's known_W trails it
+    // The grapher's W can pass late keeper partial chunks before confirming them.
+    // It never decreases, and each keeper's known_W trails it.
     std::vector<uint64_t> grapher_w(model.steps, 0);
     for(int s = 1; s < model.steps; ++s)
     {
