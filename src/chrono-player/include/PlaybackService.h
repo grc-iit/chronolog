@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <iostream>
 #include <mutex>
-#include <tuple>
 #include <thallium.hpp>
 
 #include <chrono_monitor.h>
@@ -98,7 +97,7 @@ private:
 
     // A keeper's whole ServiceId: protocol, ip, port and provider id. Keeper
     // providers can share an address, and each answers for itself only.
-    using KeeperServiceKey = std::tuple<std::string, uint32_t, uint16_t, uint16_t>;
+    using KeeperServiceKey = ServiceId::Identity;
 
     // Lazily created client of a keeper's story_range_fetch, cached by the
     // keeper's whole ServiceId. Returns nullptr if the keeper cannot be

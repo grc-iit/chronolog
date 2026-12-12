@@ -71,10 +71,7 @@ chronolog::PlaybackService::~PlaybackService()
 chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(chl::ServiceId const& keeper_service_id)
 {
     // a client is bound to the provider id of the ServiceId it was made for
-    KeeperServiceKey const key{keeper_service_id.getProtocol(),
-                               keeper_service_id.getIPaddr(),
-                               keeper_service_id.getPort(),
-                               keeper_service_id.getProviderId()};
+    KeeperServiceKey const key = keeper_service_id.identity();
     {
         std::lock_guard<std::mutex> lock(hotFetchMutex);
         auto client_iter = hotFetchClients.find(key);
