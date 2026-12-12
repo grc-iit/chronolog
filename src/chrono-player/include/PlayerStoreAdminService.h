@@ -95,7 +95,9 @@ public:
                                         std::string const& story_name,
                                         StoryId const& story_id,
                                         uint64_t start_time,
-                                        std::vector<ServiceId> const& keeper_services)
+                                        std::vector<ServiceId> const& keeper_services,
+                                        StoryIncarnation const& incarnation,
+                                        uint64_t roster_generation)
     {
         auto owner = owner_.lock();
         auto entry = owner ? owner->enterPublic() : std::optional<rpc::RpcBulkOwner::Entry>{};
@@ -109,7 +111,11 @@ public:
                  story_name,
                  story_id,
                  keeper_services.size());
-        theDataStore.setStoryKeepers(story_id, keeper_services);
+        if(!theDataStore.setStoryKeepers(story_id, keeper_services, incarnation, roster_generation))
+        {
+            rpc::respond(request, CL_ERR_NOT_EXIST);
+            return;
+        }
         int return_code = theDataStore.startStoryRecording(chronicle_name, story_name, story_id, start_time);
         rpc::respond(request, return_code);
     }
@@ -131,7 +137,7 @@ private:
         define("collection_service_available", &PlayerStoreAdminService::collection_service_available);
         define("shutdown_data_collection", &PlayerStoreAdminService::shutdown_data_collection);
         define("start_story_recording", &PlayerStoreAdminService::StartStoryRecording);
-        define("start_story_recording_with_keepers", &PlayerStoreAdminService::StartStoryRecordingWithKeepers);
+        define("start_story_recording_with_roster", &PlayerStoreAdminService::StartStoryRecordingWithKeepers);
         define("stop_story_recording", &PlayerStoreAdminService::StopStoryRecording);
 
         std::stringstream ss;

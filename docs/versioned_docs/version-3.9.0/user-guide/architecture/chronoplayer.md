@@ -250,19 +250,23 @@ ChronoLog provides two complementary event consumption mechanisms:
 | **Player Registry Client**                  | The client side of RPC communication between the ChronoPlayer process and ChronoVisor's ProcessRegistryService. Used to send register/unregister and periodic heartbeat/statistics messages to ChronoVisor.                                                                                                                   |
 | **Player Data Store Admin Service**         | Listens to Start/Stop Story recording notifications from ChronoVisor. These notifications trigger instantiation or dismantling of the appropriate active StoryPipelines based on client data access requests.                                                                                                                 |
 | **Player Recording Service**                | The RPC service that receives StoryChunks pushed by ChronoKeepers configured with `dual_endpoint_rdma_extractor`. The shipped configuration no longer pushes to ChronoPlayer: replay fetches recent events from the keepers on demand. |
-| **Player Data Store**                       | Tracks the active stories and, for each one, the union of every keeper roster ChronoVisor has sent since this player process started. A story start adds keepers that are not already stored, in the order they first appear, and never removes one. Replay queries for recent events use that union. See [Range reads](#range-reads). When chunks are pushed to ChronoPlayer it also merges them the way ChronoGrapher does. |
+| **Player Data Store**                       | Tracks the active stories and, for each one, the union of every keeper roster ChronoVisor has sent for the current incarnation of the story since this player process started. Recreating a destroyed story starts a fresh roster. Replay queries for recent events use that union. See [Range reads](#range-reads). When chunks are pushed to ChronoPlayer it also merges them the way ChronoGrapher does. |
 | **Playback/Replay Service**                 | Listens to replay queries from client applications and serves responses. It fetches the story's recent events from its ChronoKeepers (`story_range_fetch`), in waves of two keepers, all within one deadline of the player's `attempt_ms` (5 s) and the replay's remaining `replay_ms`; a keeper not fetched or not answering by then makes the reply partial. It splits the range at the highest persisted watermark the keepers report, except when an answered keeper reports no watermark, and reads the archive part from the HDF5 files; see [Durable Chunk Retention](./durable-retention.md#replay) and [Range reads](#range-reads). The reply carries `complete_through` and `holding_back`. |
 | **Playback/Replay Response Transfer Agent** | The RPC client responsible for bulk transfer of the range query response event series back to the requesting client application. Instantiated by the Playback Service for each client query, using the client's response-receiving service credentials provided in the query request.                                         |
 | **Archive Reading Agent**                   | Reads Chronicle and Story data persisted in HDF5 Archives, extracts the subset of events relevant to the requested range query as StoryChunks for use by the Playback Service. It finds a story's files through the archive manifest the ChronoGraphers keep, reading what the manifest gained before each query; see [HDF5 Archive](./hdf5-archive.md). A failed read caps `complete_through` at the replay's start. |
 
 ## Range reads
 
-A replay of `[start, end)` fetches every keeper in the story's roster. The roster is the union of
-every list ChronoVisor has sent for that story since the player process started. Each story start
-adds a keeper the first time its recording-service identity appears and never removes one. A keeper
-that a later roster omits may still hold the story's keeper partial chunks and still answers, so
-the player keeps fetching from it. A keeper that left the recording group never answers. The player
-cannot tell those two apart, so the list does not shrink while the process runs.
+A replay of `[start, end)` fetches from the union of the rosters ChronoVisor has sent for the
+current incarnation of the story. ChronoPlayer fetches from the latest roster first so an omitted
+keeper cannot use up the deadline before the current keepers are asked. A keeper omitted from a
+later roster can still hold the story's keeper partial chunks. The player keeps asking it and still
+includes it when computing coverage. The `holding_back` list reports keepers in the order they
+first appeared.
+
+The visor sends the story's catalog incarnation with each roster. Releasing and reacquiring a
+story keeps the same incarnation. Recreating a destroyed story gets a new incarnation and starts
+a fresh roster.
 
 The list is the player's memory. A restart drops it. When the player registers, ChronoVisor sends
 each story a client still holds, with the roster the visor has stored. That stored roster is the
@@ -341,8 +345,9 @@ watermarks.
   fetched for it and is not in its claim. Keepers of one recording group need synchronized clocks
   and one late bound. This is the same class as a keeper clock that steps back; see
   [What it does not promise](./chronokeeper.md#what-it-does-not-promise).
-- A keeper that left the group stays in the player's union for the life of the process. Each replay
-  waits for it, in the waves of two keepers and within one `attempt_ms`, lists it with `no_answer`,
+- A keeper that left the group stays in the player's union until the player restarts or receives
+  a roster for a new incarnation. Each replay waits for it within one `attempt_ms`, lists it
+  with `no_answer`,
   and sets `complete_through` to 0 because that bound is the lowest. The reply is
   `CL_ERR_PARTIAL_RESULT`, and the archive is read over the whole range. A player restart drops the
   in-memory union. The visor then sends the stored roster of each held story, and unregistering a
@@ -365,6 +370,9 @@ watermarks.
   cache, is a miss the reply does not report. A correct mount is a deployment requirement;
   `deploy_cluster.sh --start` warns. See
   [Archive on a Shared File System](../deployment/multi-node.md#archive-on-a-shared-file-system).
+- After a player restart, a held story gets the latest roster stored by the visor. If an earlier
+  roster named a keeper that still holds unarchived events, the restored roster can omit that
+  keeper and `complete_through` can advance past those events.
 - After a player restart, a story nobody holds has no roster. `complete_through` is 0 with reason
   `no_roster` until the next acquire. The player still reads a nonempty range from the archive, and
   the older `ReplayStory` overloads return `CL_SUCCESS` with those events. Events that were only

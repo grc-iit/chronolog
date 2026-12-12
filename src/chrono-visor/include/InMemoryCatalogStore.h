@@ -40,7 +40,11 @@ public:
             auto chronicle = chronicles_.find(row.chronicleId);
             if(chronicle == chronicles_.end())
                 return CL_ERR_INVALID_CONF;
-            CatalogStory story{id, chronicle->second.name, row.name, row.destroyPending};
+            CatalogStory story{id,
+                               chronicle->second.name,
+                               row.name,
+                               row.destroyPending,
+                               {"memory", row.incarnation, 1}};
             if(!catalogIdsMatch(story))
                 return CL_ERR_INVALID_CONF;
             snapshot.stories.push_back(story);
@@ -75,6 +79,16 @@ public:
         return CL_SUCCESS;
     }
 
+    int storyIncarnation(StoryId id, StoryIncarnation& incarnation) override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = stories_.find(id);
+        if(it == stories_.end())
+            return CL_ERR_NOT_EXIST;
+        incarnation = {"memory", it->second.incarnation, 1};
+        return CL_SUCCESS;
+    }
+
     int
     insertStory(StoryId id, ChronicleId chronicle_id, std::string const& chronicle, std::string const& story) override
     {
@@ -88,7 +102,7 @@ public:
                 return CL_ERR_STORY_EXISTS;
         if(chronicles_.count(chronicle_id) == 0)
             return CL_ERR_NOT_EXIST;
-        stories_[id] = StoryRow{chronicle_id, story, DestroyPending::None};
+        stories_[id] = StoryRow{chronicle_id, story, DestroyPending::None, ++lastIncarnation_};
         return CL_SUCCESS;
     }
 
@@ -366,6 +380,7 @@ private:
         ChronicleId chronicleId;
         std::string name;
         DestroyPending destroyPending;
+        uint64_t incarnation;
     };
 
     bool hasPendingRowLocked(StoryId id) const
@@ -533,6 +548,7 @@ private:
 
     std::mutex mutex_;
     std::map<ChronicleId, ChronicleRow> chronicles_;
+    uint64_t lastIncarnation_ = 0;
     std::map<StoryId, StoryRow> stories_;
     std::map<std::pair<StoryId, ClientId>, CatalogAcquisition> acquisitions_;
     std::map<StoryId, CatalogRecording> recordings_;

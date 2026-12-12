@@ -389,7 +389,10 @@ public:
     // `info.complete_through` is the time below which every event of
     // [start, complete_through) that will ever be readable is in
     // `event_series` (every event admitted and still held by a keeper, or in
-    // the archive, and no keeper will admit another below it). It is clamped
+    // the archive, and no keeper will admit another below it). After a joint
+    // keeper and grapher restart, a regressed watermark can leave archived
+    // events below this bound out of the reply. See "Limits of a range read"
+    // in the ChronoPlayer guide for the deployment assumptions. It is clamped
     // to `end`, and is 0 when no bound can be claimed or for any status that
     // comes without a reply (not reader mode, not connected, reader admission,
     // not acquired, capacity, submission error, or timeout).

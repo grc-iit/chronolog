@@ -671,6 +671,25 @@ TEST_P(PlaybackCoverage, KeeperThatDidNotAnswerIsNamedByItsAddress)
     EXPECT_EQ(response->events[0].time(), 150u);
 }
 
+TEST_P(PlaybackCoverage, CurrentRosterAnswersBeforeAnOmittedKeeperTimesOut)
+{
+    auto silent = startSilentKeeper();
+    auto live = keeperServiceId(kLiveKeeperProvider);
+    auto added = keeperServiceId(kOtherKeeperProvider);
+    otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider);
+    data->store.setStoryKeepers(kStory, {silent, live});
+    data->store.setStoryKeepers(kStory, {live, added});
+
+    auto response = prepare(1, 1, 1000);
+    ASSERT_NE(response, nullptr);
+    EXPECT_FALSE(response->complete);
+    EXPECT_EQ(response->complete_through, 0u);
+    ASSERT_EQ(response->holding_back.size(), 1u);
+    EXPECT_EQ(response->holding_back.front().keeper, chl::to_string(silent));
+    ASSERT_EQ(response->events.size(), 2u);
+    EXPECT_EQ(response->events[1].time(), 160u);
+}
+
 // Two keeper providers at one address, provider ids 21 and 23 on one engine:
 // each roster slot gets its own provider's reply and bound, whichever slot
 // the player reaches first.

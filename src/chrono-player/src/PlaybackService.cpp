@@ -330,7 +330,8 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
             responseSenders.emplace(receiver.get_service_endpoint(), created.release());
         }
     }
-    auto keepers = theActiveDataStore.getStoryKeepers(story);
+    auto storyRoster = theActiveDataStore.getStoryRoster(story);
+    auto const& keepers = storyRoster.keepers;
     auto hotDeadline = KeeperHotFetchClient::fanoutDeadline(deadline,
                                                             rpc::RpcDeadline::Clock::now(),
                                                             std::chrono::milliseconds(owner->policy.attempt_ms));
@@ -387,11 +388,12 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
         std::vector<size_t> fetched; // the roster index of each client
         for(size_t i = 0; i < want; ++i)
         {
-            auto* client = getHotFetchClient(keepers[next + i]);
+            auto index = storyRoster.fetchOrder[next + i];
+            auto* client = getHotFetchClient(keepers[index]);
             if(client)
             {
                 clients.push_back(client);
-                fetched.push_back(next + i);
+                fetched.push_back(index);
             }
             else
                 allAnswered = false;
