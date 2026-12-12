@@ -9,10 +9,14 @@ title: "Release notes"
 A replay reply now carries `complete_through` and `holding_back` after `complete`.
 `complete_through` is the time below which every event of `[start, complete_through)` that will ever
 be readable is in the reply: every event a keeper admitted and still holds, or that the archive has,
-and no keeper will admit another below it. It is clamped to the call's end. `holding_back` names
-each keeper that holds that time where it is, with a reason (`no_answer`, `mode_off`,
-`restart_gate`, `no_roster`, `archive_unreadable`, `claim`, `truncated`). A failed archive read caps
-the value at the replay's start.
+and no keeper will admit another below it. A write with a new event identity below that time
+gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event
+while the keeper's WAL still holds the event (synced and not yet released).
+See [WAL release](user-guide/architecture/keeper-wal.md#release).
+
+`complete_through` is clamped to the call's end. `holding_back` names each keeper that holds that time where it is, with a reason (`no_answer`,
+`mode_off`, `restart_gate`, `no_roster`, `archive_unreadable`, `claim`, `truncated`). A failed archive
+read caps the value at the replay's start.
 
 `Client::ReplayStory` gains an overload that fills a `ReplayInfo` with the status, `complete_through`
 and `holding_back`. The two older overloads keep their signatures and their status codes. When every

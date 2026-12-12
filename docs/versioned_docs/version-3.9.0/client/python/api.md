@@ -195,7 +195,7 @@ Range read with coverage. Returns `(status, events, complete_through, holding_ba
 
 - `status` is the status `ReplayStory` returns for the same reply. No error code was added.
 - `events` is a new `EventList`. The caller does not pass one in.
-- `complete_through` is the time below which every event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds.
+- `complete_through` is the time below which every event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release).
 - `holding_back` is a list of `(keeper, reason)`. `keeper` is `ServiceId{protocol:ip:port:provider}`, or `""` for the archive and for no roster. A call that gets no reply returns an empty list, and `status` says why (not reader mode, not connected, not acquired, no capacity, a failed submission, or a timeout).
 - The call can block for the replay budget. The binding releases the GIL around it.
 

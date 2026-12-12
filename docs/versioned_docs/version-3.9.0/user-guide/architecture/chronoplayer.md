@@ -308,10 +308,13 @@ An empty roster gives bound 0 and one `holding_back` entry with an empty keeper 
 When the archive read succeeds, and the limit below about a keeper restarting with its grapher does
 not apply, a positive `complete_through` means this: every event with a timestamp strictly below
 it, in `[start, complete_through)`, that any keeper admitted and still holds, or that the archive
-has, is in the reply, and no keeper will admit another below it. A write stamped below it is
-refused with `CL_ERR_EVENT_TOO_LATE`. With the template (10 s keeper partial chunks, 5 s late bound)
-it trails the keepers' clocks by about 5 to 16 seconds, the same lag as one keeper's sealed
-frontier.
+has, is in the reply, and no keeper will admit another below it. A write with a new event identity below that time
+gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event
+while the keeper's WAL still holds the event (synced and not yet released).
+See [WAL release](./keeper-wal.md#release).
+
+With the template (10 s keeper partial chunks, 5 s late bound), `complete_through` trails the
+keepers' clocks by about 5 to 16 seconds, the same lag as one keeper's sealed frontier.
 
 A keeper that answered with `mode_off`, `restart_gate` or a claim of 0 holds `complete_through` at
 0. The reply is still `CL_SUCCESS` when every keeper answered, no reply was truncated, and the

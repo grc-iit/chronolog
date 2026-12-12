@@ -62,9 +62,11 @@ returns 0.
 
 An accepted write is never retried, so for it either code means nothing was stored. For a durable write
 that was retried, either code means that the answered attempt stored nothing; an earlier unanswered
-attempt may still be stored. A -14 rules it out only while the keeper still holds that attempt: once
-the event's chunk is confirmed, the keeper checks a retry as a new write: it can get -14 although the
-earlier attempt stored the event, or, if still inside the window, be stored again as a second copy.
+attempt may still be stored. A durable retry gets `CL_SUCCESS` without storing a second event
+while the keeper's WAL still holds the event (synced and not yet released).
+See [WAL release](../../user-guide/architecture/keeper-wal.md#release). After the WAL releases the identity,
+the keeper checks a retry as a new write. It can get -14 even if the earlier attempt stored the
+event, or store a second copy if the timestamp is still inside the window.
 With -15, an earlier attempt that reaches the keeper later can still be admitted and stored.
 The [C++ page](../cpp/error-codes.md#ingest-window-codes) gives
 the details.
