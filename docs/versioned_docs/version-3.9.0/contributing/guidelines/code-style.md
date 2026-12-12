@@ -128,8 +128,16 @@ ChronoLog uses [spdlog](https://github.com/gabime/spdlog) through wrapper macros
 
 ## Additional Static Analysis
 
-The CMake build includes a **cpplint** target for additional style checking. This is not enforced in CI but can be useful during development:
+`cpplint` is an optional style check. CI does not run it. The tree already has tens of thousands
+of cpplint diagnostics, so look at the ones in files you changed. With `cpplint` installed, run
+this command from the repository root.
 
 ```bash
-cmake --build build --target cpplint
+cpplint --recursive \
+    --exclude="$PWD/build" \
+    --exclude="$PWD/cmake-build-debug" \
+    --exclude="$PWD/external_libs" \
+    --exclude="$PWD/docs" \
+    --exclude="$PWD/docker" \
+    "$PWD"
 ```
