@@ -71,6 +71,11 @@ public:
         return logEvents.lower_bound(EventSequence{chrono_time, 0, 0});
     }
 
+    std::map<EventSequence, LogEvent>::const_iterator upper_bound(EventSequence const& sequence) const
+    {
+        return logEvents.upper_bound(sequence);
+    }
+
     // Return a pointer to the LogEvent stored under the exact EventSequence, or
     // nullptr if absent. std::map node addresses are stable, so the returned
     // pointer stays valid for the lifetime of this chunk (used by the keeper

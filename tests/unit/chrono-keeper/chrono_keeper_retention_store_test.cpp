@@ -14,11 +14,16 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <map>
+#include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <chrono_monitor.h>
@@ -1288,6 +1293,7 @@ static void expectSameEvents(std::vector<chl::LogEvent> const& left, std::vector
     ASSERT_EQ(left.size(), right.size());
     for(std::size_t i = 0; i < left.size(); ++i)
     {
+        EXPECT_EQ(left[i].getStoryId(), right[i].getStoryId());
         EXPECT_EQ(left[i].time(), right[i].time());
         EXPECT_EQ(left[i].getClientId(), right[i].getClientId());
         EXPECT_EQ(left[i].index(), right[i].index());
@@ -1304,6 +1310,202 @@ static void expectSameFetch(chl::HotRangeResponse const& left, chl::HotRangeResp
     EXPECT_EQ(left.known_W, right.known_W);
     EXPECT_EQ(left.final_below, right.final_below);
     EXPECT_EQ(left.frontier_state, right.frontier_state);
+    EXPECT_EQ(left.answered, right.answered);
+}
+
+namespace chronolog
+{
+struct KeeperChunkRetentionStoreTestAccess
+{
+    static std::pair<HotRangeResponse, std::size_t> fetchCountingVisits(KeeperChunkRetentionStore& store,
+                                                                        StoryId story_id,
+                                                                        uint64_t start,
+                                                                        TailPosition const& start_after)
+    {
+        std::size_t visits = 0;
+        auto response = store.fetchRangeImpl<true>(story_id, start, UINT64_MAX, 1, start_after, &visits);
+        return {std::move(response), visits};
+    }
+
+    // The original two-pass fetch. Use the store's chunk iteration order so
+    // copies of one identity can carry different payloads in the test.
+    static HotRangeResponse referenceFetch(KeeperChunkRetentionStore& store,
+                                           StoryId story_id,
+                                           uint64_t start,
+                                           uint64_t end,
+                                           std::size_t max_events,
+                                           TailPosition const& start_after)
+    {
+        HotRangeResponse response;
+        std::lock_guard<std::mutex> lock(store.tailMutex);
+        auto story_it = store.storyRetention.find(story_id);
+        if(story_it == store.storyRetention.end())
+        {
+            return response;
+        }
+        response.known_W = story_it->second.known_w;
+        auto const now = std::chrono::steady_clock::now();
+        std::map<EventSequence, std::pair<LogEvent const*, bool>> merged;
+        for(auto& chunk_entry: story_it->second.chunks)
+        {
+            StoryChunk const* chunk = chunk_entry.first;
+            bool const acknowledged = store.visibleInArchive(story_it->second, chunk_entry.second, now);
+            if(!chunk->empty() && chunk->firstEventTime() < response.hot_floor)
+            {
+                response.hot_floor = chunk->firstEventTime();
+            }
+            for(auto it = chunk->lower_bound(start); it != chunk->end() && it->second.time() < end; ++it)
+            {
+                auto emplaced = merged.emplace(it->first, std::make_pair(&it->second, acknowledged));
+                emplaced.first->second.second = emplaced.first->second.second || acknowledged;
+            }
+        }
+        std::size_t served = 0;
+        for(auto const& entry: merged)
+        {
+            if(entry.second.second && entry.second.first->time() < response.known_W)
+            {
+                continue;
+            }
+            if(start_after.has_id && compareEventOrder(entry.first, eventOrderPoint(start_after)) <= 0)
+            {
+                continue;
+            }
+            if(served >= max_events)
+            {
+                response.truncated = true;
+                break;
+            }
+            if(entry.second.second)
+            {
+                response.events.push_back(*entry.second.first);
+            }
+            else
+            {
+                response.unconfirmed_events.push_back(*entry.second.first);
+            }
+            ++served;
+        }
+        return response;
+    }
+};
+} // namespace chronolog
+
+TEST(KeeperChunkRetentionStore, FetchRangeMatchesTheOriginalMerge)
+{
+    ensureLogger();
+    constexpr auto seed = 0x4a1d5eedu;
+    std::mt19937 random(seed);
+    constexpr chl::StoryId sid = 7;
+    constexpr std::array<uint64_t, 5> watermarks{0, 5, 13, 25, UINT64_MAX - 1};
+
+    for(unsigned fixture = 0; fixture < 48; ++fixture)
+    {
+        SCOPED_TRACE(::testing::Message() << "seed " << seed << ", fixture " << fixture);
+        chl::StoryChunkExtractionQueue q;
+        chl::KeeperChunkRetentionStore store(q, 1024, 0, false, std::chrono::milliseconds(0));
+        unsigned const chunk_count = 2 + random() % 6;
+        for(unsigned chunk_id = 0; chunk_id < chunk_count; ++chunk_id)
+        {
+            auto* chunk = new chl::StoryChunk("chron", "story", sid, 0, 30, 64);
+            std::string const payload = "chunk " + std::to_string(chunk_id);
+            // Always retain copies of this equal-time run, including in one
+            // acknowledged chunk and one unconfirmed chunk.
+            for(chl::chrono_index index: {0u, 2u, 4u})
+            {
+                ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, 13, 4, index, payload)), 1);
+            }
+            for(uint64_t time = 10; time <= 16; ++time)
+            {
+                for(chl::ClientId client = 0; client < 4; ++client)
+                {
+                    for(chl::chrono_index index: {0u, 2u, 4u})
+                    {
+                        if(random() % 3 == 0)
+                        {
+                            ASSERT_EQ(chunk->insertEvent(chl::LogEvent(sid, time, client, index, payload)), 1);
+                        }
+                    }
+                }
+            }
+            store.ingestSealedChunk(sid, chunk);
+            bool const acknowledged = chunk_id == 0 || (chunk_id > 1 && random() % 2 == 0);
+            ASSERT_EQ(drainOne(q, store, acknowledged), chunk);
+        }
+        store.confirmPersisted(sid, watermarks[fixture % watermarks.size()]);
+        ASSERT_EQ(store.retainedChunkCount(sid), chunk_count);
+
+        std::pair<uint64_t, uint64_t> const ranges[] = {{0, UINT64_MAX},
+                                                        {13, 14},
+                                                        {9 + random() % 10, 9 + random() % 10}};
+        for(auto const& [start, end]: ranges)
+        {
+            chl::TailPosition const positions[] = {
+                    {},
+                    {UINT64_MAX, false, 4, 2},
+                    afterEvent(13, 4, 2),
+                    afterEvent(13, 4, 1),
+                    {9 + random() % 10, true, random() % 6, static_cast<chl::chrono_index>(random() % 5)}};
+            for(auto const& after: positions)
+            {
+                for(std::size_t cap: {0u, 1u, 4u, 1024u})
+                {
+                    SCOPED_TRACE(::testing::Message() << "range [" << start << ", " << end << "), after "
+                                                      << chl::eventOrderPoint(after) << ", cap " << cap);
+                    auto const expected = chl::KeeperChunkRetentionStoreTestAccess::referenceFetch(store,
+                                                                                                   sid,
+                                                                                                   start,
+                                                                                                   end,
+                                                                                                   cap,
+                                                                                                   after);
+                    expectSameFetch(expected, store.fetchRange(sid, start, end, cap, after));
+                }
+            }
+        }
+    }
+}
+
+TEST(KeeperChunkRetentionStore, FetchRangeVisitsOnlyTheEntriesNeededForASmallPage)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue q;
+    chl::KeeperChunkRetentionStore store(q, 0);
+    constexpr chl::StoryId sid = 7;
+    auto* archived = makeChunk(sid, 0, 200000, 0, 50000, 1, "archived");
+    store.ingestSealedChunk(sid, archived);
+    ASSERT_EQ(drainOne(q, store, true), archived);
+    store.confirmPersisted(sid, 100000);
+
+    auto* hot = new chl::StoryChunk("chron", "story", sid, 0, 200000, 64);
+    ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 0, 1, 0, "also archived")), 1);
+    for(chl::chrono_index index = 0; index < 100000; ++index)
+    {
+        ASSERT_EQ(hot->insertEvent(chl::LogEvent(sid, 100000, 1, index, "hot")), 1);
+    }
+    store.ingestSealedChunk(sid, hot);
+
+    // A tail resumes in the middle of 100,000 events at one tick.
+    auto const [tail_page, tail_visits] =
+            chl::KeeperChunkRetentionStoreTestAccess::fetchCountingVisits(store,
+                                                                          sid,
+                                                                          100000,
+                                                                          afterEvent(100000, 1, 49999));
+    EXPECT_TRUE(tail_page.truncated);
+    EXPECT_TRUE(tail_page.events.empty());
+    ASSERT_EQ(tail_page.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(tail_page.unconfirmed_events.front().index(), 50000u);
+    EXPECT_EQ(tail_visits, 2u);
+
+    // A replay seeks past the archived prefix and checks the single hot
+    // copy below W against the archived chunk before serving its page.
+    auto const [replay_page, replay_visits] =
+            chl::KeeperChunkRetentionStoreTestAccess::fetchCountingVisits(store, sid, 0, {});
+    EXPECT_TRUE(replay_page.truncated);
+    EXPECT_TRUE(replay_page.events.empty());
+    ASSERT_EQ(replay_page.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(replay_page.unconfirmed_events.front().time(), 100000u);
+    EXPECT_EQ(replay_page.unconfirmed_events.front().index(), 0u);
+    EXPECT_EQ(replay_visits, 3u);
 }
 
 // No start identity, including a time with client id and index filled in but
