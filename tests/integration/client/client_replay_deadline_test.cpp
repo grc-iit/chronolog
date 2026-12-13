@@ -30,6 +30,33 @@ struct ClientQueryServiceTestAccess
     static void lock(ClientQueryService& reader) { reader.queryServiceMutex.lock(); }
     static void unlock(ClientQueryService& reader) { reader.queryServiceMutex.unlock(); }
     static void lastId(ClientQueryService& reader) { reader.queryIndex = std::numeric_limits<int32_t>::max() - 1; }
+    // Orders the two sides of an expiring control wait: the caller has seen no
+    // published submission, the worker then publishes it and is held before its
+    // job completes, and only then does the caller wait.
+    static void publishDuringExpiredWait(ClientQueryService& reader,
+                                         std::shared_future<void> release,
+                                         std::chrono::milliseconds limit = 5000ms)
+    {
+        auto waiting = std::make_shared<std::promise<void>>();
+        auto published = std::make_shared<std::promise<void>>();
+        auto callerWaiting = waiting->get_future().share();
+        auto workerPublished = published->get_future().share();
+        reader.beforeExpiredWait_ = [waiting, workerPublished, limit]
+        {
+            waiting->set_value();
+            workerPublished.wait_for(limit);
+        };
+        reader.aroundSubmissionPublish_ = [published, callerWaiting, release, limit](bool isPublished)
+        {
+            if(!isPublished)
+            {
+                callerWaiting.wait_for(limit);
+                return;
+            }
+            published->set_value();
+            release.wait_for(limit);
+        };
+    }
     static std::weak_ptr<PlaybackQuery> firstQuery(ClientQueryService& reader)
     {
         std::lock_guard<std::timed_mutex> lock(reader.queryServiceMutex);
@@ -242,10 +269,11 @@ int main(int argc, char** argv)
     portal.IP = "127.0.0.1";
     portal.PORT = peer.port;
     portal.PROVIDER_ID = 25;
-    portal.RPC_POLICY.replay_ms = scenario == "shipped-default"                                ? 180000
-                                  : (scenario == "admission" || scenario == "duplicate-owner") ? 500
-                                                                                               : 90;
-    portal.RPC_POLICY.attempt_ms = scenario == "unknown-capacity" ? 35 : 5000;
+    portal.RPC_POLICY.replay_ms = scenario == "shipped-default"                                     ? 180000
+                                  : (scenario == "admission" || scenario == "duplicate-owner")      ? 500
+                                  : (scenario == "negative-ack" || scenario == "refusal-at-expiry") ? 5000
+                                                                                                    : 90;
+    portal.RPC_POLICY.attempt_ms = scenario == "unknown-capacity" ? 35 : scenario == "refusal-at-expiry" ? 500 : 5000;
     chl::ClientQueryServiceConf query{protocol, "127.0.0.1", 23087, 75};
     auto facade = chl::ChronologClientImpl::GetClientImplInstance(portal, chl::READER_MODE, query);
     auto client = std::make_unique<chl::Client>(portal, query);
@@ -474,7 +502,22 @@ int main(int argc, char** argv)
             chl::ClientQueryServiceTestAccess::lastId(*reader);
         peer.shared->sendResponse = false;
         status = client->ReplayStory("chron", "story", 100, 200, output);
-        pass = status == chl::CL_ERR_NO_PLAYERS && Clock::now() - started < 160ms;
+        // A negative answer equal to CL_ERR_RPC_CAPACITY is the player's
+        // capacity refusal.
+        int expected = scenario == "negative-ack" ? chl::CL_ERR_RPC_CAPACITY : chl::CL_ERR_NO_PLAYERS;
+        pass = status == expected &&
+               Clock::now() - started < (scenario == "negative-ack" ? Clock::duration(2000ms) : Clock::duration(160ms));
+    }
+    else if(scenario == "refusal-at-expiry")
+    {
+        peer.shared->negativeAck = true;
+        peer.shared->sendResponse = false;
+        chl::ClientQueryServiceTestAccess::lastId(*reader);
+        std::promise<void> release;
+        chl::ClientQueryServiceTestAccess::publishDuringExpiredWait(*reader, release.get_future().share());
+        status = client->ReplayStory("chron", "story", 100, 200, output);
+        release.set_value();
+        pass = status == chl::CL_ERR_RPC_CAPACITY && Clock::now() - started < 3000ms;
     }
     else if(scenario == "duplicate-owner")
     {

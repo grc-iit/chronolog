@@ -33,7 +33,7 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_DURABILITY_UNKNOWN` | -21 | Durable write: the event may be stored. `event_time` holds its timestamp |
 | `CL_ERR_DEADLINE_EXCEEDED` | -22 | The call's budget ran out before its request was sent. Nothing was sent |
 | `CL_ERR_OUTCOME_UNCONFIRMED` | -23 | The request was sent, but no answer came within the budget. The operation may have taken effect |
-| `CL_ERR_RPC_CAPACITY` | -24 | Every RPC slot of the client is taken, or the client is closing. Nothing was sent |
+| `CL_ERR_RPC_CAPACITY` | -24 | Every RPC slot of the client is taken, or the client is closing; nothing was sent. For a replay or a tail, also that ChronoPlayer is at capacity and did not run the query |
 | `CL_ERR_CLOCK_UNAVAILABLE` | -25 | The event time could not be read. Nothing was sent |
 | `CL_ERR_TIMESTAMP_EXHAUSTED` | -26 | No timestamp larger than the client's last one can be assigned. Nothing was sent |
 | `CL_ERR_SHUTDOWN_INCOMPLETE` | -27 | A stop ran out of its budget while work it owns was still running |

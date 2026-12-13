@@ -156,6 +156,7 @@ int Client::ReplayStory(std::string const& chronicle_name,
 - Events are appended to `event_series` in chronological order.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
 - One `replay_ms` budget (180 s by default) covers the whole call: admission, lookup, the request and the player's answer. Each RPC within it is capped at `attempt_ms`. When the budget runs out the call returns `CL_ERR_QUERY_TIMED_OUT`, and nothing is written to `event_series` after that; if it ran out before the query was admitted it can return `CL_ERR_DEADLINE_EXCEEDED`. At most two replays run at a time per process; a third returns `CL_ERR_RPC_CAPACITY`.
+- Returns `CL_ERR_RPC_CAPACITY` (`-24`) at once when ChronoPlayer is at capacity: it runs at most two queries at a time, for all its clients. The query was not run and nothing is written to `event_series`; retry after a short delay. In 3.8.0, the player did not answer such a query, and the call returned `CL_ERR_QUERY_TIMED_OUT` after `replay_ms`.
 - Returns `CL_ERR_PARTIAL_RESULT` (`-18`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
 - When every keeper answered and one of them reports no persisted watermark (`known_W` 0), the player reads the archive over the whole nonempty range. This overload still returns `CL_SUCCESS` unless a reply was truncated or the archive read failed. The events then include archived events a restarted keeper had already freed, which an earlier player could miss while still returning `CL_SUCCESS`. An empty range is not read. See [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
 
@@ -321,7 +322,8 @@ for a story with no events yet, or a stall.
 - When the call returns without consuming a reply, `info.status` is the returned status, `info.next` stays `after`,
   `info.frontier` is 0 and `info.holding_back` is empty. The statuses are those of `ReplayStory`
   with `ReplayInfo`: `CL_ERR_NOT_READER_MODE`, `CL_ERR_NO_PLAYERS` (not connected, or a failed
-  submission), `CL_ERR_DEADLINE_EXCEEDED` or `CL_ERR_RPC_CAPACITY` (reader admission),
+  submission), `CL_ERR_DEADLINE_EXCEEDED` or `CL_ERR_RPC_CAPACITY` (reader admission, or a player at capacity
+  that did not run the query),
   `CL_ERR_NOT_ACQUIRED` and `CL_ERR_QUERY_TIMED_OUT`.
 
 #### `TailInfo`

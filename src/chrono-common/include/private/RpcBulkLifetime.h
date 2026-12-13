@@ -18,10 +18,25 @@ namespace chronolog::rpc
 // grapher and the player read their own value from the configuration.
 constexpr std::size_t kBulkPieceBytes = std::size_t{1} << 20;
 
-// request.respond(reply), given up after timeoutMs (0: no limit). thallium
-// 0.17 has no timed respond, so this encodes reply as respond does and calls
-// margo_respond_timed. At the timeout Margo cancels the response and returns
-// HG_TIMEOUT once Mercury is done with it.
+// request.respond(reply), given up after timeout, which must be positive.
+// thallium 0.17 has no timed respond, so this encodes reply as respond does and
+// calls margo_respond_timed, which takes fractional milliseconds. At the
+// timeout Margo cancels the response and returns HG_TIMEOUT once Mercury is
+// done with it.
+template <class Reply>
+hg_return_t
+respondWithin(thallium::request const& request, Reply const& reply, std::chrono::duration<double, std::milli> timeout)
+{
+    hg_handle_t handle = request.native_handle();
+    margo_instance_id mid = margo_hg_handle_get_instance(handle);
+    auto args = std::make_tuple(std::cref(reply));
+    std::tuple<> context;
+    thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
+    { return thallium::proc_object_encode(proc, args, mid, context); };
+    return margo_respond_timed(handle, &encode, timeout.count());
+}
+
+// As respondWithin, in whole milliseconds; 0 means no limit.
 template <class Reply>
 hg_return_t respondTimed(thallium::request const& request, Reply const& reply, uint64_t timeoutMs)
 {
@@ -30,13 +45,7 @@ hg_return_t respondTimed(thallium::request const& request, Reply const& reply, u
         request.respond(reply);
         return HG_SUCCESS;
     }
-    hg_handle_t handle = request.native_handle();
-    margo_instance_id mid = margo_hg_handle_get_instance(handle);
-    auto args = std::make_tuple(std::cref(reply));
-    std::tuple<> context;
-    thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
-    { return thallium::proc_object_encode(proc, args, mid, context); };
-    return margo_respond_timed(handle, &encode, static_cast<double>(timeoutMs));
+    return respondWithin(request, reply, std::chrono::duration<double, std::milli>(static_cast<double>(timeoutMs)));
 }
 
 // Separate from the control capacity. Payload sizes are not capped.

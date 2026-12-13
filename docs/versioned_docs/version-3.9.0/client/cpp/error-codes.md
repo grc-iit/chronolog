@@ -37,7 +37,7 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_DURABILITY_UNKNOWN` | -21 | Durable write: the event may be stored. `event_time` holds its timestamp (see [Durability error codes](#durability-error-codes)) |
 | `CL_ERR_DEADLINE_EXCEEDED` | -22 | The call's budget ran out before its request was sent. Nothing was sent (see [Deadline and capacity codes](#deadline-and-capacity-codes)) |
 | `CL_ERR_OUTCOME_UNCONFIRMED` | -23 | The request was sent, but no answer came within the budget. The operation may have taken effect |
-| `CL_ERR_RPC_CAPACITY` | -24 | Every RPC slot of the client is taken, or the client is closing. Nothing was sent |
+| `CL_ERR_RPC_CAPACITY` | -24 | Every RPC slot of the client is taken, or the client is closing; nothing was sent. For a replay or a tail, also that ChronoPlayer is at capacity and did not run the query |
 | `CL_ERR_CLOCK_UNAVAILABLE` | -25 | The event time could not be read. Nothing was sent |
 | `CL_ERR_TIMESTAMP_EXHAUSTED` | -26 | No timestamp larger than the client's last one can be assigned. Nothing was sent |
 | `CL_ERR_SHUTDOWN_INCOMPLETE` | -27 | A stop ran out of its budget while work it owns was still running |
@@ -173,6 +173,7 @@ Since 3.6.0 every client call has a budget from the client's [`RpcPolicy`](../..
 | `CL_ERR_DEADLINE_EXCEEDED` (-22) | No | Retrying is safe. The budget ran out while the call waited for a slot, looked up the server or prepared the request. |
 | `CL_ERR_OUTCOME_UNCONFIRMED` (-23) | Yes | Do not treat it as a failure. An accepted write may be stored: use `append_event`, which returns the event's timestamp with this code, and check for the event as for a [-21](#checking-whether-a--21-event-was-stored). A metadata change may have taken effect; see [Unconfirmed metadata changes](#unconfirmed-metadata-changes). |
 | `CL_ERR_RPC_CAPACITY` (-24) | No | Retry after a short backoff. The client has two RPC slots. A slot whose call got no answer stays taken until Mercury is done with it, so a server that stopped answering can hold both, and every later call returns -24 at once. A `Client` constructed while the previous last `Client` of the process is still closing gets -24 for its whole life. |
+| `CL_ERR_RPC_CAPACITY` (-24) from `ReplayStory` or `TailStory`, player at capacity | Yes | The player refused the query without running it. Retry after a short delay. |
 | `CL_ERR_CLOCK_UNAVAILABLE` (-25), `CL_ERR_TIMESTAMP_EXHAUSTED` (-26) | No | The client could not give the event a timestamp. Timestamps are strictly increasing per client, also across a clock step back; -26 means the clock is at the largest value. |
 | `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` (-28) | No | ChronoLog must initialize the process's Argobots and Margo itself. Build MPI applications against an MPICH without Argobots (`~argobots`, as the shipped Spack environment does), and do not initialize Argobots or Margo before `Connect`. |
 

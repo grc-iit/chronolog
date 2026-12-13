@@ -2,6 +2,7 @@
 #include "ClientQueryService.h"
 #include "ChronologClientImpl.h"
 #include <ConnectResponseMsg.h>
+#include <PlaybackService.h>
 #include <private/RpcBulkSerialization.h>
 #include <thallium/serialization/stl/string.hpp>
 #include <PlaybackQueryResponse.h>
@@ -114,6 +115,12 @@ struct Native
     }
 };
 
+// The scenarios that run the real playback service in the peer.
+bool playerScenario(std::string const& scenario)
+{
+    return scenario == "full-player" || scenario == "admission-held" || scenario == "full-player-tail" ||
+           scenario == "admission-held-tail";
+}
 struct Peer
 {
     struct Shared
@@ -123,7 +130,7 @@ struct Peer
     };
     Shared* shared;
     pid_t pid;
-    uint16_t port = 0;
+    uint16_t port = 0, playerPort = 0;
     Peer(std::string const& protocol, std::string const& scenario)
     {
         shared = new(mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) Shared;
@@ -134,6 +141,13 @@ struct Peer
         if(pid == 0)
         {
             close(descriptors[0]);
+            bool const player = playerScenario(scenario);
+            if(player)
+            {
+                // Two Margo instances share the Argobots initialized here.
+                margo_set_environment(nullptr);
+                ABT_init(0, nullptr);
+            }
             tl::engine engine(protocol + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
             auto connect = engine.define(
                     "Connect",
@@ -217,18 +231,53 @@ struct Peer
                     uint16_t{25});
             std::string address = engine.self();
             address += '\n';
+            if(player)
+            {
+                // The real playback service, with both query permits taken,
+                // or with its admission lock held for good.
+                struct Player
+                {
+                    chl::StoryChunkIngestionQueue ingestion;
+                    chl::PlayerDataStore store{ingestion};
+                    chl::ArchiveReadingRequestQueue requests;
+                };
+                static Player data;
+                static auto owner = std::make_shared<chl::PlaybackRpcOwner>(
+                        std::make_unique<tl::engine>(protocol + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1),
+                        chl::RpcTimeoutPolicy{});
+                static auto runtime = std::make_shared<chl::rpc::RpcRuntime>(6);
+                owner->attach(runtime);
+                owner->initializeProcedure();
+                chl::PlaybackService::CreatePlaybackService(owner, 26, data.store, data.requests);
+                if(scenario == "full-player" || scenario == "full-player-tail")
+                {
+                    static auto first = owner->queryPermits.acquire();
+                    static auto second = owner->queryPermits.acquire();
+                }
+                else
+                {
+                    static std::unique_lock<std::timed_mutex> held(owner->admissionMutex);
+                }
+                address += static_cast<std::string>(owner->engine->self()) + '\n';
+            }
             write(descriptors[1], address.data(), address.size());
             close(descriptors[1]);
             for(;;) pause();
         }
         close(descriptors[1]);
-        std::string address;
-        char value;
-        while(read(descriptors[0], &value, 1) == 1 && value != '\n') address += value;
+        auto readPort = [&]() -> uint16_t
+        {
+            std::string address;
+            char value;
+            while(read(descriptors[0], &value, 1) == 1 && value != '\n') address += value;
+            if(address.empty())
+                throw std::runtime_error("peer startup");
+            return static_cast<uint16_t>(std::stoul(address.substr(address.rfind(':') + 1)));
+        };
+        port = readPort();
+        if(playerScenario(scenario))
+            playerPort = readPort();
         close(descriptors[0]);
-        if(address.empty())
-            throw std::runtime_error("peer startup");
-        port = static_cast<uint16_t>(std::stoul(address.substr(address.rfind(':') + 1)));
     }
     ~Peer()
     {
@@ -247,7 +296,9 @@ int main(int argc, char** argv)
     // Fork the cold peer before creating the actual client's workers or ABI
     // owner. The accepted production client permits one active generation.
     auto peer = std::make_unique<Peer>(protocol, scenario);
-    Native client(protocol, peer->port, scenario == "callback-control");
+    bool const tail = scenario == "full-player-tail" || scenario == "admission-held-tail";
+    // The tail cases go through the client facade, as Client::TailStory does.
+    Native client(protocol, peer->port, scenario == "callback-control" || tail);
     std::atomic<bool> rooted{false}, observed{false};
     if(registration)
     {
@@ -369,6 +420,71 @@ int main(int argc, char** argv)
         if(result.reply.value_or(-2) != -1 || used != 0)
             return 9;
         std::cout << "PASS a failed answer to the player freed its receive slot" << std::endl;
+        return 0;
+    }
+    if(scenario == "full-player" || scenario == "admission-held")
+    {
+        // A player at capacity, or one whose admission lock stays taken,
+        // refuses the query, and the replay says so long before the attempt
+        // budget (5 s).
+        client.context->reader->addStoryReader("chron",
+                                               "story",
+                                               19,
+                                               chl::ServiceId(protocol, "127.0.0.1", peer->playerPort, 26));
+        for(int call = 0; call < 3; ++call)
+        {
+            std::vector<chl::Event> events{chl::Event{9, 9, 9, "unchanged"}};
+            auto lease = client.context->acquireNative();
+            if(!lease)
+                return 10;
+            auto started = std::chrono::steady_clock::now();
+            int status = replay(client.context, events, 10s);
+            auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+            std::cout << "status=" << status << " elapsed_ms=" << elapsed.count() << std::endl;
+            if(status != chl::CL_ERR_RPC_CAPACITY || elapsed >= 2s || events.size() != 1 || events[0].time() != 9 ||
+               events[0].client_id() != 9 || events[0].index() != 9 || events[0].log_record() != "unchanged")
+                return 11;
+            // The settled submission gives the client's query permit back.
+            auto until = std::chrono::steady_clock::now() + 2s;
+            while(client.context->replayQueries.used() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(1ms);
+            if(client.context->replayQueries.used())
+                return 12;
+        }
+        std::cout << "PASS the player refused the replay at once" << std::endl;
+        return 0;
+    }
+    if(tail)
+    {
+        // The same refusals for a tail: TailStory returns CL_ERR_RPC_CAPACITY
+        // long before the attempt budget (5 s), with the position unmoved.
+        client.context->reader->addStoryReader("chron",
+                                               "story",
+                                               19,
+                                               chl::ServiceId(protocol, "127.0.0.1", peer->playerPort, 26));
+        auto const after = chl::TailPosition::FromTime(100);
+        for(int call = 0; call < 3; ++call)
+        {
+            std::vector<chl::Event> events{chl::Event{9, 9, 9, "unchanged"}};
+            chl::TailInfo info;
+            auto started = std::chrono::steady_clock::now();
+            int status = client.facade->tail_story("chron", "story", after, 7, events, info);
+            auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+            std::cout << "status=" << status << " info.status=" << info.status << " elapsed_ms=" << elapsed.count()
+                      << std::endl;
+            if(status != chl::CL_ERR_RPC_CAPACITY || info.status != status || elapsed >= 2s || info.next != after ||
+               info.frontier != 0 || !info.holding_back.empty() || events.size() != 1 || events[0].time() != 9 ||
+               events[0].client_id() != 9 || events[0].index() != 9 || events[0].log_record() != "unchanged")
+                return 13;
+            auto until = std::chrono::steady_clock::now() + 2s;
+            while(client.context->replayQueries.used() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(1ms);
+            if(client.context->replayQueries.used())
+                return 14;
+        }
+        std::cout << "PASS the player refused the tail at once" << std::endl;
         return 0;
     }
     client.context->reader->addStoryReader("chron", "story", 19, chl::ServiceId(protocol, "127.0.0.1", peer->port, 25));

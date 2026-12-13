@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 2016 CTest entries: 1725 unit tests, 8 functional tests (5 disabled), 186 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 76 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 2044 CTest entries: 1743 unit tests, 8 functional tests (5 disabled), 188 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -144,7 +144,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoPlayer_ArchiveManifestIndex` | 22 | `chrono_player_archive_manifest_index_test.cpp` | The player finds archive files only through the manifest, and drops the files of destroyed stories |
 | `Unit_ChronoPlayer_HotRangeSplit`, `Unit_ChronoPlayer_ReplayPlan` | 20 | `chrono_player_hot_range_split_test.cpp` | Where a replay splits between the archive and the keepers, where a replay that starts at 0 starts, and a whole-range archive read when an answered keeper reports no watermark |
 | `Unit_ChronoPlayer_ArchiveNumberedFiles` | 5 | `chrono_player_archive_numbered_files_test.cpp` | A window written more than once is read from every file |
-| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered`, `..._PlaybackCoverage` | 38 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim. `PlaybackCoverage` checks `complete_through` and `holding_back` on a live reply, including two providers at one address, a keeper with no watermark, an empty roster and keepers the fan-out never reached |
+| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._Transports/KeeperHotFetchC6`, `..._Transports/KeeperHotFetchShortAttempt`, `..._Transports/PlaybackCoverage`, `..._Transports/PlaybackTail`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered` | 74 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim. `PlaybackCoverage` checks `complete_through` and `holding_back` on a live reply, including two providers at one address, a keeper with no watermark, an empty roster and keepers the fan-out never reached. `KeeperHotFetchC6` and `KeeperHotFetchShortAttempt` check that the real playback service answers a replay or a tail it refuses (no query permit, response-source permit or runtime slot, the admission lock held, a failed job allocation) with `CL_ERR_RPC_CAPACITY` within the attempt and gives back what admission took |
 | `Unit_ChronoPlayer_ReplayEventMerge` | 4 | `chrono_player_replay_event_merge_test.cpp` | Merging archive and keeper events without duplicates |
 | `Unit_ChronoPlayer_ArchiveRequestReply`, `..._QueryResponseAgentLifetime` | 7 | `chrono_player_archive_request_reply_test.cpp` | An archive read the reading agent cannot use still answers its query, short, and caps `complete_through` at the replay's start without raising a value already below it; a read that succeeds leaves `complete_through` and `holding_back` as the hot fetch set them; deleting the response agent of one client leaves another client's agent on the same provider id working |
 | `Unit_ChronoPlayer_ArchiveClientId` | 2 | `chrono_player_archive_client_id_test.cpp` | The full 64-bit client id survives the archive |
@@ -186,7 +186,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronologClient_ChronologTimer`, `..._ChronologClockOwnership`, `..._StorytellerEventIndex` | 12 | `chronolog_timer_test.cpp` | Strictly increasing timestamps, also across a clock step back and a reconnect; clock failures refused before a send; exhaustion; the event index |
 | `Unit_ChronologRpc_ClientRpcPolicy`, `..._RpcPolicy`, `..._RpcPolicyContext` | 10 | `rpc_policy_test.cpp` | Loading and validating the client's `RpcPolicy`, and the policy frozen at the first `Connect` |
 | `Unit_ChronologClient_MetadataOperationState`, `..._RpcPolicyContext` | 4 | `metadata_operation_state_test.cpp` | An unconfirmed metadata change blocks conflicting ones until a later answer resolves it |
-| `Unit_ChronologClient_ReplayCallbacks` | 2 | `replay_deadline_test.cpp` | A replay callback is never called after the budget runs out, and closing waits for one already running |
+| `Unit_ChronologClient_ReplayCallbacks`, `..._PlaybackSubmitAck` | 3 | `replay_deadline_test.cpp` | A replay callback is never called after the budget runs out, and closing waits for one already running; the player's answer to a submission maps to success, `CL_ERR_RPC_CAPACITY` or `CL_ERR_NO_PLAYERS` |
 | `Unit_ChronologClient_AppendCompatibility` | 1 | `append_deadline_test.cpp` | A `StoryHandle` subclass written for the old API still gets an acknowledgement and an unconfirmed fallback from `append_event` |
 | `Unit_ChronologClient_PlaybackQueryRpcClientLifetime` | 1 | `playback_query_rpc_client_lifetime_test.cpp` | Deleting a reader's playback route to one player leaves its route to another player on the same provider id working |
 | `Unit_ChronologClient_QueryServiceAddressTest` | 10 | `query_service_address_test.cpp` | The address a reader listens on when the visor is on another host |
@@ -204,7 +204,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
-| `Unit_ChronologRpc_RpcRuntime`, `..._RpcRuntimeOwner` | 47 | `rpc_runtime_test.cpp` | Admitting calls into a fixed set of slots, one deadline per call, keeping unanswered work and its slot, giving slots back (also to back-to-back calls), close and drain |
+| `Unit_ChronologRpc_RpcRuntime`, `..._RpcRuntimeOwner` | 51 | `rpc_runtime_test.cpp` | Admitting calls into a fixed set of slots, one deadline per call, keeping unanswered work and its slot, giving slots back (also to back-to-back calls), close and drain |
 | `Unit_ChronologRpc_RpcDeadline` | 5 | `rpc_deadline_test.cpp` | Deadline arithmetic: the entry time kept, attempts capped, invalid budgets refused, no overflow |
 | `Unit_ChronologLifecycle_LifecycleJoin` | 2 | `lifecycle_record_test.cpp` | A lifecycle step's join survives a caller's expiry |
 
@@ -276,7 +276,7 @@ These need no deployment; each runs its own engines in the test process, over bo
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Integration_ClientMetadataDeadline_` | 52 | `tests/integration/client/client_metadata_deadline_test.cpp` | Connect, disconnect and the metadata calls within `control_ms`: unconfirmed outcomes kept without a retry, capacity, concurrent callers with their own budgets |
-| `Integration_ClientReplayDeadline_` | 40 | `tests/integration/client/client_replay_deadline_test.cpp` | `ReplayStory` within `replay_ms`: admission, the player's answer, bad acknowledgements, callbacks |
+| `Integration_ClientReplayDeadline_` | 42 | `tests/integration/client/client_replay_deadline_test.cpp` | `ReplayStory` within `replay_ms`: admission, the player's answer, bad acknowledgements, callbacks |
 | `Integration_ClientAppendDeadline_` | 38 | `tests/integration/client/client_append_deadline_test.cpp` | Accepted appends within `append_ms`: the event identity on the wire, refusals, late and lost replies, expiry at each stage, clock failures |
 | `Integration_ClientAcquireDeadline_` | 15 | `tests/integration/client/client_acquire_deadline_test.cpp` | `AcquireStory` against ChronoVisor's portal: the confirmed roster, saturation, lost replies |
 | `Integration_ChronologRpcColdLifecycle_` | 10 | `tests/unit/chrono-rpc/rpc_native_cold_lifecycle_probe.cpp` | Starting and retiring native engines: blocked constructors and cleanup, two engines retired in either order |
@@ -313,7 +313,7 @@ These need no deployment; each runs its own engines in the test process, over bo
 | `Communication_Thallium_ClientSendRecvOrRdma` | `tests/communication/thallium_client_test.cpp` | Send/receive and RDMA against that server |
 | `Communication_Thallium_ClientMpi` | `tests/communication/thallium_client_mpi_test.cpp` | The same from MPI ranks |
 | `Communication_Thallium_ProtocolScript` | `tests/communication/thallium_protocol_test.sh` | Each supported Thallium transport |
-| `Communication_RpcClientBulk_*` (24) | `tests/communication/rpc_client_bulk_test.cpp` | The client answering the player: busy and failed answers, callbacks, staged expiry; both transports |
+| `Communication_RpcClientBulk_*` (32) | `tests/communication/rpc_client_bulk_test.cpp` | The client answering the player: busy and failed answers, callbacks, staged expiry; `ReplayStory` and `TailStory` refused by a player at capacity or with its admission lock held; both transports |
 | `Communication_RpcBulkLifetime_*` (22) | `tests/communication/rpc_bulk_lifetime_test.cpp` | A keeper's chunk send: capacity, large chunks, an expired preparation, identity and route of a resend; both transports |
 | `Communication_RpcBulkReceiver_*` (8) | `tests/communication/rpc_bulk_receiver_test.cpp` | The grapher's receiver: busy when its two receive slots are taken, decode and reply errors |
 | `Communication_RpcChunkReceive_*` (8) | `tests/communication/rpc_chunk_receive_test.cpp` | Pulling a chunk in pieces, its checksum, duplicates and pull errors |

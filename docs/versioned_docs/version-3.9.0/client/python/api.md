@@ -182,6 +182,7 @@ Client.ReplayStory(chronicle_name: str,
 - Events are appended to `event_series` (an `EventList` instance that must be created by the caller) in chronological order.
 - Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, or another error code on failure.
 - Returns `-18` (`CL_ERR_PARTIAL_RESULT`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
+- Returns `-24` (`CL_ERR_RPC_CAPACITY`) at once when ChronoPlayer is at capacity: it runs at most two queries at a time, for all its clients. The query was not run; retry after a short delay.
 - When every keeper answered and one of them reports no persisted watermark, this call also returns archived events a restarted keeper had already freed. The status stays `0` unless a reply was truncated or the archive read failed. See [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
 
 ```python
@@ -269,7 +270,7 @@ Client.TailStory(chronicle: str,
   from `FromTime(10)` with a delivery bound of `FromTime(100)` and no events between, `info.next`
   is `FromTime(100)`. A
   status that comes without a reply (not reader mode, not connected, not acquired, no capacity, a
-  failed submission, a timeout) leaves `info.next` at `position`, `info.frontier` 0 and
+  failed submission, a player at capacity, a timeout) leaves `info.next` at `position`, `info.frontier` 0 and
   `info.holding_back` empty.
 - The call can block for the replay budget. The binding releases the GIL around it.
 

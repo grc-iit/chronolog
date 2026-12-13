@@ -38,6 +38,7 @@
 
 namespace chl = chronolog;
 namespace tl = thallium;
+
 namespace chronolog
 {
 struct KeeperHotFetchClientTestAccess
@@ -237,7 +238,7 @@ protected:
         playerEngine =
                 std::make_unique<tl::engine>(std::string(GetParam()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
 
-        playerOwner = std::make_shared<chl::PlaybackRpcOwner>(std::move(playerEngine), chl::RpcTimeoutPolicy{});
+        playerOwner = std::make_shared<chl::PlaybackRpcOwner>(std::move(playerEngine), playerPolicy);
         runtime = std::make_shared<chl::rpc::RpcRuntime>(runtimeCapacity);
         playerOwner->attach(runtime);
         playerOwner->initializeProcedure();
@@ -301,6 +302,7 @@ protected:
     std::unique_ptr<tl::engine> keeperEngine;
     std::unique_ptr<tl::engine> playerEngine;
     unsigned runtimeCapacity = 2;
+    chl::RpcTimeoutPolicy playerPolicy{};
     std::shared_ptr<chl::PlaybackRpcOwner> playerOwner;
     std::shared_ptr<chl::rpc::RpcRuntime> runtime;
     std::unique_ptr<HungKeeper> hungKeeper;
@@ -510,6 +512,7 @@ TEST_P(KeeperHotFetch, QuiescenceRetainsActualEngineProviderAndRejectsNewEntries
 }
 class KeeperHotFetchC6: public KeeperHotFetch
 {
+protected:
     void SetUp() override
     {
         runtimeCapacity = 6;
@@ -565,14 +568,17 @@ TEST_P(KeeperHotFetchC6, ActivationAfterClosureAndActualCallbackStartNoQueryOrHo
                                                                                  0,
                                                                                  1000);
                                                  ++*calls;
-                                                 request.respond(1);
                                              });
     auto endpoint = playerOwner->engine->lookup(static_cast<std::string>(playerOwner->engine->self()));
     auto deadline = chl::rpc::RpcDeadline::after(std::chrono::seconds(1));
     auto attempt = deadline.cappedAttempt(std::chrono::seconds(1));
     ASSERT_TRUE(attempt);
+    // The callback answers the closed query itself: 0, which is no query id.
     int observed = relay.on(endpoint).timed(*attempt);
-    EXPECT_EQ(observed, 1);
+    EXPECT_EQ(observed, 0);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while(!calls->load() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     EXPECT_EQ(calls->load(), 1u);
     EXPECT_FALSE(playerOwner->enter());
     EXPECT_EQ(hungKeeper->active.load(), 0);
@@ -1180,6 +1186,152 @@ TEST_P(PlaybackTail, ReplayLeavesTheTailFieldsAtTheirDefaults)
     EXPECT_EQ(archiveEnd, 1000u); // known_W 0: the replay reads the archive to its end, as before
 }
 
+
+namespace
+{
+// A real PlaybackService on the player engine, asked for query 1 by a client on
+// the keeper engine, as a replay or as a tail. Returns the player's scalar answer; an unanswered request
+// throws tl::timeout.
+uint32_t submitQuery(std::shared_ptr<chl::PlaybackRpcOwner> const& owner,
+                     tl::engine& client,
+                     chl::ServiceId receiver,
+                     bool tail = false)
+{
+    struct Data
+    {
+        chl::StoryChunkIngestionQueue ingestion;
+        chl::PlayerDataStore store{ingestion};
+        chl::ArchiveReadingRequestQueue requests;
+    };
+    auto data = std::make_shared<Data>();
+    owner->dependencies = data;
+    chl::PlaybackService::CreatePlaybackService(owner, 92, data->store, data->requests);
+    auto peer = tl::provider_handle(client.lookup(static_cast<std::string>(owner->engine->self())), 92);
+    if(tail)
+        return client.define("story_tail_request")
+                .on(peer)
+                .timed(std::chrono::seconds(1),
+                       receiver,
+                       chl::PlaybackQueryId{1},
+                       chl::StoryId{kStory},
+                       std::string("chron"),
+                       std::string("story"),
+                       chl::TailPosition::FromStart(),
+                       uint32_t{100});
+    return client.define("story_playback_request")
+            .on(peer)
+            .timed(std::chrono::seconds(1),
+                   receiver,
+                   chl::PlaybackQueryId{1},
+                   chl::StoryId{kStory},
+                   std::string("chron"),
+                   std::string("story"),
+                   uint64_t{0},
+                   uint64_t{1000});
+}
+constexpr uint32_t kRefusedForCapacity = static_cast<uint32_t>(static_cast<int32_t>(chl::CL_ERR_RPC_CAPACITY));
+} // namespace
+// A player that cannot take a query says so at once instead of leaving the
+// client to wait out its replay deadline, and keeps nothing of the query.
+TEST_P(KeeperHotFetchC6, QueryIsRefusedWhenEveryQueryPermitIsTaken)
+{
+    auto first = playerOwner->queryPermits.acquire();
+    auto second = playerOwner->queryPermits.acquire();
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider)), kRefusedForCapacity);
+    EXPECT_EQ(playerOwner->queryPermits.used(), 2u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+    EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+}
+// A tail goes through the same admission and is refused the same way.
+TEST_P(KeeperHotFetchC6, TailIsRefusedWhenEveryQueryPermitIsTaken)
+{
+    auto first = playerOwner->queryPermits.acquire();
+    auto second = playerOwner->queryPermits.acquire();
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider), true), kRefusedForCapacity);
+    EXPECT_EQ(playerOwner->queryPermits.used(), 2u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+    EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+}
+TEST_P(KeeperHotFetchC6, QueryIsRefusedWhenEveryResponseSourcePermitIsTaken)
+{
+    auto first = playerOwner->responseSources.acquire();
+    auto second = playerOwner->responseSources.acquire();
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider)), kRefusedForCapacity);
+    EXPECT_EQ(playerOwner->queryPermits.used(), 0u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 2u);
+    EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+}
+// The runtime cannot allocate the accepted query's job: nothing runs, so the
+// handler itself must answer.
+TEST_P(KeeperHotFetchC6, QueryIsRefusedWhenItsJobCannotBeAllocated)
+{
+    runtime->failNextJobAllocation();
+    uint32_t answer = submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider));
+    EXPECT_FALSE(runtime->jobAllocationFailurePending()) << "the job allocation was not attempted";
+    EXPECT_EQ(answer, kRefusedForCapacity);
+    EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+    EXPECT_EQ(playerOwner->queryPermits.used(), 0u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+}
+// Admission does not wait out the attempt budget (5 s) for a lock another
+// admission holds: the query is refused long before the client stops
+// listening, and nothing is reserved.
+TEST_P(KeeperHotFetchC6, QueryIsRefusedPromptlyWhileTheAdmissionLockIsHeld)
+{
+    std::unique_lock<std::timed_mutex> held(playerOwner->admissionMutex);
+    auto started = std::chrono::steady_clock::now();
+    // submitQuery gives up after 1 s.
+    uint32_t answer = submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider));
+    auto elapsed = std::chrono::steady_clock::now() - started;
+    held.unlock();
+    EXPECT_EQ(answer, kRefusedForCapacity);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_EQ(playerOwner->queryPermits.used(), 0u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+}
+TEST_P(KeeperHotFetchC6, QueryIsRefusedPromptlyWhenEveryRuntimeSlotIsTaken)
+{
+    std::vector<chl::rpc::RpcReservation> slots;
+    for(std::size_t i = 0; i < runtime->capacity(); ++i)
+    {
+        slots.push_back(runtime->reserve(chl::rpc::RpcDeadline::after(std::chrono::seconds(30))));
+        ASSERT_TRUE(slots.back());
+    }
+    auto started = std::chrono::steady_clock::now();
+    uint32_t answer = submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider));
+    auto elapsed = std::chrono::steady_clock::now() - started;
+    slots.clear();
+    EXPECT_EQ(answer, kRefusedForCapacity);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500));
+    EXPECT_EQ(playerOwner->queryPermits.used(), 0u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+    EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+}
+// A player whose attempt budget (5 ms) is far shorter than its client's (1 s):
+// the admission lock wait leaves time to answer, so the client gets the
+// refusal, not a timeout.
+class KeeperHotFetchShortAttempt: public KeeperHotFetchC6
+{
+protected:
+    void SetUp() override
+    {
+        playerPolicy.attempt_ms = 5;
+        KeeperHotFetchC6::SetUp();
+    }
+};
+TEST_P(KeeperHotFetchShortAttempt, QueryIsRefusedWithinAShortAttemptWhileTheAdmissionLockIsHeld)
+{
+    std::unique_lock<std::timed_mutex> held(playerOwner->admissionMutex);
+    uint32_t answer = submitQuery(playerOwner, *keeperEngine, keeperServiceId(kLiveKeeperProvider));
+    held.unlock();
+    EXPECT_EQ(answer, kRefusedForCapacity);
+    EXPECT_EQ(playerOwner->queryPermits.used(), 0u);
+    EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+}
+INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchShortAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchC6, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetch, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackCoverage, ::testing::Values("ofi+sockets", "ofi+tcp"));
