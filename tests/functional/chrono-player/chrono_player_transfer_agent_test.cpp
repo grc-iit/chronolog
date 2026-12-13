@@ -102,7 +102,7 @@ int main()
                   << " eventCount:" << storyChunk.getEventCount() << std::endl;
         std::list<chl::StoryChunk*> listOfChunks;
         listOfChunks.push_back(&storyChunk);
-        transferAgent->addArchivedEventsToQueryResponse(queryId, listOfChunks);
+        transferAgent->addArchivedEventsToQueryResponse(queryId, {}, listOfChunks);
 
         sleep(3);
     }

@@ -168,12 +168,9 @@ public:
                                                          response_);
             if(!agent)
                 return {CL_ERR_RPC_CAPACITY, true, {}};
-            while(!agent->takeReady(query_))
-            {
-                if(operation.deadline().expired())
-                    return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+            response_ = agent->waitReadyOrDiscard(query_, operation.deadline());
+            if(!response_)
+                return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
             auto result = agent->transferOwnedQueryResponse(response_,
                                                             std::move(child_),
                                                             std::move(*sourcePermit_),
@@ -398,7 +395,13 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
         return nullptr;
     if(plan.archiveNeeded)
     {
-        auto request = std::make_unique<ArchiveReadingRequest>(agent, query, chronicle, name, start, plan.archiveEnd);
+        auto request = std::make_unique<ArchiveReadingRequest>(agent,
+                                                               query,
+                                                               chronicle,
+                                                               name,
+                                                               start,
+                                                               plan.archiveEnd,
+                                                               response);
         theArchiveReadingRequestQueue.pushReadingRequest(request.get());
         request.release();
     }
@@ -611,6 +614,7 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
                                                            name,
                                                            plan.start,
                                                            plan.end,
+                                                           response,
                                                            ArchiveReadBound::after(after, max));
     theArchiveReadingRequestQueue.pushReadingRequest(request.get());
     request.release();

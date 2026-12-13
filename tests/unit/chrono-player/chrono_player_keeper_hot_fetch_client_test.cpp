@@ -977,6 +977,7 @@ protected:
                 chunks.push_back(chunk);
             }
             agent->addArchivedEventsToQueryResponse(request->queryId,
+                                                    request->responseIdentity,
                                                     chunks,
                                                     archived.status,
                                                     archived.stop_point ? archived.stop_point : request->endTime);
