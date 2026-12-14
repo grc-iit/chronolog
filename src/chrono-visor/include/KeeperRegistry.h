@@ -231,7 +231,8 @@ public:
                                                   ServiceId&,
                                                   rpc::RpcDeadline const* = nullptr,
                                                   bool* locally_rejected_before_setup = nullptr,
-                                                  std::function<int(RecordingGroupId)> const& before_start = {});
+                                                  std::function<int(RecordingGroupId)> const& before_start = {},
+                                                  StoryIncarnation const& incarnation = {});
     int notifyRecordingGroupOfStoryRecordingStop(StoryId const&, rpc::RpcDeadline const* = nullptr);
     // Sends the stop of a Closing recording to its stopTargets and, once each
     // confirms, removes it from activeStories. CL_SUCCESS or the first failure.

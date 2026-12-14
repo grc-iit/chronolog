@@ -1678,3 +1678,50 @@ TEST(SqliteCatalogStore, FailedMigrationLeavesVersionOne)
               0);
     sqlite3_close(db);
 }
+
+TEST(SqliteCatalogStore, StoryIncarnationSurvivesReopenAndChangesOnRecreate)
+{
+    TempDir dir;
+    auto file = dir.path() / "catalog.sqlite";
+    auto id = chl::storyIdOf("c", "s");
+    chl::StoryIncarnation original;
+    {
+        chl::SqliteCatalogStore store(file.string());
+        ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+        ASSERT_EQ(insertChronicle(store, "c"), chl::CL_SUCCESS);
+        ASSERT_EQ(insertStory(store, "c", "s"), chl::CL_SUCCESS);
+    }
+    // A catalog written before the player tracked story incarnations.
+    rawExec(file,
+            "DROP TRIGGER assign_story_incarnation; DROP TABLE story_incarnations; DROP TABLE story_roster_catalog;");
+    {
+        chl::SqliteCatalogStore store(file.string());
+        ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+        ASSERT_EQ(store.storyIncarnation(id, original), chl::CL_SUCCESS);
+        ASSERT_GT(original.number, 0u);
+        ASSERT_FALSE(original.catalog.empty());
+    }
+    chl::SqliteCatalogStore store(file.string());
+    ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+    auto snapshot = loadOrFail(store);
+    ASSERT_EQ(snapshot.stories.size(), 1u);
+    EXPECT_EQ(snapshot.stories.front().incarnation.number, original.number);
+    EXPECT_EQ(snapshot.stories.front().incarnation.catalog, original.catalog);
+    EXPECT_GT(snapshot.stories.front().incarnation.visorRun, original.visorRun);
+    ASSERT_EQ(store.deleteStory(id), chl::CL_SUCCESS);
+    ASSERT_EQ(insertStory(store, "c", "s"), chl::CL_SUCCESS);
+    chl::StoryIncarnation recreated;
+    ASSERT_EQ(store.storyIncarnation(id, recreated), chl::CL_SUCCESS);
+    EXPECT_GT(recreated.number, original.number);
+    EXPECT_EQ(recreated.catalog, original.catalog);
+    EXPECT_EQ(recreated.visorRun, snapshot.stories.front().incarnation.visorRun);
+
+    chl::SqliteCatalogStore replacement((dir.path() / "replacement.sqlite").string());
+    ASSERT_EQ(replacement.open(), chl::CL_SUCCESS);
+    ASSERT_EQ(insertChronicle(replacement, "c"), chl::CL_SUCCESS);
+    ASSERT_EQ(insertStory(replacement, "c", "s"), chl::CL_SUCCESS);
+    chl::StoryIncarnation afterLoss;
+    ASSERT_EQ(replacement.storyIncarnation(id, afterLoss), chl::CL_SUCCESS);
+    EXPECT_NE(afterLoss.catalog, original.catalog);
+    EXPECT_EQ(afterLoss.number, 1u);
+}

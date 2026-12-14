@@ -91,6 +91,8 @@ endif()
 set(PUBLIC_HEADER_FILES
     include/chronolog_client.h
     include/chronolog_types.h
+    include/EventOrder.h
+    include/HoldingBack.h
     include/ClientConfiguration.h
     include/RpcPolicy.h
     include/client_errcode.h

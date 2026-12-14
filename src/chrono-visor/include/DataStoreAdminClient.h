@@ -38,8 +38,14 @@ public:
                 reply = native.callable().timed(*attempt, args.chronicle, args.story, args.id, args.start);
                 break;
             case AdminAction::StartPlayer:
-                reply = native.callable()
-                                .timed(*attempt, args.chronicle, args.story, args.id, args.start, args.keepers);
+                reply = native.callable().timed(*attempt,
+                                                args.chronicle,
+                                                args.story,
+                                                args.id,
+                                                args.start,
+                                                args.keepers,
+                                                args.incarnation,
+                                                args.rosterGeneration);
                 break;
             case AdminAction::Stop:
                 reply = native.callable().timed(*attempt, args.id);

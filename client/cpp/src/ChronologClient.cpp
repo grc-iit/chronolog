@@ -83,6 +83,18 @@ int chronolog::Client::ReplayStory(std::string const& chronicle_name,
                                    std::string const& story_name,
                                    uint64_t start_time,
                                    uint64_t end_time,
+                                   std::vector<chronolog::Event>& event_series,
+                                   chronolog::ReplayInfo& info)
+{
+    auto started = chronolog::rpc::RpcDeadline::Clock::now();
+    return chronologClientImpl
+            ->replay_story(chronicle_name, story_name, start_time, end_time, event_series, info, started);
+}
+
+int chronolog::Client::ReplayStory(std::string const& chronicle_name,
+                                   std::string const& story_name,
+                                   uint64_t start_time,
+                                   uint64_t end_time,
                                    chronolog::Client::EventCallback callback)
 {
     auto started = chronolog::rpc::RpcDeadline::Clock::now();

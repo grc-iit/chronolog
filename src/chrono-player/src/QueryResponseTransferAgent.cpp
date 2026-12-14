@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <QueryResponseTransferAgent.h>
 #include <ReplayEventMerge.h>
 #include <private/RpcBulkSerialization.h>
@@ -5,10 +6,11 @@ namespace chronolog
 {
 int QueryResponseAgent::stashOwnedQueryResponse(ClientQueryId query,
                                                 std::shared_ptr<PlaybackQueryResponse> const& response,
-                                                bool ready)
+                                                bool ready,
+                                                chrono_time start)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return queries_.emplace(query, Record{ready, response}).second ? CL_SUCCESS : CL_ERR_RPC_CAPACITY;
+    return queries_.emplace(query, Record{ready, response, start}).second ? CL_SUCCESS : CL_ERR_RPC_CAPACITY;
 }
 std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(ClientQueryId query)
 {
@@ -32,7 +34,11 @@ int QueryResponseAgent::addArchivedEventsToQueryResponse(ClientQueryId const& qu
         return CL_ERR_UNKNOWN;
     auto& response = *found->second.response;
     if(status != CL_SUCCESS)
+    {
         response.complete = false;
+        response.complete_through = std::min(response.complete_through, found->second.start);
+        response.holding_back.push_back(HoldingBack{std::string(), HoldingBackReason::ARCHIVE_UNREADABLE});
+    }
     if(!archived.empty())
         response.events = mergeReplayEvents(std::move(archived), std::move(response.events));
     found->second.ready = true;

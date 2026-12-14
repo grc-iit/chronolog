@@ -1,6 +1,6 @@
 // Client side of tests/integration/keeper_wal_crash_test.sh,
-// keeper_restart_held_test.sh, ingest_window_test.sh and
-// ingest_frontier_test.sh: writes events
+// keeper_restart_held_test.sh, ingest_window_test.sh,
+// ingest_frontier_test.sh and tail_gapfree_test.sh: writes events
 // durable or accepted and prints the identity of each one the keeper
 // acknowledged, or replays a story and prints the identity of every event it
 // returns, so the script can compare the two.
@@ -22,6 +22,14 @@
 //       acquires the story, replays its whole range, releases it, and prints
 //       "<time> <client id> <index>" per returned event, then
 //       REPLAY_STATUS <CL_...> and REPLAY_COUNT <n>.
+//   --replay-info [--range-start <ns>] [--range-end <ns>]
+//       acquires the story, calls ReplayStory(..., events, info) and then the
+//       old vector overload ReplayStory(..., old_events) for the same range
+//       (default [1, 2000000000000000000)), releases it, and prints one JSON
+//       line with status, info_status, complete_through, holding_back (keeper
+//       and reason name), events, info_returned_ns (the wall clock right after
+//       the first call returned; 0 when it was not made), old_status and
+//       old_events (each event as [time, client_id, index]).
 //   --loop --stop-file <path> --release-file <path>
 //       acquires the story and prints ACQUIRED <CL_...>, then logs an event
 //       every --interval-ms (default 200) until <stop file> exists, odd calls
@@ -89,6 +97,7 @@
 // Usage: durable_probe --config <client conf> --chronicle <name> --story <name>
 //                      (--write <n> --mode durable|accepted [--bytes <n>] |
 //                       --replay |
+//                       --replay-info [--range-start <ns>] [--range-end <ns>] |
 //                       --loop --stop-file <path> --release-file <path>
 //                       [--interval-ms <ms>] [--timeout-ms <ms>] [--attempts <n>] |
 //                       (--retry-file <path> | --direct-write) --keeper-protocol <p>
@@ -147,6 +156,7 @@ void usage(char const* name)
                  " (--config <client conf> --write <n> --mode durable|accepted [--bytes <n>]"
                  " [--timeout-ms <ms>] [--attempts <n>] |"
                  " --config <client conf> --replay |"
+                 " --config <client conf> --replay-info [--range-start <ns>] [--range-end <ns>] |"
                  " --config <client conf> --loop --stop-file <path> --release-file <path>"
                  " [--interval-ms <ms>] [--timeout-ms <ms>] [--attempts <n>] |"
                  " --retry-file <path> --keeper-protocol <p> --keeper-ip <ip>"
@@ -537,6 +547,112 @@ int fetch_watch(std::string const& chronicle,
     return EXIT_SUCCESS;
 }
 
+std::string json_escape(std::string const& text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for(unsigned char const ch: text)
+    {
+        switch(ch)
+        {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if(ch < 0x20)
+                {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                    out += buf;
+                }
+                else
+                {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void append_event_identities_json(std::string& out, std::vector<chronolog::Event> const& events)
+{
+    out.push_back('[');
+    for(std::size_t i = 0; i < events.size(); ++i)
+    {
+        if(i > 0)
+        {
+            out.push_back(',');
+        }
+        out.push_back('[');
+        out += std::to_string(events[i].time());
+        out.push_back(',');
+        out += std::to_string(events[i].client_id());
+        out.push_back(',');
+        out += std::to_string(events[i].index());
+        out.push_back(']');
+    }
+    out.push_back(']');
+}
+
+void print_replay_info_json(int status,
+                            chronolog::ReplayInfo const& info,
+                            std::vector<chronolog::Event> const& info_events,
+                            uint64_t info_returned_ns,
+                            int old_status,
+                            std::vector<chronolog::Event> const& old_events)
+{
+    std::string out;
+    out.reserve(256 + (info_events.size() + old_events.size()) * 32);
+    out += "{\"status\":\"";
+    out += json_escape(chronolog::to_string_client(status));
+    out += "\",\"info_status\":\"";
+    out += json_escape(chronolog::to_string_client(info.status));
+    out += "\",\"complete_through\":";
+    out += std::to_string(info.complete_through);
+    out += ",\"holding_back\":[";
+    for(std::size_t i = 0; i < info.holding_back.size(); ++i)
+    {
+        if(i > 0)
+        {
+            out.push_back(',');
+        }
+        out += "{\"keeper\":\"";
+        out += json_escape(info.holding_back[i].keeper);
+        out += "\",\"reason\":\"";
+        out += json_escape(chronolog::holdingBackReasonName(info.holding_back[i].reason));
+        out += "\"}";
+    }
+    out += "],\"events\":";
+    append_event_identities_json(out, info_events);
+    out += ",\"info_returned_ns\":";
+    out += std::to_string(info_returned_ns);
+    out += ",\"old_status\":\"";
+    out += json_escape(chronolog::to_string_client(old_status));
+    out += "\",\"old_events\":";
+    append_event_identities_json(out, old_events);
+    out += "}\n";
+    std::cout << out << std::flush;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -558,6 +674,7 @@ int main(int argc, char** argv)
     long keeper_port = -1;
     long keeper_provider = -1;
     bool replay = false;
+    bool replay_info = false;
     bool loop = false;
     bool direct = false;
     bool timeout_given = false;
@@ -577,6 +694,8 @@ int main(int argc, char** argv)
     bool watch = false;
     unsigned long long range_start = 0;
     unsigned long long range_end = 0;
+    bool range_start_given = false;
+    bool range_end_given = false;
     unsigned long long until_ns = 0;
     bool until_given = false;
     long delay_max_ms = 0;
@@ -610,6 +729,7 @@ int main(int argc, char** argv)
                                     {"range-end", required_argument, nullptr, 1007},
                                     {"until-ns", required_argument, nullptr, 1008},
                                     {"delay-max-ms", required_argument, nullptr, 1009},
+                                    {"replay-info", no_argument, nullptr, 1010},
                                     {nullptr, 0, nullptr, 0}};
     int opt;
     while((opt = getopt_long(argc, argv, "c:", long_options, nullptr)) != -1)
@@ -700,10 +820,12 @@ int main(int argc, char** argv)
             case 1006:
                 bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
                 range_start = parsed_u;
+                range_start_given = true;
                 break;
             case 1007:
                 bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
                 range_end = parsed_u;
+                range_end_given = true;
                 break;
             case 1008:
                 bad_number |= !parse_unsigned(optarg, UINT64_MAX, parsed_u);
@@ -715,6 +837,9 @@ int main(int argc, char** argv)
                 delay_max_ms = static_cast<long>(parsed);
                 delay_given = true;
                 break;
+            case 1010:
+                replay_info = true;
+                break;
             default:
                 usage(argv[0]);
                 return EXIT_FAILURE;
@@ -725,8 +850,11 @@ int main(int argc, char** argv)
     bool const send = (send_count >= 0);
     bool const keeper_given = !keeper_protocol.empty() && !keeper_ip.empty() && keeper_port > 0 &&
                               keeper_port <= 65535 && keeper_provider >= 0 && keeper_provider <= 65535;
+    unsigned long long const replay_info_start = range_start_given ? range_start : 1ULL;
+    unsigned long long const replay_info_end = range_end_given ? range_end : 2000000000000000000ULL;
     if(chronicle_name.empty() || story_name.empty() ||
-       (int(write) + int(replay) + int(loop) + int(retry) + int(direct) + int(send) + int(watch)) != 1 ||
+       (int(write) + int(replay) + int(replay_info) + int(loop) + int(retry) + int(direct) + int(send) + int(watch)) !=
+               1 ||
        (write && ((mode != "durable" && mode != "accepted") || payload_bytes < 0)) ||
        (loop && (stop_file.empty() || release_file.empty() || interval_ms < 0 || timeout_ms <= 0 || attempts <= 0)) ||
        bad_number ||
@@ -734,7 +862,7 @@ int main(int argc, char** argv)
                  (until_given && (until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs)) ||
                  static_cast<unsigned long long>(first_index) + static_cast<unsigned long long>(send_count) >
                          static_cast<unsigned long long>(UINT32_MAX) + 1)) ||
-       (delay_given && !send) ||
+       (delay_given && !send) || (replay_info && replay_info_end <= replay_info_start) ||
        (watch &&
         (range_end <= range_start || until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs || bad_interval)) ||
        ((retry || direct || send || watch) && !keeper_given))
@@ -827,7 +955,16 @@ int main(int argc, char** argv)
     int ret = client.Connect();
     if(ret != chronolog::CL_SUCCESS)
     {
-        std::cout << status_key << chronolog::to_string_client(ret) << std::endl;
+        if(replay_info)
+        {
+            chronolog::ReplayInfo failed_info;
+            failed_info.status = ret;
+            print_replay_info_json(ret, failed_info, {}, 0, ret, {});
+        }
+        else
+        {
+            std::cout << status_key << chronolog::to_string_client(ret) << std::endl;
+        }
         return EXIT_FAILURE;
     }
 
@@ -841,7 +978,16 @@ int main(int argc, char** argv)
     }
     if(acquire_result.first != chronolog::CL_SUCCESS)
     {
-        std::cout << status_key << chronolog::to_string_client(acquire_result.first) << std::endl;
+        if(replay_info)
+        {
+            chronolog::ReplayInfo failed_info;
+            failed_info.status = acquire_result.first;
+            print_replay_info_json(acquire_result.first, failed_info, {}, 0, acquire_result.first, {});
+        }
+        else
+        {
+            std::cout << status_key << chronolog::to_string_client(acquire_result.first) << std::endl;
+        }
         client.Disconnect();
         return EXIT_FAILURE;
     }
@@ -877,6 +1023,21 @@ int main(int argc, char** argv)
         client.ReleaseStory(chronicle_name, story_name);
         client.Disconnect();
         return (ret == chronolog::CL_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
+    if(replay_info)
+    {
+        std::vector<chronolog::Event> info_events;
+        chronolog::ReplayInfo info;
+        ret = client.ReplayStory(chronicle_name, story_name, replay_info_start, replay_info_end, info_events, info);
+        uint64_t const info_returned_ns = wall_clock_ns();
+        std::vector<chronolog::Event> old_events;
+        int const old_ret =
+                client.ReplayStory(chronicle_name, story_name, replay_info_start, replay_info_end, old_events);
+        print_replay_info_json(ret, info, info_events, info_returned_ns, old_ret, old_events);
+        client.ReleaseStory(chronicle_name, story_name);
+        client.Disconnect();
+        return (ret == chronolog::CL_SUCCESS && old_ret == chronolog::CL_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     chronolog::LogEventOptions options;
