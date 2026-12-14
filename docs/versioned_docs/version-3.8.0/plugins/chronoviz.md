@@ -101,7 +101,7 @@ When adding or editing the ChronoLog data source inside Grafana, the only requir
 3. Configure the query fields:
    - **Mode**:
      - **Replay (Default)**: Range read over the dashboard time range (`Client.ReplayStory`), served from the HDF5 archive plus the keepers' most recent events.
-     - **Tail (Playback)**: High-speed tail read of the most recent $N$ events directly from ChronoKeeper memory (`StoryHandle.playback`). The dashboard time range is ignored.
+     - **Tail (Playback)**: High-speed playback of the most recent $N$ events directly from ChronoKeeper memory (`StoryHandle.playback`). The dashboard time range is ignored.
    - **Last N**: In Tail mode, specify how many most-recent events to fetch (default: `100`).
    - **Chronicle Name** — the chronicle to query.
    - **Story Name** — the story within the chronicle.
@@ -137,7 +137,7 @@ The Python backend exposes the following REST endpoints:
 | `/acquire` | POST | Acquire a story handle |
 | `/release` | POST | Release a story handle |
 | `/query` | POST | Query archived events over a time range (Replay mode) |
-| `/playback` | POST | Tail-read the most recent $N$ events directly from keeper memory (Playback mode) |
+| `/playback` | POST | Play back the most recent $N$ events directly from keeper memory (Playback mode) |
 
 
 ## Troubleshooting

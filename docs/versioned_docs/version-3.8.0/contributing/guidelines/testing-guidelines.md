@@ -15,7 +15,7 @@ Every new feature and bug fix should include tests. ChronoLog uses **Google Test
 | Functional | `tests/functional/` | One component's real code paths, such as file deletion | No |
 | Integration | `tests/integration/<scope>/` | Two or more components talking to each other | Yes |
 | Integration scripts | `tests/integration/*.sh` | Scenarios across keepers, graphers and players; each deploys and stops its own daemons | No (they start one) |
-| End-to-end | `tests/end-to-end/` | Client APIs against a deployment: tail read, destroy, data integrity | Yes |
+| End-to-end | `tests/end-to-end/` | Client APIs against a deployment: playback, destroy, data integrity | Yes |
 | Distributed | `tests/distributed/` | The NFS pass that the distributed pipeline runs, and the visor kill and restart of `docker/local_distributed_ci.sh --visor-restart` | The NFS pass by the pipeline; the visor restart only locally |
 | Communication | `tests/communication/` | Thallium RPC and MPI | Yes |
 | Overhead | `tests/overhead/` | Clock and lock costs | No |
@@ -49,7 +49,7 @@ set_target_properties(story_group_selection_test PROPERTIES OUTPUT_NAME chronolo
 gtest_discover_tests(story_group_selection_test TEST_PREFIX "Unit_ChronoVisor_")
 ```
 
-A binary with its own `main()` is not a GTest binary: register it with a plain `add_test()`. `gtest_discover_tests` runs the binary at build time to list its tests, so a custom `main()` would run the whole program during the build. A `main()` that only calls `InitGoogleTest()` and `RUN_ALL_TESTS()`, unless an environment variable that the test itself sets asks for something else, is still a GTest binary: `client_durable_send_test.cpp` starts its fake keepers this way, as child processes of the test.
+A binary with its own `main()` is not a GTest binary: register it with a plain `add_test()`. `gtest_discover_tests` runs the binary at build time to list its tests, so a custom `main()` would run the whole program during the build. A `main()` that only calls `InitGoogleTest()` and `RUN_ALL_TESTS()`, unless an environment variable that the test itself sets asks for something else, is still a GTest binary; a test can start helper processes, such as fake keepers, this way.
 
 ### Best Practices
 
