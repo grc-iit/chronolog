@@ -5,7 +5,7 @@ title: "Overview"
 
 # CLI Tool Overview
 
-`chrono-client-cli` is the command-line tool for interacting with a running ChronoLog deployment. It is installed as `tools/cli/chrono-client-cli` in the ChronoLog installation directory. It lets you create and destroy Chronicles, acquire and release Stories, write Events, tail-read the most recent Events from ChronoKeeper memory, and replay events from the archive — all without writing application code.
+`chrono-client-cli` is the command-line tool for interacting with a running ChronoLog deployment. It is installed as `tools/cli/chrono-client-cli` in the ChronoLog installation directory. It lets you create and destroy Chronicles, acquire and release Stories, write Events, play back the most recent Events from ChronoKeeper memory, and replay events from the archive — all without writing application code.
 
 ## Invocation
 
@@ -32,7 +32,7 @@ A `chrono-client-cli` from ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer 
 - **Chronicles** — create, list, and destroy named Chronicle containers
 - **Stories** — acquire (open), release, list, and destroy Stories within a Chronicle
 - **Events** — write string-payload Events into an acquired Story
-- **Tail read** — play back the most recent $N$ Events of the acquired Story directly from ChronoKeeper memory (`-p`); works in writer-only mode
+- **Playback** — play back the most recent $N$ Events of the acquired Story directly from ChronoKeeper memory (`-p`); works in writer-only mode
 - **Replay** — read events back from a Story over a time range (requires WRITER + READER mode in the config)
 
 See [API Reference](./api) for the full command reference and [Examples](./examples) for walkthroughs.

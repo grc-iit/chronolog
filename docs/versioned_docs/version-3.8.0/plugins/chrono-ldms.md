@@ -148,7 +148,7 @@ The ChronoLog client is a process-wide singleton whose endpoint is fixed when it
 
 Stored samples are ordinary ChronoLog events, so both read paths apply:
 
-- **Tail read** — `StoryHandle::playback()` returns the last *N* events straight from ChronoKeeper memory, in milliseconds. This is the path for live monitoring and alerting. See [On-Demand Tail Read](../user-guide/architecture/on-demand-tail-read.md).
+- **Playback** — `StoryHandle::playback()` returns the last *N* events straight from ChronoKeeper memory, in milliseconds. This is the path for live monitoring and alerting. See [On-Demand Playback](../user-guide/architecture/on-demand-tail-read.md).
 - **Archive read** — `Client::ReplayStory()` replays a time range via the player, from the HDF5 archive plus the keepers' not-yet-persisted events, for batch analytics and reporting.
 
 [ChronoViz](./chronoviz.md) exposes both to Grafana, so an LDMS-fed chronicle can be explored in a dashboard without any export step.

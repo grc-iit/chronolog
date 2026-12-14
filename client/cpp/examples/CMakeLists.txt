@@ -51,7 +51,7 @@ set_target_properties(client_lib_reader_example PROPERTIES
     SKIP_BUILD_RPATH TRUE
 )
 
-# Tail reader example (playback() keeper-tail read)
+# Playback example (playback(): the last n events in keeper memory, not a tail)
 add_executable(client_lib_tail_reader_example
     client_lib_tail_reader_example.cpp
 )

@@ -217,5 +217,6 @@ Tiering policy can be set per-Chronicle (`normal`, `hot`, or `cold`) to bias tow
 
 - **Component deep-dives:** [ChronoVisor](./chronovisor.md) | [ChronoKeeper](./chronokeeper.md) | [ChronoGrapher](./chronographer.md) | [ChronoPlayer](./chronoplayer.md)
 - **Durability:** [Durable Chunk Retention](./durable-retention.md) | [Keeper WAL and Durable Writes](./keeper-wal.md)
-- **Tail Reads:** [On-Demand Tail Read Architecture](./on-demand-tail-read.md)
+- **Playback:** [On-Demand Playback Architecture](./on-demand-tail-read.md)
+- **Story tail:** [Tail reads](./chronoplayer.md#tail-reads)
 - **Data Model:** [Overview](../data-model/overview.md)

@@ -255,9 +255,9 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
 | Component                       | Description                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ---------------------------------| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **Keeper Data Store**           | The main ChronoKeeper module. A collection of Story pipelines for all actively recorded Stories in the Recording Group. Instantiates a Story pipeline when ChronoKeeper receives a StartStoryRecording notification and dismantles it after StopStoryRecording. Sequencing threads are responsible for ordering ingested log events and grouping them into time-range bound StoryChunks. (See ChronoLog Story Pipeline Data Model for reference.) |
-| **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), refuses events outside the [ingest window](#ingest-window), serves on-demand tail reads directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`), each reply with the keeper's [sealed frontier](#sealed-frontier). |
-| **Keeper Durable Writer (`KeeperDurableWriter`)** | Answers `record_event_durable`. It checks that the story id matches the chronicle and story names, refuses an event outside the [ingest window](#ingest-window), refuses the write with `CL_ERR_DURABILITY_FULL` above `durable_cap_mb` of chunks ChronoGrapher has not confirmed, appends the event to the WAL, and answers `CL_SUCCESS` only after the WAL's sync; then it passes the event to the Ingestion Queue. A retry of an event the WAL already holds gets the first attempt's answer. See [Keeper WAL](./keeper-wal.md). |
-| **Keeper WAL (`KeeperWal`)** | The write-ahead log, used only when `WAL.enabled` is set. It writes every durable event queued while the previous `fdatasync` ran as one group to pre-zeroed segments on a local drive, and answers the whole group after the sync. The retention store tells it when a chunk is confirmed, and a segment is deleted once none of its events are pending. At startup the keeper recovers the WAL and replays its events into sealed chunks before it takes requests. See [Keeper WAL](./keeper-wal.md). |
+| **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), checks new events against the [ingest window](#ingest-window), serves on-demand playback directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`), each reply with the keeper's [sealed frontier](#sealed-frontier). |
+| **Keeper Durable Writer (`KeeperDurableWriter`)** | Answers `record_event_durable`. It checks that the story id matches the chronicle and story names, checks new events against the [ingest window](#ingest-window), refuses the write with `CL_ERR_DURABILITY_FULL` above `durable_cap_mb` of chunks ChronoGrapher has not confirmed, appends the event to the WAL, and answers `CL_SUCCESS` only after the WAL's sync; then it passes the event to the Ingestion Queue. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). A retry that arrives while an earlier attempt is in progress waits for it and gets that attempt's answer, which can be a refusal. See [WAL release](./keeper-wal.md#release). |
+| **Keeper WAL (`KeeperWal`)** | The write-ahead log, used only when `WAL.enabled` is set. It writes every durable event queued while the previous `fdatasync` ran as one group to pre-zeroed segments on a local drive, and answers the whole group after the sync. The retention store tells it when a chunk is confirmed, and a segment can be deleted once the WAL has released every event in it. At startup the keeper recovers the WAL and replays its events into sealed chunks before it takes requests. See [Keeper WAL](./keeper-wal.md). |
 | **Keeper Chunk Retention Store (`KeeperChunkRetentionStore`)** | Owns every sealed StoryChunk until ChronoGrapher confirms it is written to HDF5, and indexes the most recent sealed events per story to serve `playback(N)` from memory with no payload copy. See [Durable Chunk Retention](./durable-retention.md). |
 | **Ingestion Queue**             | A collection of IngestionHandles for actively recorded stories the ChronoKeeper is expecting events for. Receives log events from the Keeper Recording Service and attributes them to the appropriate Story Ingestion Handles. Also recovers late orphaned events for retired stories before archival.                                                                                                                                            |
 | **StoryChunk Extraction Queue** | A mutex-protected deque of StoryChunk pointers, serving as the communication boundary between the Chunk Retention Store and the ExtractionModule. |
@@ -278,17 +278,29 @@ keeper records:
   clock-derived floor: the keeper's clock minus `ingest_late_bound_secs` (5 s), or 0 if the clock
   reads less. Each window check does that before it compares the timestamp; between updates the
   floor can lag the clock-derived floor. A keeper clock that steps back does not move the floor back,
-  so the floor can then be above the clock-derived floor. An event older than the floor is refused with `CL_ERR_EVENT_TOO_LATE` (-14).
+  so the floor can then be above the clock-derived floor. A write with a new event identity
+  older than the floor gets `CL_ERR_EVENT_TOO_LATE` (-14).
 - **Early bound.** An event more than `ingest_early_bound_secs` (30 s) ahead of the keeper's clock is
   refused with `CL_ERR_EVENT_TOO_EARLY` (-15).
 
 The check covers accepted and durable writes, also for a story the keeper has no pipeline for yet. A
 refused attempt stores nothing: not in a chunk and not in the WAL. (An earlier attempt of a retried
 durable write may still be stored.) See
-[the error codes](../../client/cpp/error-codes.md#ingest-window-codes) for what the client does. A
-durable retry of an event the keeper's WAL already holds is answered from the WAL before the window is
-checked. Events read back from the WAL after a restart are not checked again. A running keeper holds
-the floor in memory. With the WAL on in `reject` mode, it also saves a
+[the error codes](../../client/cpp/error-codes.md#ingest-window-codes) for what the client does.
+
+The keeper checks for a durable retry before checking the window. A durable retry gets
+`CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced
+and not yet released). A retry that arrives while an earlier attempt is in progress waits for
+it and gets that attempt's answer, which can be a refusal. The identity is the story ID,
+timestamp, client ID and event index.
+
+The WAL releases the event when its chunk is confirmed (archived by the grapher or extracted
+by a keeper that has no grapher), when the pipeline discards the event or its chunk, or when
+the story is destroyed. See [WAL release](./keeper-wal.md#release).
+
+The keeper does not check the window again for events it reads from the WAL after a restart.
+
+A running keeper holds the floor in memory. With the WAL on in `reject` mode, it also saves a
 [floor reservation](./keeper-wal.md#floor-reservation), and a keeper restarted with a valid one starts
 the floor at the higher of the reservation and the clock-derived floor. Otherwise a restarted keeper
 starts the floor at the clock-derived floor again.
@@ -363,7 +375,8 @@ now refused with an error, and chunks seal about 10 s sooner.
 With each reply to a replay range fetch (`story_range_fetch`), a keeper returns `final_below`, its
 **sealed frontier** for the story: a time up to which the keeper's answer is final. With it comes
 `frontier_state`, which says whether the value is a claim and, when it is not, why. ChronoPlayer
-receives both and does not use them yet.
+uses both to decide `complete_through` for a replay, and how far a tail can go; see
+[Range reads](./chronoplayer.md#range-reads) and [Tail reads](./chronoplayer.md#tail-reads).
 
 ### What it promises
 
@@ -474,12 +487,12 @@ rising at that reservation. With the WAL off there is no such limit once the res
 
 ---
 
-## On-Demand Tail Reading
+## On-Demand Playback
 
-In ChronoLog 3.1+, ChronoKeeper directly serves tail-read queries from client applications (`StoryHandle::playback`):
+In ChronoLog 3.1+, ChronoKeeper directly serves playback queries from client applications (`StoryHandle::playback`):
 
 1. **`tail_get_sequences(story_id, n)`**: Returns up to $n$ newest `EventSequence` keys for a story held in keeper memory.
 2. **`tail_get_events(story_id, seqs)`**: Returns the full `LogEvent` payloads for the specific sequences requested by the client after client-side global merging.
 
-For full architectural details on zero-copy indexing, capacity bounds, and live unsealed reads, see [On-Demand Tail Read Architecture](./on-demand-tail-read.md). How sealed chunks are kept until they are persisted is described in [Durable Chunk Retention](./durable-retention.md).
+`playback` returns the last $N$ events in keeper memory, with no resume position and no completeness claim. A reader that follows a story as it grows uses the story tail through ChronoPlayer instead; see [Tail reads](./chronoplayer.md#tail-reads). For full architectural details on zero-copy indexing, capacity bounds, and live unsealed reads, see [On-Demand Playback Architecture](./on-demand-tail-read.md). How sealed chunks are kept until they are persisted is described in [Durable Chunk Retention](./durable-retention.md).
 

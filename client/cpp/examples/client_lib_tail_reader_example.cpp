@@ -9,10 +9,12 @@
 #include <chrono_monitor.h>
 #include <cmd_arg_parse.h>
 
-// This example demonstrates the tail-read API: StoryHandle::playback(n, events)
-// returns the most recent `n` events of a story directly from the keepers'
-// in-memory tail (sealed-but-not-yet-archived chunks), without going through
-// the player/archive path used by Client::ReplayStory().
+// This example demonstrates StoryHandle::playback(n, events): it returns the
+// most recent `n` events of a story directly from the keepers' memory
+// (sealed-but-not-yet-archived chunks), without going through the
+// player/archive path used by Client::ReplayStory(). It has no resume
+// position and makes no completeness claim, so it is not a tail: to read
+// every event of a story once, in order, use Client::TailStory or StoryTail.
 //
 // Two things to know about playback():
 //   1. It is a writer-mode API. It talks to the keeper recording service, so a
