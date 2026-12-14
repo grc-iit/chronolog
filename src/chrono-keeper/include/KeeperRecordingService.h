@@ -17,7 +17,9 @@
 #include <KeeperIdCard.h>
 #include <chronolog_types.h>
 #include <HotRangeResponse.h>
+#include <TailPosition.h>
 
+#include "AdmissionWindow.h"
 #include "IngestionQueue.h"
 #include "KeeperChunkRetentionStore.h"
 
@@ -31,6 +33,21 @@ namespace chronolog
 // write is answered CL_ERR_DURABILITY_UNAVAILABLE.
 using DurableWriteFunction = std::function<int(ChronicleName const&, StoryName const&, LogEvent const&)>;
 
+// Test-only: called by record_event with an admitted event's ticket held,
+// right before ingestLogEvent queues it. It can observe the event and hold
+// the handler; it cannot replace the enqueue. Empty in the keeper.
+// It must not throw: the handler would then send no answer.
+using BeforeEnqueueObserver = std::function<void(LogEvent const&)>;
+
+// Samples the keeper's sealed frontier for a story and says which case gave
+// it: KeeperDataStore::sealedFrontier in the keeper. Passed as a function so
+// this header, and a test that runs the service, need not pull in the data
+// store. story_range_fetch sends the value as final_below and the case as
+// frontier_state, whether or not the reply is truncated; HotRangeResponse.h
+// says what each claims. Empty: final_below = 0 with FrontierState::NONE (no
+// claim).
+using SealedFrontierFunction = std::function<SealedFrontier(StoryId)>;
+
 class KeeperRecordingService: public tl::provider<KeeperRecordingService>
 {
 public:
@@ -39,13 +56,19 @@ public:
                                                                 uint16_t service_provider_id,
                                                                 IngestionQueue& ingestion_queue,
                                                                 KeeperChunkRetentionStore& tail_store,
-                                                                DurableWriteFunction durable_write = {})
+                                                                AdmissionWindow& admission_window,
+                                                                DurableWriteFunction durable_write = {},
+                                                                BeforeEnqueueObserver before_enqueue = {},
+                                                                SealedFrontierFunction sealed_frontier = {})
     {
         auto* service = new KeeperRecordingService(tl_engine,
                                                    service_provider_id,
                                                    ingestion_queue,
                                                    tail_store,
-                                                   std::move(durable_write));
+                                                   admission_window,
+                                                   std::move(durable_write),
+                                                   std::move(before_enqueue),
+                                                   std::move(sealed_frontier));
         service->legacy_ = true;
         service->registerProcedures();
         tl_engine.push_finalize_callback(service, [service] { delete service; });
@@ -56,12 +79,21 @@ public:
                                                                 uint16_t provider,
                                                                 IngestionQueue& queue,
                                                                 KeeperChunkRetentionStore& store,
-                                                                DurableWriteFunction durable_write = {})
+                                                                AdmissionWindow& window,
+                                                                DurableWriteFunction durable_write = {},
+                                                                BeforeEnqueueObserver before_enqueue = {},
+                                                                SealedFrontierFunction sealed_frontier = {})
     {
         if(!owner || !owner->engine || owner->provider)
             return nullptr;
-        auto service = std::shared_ptr<KeeperRecordingService>(
-                new KeeperRecordingService(*owner->engine, provider, queue, store, std::move(durable_write)));
+        auto service = std::shared_ptr<KeeperRecordingService>(new KeeperRecordingService(*owner->engine,
+                                                                                          provider,
+                                                                                          queue,
+                                                                                          store,
+                                                                                          window,
+                                                                                          std::move(durable_write),
+                                                                                          std::move(before_enqueue),
+                                                                                          std::move(sealed_frontier)));
         service->owner_ = owner;
         service->owned_ = true;
         owner->provider = service;
@@ -96,10 +128,30 @@ public:
                   log_event.getClientId(),
                   log_event.index(),
                   log_event.getRecord());
-        if(owner)
-            owner->writeAdmitted.store(true, std::memory_order_release);
-        theIngestionQueue.ingestLogEvent(log_event);
-        rpc::respond(request, chronolog::CL_SUCCESS);
+        // The window decides before anything is queued, so a refused event is
+        // never stored; the handler records each decision in KeeperIngestCounters,
+        // and nothing is logged per event. An admitted event's ticket keeps its registration, which a
+        // seal pass reads, until ingestLogEvent has queued the event on its
+        // story's handle or as an orphan; it is released before the answer.
+        // Under Off the check admits every event and the ticket is already
+        // released. check() waits only with Argobots yields.
+        int answer = chronolog::CL_SUCCESS;
+        {
+            Admission classification;
+            auto [admission, ticket] = theAdmissionWindow.check(log_event.time(), &classification);
+            theIngestionQueue.ingestCounters().recordAdmission(log_event.getStoryId(), admission, classification);
+            if(admission == Admission::Admitted)
+            {
+                if(owner)
+                    owner->writeAdmitted.store(true, std::memory_order_release);
+                if(theBeforeEnqueue)
+                    theBeforeEnqueue(log_event);
+                theIngestionQueue.ingestLogEvent(log_event);
+            }
+            else
+                answer = admissionStatus(admission);
+        }
+        rpc::respond(request, answer);
     }
 
     // A durable write: answered CL_SUCCESS only once the event is in the
@@ -170,30 +222,52 @@ public:
     }
 
     // Replay hot fetch: every retained event in [start, end) plus this
-    // keeper's hot floor and last-seen persisted watermark. The player fans
-    // this out over the story's keeper roster and splits the replay with
-    // splitHotRange.
+    // keeper's hot floor, last-seen persisted watermark, and sealed frontier
+    // with its state. start_after, when it names an event, keeps only events
+    // strictly after that event in EventSequence order. A position with no
+    // identity leaves the range as it is. Replays send no identity.
+    // The player fans this out over the story's keeper roster and splits the
+    // replay with splitHotRange.
     void story_range_fetch(tl::request const& request,
                            StoryId const& story_id,
                            uint64_t start_time,
                            uint64_t end_time,
-                           uint64_t max_events)
+                           uint64_t max_events,
+                           TailPosition const& start_after)
     {
         auto owner = owner_.lock();
         auto entry = owner ? owner->enterPublic() : std::optional<rpc::RpcBulkOwner::Entry>{};
         if(owned_ && !entry)
             return; // No mutation or fabricated empty reply after quiescence.
 
-        HotRangeResponse response = theTailStore.fetchRange(story_id, start_time, end_time, (std::size_t)max_events);
-        LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} -> {} event(s), hot_floor={}, "
-                  "known_W={}, truncated={}",
+        // Sample the sealed frontier before taking the retention snapshot (and
+        // without the retention lock held): every chunk below the sample is
+        // already in retention or already visible in the archive (except after
+        // dropStory on destroy), whereas sampling after fetchRange could claim
+        // a chunk sealed between the snapshot and the read.
+        SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
+        HotRangeResponse response =
+                theTailStore.fetchRange(story_id, start_time, end_time, (std::size_t)max_events, start_after);
+        // A truncated reply keeps the sample: fetchRange sent a prefix, in
+        // EventSequence order, of the events it could send. With a start
+        // identity that prefix is the events strictly after it, so the claim
+        // still holds up to the last served key (see HotRangeResponse.h).
+        response.final_below = frontier.value;
+        response.frontier_state = frontier.state;
+        std::string const start_identity =
+                start_after.has_id ? to_string(eventOrderPoint(start_after)) : std::string("none");
+        LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} start_after={} -> {} event(s), "
+                  "hot_floor={}, known_W={}, truncated={}, final_below={}, frontier_state={}",
                   story_id,
                   start_time,
                   end_time,
+                  start_identity,
                   response.events.size(),
                   response.hot_floor,
                   response.known_W,
-                  response.truncated);
+                  response.truncated,
+                  response.final_below,
+                  frontierStateName(response.frontier_state));
         rpc::respond(request, response);
     }
 
@@ -202,11 +276,17 @@ private:
                            uint16_t service_provider_id,
                            IngestionQueue& ingestion_queue,
                            KeeperChunkRetentionStore& tail_store,
-                           DurableWriteFunction durable_write)
+                           AdmissionWindow& admission_window,
+                           DurableWriteFunction durable_write,
+                           BeforeEnqueueObserver before_enqueue,
+                           SealedFrontierFunction sealed_frontier)
         : tl::provider<KeeperRecordingService>(tl_engine, service_provider_id)
         , theIngestionQueue(ingestion_queue)
         , theTailStore(tail_store)
+        , theAdmissionWindow(admission_window)
         , theDurableWrite(std::move(durable_write))
+        , theBeforeEnqueue(std::move(before_enqueue))
+        , theSealedFrontier(std::move(sealed_frontier))
     {}
     void registerProcedures()
     {
@@ -225,7 +305,13 @@ private:
     std::weak_ptr<rpc::RpcBulkOwner> owner_;
     IngestionQueue& theIngestionQueue;
     KeeperChunkRetentionStore& theTailStore;
+    // The keeper's one admission window, owned by the caller (KeeperData in
+    // the keeper), which keeps it until every handler and ticket is gone.
+    AdmissionWindow& theAdmissionWindow;
     DurableWriteFunction theDurableWrite;
+    // Set only at construction, before the procedures are registered.
+    BeforeEnqueueObserver const theBeforeEnqueue;
+    SealedFrontierFunction const theSealedFrontier;
 };
 
 } // namespace chronolog

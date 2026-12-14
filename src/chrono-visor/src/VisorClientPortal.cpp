@@ -725,6 +725,10 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             bool repeated = r->status == CL_ERR_ACQUIRED;
             if(r->status != CL_SUCCESS && !repeated)
                 break;
+            StoryIncarnation incarnation;
+            r->status = catalog->storyIncarnation(id, incarnation);
+            if(r->status != CL_SUCCESS)
+                break;
             std::vector<KeeperIdCard> keepers;
             ServiceId player;
             bool locallyRejectedBeforeSetup = false;
@@ -749,7 +753,8 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                                                                             player,
                                                                             &deadline,
                                                                             &locallyRejectedBeforeSetup,
-                                                                            takeHold);
+                                                                            takeHold,
+                                                                            incarnation);
             // This local proof is set only before roster admission/insertion and
             // child submission, never from a remote error code. Core exclusion
             // preserves this operation's acquisition until the checked rollback.

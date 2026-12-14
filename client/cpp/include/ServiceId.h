@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <cstdint>
 
@@ -76,6 +77,11 @@ public:
     ServiceId& operator=(ServiceId const&) = default;
     ~ServiceId() = default;
 
+    using Identity = std::tuple<std::string, uint32_t, uint16_t, uint16_t>;
+
+    // Refers to this object's fields. Copy into Identity to keep the values.
+    auto identity() const { return std::tie(protocol, ip_addr, port, provider_id); }
+
     std::string const& getProtocol() const { return protocol; }
     uint32_t getIPaddr() const { return ip_addr; }
     uint16_t getPort() const { return port; }
@@ -127,10 +133,7 @@ inline std::string to_string(ServiceId const& serviceId)
 
 inline bool operator==(chronolog::ServiceId const& service_id_1, chronolog::ServiceId const& service_id_2)
 {
-    return ((service_id_1.getProtocol() == service_id_2.getProtocol()) &&
-            (service_id_1.getIPaddr() == service_id_2.getIPaddr()) &&
-            (service_id_1.getPort() == service_id_2.getPort()) &&
-            (service_id_1.getProviderId() == service_id_2.getProviderId()));
+    return service_id_1.identity() == service_id_2.identity();
 }
 
 

@@ -67,6 +67,7 @@ endif()
 add_executable(watermark_report_transport_test
     watermark_report_transport_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-grapher/src/WatermarkReportPublisher.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperDataStore.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
 )

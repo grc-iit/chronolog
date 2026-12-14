@@ -5,8 +5,11 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <queue>
 #include <set>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 
@@ -15,6 +18,7 @@
 #include <ChunkReceipt.h>
 #include <HotRangeResponse.h>
 #include <StoryChunk.h>
+#include <TailPosition.h>
 
 #include "ActiveTailSource.h"
 #include "StoryChunkExtractionQueue.h"
@@ -499,72 +503,38 @@ public:
         return freed;
     }
 
-    // Serve a replay range from every retained chunk (not only tail-indexed
-    // events: a chunk evicted from the tail but still awaiting W holds events
-    // that may exist nowhere else). Events from chunks visible in the archive
-    // (acknowledged under a settled receipt at least the archive visibility
-    // delay ago) go to events, the rest to unconfirmed_events: a player may
-    // not find those in the archive however far W moves. Both lists are in ascending
-    // EventSequence order and together capped at max_events (truncated if the
-    // cap cut the range short). hot_floor is the oldest event tick this keeper
-    // still retains for the story (UINT64_MAX if none) and known_W the
-    // watermark it last saw, read under the same lock as the events;
-    // HotRangeSplit.h explains how the player splits a replay with them.
-    HotRangeResponse fetchRange(StoryId const& story_id, uint64_t start, uint64_t end, std::size_t max_events)
+    // Serve [start, end) for a replay or tail from all retained chunks. Events
+    // evicted from the tail index may still be missing from the archive.
+    // If any copy is in an archive-visible chunk, send the event in events
+    // unless it is below known_W, where the player reads it from the archive
+    // (see HotRangeSplit.h). Archive visibility requires a transfer ack and
+    // a settled receipt if present, plus the delay since the keeper first
+    // saw both conditions met. Send other events in unconfirmed_events
+    // because the archive may lack them even below the watermark.
+    //
+    // With start_after.has_id set, keep only identities strictly after the
+    // position in (time, client id, index) order. Otherwise ignore the position.
+    // The lists together hold up to max_events eligible identities, each once
+    // and in EventSequence order within its list. Skipped identities do not
+    // count toward the cap. If another eligible identity follows, the reply is
+    // a truncated prefix. Under tailMutex, read the story's known_W and find
+    // hot_floor, the oldest retained event time (UINT64_MAX if none), regardless
+    // of the requested range or position.
+    //
+    // Seek once per nonempty chunk, starting archive-visible chunks at or above
+    // known_W. The heap holds at most one cursor per chunk and takes logarithmic
+    // work in the chunk count per copy advanced. The merge stops at the first
+    // eligible identity beyond the cap or when the cursors run out. Below
+    // known_W, an unconfirmed identity may need an exact lookup in each
+    // archive-visible chunk with events below known_W. Archived duplicates
+    // there are skipped, so the walk can be longer than the page.
+    HotRangeResponse fetchRange(StoryId const& story_id,
+                                uint64_t start,
+                                uint64_t end,
+                                std::size_t max_events,
+                                TailPosition const& start_after = {})
     {
-        HotRangeResponse response;
-        std::lock_guard<std::mutex> lock(tailMutex);
-        auto story_it = storyRetention.find(story_id);
-        if(story_it == storyRetention.end())
-        {
-            return response;
-        }
-        response.known_W = story_it->second.known_w;
-        auto const now = std::chrono::steady_clock::now();
-        // event -> (payload, held by a chunk visible in the archive)
-        std::map<EventSequence, std::pair<LogEvent const*, bool>> merged;
-        for(auto& chunk_entry: story_it->second.chunks)
-        {
-            StoryChunk const* chunk = chunk_entry.first;
-            bool const acknowledged = visibleInArchive(story_it->second, chunk_entry.second, now);
-            if(!chunk->empty() && chunk->firstEventTime() < response.hot_floor)
-            {
-                response.hot_floor = chunk->firstEventTime();
-            }
-            for(auto it = chunk->lower_bound(start); it != chunk->end() && it->second.time() < end; ++it)
-            {
-                auto emplaced = merged.emplace(it->first, std::make_pair(&it->second, acknowledged));
-                // a copy in any acknowledged chunk is enough for the archive to have it
-                emplaced.first->second.second = emplaced.first->second.second || acknowledged;
-            }
-        }
-        std::size_t served = 0;
-        for(auto const& entry: merged)
-        {
-            // An event of a chunk the archive serves, below this keeper's W:
-            // the player splits a replay at a boundary no lower than this W and
-            // takes everything under it from the archive, so sending it would
-            // only use up max_events.
-            if(entry.second.second && entry.second.first->time() < response.known_W)
-            {
-                continue;
-            }
-            if(served >= max_events)
-            {
-                response.truncated = true;
-                break;
-            }
-            if(entry.second.second)
-            {
-                response.events.push_back(*entry.second.first);
-            }
-            else
-            {
-                response.unconfirmed_events.push_back(*entry.second.first);
-            }
-            ++served;
-        }
-        return response;
+        return fetchRangeImpl<false>(story_id, start, end, max_events, start_after);
     }
 
     // Number of chunks currently owned for the story (diagnostics/tests).
@@ -759,6 +729,8 @@ public:
     }
 
 private:
+    friend struct KeeperChunkRetentionStoreTestAccess;
+
     struct ChunkState
     {
         // number of this chunk's events still in the tail index
@@ -800,6 +772,108 @@ private:
         uint64_t highest_receipt = 0;
         std::set<uint64_t> pending_receipts;
     };
+
+    // Only the cost test instantiates the entry counter.
+    template <bool count_visits>
+    HotRangeResponse fetchRangeImpl(StoryId const& story_id,
+                                    uint64_t start,
+                                    uint64_t end,
+                                    std::size_t max_events,
+                                    TailPosition const& start_after,
+                                    std::size_t* entries_visited = nullptr)
+    {
+        HotRangeResponse response;
+        std::lock_guard<std::mutex> lock(tailMutex);
+        auto story_it = storyRetention.find(story_id);
+        if(story_it == storyRetention.end())
+        {
+            return response;
+        }
+
+        struct Cursor
+        {
+            std::map<EventSequence, LogEvent>::const_iterator current;
+            std::map<EventSequence, LogEvent>::const_iterator end;
+            std::size_t chunk_order;
+            bool acknowledged;
+        };
+        auto later = [](Cursor const& left, Cursor const& right)
+        { return std::tie(left.current->first, left.chunk_order) > std::tie(right.current->first, right.chunk_order); };
+
+        auto& story = story_it->second;
+        response.known_W = story.known_w;
+        auto const now = std::chrono::steady_clock::now();
+        EventSequence const after{start_after.time, start_after.client_id, start_after.index};
+        std::vector<Cursor> cursors;
+        cursors.reserve(story.chunks.size());
+        std::vector<StoryChunk const*> archived_prefix_chunks;
+        for(auto& [chunk, state]: story.chunks)
+        {
+            bool const acknowledged = visibleInArchive(story, state, now);
+            if(chunk->empty())
+            {
+                continue;
+            }
+            uint64_t const first_time = chunk->firstEventTime();
+            response.hot_floor = std::min(response.hot_floor, first_time);
+            if(acknowledged && first_time < response.known_W)
+            {
+                archived_prefix_chunks.push_back(chunk);
+            }
+            uint64_t const seek_time = acknowledged ? std::max(start, response.known_W) : start;
+            auto const first = start_after.has_id && start_after.time >= seek_time ? chunk->upper_bound(after)
+                                                                                   : chunk->lower_bound(seek_time);
+            if(first != chunk->end() && first->second.time() < end)
+            {
+                // Rank the cursors so the first chunk in traversal order
+                // supplies the payload for duplicate keys.
+                cursors.push_back({first, chunk->end(), cursors.size(), acknowledged});
+            }
+        }
+
+        std::priority_queue<Cursor, std::vector<Cursor>, decltype(later)> next(later, std::move(cursors));
+        std::size_t served = 0;
+        while(!next.empty())
+        {
+            auto const& first = *next.top().current;
+            auto const& identity = first.first;
+            auto const& event = first.second;
+            bool acknowledged = false;
+            do {
+                auto cursor = next.top();
+                next.pop();
+                if constexpr(count_visits)
+                {
+                    ++*entries_visited;
+                }
+                acknowledged = acknowledged || cursor.acknowledged;
+                ++cursor.current;
+                if(cursor.current != cursor.end && cursor.current->second.time() < end)
+                {
+                    next.push(cursor);
+                }
+            } while(!next.empty() && next.top().current->first == identity);
+
+            // The heap skipped archived entries below W, but a copy there
+            // still rules out serving this identity as unconfirmed.
+            if(event.time() < response.known_W &&
+               std::any_of(archived_prefix_chunks.begin(),
+                           archived_prefix_chunks.end(),
+                           [&identity](StoryChunk const* chunk) { return chunk->findEvent(identity) != nullptr; }))
+            {
+                continue;
+            }
+            if(served >= max_events)
+            {
+                response.truncated = true;
+                break;
+            }
+            auto& events = acknowledged ? response.events : response.unconfirmed_events;
+            events.push_back(event);
+            ++served;
+        }
+        return response;
+    }
 
     static std::size_t approxChunkBytes(StoryChunk const* chunk)
     {

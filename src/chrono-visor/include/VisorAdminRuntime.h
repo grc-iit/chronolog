@@ -1,5 +1,7 @@
 #ifndef CHRONOLOG_VISOR_ADMIN_RUNTIME_H
 #define CHRONOLOG_VISOR_ADMIN_RUNTIME_H
+#include <StoryIncarnation.h>
+
 #include <RpcRuntime.h>
 #include <private/RpcProviderRegistration.h>
 #include <private/RpcCallState.h>
@@ -158,6 +160,8 @@ struct AdminArguments
     uint64_t start = 0;
     std::vector<ServiceId> keepers;
     std::string destroyRequest = {};
+    StoryIncarnation incarnation = {};
+    uint64_t rosterGeneration = 0;
 };
 struct AdminCompletion
 {
@@ -200,6 +204,7 @@ struct StoryRecording
     std::string chronicle, story;
     StoryId id;
     uint64_t generation;
+    StoryIncarnation incarnation = {};
     RecordingGroupId group = 0;
     std::vector<KeeperIdCard> keepers, confirmedKeepers;
     // clients[i] was sent starts[i]. The first originalStarts come from the

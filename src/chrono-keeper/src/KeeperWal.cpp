@@ -17,6 +17,24 @@ namespace chronolog
 
 namespace
 {
+// Counts a request in WalStats::joined_waiting while it waits for another
+// attempt with the same identity.
+class JoinedWait
+{
+public:
+    explicit JoinedWait(std::atomic<uint64_t>& count)
+        : waiting(count)
+    {
+        ++waiting;
+    }
+    ~JoinedWait() { --waiting; }
+    JoinedWait(JoinedWait const&) = delete;
+    JoinedWait& operator=(JoinedWait const&) = delete;
+
+private:
+    std::atomic<uint64_t>& waiting;
+};
+
 
 // how often the committer samples free space and looks for segments to delete
 constexpr std::chrono::milliseconds kPeriodicInterval(100);
@@ -323,6 +341,12 @@ bool KeeperWal::findIdentity(Identity const& identity, std::shared_ptr<Completio
         completion = queued->second;
         return true;
     }
+    auto held = claimed.find(identity);
+    if(held != claimed.end())
+    {
+        completion = held->second;
+        return true;
+    }
     if(tracker.isPending(identity.first, identity.second))
     {
         status = CL_SUCCESS;
@@ -346,7 +370,138 @@ std::optional<int> KeeperWal::lookupDurable(StoryId story_id, EventSequence cons
     {
         return status;
     }
+    JoinedWait const counted(joinedWaiting);
     // a ULT yields here; every queued attempt is answered, by stop() too
+    return completion->result.wait();
+}
+
+std::optional<int> KeeperWal::claimDurable(StoryId story_id, EventSequence const& event, DurableClaim& claim)
+{
+    Identity const identity{story_id, event};
+    // made before the mutex is taken; unused when the identity is found
+    auto mine = std::make_shared<Completion>();
+    std::shared_ptr<Completion> completion;
+    int status = CL_SUCCESS;
+    {
+        std::lock_guard<WalMutex> lock(mutex);
+        if(!findIdentity(identity, completion, status))
+        {
+            claimed.emplace(identity, mine);
+            hold(claim, story_id, event, mine);
+            return std::nullopt;
+        }
+    }
+    if(completion == nullptr)
+    {
+        return status;
+    }
+    JoinedWait const counted(joinedWaiting);
+    // a ULT yields here; a claim is answered by its holder, a queued attempt
+    // by the committer or stop()
+    return completion->result.wait();
+}
+
+void KeeperWal::releaseClaim(StoryId story_id,
+                             EventSequence const& event,
+                             std::shared_ptr<void> token,
+                             int status) noexcept
+{
+    auto const completion = std::static_pointer_cast<Completion>(std::move(token));
+    {
+        std::lock_guard<WalMutex> lock(mutex);
+        auto held = claimed.find(Identity{story_id, event});
+        if(held != claimed.end() && held->second == completion)
+        {
+            claimed.erase(held);
+        }
+    }
+    // after the erase: an attempt that comes later claims the identity itself
+    completion->result.set_value(status);
+}
+
+bool KeeperWal::encodeEntry(ChronicleName const& chronicle,
+                            StoryName const& story,
+                            LogEvent const& event,
+                            Identity const& identity,
+                            Queued& entry) const
+{
+    // encoded without the mutex: the CRC covers the whole record
+    try
+    {
+        entry.event = wal::encodeEvent(event);
+        entry.names_frame = wal::encodeNames(wal::NamesRecord{identity.first, chronicle, story});
+    }
+    catch(std::length_error const& error)
+    {
+        LOG_ERROR("[KeeperWal] Refusing a durable event of StoryId={} with a {}-byte record: {}",
+                  identity.first,
+                  event.getRecord().size(),
+                  error.what());
+        return false;
+    }
+    entry.story_id = identity.first;
+    entry.identity = identity.second;
+    entry.queued_at = std::chrono::steady_clock::now();
+    return true;
+}
+
+int KeeperWal::appendClaimed(ChronicleName const& chronicle,
+                             StoryName const& story,
+                             LogEvent const& event,
+                             DurableClaim& claim)
+{
+    Identity const identity{event.getStoryId(), EventSequence{event.time(), event.getClientId(), event.index()}};
+    auto const completion = std::static_pointer_cast<Completion>(peek(claim, identity.first, identity.second));
+    if(completion == nullptr)
+    {
+        LOG_ERROR("[KeeperWal] Refusing a durable event of StoryId={}: appended without its claim", identity.first);
+        return CL_ERR_INVALID_ARG;
+    }
+
+    // The claim stays held until the record is queued: if anything below
+    // throws, the caller's claim answers the attempts that joined it.
+    Queued entry;
+    if(!encodeEntry(chronicle, story, event, identity, entry))
+    {
+        claim.release(CL_ERR_INVALID_ARG);
+        return CL_ERR_INVALID_ARG;
+    }
+    entry.completion = completion;
+    uint64_t const bytes = entry.bytes();
+    {
+        std::lock_guard<WalMutex> lock(mutex);
+        if(state == State::Running && !failed.load())
+        {
+            // No other attempt with the identity has queued a record or synced
+            // one since the claim was taken: it would have joined the claim.
+            auto const queued = inFlight.emplace(identity, completion).first;
+            try
+            {
+                queue.push_back(std::move(entry));
+            }
+            catch(...)
+            {
+                inFlight.erase(queued);
+                throw;
+            }
+            queuedBytes += bytes;
+            auto held = claimed.find(identity);
+            if(held != claimed.end() && held->second == completion)
+            {
+                claimed.erase(held);
+            }
+            // from here the committer answers the attempts that joined
+            take(claim, identity.first, identity.second);
+        }
+    }
+    if(claim.held())
+    {
+        // releaseClaim takes the mutex itself
+        claim.release(CL_ERR_DURABILITY_UNAVAILABLE);
+        return CL_ERR_DURABILITY_UNAVAILABLE;
+    }
+    workReady.notify_one();
+    // a ULT yields here, so its stream keeps serving other requests
     return completion->result.wait();
 }
 
@@ -386,31 +541,19 @@ int KeeperWal::appendDurable(ChronicleName const& chronicle, StoryName const& st
 
     if(completion == nullptr)
     {
-        // encoded without the mutex: the CRC covers the whole record
         Queued entry;
-        try
+        if(!encodeEntry(chronicle, story, event, identity, entry))
         {
-            entry.event = wal::encodeEvent(event);
-            entry.names_frame = wal::encodeNames(wal::NamesRecord{identity.first, chronicle, story});
-        }
-        catch(std::length_error const& error)
-        {
-            LOG_ERROR("[KeeperWal] Refusing a durable event of StoryId={} with a {}-byte record: {}",
-                      identity.first,
-                      event.getRecord().size(),
-                      error.what());
             return CL_ERR_INVALID_ARG;
         }
-        entry.story_id = identity.first;
-        entry.identity = identity.second;
         entry.completion = std::make_shared<Completion>();
-        entry.queued_at = std::chrono::steady_clock::now();
 
         bool queued = false;
         {
             std::lock_guard<WalMutex> lock(mutex);
             // looked up again: while this one was encoded, an attempt with the
-            // same identity may have been queued or synced, or the WAL stopped
+            // same identity may have been claimed, queued or synced, or the
+            // WAL stopped
             if(settled())
             {
                 if(completion == nullptr)
@@ -434,6 +577,11 @@ int KeeperWal::appendDurable(ChronicleName const& chronicle, StoryName const& st
         wrote = queued;
     }
 
+    std::optional<JoinedWait> counted;
+    if(!wrote)
+    {
+        counted.emplace(joinedWaiting);
+    }
     // a ULT yields here, so its stream keeps serving other requests
     return completion->result.wait();
 }
@@ -445,6 +593,7 @@ WalStats KeeperWal::stats() const
     current.pending_events = tracker.pendingEvents();
     current.pending_bytes = tracker.pendingBytes();
     current.queued_events = inFlight.size();
+    current.joined_waiting = joinedWaiting.load();
     return current;
 }
 

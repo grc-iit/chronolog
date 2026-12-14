@@ -44,8 +44,22 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     std::vector<Event>&,
+                     ReplayInfo&,
+                     Clock::time_point = Clock::now());
+    int replay_story(ChronicleName const&,
+                     StoryName const&,
+                     uint64_t,
+                     uint64_t,
                      Client::EventCallback,
                      Clock::time_point = Clock::now());
+    int tail_story(ChronicleName const&,
+                   StoryName const&,
+                   TailPosition const&,
+                   std::size_t,
+                   std::vector<Event>&,
+                   TailInfo&,
+                   Clock::time_point = Clock::now());
     // Private producers: acquire while this facade is alive. Work retains the
     // actual context, never a facade/output buffer or an engine copy alone.
     std::shared_ptr<ClientRpcContext> context() const noexcept { return context_; }
@@ -76,6 +90,21 @@ private:
     class Work;
     ChronologClientImpl(std::shared_ptr<ClientRpcContext>, std::shared_ptr<rpc::RpcRuntime>, bool);
     Reply invoke(Action, std::string const&, std::string const&, Clock::time_point);
+    int replay_story_vector(ChronicleName const&,
+                            StoryName const&,
+                            uint64_t,
+                            uint64_t,
+                            std::vector<Event>&,
+                            ReplayInfo*,
+                            Clock::time_point);
+    // Reader-mode admission shared by ReplayStory and TailStory: native lease,
+    // reader mode, optional callback check, policy snapshot, replay deadline
+    // and reader admission. Invoke runs only after those succeed.
+    template <typename Invoke>
+    int withReaderCall(Clock::time_point started,
+                       bool checkCallback,
+                       Client::EventCallback const* callback,
+                       Invoke&& invoke);
     static MetadataOperationState::Kind mutationKind(Action);
     static std::mutex factoryMutex_;
     static std::weak_ptr<ClientRpcContext> instance_;

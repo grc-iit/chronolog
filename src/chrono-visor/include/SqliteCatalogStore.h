@@ -34,6 +34,7 @@ public:
     void close();
     int load(CatalogSnapshot& out) override;
     int insertChronicle(ChronicleId, std::string const& name) override;
+    int storyIncarnation(StoryId, StoryIncarnation&) override;
     int insertStory(StoryId, ChronicleId, std::string const& chronicle, std::string const& story) override;
     int deleteStory(StoryId) override;
     int deleteChronicle(ChronicleId) override;

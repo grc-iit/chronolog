@@ -1,6 +1,8 @@
 #ifndef CHRONOLOG_VISOR_CATALOG_STORE_H
 #define CHRONOLOG_VISOR_CATALOG_STORE_H
 
+#include <StoryIncarnation.h>
+
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -34,6 +36,7 @@ struct CatalogStory
     std::string chronicle;
     std::string story;
     DestroyPending destroyPending = DestroyPending::None;
+    StoryIncarnation incarnation = {};
 };
 
 struct CatalogChronicle
@@ -177,6 +180,7 @@ public:
     // story has no acquisition. On any failure out is left empty.
     virtual int load(CatalogSnapshot& out) = 0;
     virtual int insertChronicle(ChronicleId, std::string const& name) = 0;
+    virtual int storyIncarnation(StoryId, StoryIncarnation&) = 0;
     virtual int insertStory(StoryId, ChronicleId, std::string const& chronicle, std::string const& story) = 0;
     // Deletes the story and its recording.
     virtual int deleteStory(StoryId) = 0;

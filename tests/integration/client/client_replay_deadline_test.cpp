@@ -128,11 +128,11 @@ struct Peer
                     },
                     uint16_t{25}));
             std::mutex lastMutex;
-            std::optional<std::pair<chl::ServiceId, uint32_t>> last;
+            std::optional<std::pair<chl::ServiceId, chl::PlaybackQueryId>> last;
             auto receive = engine.define("receive_query_response");
-            auto send = [&](chl::ServiceId const& receiver, uint32_t id)
+            auto send = [&](chl::ServiceId const& receiver, chl::PlaybackQueryId const& query)
             {
-                chl::PlaybackQueryResponse response(id);
+                chl::PlaybackQueryResponse response(query);
                 for(int i = 0; i < shared->events; ++i) response.events.emplace_back(150 + i, 1, i, "response");
                 auto bytes = chl::rpc::serializeBulk(response);
                 auto bulk = engine.expose({{bytes.data(), bytes.size()}}, tl::bulk_mode::read_only);
@@ -148,7 +148,7 @@ struct Peer
                     "story_playback_request",
                     [&](tl::request const& request,
                         chl::ServiceId const& receiver,
-                        uint32_t id,
+                        chl::PlaybackQueryId const& query,
                         chl::StoryId,
                         std::string const&,
                         std::string const&,
@@ -157,9 +157,10 @@ struct Peer
                     {
                         {
                             std::lock_guard<std::mutex> lock(lastMutex);
-                            last.emplace(receiver, id);
+                            last.emplace(receiver, query);
                         }
                         ++shared->submissions;
+                        uint32_t const id = query.id;
                         shared->lastQuery = id;
                         if(shared->ackDelayMs)
                             margo_thread_sleep(engine.get_margo_instance(), shared->ackDelayMs);
@@ -176,7 +177,7 @@ struct Peer
                             margo_thread_sleep(engine.get_margo_instance(), shared->responseDelayMs);
                         while(shared->holdResponse) margo_thread_sleep(engine.get_margo_instance(), 1);
                         if(shared->sendResponse)
-                            send(receiver, id);
+                            send(receiver, query);
                         if(!shared->ackFirst)
                         {
                             request.respond(id);
@@ -190,7 +191,7 @@ struct Peer
             {
                 if(shared->duplicate.exchange(false))
                 {
-                    std::pair<chl::ServiceId, uint32_t> destination;
+                    std::pair<chl::ServiceId, chl::PlaybackQueryId> destination;
                     {
                         std::lock_guard<std::mutex> lock(lastMutex);
                         destination = last.value();

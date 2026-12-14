@@ -14,9 +14,11 @@
 // asserts the last-N come back correct.
 //
 // It works regardless of the keeper's live_tail_read setting: with the default
-// (sealed-only) tail the events appear after the seal window
-// (chunk_duration + acceptance_window); with live_tail_read on they appear
-// within ~the ingestion tick. The poll loop tolerates both.
+// (sealed-only) tail the events appear after the chunk seals. Under reject
+// that is about story_chunk_duration_secs + ingest_late_bound_secs after the
+// chunk starts; under off it is story_chunk_duration_secs +
+// acceptance_window_secs. With live_tail_read on they appear within ~the
+// ingestion tick. The poll loop tolerates both.
 
 #include <chrono>
 #include <cstdlib>

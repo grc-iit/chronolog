@@ -12,6 +12,7 @@
 
 #include <chronolog_types.h>
 #include <ServiceId.h>
+#include <PlaybackQueryId.h>
 #include <chronolog_client.h>
 #include "ClientRpcContext.h"
 
@@ -23,6 +24,12 @@ namespace chronolog
 class PlaybackQueryRpcClient;
 struct PlaybackQueryResponse;
 
+struct TailQueryArgs
+{
+    TailPosition after{};
+    uint32_t maxEvents = 0;
+    TailInfo* info = nullptr;
+};
 struct ReplayEntry
 {
     ClientRpcContext::NativeLease native;
@@ -71,13 +78,23 @@ struct PlaybackQuery
     void endCallback() noexcept { callbackState.fetch_and(~CallbackActive, std::memory_order_acq_rel); }
     void closeCallbacks() noexcept;
     bool complete = true;
-    uint32_t queryId;
+    uint64_t complete_through = 0;
+    std::vector<HoldingBack> holding_back;
+    PlaybackQueryId queryId;
     std::chrono::steady_clock::time_point deadline;
     StoryId storyId;
     ChronicleName chronicleName;
     StoryName storyName;
     chrono_time startTime, endTime;
-    PlaybackQuery(uint32_t query,
+    // Set for TailStory. A tail reply's status is replyStatus; complete and
+    // complete_through are ignored. next and frontier come from the reply.
+    bool tail = false;
+    TailPosition after{};
+    uint32_t maxEvents = 0;
+    TailPosition next{};
+    uint64_t frontier = 0;
+    int32_t replyStatus = 0;
+    PlaybackQuery(PlaybackQueryId query,
                   std::chrono::steady_clock::time_point timeout,
                   StoryId story,
                   ChronicleName chronicle,
@@ -134,9 +151,25 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     std::vector<Event>&,
+                     ReplayInfo&,
+                     rpc::RpcDeadline const&,
+                     std::shared_ptr<ReplayEntry>);
+    int replay_story(ChronicleName const&,
+                     StoryName const&,
+                     uint64_t,
+                     uint64_t,
                      Client::EventCallback,
                      rpc::RpcDeadline const&,
                      std::shared_ptr<ReplayEntry>);
+    int tail_story(ChronicleName const&,
+                   StoryName const&,
+                   TailPosition const&,
+                   uint32_t maxEvents,
+                   std::vector<Event>&,
+                   TailInfo&,
+                   rpc::RpcDeadline const&,
+                   std::shared_ptr<ReplayEntry>);
 
 private:
     friend struct ClientQueryServiceTestAccess;
@@ -156,6 +189,8 @@ private:
                uint64_t,
                std::vector<Event>*,
                Client::EventCallback,
+               ReplayInfo*,
+               TailQueryArgs*,
                rpc::RpcDeadline const&,
                std::shared_ptr<ReplayEntry>);
     int dispatch_query(std::shared_ptr<PlaybackQuery> const&,
@@ -168,9 +203,9 @@ private:
     std::weak_ptr<ClientRpcContext> context_;
     thallium::engine queryServiceEngine;
     ServiceId queryServiceId;
+    ReaderSessionId const theSession;
     std::timed_mutex queryServiceMutex;
-    // The unchanged response wire has no native-context generation. Preserve
-    // IDs across context retirement/reconnect while this library stays loaded.
+    // Keep scalar acknowledgement IDs increasing while this library stays loaded.
     inline static std::atomic<uint64_t> queryIndex{0};
     std::map<uint32_t, std::shared_ptr<PlaybackQuery>> activeQueryMap; // map of active queries by queryId
     std::map<std::pair<ChronicleName, StoryName>, std::pair<StoryId, std::shared_ptr<PlaybackQueryRpcClient>>>

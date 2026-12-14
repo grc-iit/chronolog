@@ -61,11 +61,14 @@ say() { echo "[visibility $CHRONICLE] $*"; }
 # Start the first burst 2 s into a grapher window (windows start on multiples
 # of their length since the epoch). Its window then closes about a window
 # length later, and the grapher appends the file's manifest record after the
-# acceptance window: with the template, about 88 s after the burst, so after
-# the reader's first replay (about 66 s) and well inside the 60 s its NFS
-# client may keep that replay's attributes. Starting at a random point, a
-# burst near the end of a window had its record appended before the first
-# replay, and about one nocto pass in five saw no omission.
+# acceptance window: with the template, about 88 s after the burst. The
+# reader's first replay follows the keeper seal of the last burst. With the
+# 35 s burst gap, a 10 s chunk, and 5 s of slack, that is about 55 s after the
+# first burst under reject (the 5 s late bound) and about 66 s under off (the
+# 15 s acceptance window). Either is before the 88 s record and inside the
+# 60 s its NFS client may keep that replay's attributes. Starting at a random
+# point, a burst near the end of a window had its record appended before the
+# first replay, and about one nocto pass in five saw no omission.
 window=$(conf_value .chrono_grapher.DataStoreInternals.story_chunk_duration_secs 30)
 now_ns=$(date +%s%N)
 wait_ns=$(((2000000000 - now_ns % (window * 1000000000) + window * 1000000000) % (window * 1000000000)))
@@ -89,10 +92,17 @@ if [ "$(wc -l < "$expected")" -ne $((BURSTS * BURST_EVENTS)) ]; then
 fi
 
 # settle: the last burst's keeper chunk is sealed and sent to the grapher.
+# Under reject that wait is one chunk plus the late bound; under off it is
+# one chunk plus the decay grace. The extra 5 s covers a collection pass.
 # watch: the grapher window closes and is archived, the keepers free the
 # chunk after their visibility delay, and a reader's NFS cache expires.
-settle=$(($(conf_value .chrono_keeper.DataStoreInternals.story_chunk_duration_secs 10) +
-    $(conf_value .chrono_keeper.DataStoreInternals.acceptance_window_secs 15) + 5))
+mode=$(conf_value .chrono_keeper.DataStoreInternals.ingest_window_mode reject)
+if [ "$mode" = "off" ]; then
+    keeper_after=$(conf_value .chrono_keeper.DataStoreInternals.acceptance_window_secs 15)
+else
+    keeper_after=$(conf_value .chrono_keeper.DataStoreInternals.ingest_late_bound_secs 5)
+fi
+settle=$(($(conf_value .chrono_keeper.DataStoreInternals.story_chunk_duration_secs 10) + keeper_after + 5))
 watch=$(($(conf_value .chrono_grapher.DataStoreInternals.story_chunk_duration_secs 30) +
     $(conf_value .chrono_grapher.DataStoreInternals.acceptance_window_secs 60) +
     $(conf_value .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs 10) + CACHE_SECS + 30))

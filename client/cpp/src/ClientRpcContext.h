@@ -43,6 +43,8 @@ struct ClientRpcProcedures
         TailEvents,
         PlaybackAvailable,
         PlaybackRequest,
+        // the player's story_tail_request (TailStory)
+        StoryTailRequest,
         Count
     };
     explicit ClientRpcProcedures(thallium::engine&);

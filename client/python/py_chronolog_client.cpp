@@ -1,14 +1,20 @@
 
+#include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include <pybind11/operators.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
 
 #include <chronolog_client.h>
+#include "StoryTail.h"
 
 // Declared before any binding that mentions std::vector<Event>.
 // PYBIND11_MAKE_OPAQUE specializes pybind11::detail::type_caster for the type.
@@ -143,9 +149,10 @@ void BindChronologStoryHandle(pybind11::module& m)
                     },
                     pybind11::arg("log_string"),
                     pybind11::arg("options"))
-            // Tail read: fill `events` (an EventList) with the most recent `n`
-            // events of this story, served from the keepers' in-memory tail.
-            // Returns CL_SUCCESS on success; events are in ascending order.
+            // The most recent `n` events of this story from the keepers'
+            // memory. No resume position and no completeness claim. A
+            // resumable read is Client.TailStory and StoryTail. Returns
+            // CL_SUCCESS on success; events are in ascending order.
             .def("playback", &StoryHandle::playback, pybind11::arg("n"), pybind11::arg("events"));
 };
 
@@ -165,7 +172,67 @@ void BindChronologEvent(pybind11::module& m)
 
 void BindChronologEventVector(pybind11::module& m) { pybind11::bind_vector<std::vector<Event>>(m, "EventList"); };
 
+using chronolog::HoldingBackReason;
+void BindHoldingBackReason(pybind11::module& m)
+{
+    // Same form as Durability: a pybind11 enum Python code compares with ==
+    // and prints by enumerator name (HoldingBackReason.NO_ANSWER).
+    pybind11::enum_<HoldingBackReason>(m, "HoldingBackReason")
+            .value("NONE", HoldingBackReason::NONE)
+            .value("NO_ANSWER", HoldingBackReason::NO_ANSWER)
+            .value("MODE_OFF", HoldingBackReason::MODE_OFF)
+            .value("RESTART_GATE", HoldingBackReason::RESTART_GATE)
+            .value("NO_ROSTER", HoldingBackReason::NO_ROSTER)
+            .value("ARCHIVE_UNREADABLE", HoldingBackReason::ARCHIVE_UNREADABLE)
+            .value("CLAIM", HoldingBackReason::CLAIM)
+            .value("TRUNCATED", HoldingBackReason::TRUNCATED);
+}
+
 using chronolog::Client;
+using chronolog::TailPosition;
+
+// Python view of TailInfo. holding_back is a list of (keeper, reason), the
+// same shape ReplayStoryInfo returns, rather than the C++ HoldingBack vector.
+struct BoundTailInfo
+{
+    int status = chronolog::CL_ERR_UNKNOWN;
+    TailPosition next{};
+    uint64_t frontier = 0;
+    std::vector<std::pair<std::string, chronolog::HoldingBackReason>> holding_back;
+};
+
+void BindTailPosition(pybind11::module& m)
+{
+    pybind11::class_<TailPosition>(m, "TailPosition")
+            .def(pybind11::init<>())
+            .def_readwrite("time", &TailPosition::time)
+            .def_readwrite("has_id", &TailPosition::has_id)
+            .def_readwrite("client_id", &TailPosition::client_id)
+            .def_readwrite("index", &TailPosition::index)
+            .def_static("FromStart", &TailPosition::FromStart)
+            .def_static("FromTime", &TailPosition::FromTime, pybind11::arg("event_time"))
+            .def_static("After", &TailPosition::After, pybind11::arg("event"))
+            .def(pybind11::self == pybind11::self)
+            .def(pybind11::self != pybind11::self)
+            .def("__repr__",
+                 [](TailPosition const& position)
+                 {
+                     return "TailPosition(time=" + std::to_string(position.time) +
+                            ", has_id=" + (position.has_id ? "True" : "False") +
+                            ", client_id=" + std::to_string(position.client_id) +
+                            ", index=" + std::to_string(position.index) + ")";
+                 });
+}
+
+void BindTailInfo(pybind11::module& m)
+{
+    pybind11::class_<BoundTailInfo>(m, "TailInfo")
+            .def(pybind11::init<>())
+            .def_readwrite("status", &BoundTailInfo::status)
+            .def_readwrite("next", &BoundTailInfo::next)
+            .def_readwrite("frontier", &BoundTailInfo::frontier)
+            .def_readwrite("holding_back", &BoundTailInfo::holding_back);
+}
 
 void BindChronologClient(pybind11::module& m)
 {
@@ -186,8 +253,163 @@ void BindChronologClient(pybind11::module& m)
                                          std::string const&,
                                          uint64_t,
                                          uint64_t,
-                                         std::vector<chronolog::Event>&>(&Client::ReplayStory));
+                                         std::vector<chronolog::Event>&>(&Client::ReplayStory))
+            // Range read with coverage metadata. Returns
+            // (status, EventList, complete_through, holding_back).
+            // holding_back is a list of (keeper, HoldingBackReason). The
+            // status matches ReplayStory for the same reply. A replay can
+            // block for the replay budget, so the GIL is released around
+            // the call.
+            .def(
+                    "ReplayStoryInfo",
+                    [](Client& self,
+                       std::string const& chronicle,
+                       std::string const& story,
+                       uint64_t start,
+                       uint64_t end) -> std::tuple<int,
+                                                   std::vector<chronolog::Event>,
+                                                   uint64_t,
+                                                   std::vector<std::pair<std::string, HoldingBackReason>>>
+                    {
+                        std::vector<chronolog::Event> events;
+                        chronolog::ReplayInfo info;
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            status = self.ReplayStory(chronicle, story, start, end, events, info);
+                        }
+                        std::vector<std::pair<std::string, HoldingBackReason>> holding_back;
+                        holding_back.reserve(info.holding_back.size());
+                        for(auto const& entry: info.holding_back) holding_back.emplace_back(entry.keeper, entry.reason);
+                        return {status, std::move(events), info.complete_through, std::move(holding_back)};
+                    },
+                    pybind11::arg("chronicle"),
+                    pybind11::arg("story"),
+                    pybind11::arg("start"),
+                    pybind11::arg("end"))
+            // Events after position and below the story frontier, plus where
+            // the next call resumes. Returns (status, EventList, TailInfo).
+            // TailInfo.holding_back is a list of (keeper, HoldingBackReason).
+            // A call can block for the replay budget, so the GIL is released.
+            .def(
+                    "TailStory",
+                    [](Client& self,
+                       std::string const& chronicle,
+                       std::string const& story,
+                       TailPosition position,
+                       std::size_t max_events) -> std::tuple<int, std::vector<chronolog::Event>, BoundTailInfo>
+                    {
+                        std::vector<chronolog::Event> events;
+                        chronolog::TailInfo info;
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            status = self.TailStory(chronicle, story, position, max_events, events, info);
+                        }
+                        BoundTailInfo bound;
+                        bound.status = info.status;
+                        bound.next = info.next;
+                        bound.frontier = info.frontier;
+                        bound.holding_back.reserve(info.holding_back.size());
+                        for(auto const& entry: info.holding_back)
+                            bound.holding_back.emplace_back(entry.keeper, entry.reason);
+                        return {status, std::move(events), std::move(bound)};
+                    },
+                    pybind11::arg("chronicle"),
+                    pybind11::arg("story"),
+                    pybind11::arg("position"),
+                    pybind11::arg("max_events"));
 };
+
+using chronolog::StoryTail;
+
+// The C++ StoryTail has no lock. This wrapper serializes next() and
+// position() for Python threads. The mutex is taken only after the GIL
+// is released, so a thread inside next() does not block another thread
+// that needs the GIL, and position() does not deadlock on it. A
+// position() call during next() waits until next() returns and then
+// reports the position next() left.
+class PyStoryTail
+{
+public:
+    PyStoryTail(Client& client,
+                std::string chronicle,
+                std::string story,
+                TailPosition position,
+                std::size_t max_events,
+                std::int64_t poll_interval_ms)
+        : tail_(client,
+                std::move(chronicle),
+                std::move(story),
+                position,
+                max_events,
+                std::chrono::milliseconds(poll_interval_ms))
+    {}
+
+    std::pair<int, std::vector<chronolog::Event>> next(std::int64_t max_wait_ms)
+    {
+        std::vector<chronolog::Event> events;
+        int status;
+        {
+            pybind11::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            status = tail_.next(events, std::chrono::milliseconds(max_wait_ms));
+        }
+        return {status, std::move(events)};
+    }
+
+    TailPosition position()
+    {
+        pybind11::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return tail_.position();
+    }
+
+private:
+    std::mutex mutex_;
+    StoryTail tail_;
+};
+
+void BindStoryTail(pybind11::module& m)
+{
+    pybind11::class_<PyStoryTail>(m,
+                                  "StoryTail",
+                                  "One StoryTail is used by one reader at a time and calls are serialized.")
+            .def(pybind11::init(
+                         [](Client& client,
+                            std::string const& chronicle,
+                            std::string const& story,
+                            TailPosition const& position,
+                            std::size_t max_events,
+                            std::int64_t poll_interval_ms) {
+                             return std::make_unique<PyStoryTail>(client,
+                                                                  chronicle,
+                                                                  story,
+                                                                  position,
+                                                                  max_events,
+                                                                  poll_interval_ms);
+                         }),
+                 pybind11::arg("client"),
+                 pybind11::arg("chronicle"),
+                 pybind11::arg("story"),
+                 pybind11::arg("position") = TailPosition::FromStart(),
+                 pybind11::arg("max_events") = std::size_t{4096},
+                 pybind11::arg("poll_interval_ms") = std::int64_t{1000},
+                 pybind11::keep_alive<1, 2>())
+            // Poll TailStory until a batch arrives, the wait expires, or the
+            // call fails. Returns (status, EventList). The GIL is released
+            // before the call is serialized with position().
+            .def(
+                    "next",
+                    [](PyStoryTail& self, std::int64_t max_wait_ms) { return self.next(max_wait_ms); },
+                    pybind11::arg("max_wait_ms"),
+                    "Returns (status, EventList). One StoryTail is used by one reader at a time and calls are "
+                    "serialized.")
+            .def(
+                    "position",
+                    [](PyStoryTail& self) { return self.position(); },
+                    "One StoryTail is used by one reader at a time and calls are serialized.");
+}
 
 PYBIND11_MODULE(py_chronolog_client, m)
 {
@@ -201,6 +423,15 @@ PYBIND11_MODULE(py_chronolog_client, m)
     // raw C++ type in its signature and help text instead of EventList.
     BindChronologEvent(m);
     BindChronologEventVector(m);
+    // Before TailInfo and Client.ReplayStoryInfo, whose signatures name
+    // HoldingBackReason.
+    BindHoldingBackReason(m);
+    // Before TailStory and StoryTail, whose signatures name TailPosition.
+    BindTailPosition(m);
+    // Before Client.TailStory, whose signature names TailInfo.
+    BindTailInfo(m);
     BindChronologStoryHandle(m);
     BindChronologClient(m);
+    // After Client: the constructor keeps that Client alive.
+    BindStoryTail(m);
 }

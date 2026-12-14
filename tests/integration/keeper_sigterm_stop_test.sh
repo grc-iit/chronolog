@@ -74,6 +74,7 @@ jq ".chrono_keeper.RpcPolicy.shutdown_ms = $SHUTDOWN_MS |
     .chrono_keeper.DataStoreInternals.shutdown_confirm_timeout_secs = $CONFIRM_SECS |
     .chrono_keeper.DataStoreInternals.story_chunk_duration_secs = $K_CHUNK_SECS |
     .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_ACCEPT_SECS |
+    .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_ACCEPT_SECS |
     .chrono_grapher.DataStoreInternals.story_chunk_duration_secs = $G_CHUNK_SECS |
     .chrono_grapher.DataStoreInternals.acceptance_window_secs = $G_ACCEPT_SECS" \
     "$CONF_TEMPLATE.sigterm_stop_backup" > "$CONF_TEMPLATE.sigterm_stop_patched" ||

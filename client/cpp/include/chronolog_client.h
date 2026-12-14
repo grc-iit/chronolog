@@ -1,6 +1,7 @@
 #ifndef CHRONOLOG_CLIENT_H
 #define CHRONOLOG_CLIENT_H
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <tuple>
@@ -10,7 +11,10 @@
 #include <fstream>
 #include <memory>
 
+#include "ChronologEvent.h"
 #include "ClientConfiguration.h"
+#include "HoldingBack.h"
+#include "TailPosition.h"
 #include "chronolog_types.h"
 #include "client_errcode.h"
 
@@ -23,7 +27,14 @@ namespace chronolog
 // if a connecting client's version doesn't match the server's expectation.
 // Version 4: acquisitions and client records have leases the client renews
 // (RenewAcquisitions); a version 3 client never renews.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 4;
+// Version 5: PlaybackQueryResponse serializes complete_through and
+// holding_back after complete.
+// Version 6: a tail reply also serializes TailPosition next, the story
+// frontier and int32_t status after holding_back. Mixed client and server
+// versions are unsupported.
+// Version 7: replay and tail requests and responses carry a reader session
+// identifier to distinguish query numbers reused after a reader restart.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 7;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the
@@ -51,89 +62,6 @@ struct ClientIdentity
                               static_cast<uint16_t>((id >> 16) & 0xFFFFu),
                               static_cast<uint16_t>(id & 0xFFFFu)};
     }
-};
-
-class Event
-{
-public:
-    Event(chrono_time event_time = 0,
-          ClientId client_id = 0,
-          chrono_index index = 0,
-          std::string const& record = std::string())
-        : eventTime(event_time)
-        , clientId(client_id)
-        , eventIndex(index)
-        , logRecord(record)
-    {}
-
-    uint64_t time() const { return eventTime; }
-
-    ClientId const& client_id() const { return clientId; }
-
-    uint32_t index() const { return eventIndex; }
-
-    std::string const& log_record() const { return logRecord; }
-
-    EventSequence sequence() const { return EventSequence{eventTime, clientId, eventIndex}; }
-
-    Event(Event const& other)
-        : eventTime(other.time())
-        , clientId(other.client_id())
-        , eventIndex(other.index())
-        , logRecord(other.log_record())
-    {}
-
-    Event& operator=(const Event& other)
-    {
-        if(this != &other)
-        {
-            eventTime = other.time();
-            clientId = other.client_id();
-            eventIndex = other.index();
-            logRecord = other.log_record();
-        }
-        return *this;
-    }
-
-    bool operator==(const Event& other) const
-    {
-        return (eventTime == other.eventTime && clientId == other.clientId && eventIndex == other.eventIndex);
-    }
-
-    bool operator!=(const Event& other) const { return !(*this == other); }
-
-    bool operator<(const Event& other) const
-    {
-        if((eventTime < other.time()) || (eventTime == other.time() && clientId < other.client_id()) ||
-           (eventTime == other.time() && clientId == other.client_id() && eventIndex < other.index()))
-        {
-            return true;
-        }
-        else
-        {
-            return false;
-        }
-    }
-
-
-    inline std::string to_string() const
-    {
-        return "{Event: " + std::to_string(eventTime) + ":" + std::to_string(clientId) + ":" +
-               std::to_string(eventIndex) + ":" + logRecord + "}";
-    }
-
-    // serialization function used by thallium RPC providers
-    template <typename SerArchiveT>
-    void serialize(SerArchiveT& serT)
-    {
-        serT(eventTime, clientId, eventIndex, logRecord);
-    }
-
-private:
-    uint64_t eventTime;
-    ClientId clientId;
-    uint32_t eventIndex;
-    std::string logRecord;
 };
 
 // AcquireStory returns a borrowed, library-owned pointer. Keep a Client for
@@ -191,6 +119,9 @@ public:
     // Acknowledged means Keeper acceptance, not archive or disk durability.
     // A stamped identity is retained even when the outcome is uncertain. Never
     // retry an Unconfirmed result as though the Keeper rejected the event.
+    // When the Keeper refuses an event (including CL_ERR_EVENT_TOO_LATE and
+    // CL_ERR_EVENT_TOO_EARLY), returns {code, AppendOutcome::Rejected,
+    // timestamp, event_index} without retrying or taking a new stamp.
     // Legacy subclasses cannot supply an index or distinguish a zero result.
     // Their overridden code must cooperate with the caller's deadline.
     virtual AppendResult append_event(std::string const& payload)
@@ -202,12 +133,13 @@ public:
                 0};
     }
 
-    // Tail read: play back the most recent `n` events of this story directly
-    // from the assigned keepers' in-memory tail (sealed-but-not-yet-extracted
-    // events), bypassing the player/archive. The client gathers each keeper's
-    // last-N event sequences, selects the global last-N, then fetches just
-    // those payloads. On success returns CL_SUCCESS and fills `events` in
-    // ascending event order. Default implementation is a no-op.
+    // The most recent `n` events of this story from the assigned keepers'
+    // memory (sealed-but-not-yet-extracted events), bypassing the player and
+    // the archive. There is no resume position and no completeness claim. A
+    // resumable read is Client::TailStory and StoryTail. The client gathers
+    // each keeper's last-N event sequences, selects the global last-N, then
+    // fetches just those payloads. On success returns CL_SUCCESS and fills
+    // `events` in ascending event order. Default implementation is a no-op.
     virtual int playback(size_t n, std::vector<Event>& events)
     {
         (void)n;
@@ -227,7 +159,8 @@ public:
     // starts at the call and covers admission, lookup, every attempt and the
     // pause after an attempt that failed at once. An attempt that gets no
     // answer is sent again with the identical event to the same keeper, so
-    // the keeper stores it at most once. The whole write holds one RPC slot of
+    // the keeper stores it at most once while it tracks the identity (see
+    // below). The whole write holds one RPC slot of
     // the Client; with no slot free it returns CL_ERR_RPC_CAPACITY and sends
     // nothing. CL_ERR_DURABILITY_UNKNOWN means the event may be stored: no
     // attempt was answered, an attempt went unanswered and a later answer
@@ -236,6 +169,23 @@ public:
     // second event with a new identity. With that code event_time is still the
     // event's timestamp, so the caller can check later whether it was stored;
     // every other failure leaves event_time 0.
+    //
+    // A keeper ingest-window refusal (CL_ERR_EVENT_TOO_LATE or
+    // CL_ERR_EVENT_TOO_EARLY) is returned as-is with event_time 0 for both
+    // Accepted and Durable writes, without retrying or taking a new stamp. For
+    // Durable writes, the keeper answers a retry from its WAL, or joins it to
+    // the in-flight attempt with the same identity, before it applies the
+    // ingest window, and either refusal is never rewritten to
+    // CL_ERR_DURABILITY_UNKNOWN even after an unanswered attempt. The keeper
+    // deduplicates only while it tracks the identity: it forgets it once the
+    // event's chunk is confirmed (archived by the grapher or extracted) and
+    // then checks a retry as a new write. Such a retry can get
+    // CL_ERR_EVENT_TOO_LATE although an earlier unanswered attempt stored the
+    // event, or, if still inside the window, be stored again as a second
+    // copy. A short budget of attempts * timeout_ms makes that unlikely.
+    // Likewise, a retry answered CL_ERR_EVENT_TOO_EARLY stored nothing
+    // itself, but an earlier attempt that reaches the keeper later can still
+    // be admitted and stored.
     //
     // The default implementation sends Accepted through log_event(record) and
     // answers CL_ERR_DURABILITY_UNAVAILABLE to Durable, sending nothing.
@@ -250,6 +200,26 @@ public:
         event_time = log_event(record);
         return (event_time != 0) ? CL_SUCCESS : CL_ERR_UNKNOWN;
     }
+};
+
+// Outcome and coverage metadata of ReplayStory(..., event_series, info).
+struct ReplayInfo
+{
+    int status = CL_ERR_UNKNOWN;
+    uint64_t complete_through = 0;
+    std::vector<HoldingBack> holding_back;
+};
+
+// Outcome of TailStory. status is the call's return value. next is where the
+// next call resumes. frontier is the story bound's time. holding_back names
+// who holds that bound where it is. A reply's complete and complete_through
+// are not part of a tail and are ignored.
+struct TailInfo
+{
+    int status = CL_ERR_UNKNOWN;
+    TailPosition next{};
+    uint64_t frontier = 0;
+    std::vector<HoldingBack> holding_back;
 };
 
 class ChronologClientImpl;
@@ -350,6 +320,36 @@ public:
                     uint64_t end,
                     std::vector<Event>& event_series);
 
+    // Like the vector overload above, and fills `info` with the reply's
+    // completeness metadata. Returns the same status as the vector overload
+    // for the same reply, with `info.status` equal to it.
+    //
+    // `info.complete_through` is the time below which every event of
+    // [start, complete_through) that will ever be readable is in
+    // `event_series` (every event admitted and still held by a keeper, or in
+    // the archive, and no keeper will admit another below it). After a joint
+    // keeper and grapher restart, a regressed watermark can leave archived
+    // events below this bound out of the reply. See "Limits of a range read"
+    // in the ChronoPlayer guide for the deployment assumptions. It is clamped
+    // to `end`, and is 0 when no bound can be claimed or for any status that
+    // comes without a reply (not reader mode, not connected, reader admission,
+    // not acquired, capacity, submission error, or timeout).
+    //
+    // `info.holding_back` lists each keeper whose bound holds
+    // `complete_through` where it is (with its reason), an empty-keeper entry
+    // with HoldingBackReason::NO_ROSTER when the player knows no roster for
+    // the story, and an empty-keeper entry with
+    // HoldingBackReason::ARCHIVE_UNREADABLE when the replay's archive read
+    // failed, capping `complete_through` at `start` (1 when `start` is 0).
+    // When no reply arrived, `info.holding_back` is empty and `info.status`
+    // says why.
+    int ReplayStory(std::string const& chronicle,
+                    std::string const& story,
+                    uint64_t start,
+                    uint64_t end,
+                    std::vector<Event>& event_series,
+                    ReplayInfo& info);
+
     // Streaming overload: invoke `callback` once per event in the requested
     // [start, end) range, with no client-side std::vector<Event> materialization.
     //
@@ -374,6 +374,35 @@ public:
                     uint64_t start,
                     uint64_t end,
                     EventCallback callback);
+
+    // Events of one story after `after` and below the story frontier, in event
+    // order, and where the next call resumes. Reader mode, with the same
+    // admission, acquire and release path as ReplayStory.
+    //
+    // max_events 0 is refused with CL_ERR_INVALID_ARG and sends no request.
+    // Any other value is sent as a uint32_t (values above 2^32-1 as that
+    // maximum). The player serves at most 262144 events and at least 1, and
+    // clamps the value.
+    //
+    // On a reply, returns the reply's status (CL_SUCCESS, or
+    // CL_ERR_FRONTIER_UNAVAILABLE when a keeper of the story runs
+    // ingest_window_mode off) and fills `info` from that status, next,
+    // frontier and holding_back. complete and complete_through on the reply
+    // are ignored, so a reply the player marks incomplete is still
+    // CL_SUCCESS when its status is. A status other than CL_SUCCESS returns
+    // no events. A stall is CL_SUCCESS, no events, next equal to `after`,
+    // and a non-empty holding_back.
+    //
+    // When no reply arrives (not reader mode, not connected, not acquired,
+    // capacity, a bad acknowledgement, timeout, and the other client-side
+    // statuses), `info.status` is that status, `info.next` stays `after`,
+    // `info.frontier` is 0 and `info.holding_back` is empty.
+    int TailStory(std::string const& chronicle,
+                  std::string const& story,
+                  TailPosition const& after,
+                  std::size_t max_events,
+                  std::vector<Event>& event_series,
+                  TailInfo& info);
 
 private:
     std::shared_ptr<ChronologClientImpl> chronologClientImpl;

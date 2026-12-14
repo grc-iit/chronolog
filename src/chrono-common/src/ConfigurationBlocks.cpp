@@ -273,6 +273,64 @@ int chronolog::DataStoreConf::parseJsonConf(json_object* data_store_json_conf)
             }
             acceptance_window_secs = json_object_get_int(val);
         }
+        else if(strcmp(key, "ingest_window_mode") == 0)
+        {
+            if(!json_object_is_type(val, json_type_string))
+            {
+                std::cerr << "[DataStoreConf] Invalid 'ingest_window_mode': expected string ('reject' or 'off')"
+                          << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            const char* mode_str = json_object_get_string(val);
+            int const mode_len = json_object_get_string_len(val);
+            if(mode_len == 6 && memcmp(mode_str, "reject", 6) == 0)
+            {
+                ingest_window_mode = IngestWindowMode::Reject;
+            }
+            else if(mode_len == 3 && memcmp(mode_str, "off", 3) == 0)
+            {
+                ingest_window_mode = IngestWindowMode::Off;
+            }
+            else
+            {
+                std::cerr << "[DataStoreConf] Invalid 'ingest_window_mode': expected 'reject' or 'off', got '"
+                          << std::string(mode_str, static_cast<size_t>(mode_len)) << "'" << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+        }
+        else if(strcmp(key, "ingest_late_bound_secs") == 0)
+        {
+            if(!json_object_is_type(val, json_type_int))
+            {
+                std::cerr << "[DataStoreConf] Invalid 'ingest_late_bound_secs': expected positive integer" << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            int64_t const parsed_late_secs = json_object_get_int64(val);
+            if(parsed_late_secs <= 0 || parsed_late_secs > INT32_MAX)
+            {
+                std::cerr << "[DataStoreConf] Invalid 'ingest_late_bound_secs': must be a positive integer, got "
+                          << parsed_late_secs << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            ingest_late_bound_secs = static_cast<int>(parsed_late_secs);
+        }
+        else if(strcmp(key, "ingest_early_bound_secs") == 0)
+        {
+            if(!json_object_is_type(val, json_type_int))
+            {
+                std::cerr << "[DataStoreConf] Invalid 'ingest_early_bound_secs': expected positive integer"
+                          << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            int64_t const parsed_early_secs = json_object_get_int64(val);
+            if(parsed_early_secs <= 0 || parsed_early_secs > INT32_MAX)
+            {
+                std::cerr << "[DataStoreConf] Invalid 'ingest_early_bound_secs': must be a positive integer, got "
+                          << parsed_early_secs << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            ingest_early_bound_secs = static_cast<int>(parsed_early_secs);
+        }
         else if(strcmp(key, "inactive_story_delay_secs") == 0)
         {
             if(!json_object_is_type(val, json_type_int))

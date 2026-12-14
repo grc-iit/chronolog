@@ -1,8 +1,12 @@
 #include "ChronologClientImpl.h"
 #include "ClientQueryService.h"
+#include "ReplayInfoOutput.h"
 #include "StorytellerClient.h"
 #include "rpcVisorClient.h"
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 namespace chronolog
 {
 std::mutex ChronologClientImpl::factoryMutex_;
@@ -444,41 +448,18 @@ std::pair<int, std::vector<std::string>> ChronologClientImpl::ShowStories(std::s
     auto result = invoke(Action::ShowStories, c, "", start);
     return {result.status, std::move(result.names)};
 }
-int ChronologClientImpl::replay_story(ChronicleName const& c,
-                                      StoryName const& s,
-                                      uint64_t begin,
-                                      uint64_t end,
-                                      std::vector<Event>& events,
-                                      Clock::time_point started)
+template <typename Invoke>
+int ChronologClientImpl::withReaderCall(Clock::time_point started,
+                                        bool checkCallback,
+                                        Client::EventCallback const* callback,
+                                        Invoke&& invoke)
 {
     auto lease = context_->acquireNative();
     if(!lease)
         return CL_ERR_RPC_CAPACITY;
     if(!context_->readerMode)
         return CL_ERR_NOT_READER_MODE;
-    auto snapshot = context_->policy->tryAcquire();
-    if(!snapshot)
-        return CL_ERR_RPC_CAPACITY;
-    auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(snapshot->policy().replay_ms));
-    auto admission = context_->admitReader(deadline);
-    if(admission.first != CL_SUCCESS)
-        return admission.first;
-    auto retained = std::make_shared<ReplayEntry>(std::move(*lease), std::move(*snapshot));
-    return admission.second->replay_story(c, s, begin, end, events, deadline, std::move(retained));
-}
-int ChronologClientImpl::replay_story(ChronicleName const& c,
-                                      StoryName const& s,
-                                      uint64_t begin,
-                                      uint64_t end,
-                                      Client::EventCallback callback,
-                                      Clock::time_point started)
-{
-    auto lease = context_->acquireNative();
-    if(!lease)
-        return CL_ERR_RPC_CAPACITY;
-    if(!context_->readerMode)
-        return CL_ERR_NOT_READER_MODE;
-    if(!callback)
+    if(checkCallback && (callback == nullptr || !*callback))
         return CL_ERR_INVALID_ARG;
     auto snapshot = context_->policy->tryAcquire();
     if(!snapshot)
@@ -488,6 +469,88 @@ int ChronologClientImpl::replay_story(ChronicleName const& c,
     if(admission.first != CL_SUCCESS)
         return admission.first;
     auto retained = std::make_shared<ReplayEntry>(std::move(*lease), std::move(*snapshot));
-    return admission.second->replay_story(c, s, begin, end, std::move(callback), deadline, std::move(retained));
+    return std::forward<Invoke>(invoke)(*admission.second, deadline, std::move(retained));
+}
+int ChronologClientImpl::replay_story_vector(ChronicleName const& c,
+                                             StoryName const& s,
+                                             uint64_t begin,
+                                             uint64_t end,
+                                             std::vector<Event>& events,
+                                             ReplayInfo* info,
+                                             Clock::time_point started)
+{
+    resetReplayInfo(info);
+    int const status = withReaderCall(
+            started,
+            false,
+            nullptr,
+            [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry)
+            {
+                if(info)
+                    return service.replay_story(c, s, begin, end, events, *info, deadline, std::move(entry));
+                return service.replay_story(c, s, begin, end, events, deadline, std::move(entry));
+            });
+    return finishReplay(info, status);
+}
+int ChronologClientImpl::replay_story(ChronicleName const& c,
+                                      StoryName const& s,
+                                      uint64_t begin,
+                                      uint64_t end,
+                                      std::vector<Event>& events,
+                                      Clock::time_point started)
+{
+    return replay_story_vector(c, s, begin, end, events, nullptr, started);
+}
+int ChronologClientImpl::replay_story(ChronicleName const& c,
+                                      StoryName const& s,
+                                      uint64_t begin,
+                                      uint64_t end,
+                                      std::vector<Event>& events,
+                                      ReplayInfo& info,
+                                      Clock::time_point started)
+{
+    return replay_story_vector(c, s, begin, end, events, &info, started);
+}
+int ChronologClientImpl::replay_story(ChronicleName const& c,
+                                      StoryName const& s,
+                                      uint64_t begin,
+                                      uint64_t end,
+                                      Client::EventCallback callback,
+                                      Clock::time_point started)
+{
+    return withReaderCall(
+            started,
+            true,
+            &callback,
+            [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry)
+            { return service.replay_story(c, s, begin, end, std::move(callback), deadline, std::move(entry)); });
+}
+int ChronologClientImpl::tail_story(ChronicleName const& c,
+                                    StoryName const& s,
+                                    TailPosition const& after,
+                                    std::size_t max_events,
+                                    std::vector<Event>& events,
+                                    TailInfo& info,
+                                    Clock::time_point started)
+{
+    info.status = CL_ERR_UNKNOWN;
+    info.next = after;
+    info.frontier = 0;
+    info.holding_back.clear();
+    if(max_events == 0)
+    {
+        info.status = CL_ERR_INVALID_ARG;
+        return CL_ERR_INVALID_ARG;
+    }
+    uint32_t const wireMax = max_events > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
+                                                                               : static_cast<uint32_t>(max_events);
+    int const status = withReaderCall(
+            started,
+            false,
+            nullptr,
+            [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry)
+            { return service.tail_story(c, s, after, wireMax, events, info, deadline, std::move(entry)); });
+    info.status = status;
+    return status;
 }
 } // namespace chronolog

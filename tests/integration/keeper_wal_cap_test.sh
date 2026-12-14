@@ -47,7 +47,9 @@ CHRONICLE=KeeperWalCapChronicle
 STORY=CapStory
 BURST=20
 PAYLOAD_BYTES=65536
-# the chunk must still be open for the whole burst, then seal before the probe
+# the chunk must still be open for the whole burst, then seal before the probe.
+# ingest_late_bound_secs is set to K_ACCEPT_SECS, so under reject the chunk
+# seals about that many seconds after its end.
 K_CHUNK_SECS=2
 K_ACCEPT_SECS=3
 G_CHUNK_SECS=5
@@ -150,6 +152,7 @@ cp "$CONF_TEMPLATE" "$CONF_TEMPLATE.wal_cap_backup"
 jq ".chrono_keeper.WAL.durable_cap_mb = 1 |
     .chrono_keeper.DataStoreInternals.story_chunk_duration_secs = $K_CHUNK_SECS |
     .chrono_keeper.DataStoreInternals.acceptance_window_secs = $K_ACCEPT_SECS |
+    .chrono_keeper.DataStoreInternals.ingest_late_bound_secs = $K_ACCEPT_SECS |
     .chrono_keeper.DataStoreInternals.archive_visibility_delay_secs = $VISIBILITY_SECS |
     .chrono_keeper.DataStoreInternals.shutdown_confirm_timeout_secs = 30 |
     .chrono_grapher.DataStoreInternals.story_chunk_duration_secs = $G_CHUNK_SECS |

@@ -1,6 +1,6 @@
 > [!IMPORTANT]
-> **ChronoLog v3.7.0 is now available.**
-> ChronoVisor keeps its chronicles, stories, client connections and story holds in a SQLite catalog on a local disk, so they survive a restart. `--restart-visor` restarts the visor alone while keepers, graphers, players and clients keep running, and leases release the holds of clients that die. Clients use protocol 4: rebuild C++ applications and install the matching Python client. Mixed versions are not supported: run every component and client at 3.7.0.
+> **ChronoLog v3.8.0 is now available.**
+> A keeper refuses events stamped more than 5 s behind or 30 s ahead of its clock (`CL_ERR_EVENT_TOO_LATE`, `CL_ERR_EVENT_TOO_EARLY`) and seals chunks sooner, so synchronize the clocks of service and client hosts before upgrading. A replay now reports how far it is complete (`complete_through`) and which keepers hold it back, and `TailStory` and `StoryTail` read a story as it grows from a saved position, every event once, in order. Clients use protocol 7: rebuild C++ applications and install the matching Python client. Mixed versions are not supported: run every component and client at 3.8.0.
 > [Releases on chronolog.dev](https://www.chronolog.dev/releases) · [Release notes](https://github.com/grc-iit/ChronoLog/releases/latest) · [All releases on GitHub](https://github.com/grc-iit/ChronoLog/releases) · [Documentation](https://www.chronolog.dev/docs)
 
 <p align="center">
@@ -50,6 +50,8 @@ A pluggable serving layer lets custom services run directly on the log. Shipping
 - **Tiered storage**: StoryChunks flow across fast and capacity tiers automatically.
 - **Durable hand-off between tiers**: a ChronoKeeper keeps each chunk until ChronoGrapher confirms it archived, and replay reads the events not yet archived from the keepers.
 - **Durable writes**: an event written durable is synced to ChronoKeeper's write-ahead log before it is acknowledged, and survives a keeper crash.
+- **Gap-free reads**: a replay reports how far it is complete, and a tail reads a story as it grows from a saved position, every event once, in order.
+- **Ingest window**: a keeper refuses events stamped too far behind or ahead of its clock, so the ranges it has sealed stay complete.
 - **Archive on a shared file system**: each story has its own archive directory, and ChronoPlayer finds new files through ChronoGrapher's manifest, so replay works on NFS.
 - **Concurrent access at scale**: multi-writer, multi-reader over RDMA or TCP.
 - **Pluggable serving layer**: extend the log with custom query and streaming services.
@@ -85,13 +87,13 @@ Best for trying ChronoLog quickly on a Linux x86_64 host.
 Download the tarball:
 
 ```bash
-wget https://github.com/grc-iit/ChronoLog/releases/download/v3.7.0/chronolog-3.7.0-linux-x86_64.tar.gz
+wget https://github.com/grc-iit/ChronoLog/releases/download/v3.8.0/chronolog-3.8.0-linux-x86_64.tar.gz
 ```
 
 Extract it:
 
 ```bash
-tar -xzf chronolog-3.7.0-linux-x86_64.tar.gz
+tar -xzf chronolog-3.8.0-linux-x86_64.tar.gz
 ```
 
 Full guide → [Quick Start: Release Archive](https://www.chronolog.dev/docs/getting-started/quick-start)
@@ -104,7 +106,7 @@ Full guide → [Quick Start: Release Archive](https://www.chronolog.dev/docs/get
 System-wide install via `apt` for Debian, Ubuntu, and compatible distributions.
 
 ```bash
-sudo apt install ./chronolog-3.7.0-linux-x86_64.deb
+sudo apt install ./chronolog-3.8.0-linux-x86_64.deb
 ```
 
 Full guide → [Quick Start: DEB Package](https://www.chronolog.dev/docs/getting-started/quick-start)
@@ -117,7 +119,7 @@ Full guide → [Quick Start: DEB Package](https://www.chronolog.dev/docs/getting
 System-wide install via `dnf` (or `yum`) for RHEL-family distributions.
 
 ```bash
-sudo dnf install ./chronolog-3.7.0-linux-x86_64.rpm
+sudo dnf install ./chronolog-3.8.0-linux-x86_64.rpm
 ```
 
 Full guide → [Quick Start: RPM Package](https://www.chronolog.dev/docs/getting-started/quick-start)

@@ -1,6 +1,9 @@
 #ifndef KEEPER_DATA_STORE_H
 #define KEEPER_DATA_STORE_H
 
+#include <algorithm>
+#include <atomic>
+#include <limits>
 #include <vector>
 #include <list>
 #include <map>
@@ -12,7 +15,9 @@
 #include <thallium.hpp>
 #include <LifecycleRecord.h>
 
+#include <AdmissionWindow.h>
 #include <ChunkReceipt.h>
+#include <HotRangeResponse.h>
 #include <StoryChunk.h>
 #include "IngestionQueue.h"
 #include "KeeperStoryPipeline.h"
@@ -49,11 +54,15 @@ public:
                     uint32_t story_chunk_duration_secs = 30,
                     uint32_t acceptance_window_secs = 60,
                     uint32_t inactive_pipeline_delay_secs = 300,
-                    uint32_t watermark_resend_timeout_secs = 300)
+                    uint32_t watermark_resend_timeout_secs = 300,
+                    AdmissionWindow* admission_window = nullptr,
+                    AdmissionWindow::Clock clock_source = {})
         : state(UNKNOWN)
         , theIngestionQueue(ingestion_queue)
         , theExtractionQueue(extraction_queue)
         , theTailStore(tail_store)
+        , admissionWindow(admission_window)
+        , clock(std::move(clock_source))
         , story_chunk_size(max_chunk_size)
         , story_chunk_duration_secs(story_chunk_duration_secs)
         , acceptance_window_secs(acceptance_window_secs)
@@ -95,6 +104,18 @@ public:
 
     void collectIngestedEvents();
 
+    // Zero means no bound with the window unset or Off. When sealing a
+    // pipeline, hold dataStoreMutex to keep its handle attached.
+    uint64_t sealBound(StoryId story_id);
+
+    // Sample before fetching retained chunks. Never call while holding tailMutex.
+    // The state says which case gave the value: MODE_OFF without a window or
+    // under Off, RESTART_GATE while the ceiling is 0 (both with value 0), and
+    // CLAIM otherwise, also when the computed frontier is 0 (a clock at most
+    // the late bound past the epoch), which claims nothing.
+    SealedFrontier sealedFrontier(StoryId story_id);
+    void setFrontierCeiling(uint64_t ceiling); // 0: no claim (restart gate closed)
+
     void extractDecayedStoryChunks();
 
     void retireDecayedPipelines();
@@ -134,9 +155,16 @@ private:
     KeeperDataStore& operator=(KeeperDataStore const&) = delete;
 
     // Creates the story's pipeline and engages it with the ingestion queue.
-    // Caller holds dataStoreMutex and has checked the story has none. Returns
-    // the pipeline, or nullptr when it could not be added.
+    // Caller holds dataStoreMutex. Returns nullptr if the story already has a
+    // pipeline.
     KeeperStoryPipeline* addStoryPipeline(ChronicleName const&, StoryName const&, StoryId const&, uint64_t start_time);
+
+    bool usesAdmissionWindow() const
+    {
+        return admissionWindow != nullptr && admissionWindow->mode() == IngestWindowMode::Reject;
+    }
+    uint64_t wallTimeNs() const;
+    uint64_t retirementCutoff(uint64_t stop_time) const;
 
     std::atomic<std::size_t> nativeHandles_{0};
     std::atomic<DataStoreState> state;
@@ -145,6 +173,10 @@ private:
     IngestionQueue& theIngestionQueue;
     StoryChunkExtractionQueue& theExtractionQueue;
     KeeperChunkRetentionStore& theTailStore;
+    AdmissionWindow* const admissionWindow; // The owner keeps the window alive through collection.
+    AdmissionWindow::Clock const clock;
+    std::atomic<uint64_t> registrationFrontier{0};
+    std::atomic<uint64_t> frontierCeiling{std::numeric_limits<uint64_t>::max()};
 
     uint32_t story_chunk_size;
     uint32_t story_chunk_duration_secs;
@@ -156,11 +188,30 @@ private:
     std::vector<thallium::managed<thallium::thread>> dataStoreThreads;
 
     std::mutex dataStoreMutex;
+    // Pipeline map writes take dataStoreMutex then frontierMutex. Readers
+    // need either lock. Frontier RPCs take only frontierMutex, then either
+    // the pipeline's sequencingMutex or the queue's orphan and handle locks.
+    // sealedFrontier holds frontierMutex while TimelineStart waits for that
+    // story's sequencingMutex. On separate RPC streams, a fetch can queue
+    // behind a fetch waiting for another story's merge. The sequencing lock
+    // covers only that story's merge in the collection pass.
+    // Pipeline handoff may take tailMutex after sequencingMutex. No caller
+    // may take frontierMutex while holding a pipeline or retention lock.
+    // Hold frontierMutex across detaching and finalizing one pipeline, so
+    // the RPC cannot use sealBound before the remaining chunks are retained.
+    std::mutex frontierMutex;
     // false once shutdownDataCollection starts: ensureStoryPipeline then adds
     // no pipeline (guarded by dataStoreMutex)
     bool acceptingPipelines = true;
     std::unordered_map<StoryId, KeeperStoryPipeline*> theMapOfStoryPipelines;
-    std::unordered_map<StoryId, std::pair<KeeperStoryPipeline*, uint64_t>> pipelinesWaitingForExit;
+    struct WaitingForExit
+    {
+        KeeperStoryPipeline* pipeline;
+        uint64_t exitTime;
+        uint64_t sealThrough;
+        bool durableLapseRecorded = false;
+    };
+    std::unordered_map<StoryId, WaitingForExit> pipelinesWaitingForExit;
     // Pipelines ensureStoryPipeline started and no start_story_recording has
     // taken over: retirement keeps one while events keep reaching it, since a
     // client may still hold the story (guarded by dataStoreMutex).
@@ -170,6 +221,9 @@ private:
     // named recovery chunk. Grows with the number of distinct retired stories;
     // a bounded cache is a possible future refinement.
     std::unordered_map<StoryId, std::pair<ChronicleName, StoryName>> retiredStoryNames;
+    // Guarded by frontierMutex. Created with a pipeline and kept after
+    // retirement and destroy because the same names reuse the same story id.
+    std::unordered_map<StoryId, uint64_t> sealedFrontierHighWater;
 };
 
 } // namespace chronolog
