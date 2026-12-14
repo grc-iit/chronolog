@@ -11,7 +11,8 @@ The **Python Client** is a [pybind11](https://pybind11.readthedocs.io/) binding 
 
 - Direct pybind11 binding over the native C++ client — no extra serialization layer.
 - Supports both writer-only and writer+reader client modes.
-- On-demand in-memory tail reads (`StoryHandle.playback`) for millisecond-scale retrieval of the latest events directly from keeper RAM.
+- On-demand in-memory reads of the last events (`StoryHandle.playback`) directly from keeper RAM, in milliseconds, with no resume position and no completeness claim.
+- A resumable story tail (`Client.TailStory`, `StoryTail`) that returns every event once, in event order, with the position to resume from. See [Story Tail](./api.md#story-tail).
 - Chronicle and story lifecycle management, event logging, and historical story replay.
 - Ideal for prototyping, data analysis, and integration into Python-based pipelines.
 

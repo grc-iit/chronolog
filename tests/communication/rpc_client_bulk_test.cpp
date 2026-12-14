@@ -149,7 +149,7 @@ struct Peer
                     },
                     uint16_t{25});
             auto receive = engine.define("receive_query_response");
-            auto send = [&](chl::ServiceId const& receiver, uint32_t query)
+            auto send = [&](chl::ServiceId const& receiver, chl::PlaybackQueryId const& query)
             {
                 chl::PlaybackQueryResponse response(query);
                 unsigned count = scenario == "callback-active" ? 3 : (scenario == "callback-throw" ? 2 : 1);
@@ -168,7 +168,7 @@ struct Peer
                     "story_playback_request",
                     [&](tl::request const& request,
                         chl::ServiceId const& receiver,
-                        uint32_t query,
+                        chl::PlaybackQueryId const& query,
                         chl::StoryId,
                         std::string const&,
                         std::string const&,
@@ -177,20 +177,20 @@ struct Peer
                     {
                         bool early = scenario == "callback-active";
                         if(early)
-                            request.respond(query);
+                            request.respond(query.id);
                         if(scenario == "late-private" || scenario == "callback-late")
                             margo_thread_sleep(engine.get_margo_instance(), 1200);
                         send(receiver, query);
                         if(scenario == "staged-expiry")
                             while(!shared->allowAck) margo_thread_sleep(engine.get_margo_instance(), 1);
                         if(!early)
-                            request.respond(query);
+                            request.respond(query.id);
                     },
                     uint16_t{25});
             auto probe = engine.define(
                     "probe_reader",
                     [&](tl::request const& request, chl::ServiceId const& receiver)
-                    { request.respond(send(receiver, 999)); },
+                    { request.respond(send(receiver, chl::PlaybackQueryId{999})); },
                     uint16_t{25});
             // As probe_reader, but gives up on the client's answer after 1 s
             // and replies UINT64_MAX instead of waiting for it.
@@ -198,7 +198,7 @@ struct Peer
                     "probe_reader_timed",
                     [&](tl::request const& request, chl::ServiceId const& receiver)
                     {
-                        chl::PlaybackQueryResponse response(999);
+                        chl::PlaybackQueryResponse response(chl::PlaybackQueryId{999});
                         response.events.push_back(chl::Event{150, 1, 0, "owned-response"});
                         auto payload = chl::rpc::serializeBulk(response);
                         auto bulk = engine.expose({{payload.data(), payload.size()}}, tl::bulk_mode::read_only);

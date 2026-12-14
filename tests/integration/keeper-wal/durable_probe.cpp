@@ -2,8 +2,8 @@
 // keeper_restart_held_test.sh, ingest_window_test.sh,
 // ingest_frontier_test.sh and tail_gapfree_test.sh: writes events
 // durable or accepted and prints the identity of each one the keeper
-// acknowledged, or replays a story and prints the identity of every event it
-// returns, so the script can compare the two.
+// acknowledged, or replays or tails a story and prints the identity of every
+// event it returns, so the script can compare the two.
 //
 //   --write <n> --mode durable|accepted [--bytes <n>]
 //       acquires the story, logs <n> events through
@@ -14,8 +14,17 @@
 //       WRITE_CODE <CL_...> <count> per return code. A call answered with
 //       anything else prints "NOT_ACKED <CL_...> <client id> <index>": the
 //       client does not return the timestamp of an event it was refused, so a
-//       script looks for that client id and index in a replay. Without --bytes the record
-//       is "<mode> event <index>". With --bytes it is that many 'x' bytes.
+//       script looks for that client id and index in a replay. A call that
+//       may have reached a keeper without an answer that settles it (durable:
+//       the client returned the event's time with the error; accepted:
+//       append_event's outcome is Unconfirmed) also prints
+//       "UNCERTAIN <CL_...> <time> <client id> <event index>" with the index
+//       the client gave the event (accepted: AppendResult.event_index;
+//       durable: counted from 1 over the calls that took one, and "-" once an
+//       earlier failure leaves unknown whether it took one); a call that
+//       never left the client prints no UNCERTAIN line. Without --bytes the
+//       record is "<mode> event <index>". With --bytes it is that many 'x'
+//       bytes.
 //       --timeout-ms and --attempts override LogEventOptions for a durable
 //       write; omitted, the defaults (10000 ms, 3 attempts) stay.
 //   --replay
@@ -76,7 +85,41 @@
 //       event once the wall clock reaches it, so <n> is then an upper bound;
 //       --delay-max-ms (0 to 60000, default 0) waits a uniformly random time
 //       up to that long between stamping an event and sending it, as a client
-//       whose network or queue holds an event back would.
+//       whose network or queue holds an event back would. --same-time <k>
+//       (1 to 1000, default 1) stamps each run of <k> consecutive events with
+//       the time taken for the first of them. --client-cycle <n> (1 to 1000,
+//       default 1) gives event i the client id <id> + (i mod n), so with
+//       --same-time a run of equal-time events spans several clients.
+//   --tail --position-file <path> --max-events <n> [--stop-after <n>]
+//       [--idle-secs <s>] [--stop-file <path>] [--poll-ms <ms>]
+//       [--pause-before-save <k>] [--pause-after-save <k>]
+//       acquires the story and calls TailStory(after, <n>) in a loop from the
+//       position in <path> ("<time> <has id> <client id> <index>"; FromStart
+//       when the file does not exist), with StoryTail's rules: it calls again
+//       at once after a reply with events, or one whose next moved past the
+//       position and is below frontier, and otherwise waits --poll-ms
+//       (default 1000). It prints START <position> first and one line per
+//       call: "CALL <wall ns> <returned ns> <CL_...> <events> <after> <next>
+//       <frontier> <holding back>" (the wall clock before and after the call;
+//       positions as <time>:<client id>:<index>, or
+//       <time>:- with no identity; holding back as <keeper>|<reason> joined
+//       by commas, or -). A successful reply that has events or moves the
+//       position is a batch: "BATCH <seq> <events> <after> <next>" and one
+//       "E <time> <client id> <index>" per event are written and flushed, then
+//       next is saved to <path> (written beside it and renamed over it), then
+//       "SAVED <seq> <next>" is printed; when stdout fails, the reader prints
+//       OUTPUT_FAILED <seq> to stderr and exits without saving. A batch with
+//       no SAVED line was not saved, or was saved and the process died before printing it: the
+//       restarted reader's START tells which. --pause-before-save <k> sleeps
+//       600 s between printing batch <k> and saving it, after printing
+//       PAUSED <k>, so a script can kill the reader there; --pause-after-save
+//       <k> does the same after SAVED <k>, before the next call, printing
+//       PAUSED_SAVED <k>. The loop stops when <stop file> exists, after
+//       <stop after> events (0: no limit), or after <idle secs> with no event
+//       delivered (0: no limit), and prints END <reason> <events> <calls>
+//       <errors>. A status other than
+//       CL_SUCCESS or CL_ERR_RPC_CAPACITY counts as an error; the reader waits
+//       one poll and calls again from the same position.
 //   --fetch-watch --range-start <ns> --range-end <ns> --until-ns <wall ns>
 //       [--interval-ms <ms>] --keeper-protocol <p> --keeper-ip <ip>
 //       --keeper-port <port> --keeper-provider <id>
@@ -98,6 +141,9 @@
 //                      (--write <n> --mode durable|accepted [--bytes <n>] |
 //                       --replay |
 //                       --replay-info [--range-start <ns>] [--range-end <ns>] |
+//                       --tail --position-file <path> --max-events <n> [--stop-after <n>]
+//                       [--idle-secs <s>] [--stop-file <path>] [--poll-ms <ms>]
+//                       [--pause-before-save <k>] [--pause-after-save <k>] |
 //                       --loop --stop-file <path> --release-file <path>
 //                       [--interval-ms <ms>] [--timeout-ms <ms>] [--attempts <n>] |
 //                       (--retry-file <path> | --direct-write) --keeper-protocol <p>
@@ -105,7 +151,8 @@
 //        durable_probe --chronicle <name> --story <name>
 //                      (--send <n> --mode durable|accepted --client-id <id> [--first-index <i>]
 //                       [--event-time-offset <ms>] [--timeout-ms <ms>] [--interval-ms <ms>]
-//                       [--until-ns <ns>] [--delay-max-ms <ms>] |
+//                       [--until-ns <ns>] [--delay-max-ms <ms>] [--same-time <k>]
+//                       [--client-cycle <n>] |
 //                       --fetch-watch --range-start <ns> --range-end <ns> --until-ns <ns>
 //                       [--interval-ms <ms>])
 //                      --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>
@@ -137,6 +184,7 @@
 
 #include <ClientConfiguration.h>
 #include <HotRangeResponse.h>
+#include <TailPosition.h>
 #include <chronolog_types.h>
 #include <thallium/serialization/stl/string.hpp>
 #include <ServiceId.h>
@@ -157,6 +205,9 @@ void usage(char const* name)
                  " [--timeout-ms <ms>] [--attempts <n>] |"
                  " --config <client conf> --replay |"
                  " --config <client conf> --replay-info [--range-start <ns>] [--range-end <ns>] |"
+                 " --config <client conf> --tail --position-file <path> --max-events <n> [--stop-after <n>]"
+                 " [--idle-secs <s>] [--stop-file <path>] [--poll-ms <ms>] [--pause-before-save <k>] "
+                 "[--pause-after-save <k>] |"
                  " --config <client conf> --loop --stop-file <path> --release-file <path>"
                  " [--interval-ms <ms>] [--timeout-ms <ms>] [--attempts <n>] |"
                  " --retry-file <path> --keeper-protocol <p> --keeper-ip <ip>"
@@ -165,7 +216,7 @@ void usage(char const* name)
               << " --chronicle <name> --story <name>"
                  " (--send <n> --mode durable|accepted --client-id <id> [--first-index <i>]"
                  " [--event-time-offset <ms>] [--timeout-ms <ms>] [--interval-ms <ms>] [--until-ns <ns>]"
-                 " [--delay-max-ms <ms>] |"
+                 " [--delay-max-ms <ms>] [--same-time <k>] [--client-cycle <n>] |"
                  " --fetch-watch --range-start <ns> --range-end <ns> --until-ns <ns> [--interval-ms <ms>])"
                  " --keeper-protocol <p> --keeper-ip <ip> --keeper-port <port> --keeper-provider <id>"
               << std::endl;
@@ -385,7 +436,9 @@ int direct_write(std::string const& chronicle,
 // far off would stamp it. The keeper's admission window judges the time. Each
 // event waits a random 0 to delay_max_ms between its stamp and its send, and
 // interval_ms after it; sending stops early once the wall clock reaches
-// until_ns (0: no limit).
+// until_ns (0: no limit). Each run of same_time events shares the stamp of
+// its first event, and event i goes out as client client_id + (i mod
+// client_cycle).
 int send_crafted(std::string const& chronicle,
                  std::string const& story,
                  std::string const& mode,
@@ -397,6 +450,8 @@ int send_crafted(std::string const& chronicle,
                  long interval_ms,
                  uint64_t until_ns,
                  long delay_max_ms,
+                 long same_time,
+                 long client_cycle,
                  std::string const& protocol,
                  std::string const& ip,
                  uint16_t port,
@@ -416,6 +471,7 @@ int send_crafted(std::string const& chronicle,
     std::map<std::string, long> codes;
     std::mt19937_64 random(std::random_device{}());
     std::uniform_int_distribution<long> delay(0, delay_max_ms);
+    uint64_t time = 0;
     for(long i = 0; i < count; ++i)
     {
         if(until_ns != 0 && wall_clock_ns() >= until_ns)
@@ -423,8 +479,12 @@ int send_crafted(std::string const& chronicle,
             break;
         }
         uint32_t const index = static_cast<uint32_t>(first_index + i);
-        uint64_t const time = static_cast<uint64_t>(static_cast<int64_t>(wall_clock_ns()) + offset_ns);
-        chronolog::LogEvent event(story_id, time, client_id, index, mode + " event " + std::to_string(index));
+        if(i % same_time == 0)
+        {
+            time = static_cast<uint64_t>(static_cast<int64_t>(wall_clock_ns()) + offset_ns);
+        }
+        chronolog::ClientId const sender = client_id + static_cast<chronolog::ClientId>(i % client_cycle);
+        chronolog::LogEvent event(story_id, time, sender, index, mode + " event " + std::to_string(index));
         if(delay_max_ms > 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay(random)));
@@ -453,7 +513,7 @@ int send_crafted(std::string const& chronicle,
             }
         }
         ++codes[code_name];
-        std::cout << "SENT " << code_name << " " << time << " " << client_id << " " << index << " " << story_id << " "
+        std::cout << "SENT " << code_name << " " << time << " " << sender << " " << index << " " << story_id << " "
                   << sent << std::endl;
         if(interval_ms > 0 && i + 1 < count)
         {
@@ -502,8 +562,12 @@ int fetch_watch(std::string const& chronicle,
         std::vector<std::string> identities;
         try
         {
-            chronolog::HotRangeResponse response =
-                    rpc.on(keeper).timed(std::chrono::milliseconds(2000), story_id, range_start, range_end, max_events);
+            chronolog::HotRangeResponse response = rpc.on(keeper).timed(std::chrono::milliseconds(2000),
+                                                                        story_id,
+                                                                        range_start,
+                                                                        range_end,
+                                                                        max_events,
+                                                                        chronolog::TailPosition{});
             for(auto const* part: {&response.events, &response.unconfirmed_events})
             {
                 for(auto const& event: *part)
@@ -544,6 +608,209 @@ int fetch_watch(std::string const& chronicle,
         std::this_thread::sleep_for(std::chrono::nanoseconds(pause_ns));
     }
     std::cout << "FETCH_DONE " << calls << std::endl;
+    return EXIT_SUCCESS;
+}
+
+std::string position_text(chronolog::TailPosition const& position)
+{
+    if(!position.has_id)
+    {
+        return std::to_string(position.time) + ":-";
+    }
+    return std::to_string(position.time) + ":" + std::to_string(position.client_id) + ":" +
+           std::to_string(position.index);
+}
+
+// The saved position: "<time> <has id> <client id> <index>", four decimal
+// fields and nothing else, each in its type's range. A missing file is
+// FromStart; anything else that does not parse is an error.
+bool load_position(std::string const& path, chronolog::TailPosition& position, bool& found)
+{
+    position = chronolog::TailPosition::FromStart();
+    found = false;
+    std::ifstream in(path);
+    if(!in)
+    {
+        return !std::filesystem::exists(path);
+    }
+    std::vector<std::string> fields;
+    std::string field;
+    while(in >> field)
+    {
+        // parse_unsigned reads up to a NUL, so a field holding one would
+        // parse as its prefix
+        if(field.find('\0') != std::string::npos)
+        {
+            return false;
+        }
+        fields.push_back(field);
+    }
+    unsigned long long time = 0;
+    unsigned long long has_id = 0;
+    unsigned long long client = 0;
+    unsigned long long index = 0;
+    if(fields.size() != 4 || !parse_unsigned(fields[0].c_str(), UINT64_MAX, time) ||
+       !parse_unsigned(fields[1].c_str(), 1, has_id) || !parse_unsigned(fields[2].c_str(), UINT64_MAX, client) ||
+       !parse_unsigned(fields[3].c_str(), UINT32_MAX, index))
+    {
+        return false;
+    }
+    position.time = time;
+    position.has_id = (has_id == 1);
+    position.client_id = static_cast<chronolog::ClientId>(client);
+    position.index = static_cast<chronolog::chrono_index>(index);
+    found = true;
+    return true;
+}
+
+// Write the position beside the file and rename it over the file, so a reader
+// killed at any point leaves either the old position or the new one.
+bool save_position(std::string const& path, chronolog::TailPosition const& position)
+{
+    std::string const temporary = path + ".tmp";
+    {
+        std::ofstream out(temporary, std::ios::trunc);
+        out << position.time << " " << (position.has_id ? 1 : 0) << " " << position.client_id << " " << position.index
+            << "\n";
+        out.flush();
+        if(!out)
+        {
+            return false;
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    return !error;
+}
+
+// --tail: TailStory in a loop from the saved position, with StoryTail's rules
+// for when to call again, printing every call and every batch. TailStory is
+// called directly rather than through StoryTail so each call's frontier and
+// holding_back can be printed. A batch is printed and flushed before its
+// position is saved, so a reader killed in between repeats it from the old
+// position, and the script can see that it did.
+int tail_reader(chronolog::Client& client,
+                std::string const& chronicle,
+                std::string const& story,
+                std::string const& position_file,
+                std::size_t max_events,
+                long stop_after,
+                long idle_secs,
+                std::string const& stop_file,
+                long poll_ms,
+                long pause_before_save,
+                long pause_after_save)
+{
+    chronolog::TailPosition position;
+    bool found = false;
+    if(!load_position(position_file, position, found))
+    {
+        std::cout << "START BAD_POSITION_FILE" << std::endl;
+        return EXIT_FAILURE;
+    }
+    std::cout << "START " << position_text(position) << " " << (found ? "file" : "from_start") << std::endl;
+
+    auto const poll = std::chrono::milliseconds(poll_ms);
+    auto last_progress = std::chrono::steady_clock::now();
+    long delivered = 0;
+    long calls = 0;
+    long errors = 0;
+    long batches = 0;
+    std::string reason;
+    for(;;)
+    {
+        if(!stop_file.empty() && std::filesystem::exists(stop_file))
+        {
+            reason = "stop_file";
+            break;
+        }
+        if(stop_after > 0 && delivered >= stop_after)
+        {
+            reason = "count";
+            break;
+        }
+        if(idle_secs > 0 && std::chrono::steady_clock::now() - last_progress >= std::chrono::seconds(idle_secs))
+        {
+            reason = "idle";
+            break;
+        }
+
+        std::vector<chronolog::Event> batch;
+        chronolog::TailInfo info;
+        uint64_t const wall_ns = wall_clock_ns();
+        int const status = client.TailStory(chronicle, story, position, max_events, batch, info);
+        uint64_t const returned_ns = wall_clock_ns();
+        ++calls;
+        std::string holding_back;
+        for(auto const& held: info.holding_back)
+        {
+            holding_back += (holding_back.empty() ? "" : ",") + held.keeper + "|" +
+                            chronolog::holdingBackReasonName(held.reason);
+        }
+        std::cout << "CALL " << wall_ns << " " << returned_ns << " " << chronolog::to_string_client(status) << " "
+                  << batch.size() << " " << position_text(position) << " " << position_text(info.next) << " "
+                  << info.frontier << " " << (holding_back.empty() ? "-" : holding_back) << std::endl;
+        if(status != chronolog::CL_SUCCESS)
+        {
+            if(status != chronolog::CL_ERR_RPC_CAPACITY)
+            {
+                ++errors;
+            }
+            std::this_thread::sleep_for(poll);
+            continue;
+        }
+
+        bool const moved = chronolog::compareEventOrder(chronolog::eventOrderPoint(info.next),
+                                                        chronolog::eventOrderPoint(position)) > 0;
+        if(!batch.empty() || moved)
+        {
+            ++batches;
+            std::string out = "BATCH " + std::to_string(batches) + " " + std::to_string(batch.size()) + " " +
+                              position_text(position) + " " + position_text(info.next) + "\n";
+            for(auto const& event: batch)
+            {
+                out += "E " + std::to_string(event.time()) + " " + std::to_string(event.client_id()) + " " +
+                       std::to_string(event.index()) + "\n";
+            }
+            std::cout << out << std::flush;
+            if(!std::cout)
+            {
+                // the batch may not have reached the script: saving its next
+                // would skip it on a restart
+                std::cerr << "OUTPUT_FAILED " << batches << std::endl;
+                return EXIT_FAILURE;
+            }
+            if(batches == pause_before_save)
+            {
+                std::cout << "PAUSED " << batches << std::endl;
+                std::this_thread::sleep_for(std::chrono::seconds(600));
+            }
+            if(!save_position(position_file, info.next))
+            {
+                std::cout << "SAVE_FAILED " << batches << std::endl;
+                return EXIT_FAILURE;
+            }
+            std::cout << "SAVED " << batches << " " << position_text(info.next) << std::endl;
+            if(batches == pause_after_save)
+            {
+                std::cout << "PAUSED_SAVED " << batches << std::endl;
+                std::this_thread::sleep_for(std::chrono::seconds(600));
+            }
+            position = info.next;
+            delivered += static_cast<long>(batch.size());
+            if(!batch.empty())
+            {
+                last_progress = std::chrono::steady_clock::now();
+                continue;
+            }
+        }
+        if(moved && info.next.time < info.frontier)
+        {
+            continue;
+        }
+        std::this_thread::sleep_for(poll);
+    }
+    std::cout << "END " << reason << " " << delivered << " " << calls << " " << errors << std::endl;
     return EXIT_SUCCESS;
 }
 
@@ -700,6 +967,19 @@ int main(int argc, char** argv)
     bool until_given = false;
     long delay_max_ms = 0;
     bool delay_given = false;
+    long same_time = 1;
+    bool same_time_given = false;
+    long client_cycle = 1;
+    bool client_cycle_given = false;
+    bool tail = false;
+    std::string position_file;
+    long tail_max_events = 0;
+    long stop_after = 0;
+    long idle_secs = 0;
+    long poll_ms = 1000;
+    long pause_before_save = 0;
+    long pause_after_save = 0;
+    bool tail_option_given = false;
 
     struct option long_options[] = {{"config", required_argument, nullptr, 'c'},
                                     {"chronicle", required_argument, nullptr, 'r'},
@@ -730,6 +1010,16 @@ int main(int argc, char** argv)
                                     {"until-ns", required_argument, nullptr, 1008},
                                     {"delay-max-ms", required_argument, nullptr, 1009},
                                     {"replay-info", no_argument, nullptr, 1010},
+                                    {"tail", no_argument, nullptr, 1011},
+                                    {"position-file", required_argument, nullptr, 1012},
+                                    {"max-events", required_argument, nullptr, 1013},
+                                    {"stop-after", required_argument, nullptr, 1014},
+                                    {"idle-secs", required_argument, nullptr, 1015},
+                                    {"poll-ms", required_argument, nullptr, 1016},
+                                    {"pause-before-save", required_argument, nullptr, 1017},
+                                    {"same-time", required_argument, nullptr, 1018},
+                                    {"pause-after-save", required_argument, nullptr, 1019},
+                                    {"client-cycle", required_argument, nullptr, 1020},
                                     {nullptr, 0, nullptr, 0}};
     int opt;
     while((opt = getopt_long(argc, argv, "c:", long_options, nullptr)) != -1)
@@ -840,6 +1130,53 @@ int main(int argc, char** argv)
             case 1010:
                 replay_info = true;
                 break;
+            case 1011:
+                tail = true;
+                break;
+            case 1012:
+                position_file = optarg;
+                tail_option_given = true;
+                break;
+            case 1013:
+                bad_number |= !parse_signed(optarg, 1, 262144, parsed);
+                tail_max_events = static_cast<long>(parsed);
+                tail_option_given = true;
+                break;
+            case 1014:
+                bad_number |= !parse_signed(optarg, 0, 100000000, parsed);
+                stop_after = static_cast<long>(parsed);
+                tail_option_given = true;
+                break;
+            case 1015:
+                bad_number |= !parse_signed(optarg, 0, 86400, parsed);
+                idle_secs = static_cast<long>(parsed);
+                tail_option_given = true;
+                break;
+            case 1016:
+                bad_number |= !parse_signed(optarg, 1, 60000, parsed);
+                poll_ms = static_cast<long>(parsed);
+                tail_option_given = true;
+                break;
+            case 1017:
+                bad_number |= !parse_signed(optarg, 1, 1000000, parsed);
+                pause_before_save = static_cast<long>(parsed);
+                tail_option_given = true;
+                break;
+            case 1019:
+                bad_number |= !parse_signed(optarg, 1, 1000000, parsed);
+                pause_after_save = static_cast<long>(parsed);
+                tail_option_given = true;
+                break;
+            case 1020:
+                bad_number |= !parse_signed(optarg, 1, 1000, parsed);
+                client_cycle = static_cast<long>(parsed);
+                client_cycle_given = true;
+                break;
+            case 1018:
+                bad_number |= !parse_signed(optarg, 1, 1000, parsed);
+                same_time = static_cast<long>(parsed);
+                same_time_given = true;
+                break;
             default:
                 usage(argv[0]);
                 return EXIT_FAILURE;
@@ -853,8 +1190,8 @@ int main(int argc, char** argv)
     unsigned long long const replay_info_start = range_start_given ? range_start : 1ULL;
     unsigned long long const replay_info_end = range_end_given ? range_end : 2000000000000000000ULL;
     if(chronicle_name.empty() || story_name.empty() ||
-       (int(write) + int(replay) + int(replay_info) + int(loop) + int(retry) + int(direct) + int(send) + int(watch)) !=
-               1 ||
+       (int(write) + int(replay) + int(replay_info) + int(loop) + int(retry) + int(direct) + int(send) + int(watch) +
+        int(tail)) != 1 ||
        (write && ((mode != "durable" && mode != "accepted") || payload_bytes < 0)) ||
        (loop && (stop_file.empty() || release_file.empty() || interval_ms < 0 || timeout_ms <= 0 || attempts <= 0)) ||
        bad_number ||
@@ -862,7 +1199,9 @@ int main(int argc, char** argv)
                  (until_given && (until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs)) ||
                  static_cast<unsigned long long>(first_index) + static_cast<unsigned long long>(send_count) >
                          static_cast<unsigned long long>(UINT32_MAX) + 1)) ||
-       (delay_given && !send) || (replay_info && replay_info_end <= replay_info_start) ||
+       (delay_given && !send) || (same_time_given && !send) || (client_cycle_given && !send) ||
+       (tail && (position_file.empty() || tail_max_events <= 0 || conf_file_path.empty())) ||
+       (tail_option_given && !tail) || (replay_info && replay_info_end <= replay_info_start) ||
        (watch &&
         (range_end <= range_start || until_ns == 0 || until_ns > wall_clock_ns() + kMaxAheadNs || bad_interval)) ||
        ((retry || direct || send || watch) && !keeper_given))
@@ -883,6 +1222,8 @@ int main(int argc, char** argv)
                             interval_given ? interval_ms : 0,
                             until_given ? until_ns : 0,
                             delay_max_ms,
+                            same_time,
+                            client_cycle,
                             keeper_protocol,
                             keeper_ip,
                             static_cast<uint16_t>(keeper_port),
@@ -1025,6 +1366,24 @@ int main(int argc, char** argv)
         return (ret == chronolog::CL_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
+    if(tail)
+    {
+        int const exit_code = tail_reader(client,
+                                          chronicle_name,
+                                          story_name,
+                                          position_file,
+                                          static_cast<std::size_t>(tail_max_events),
+                                          stop_after,
+                                          idle_secs,
+                                          stop_file,
+                                          poll_ms,
+                                          pause_before_save,
+                                          pause_after_save);
+        client.ReleaseStory(chronicle_name, story_name);
+        client.Disconnect();
+        return exit_code;
+    }
+
     if(replay_info)
     {
         std::vector<chronolog::Event> info_events;
@@ -1055,11 +1414,52 @@ int main(int argc, char** argv)
     long acked = 0;
     bool stopped_early = false;
     std::string const wide(static_cast<std::size_t>(payload_bytes), 'x');
+    // The client's event index, which an UNCERTAIN line names. A durable
+    // log_event does not return it, so it is counted: the client takes the
+    // next index (from 1) for each call that got a timestamp. A failure that
+    // does not tell whether the call got one makes the count unknown.
+    uint64_t next_index = 1;
+    bool index_known = true;
     for(long i = 1; i <= write_count; ++i)
     {
         uint64_t event_time = 0;
         std::string const record = (payload_bytes > 0) ? wide : mode + " event " + std::to_string(i);
-        int const code = acquire_result.second->log_event(record, options, event_time);
+        int code = chronolog::CL_ERR_UNKNOWN;
+        bool uncertain = false;
+        bool event_index_known = false;
+        uint64_t event_index = 0;
+        if(options.durability == chronolog::Durability::Durable)
+        {
+            // the client returns the time with an error only when the event
+            // may have reached a keeper (CL_ERR_DURABILITY_UNKNOWN)
+            code = acquire_result.second->log_event(record, options, event_time);
+            uncertain = (code != chronolog::CL_SUCCESS && event_time != 0);
+            if(event_time != 0 || code == chronolog::CL_ERR_EVENT_TOO_LATE || code == chronolog::CL_ERR_EVENT_TOO_EARLY)
+            {
+                // the event was stamped: sent, or refused by the keeper
+                event_index_known = index_known;
+                event_index = next_index++;
+            }
+            else if(code != chronolog::CL_ERR_NOT_ACQUIRED)
+            {
+                // CL_ERR_NOT_ACQUIRED returns before the timestamp; other
+                // codes (deadline, capacity, ...) come before or after it
+                index_known = false;
+            }
+        }
+        else
+        {
+            // the same path as log_event(record, options, event_time) for
+            // Accepted, with the outcome that tells a write that never left
+            // the client from one that may be stored
+            chronolog::AppendResult const result = acquire_result.second->append_event(record);
+            code = result.status;
+            event_time = result.timestamp;
+            uncertain = (result.outcome == chronolog::AppendOutcome::Unconfirmed);
+            // every result after the timestamp carries it and the index
+            event_index_known = (result.timestamp != 0);
+            event_index = result.event_index;
+        }
         ++codes[code];
         if(code == chronolog::CL_SUCCESS)
         {
@@ -1077,6 +1477,11 @@ int main(int argc, char** argv)
         else
         {
             std::cout << "NOT_ACKED " << chronolog::to_string_client(code) << " " << client_id << " " << i << std::endl;
+            if(uncertain)
+            {
+                std::cout << "UNCERTAIN " << chronolog::to_string_client(code) << " " << event_time << " " << client_id
+                          << " " << (event_index_known ? std::to_string(event_index) : std::string("-")) << std::endl;
+            }
         }
     }
     std::cout << "LAST_ACK_NS " << wall_clock_ns() << std::endl;

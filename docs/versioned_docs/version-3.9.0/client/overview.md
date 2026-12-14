@@ -41,13 +41,15 @@ See [CLI Tool](./cli/overview.md) for the full command reference and usage examp
 
 ## Event Consumption Modes
 
-ChronoLog 3.1+ provides two distinct modes for reading events:
+ChronoLog provides these modes for reading events:
 
-| Feature | On-Demand Tail Read (`playback`) | Historical Replay (`ReplayStory`) |
+| Feature | On-Demand Playback (`playback`) | Historical Replay (`ReplayStory`) |
 |---|---|---|
 | **Target Data** | Most recent $N$ events of a story | All events in time range `[start, end)` |
 | **Data Source** | ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`) | ChronoPlayer: HDF5 archives, plus ChronoKeeper memory for events not yet persisted |
 | **Latency** | **~0.4 ms median, 1–5 ms at p90–p99** | Batch (~1–2 seconds) |
 | **Client Mode** | Writer-only mode supported | Requires Reader mode (`ClientQueryServiceConf`) |
-| **Use Cases** | Live dashboards, real-time alerts, stream tailing | Historical analysis, batch processing, audit logs |
+| **Use Cases** | Live dashboards, real-time alerts | Historical analysis, batch processing, audit logs |
+
+`playback` returns the last $N$ events in keeper memory, with no resume position and no completeness claim. To follow a story as it grows and read every event once, in order, use the story tail (`Client::TailStory`, `StoryTail`, since 3.9.0), served by ChronoPlayer in reader mode. See [Story Tail](./cpp/api.md#story-tail) and [Tail reads](../user-guide/architecture/chronoplayer.md#tail-reads).
 

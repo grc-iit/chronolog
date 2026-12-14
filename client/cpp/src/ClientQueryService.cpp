@@ -2,6 +2,7 @@
 #include "PlaybackQueryRpcClient.h"
 #include "ReplayInfoOutput.h"
 #include <PlaybackQueryResponse.h>
+#include <random>
 #include <chrono_monitor.h>
 #include <private/RpcBulkSerialization.h>
 #include <thread>
@@ -13,6 +14,12 @@ namespace chronolog
 {
 namespace
 {
+ReaderSessionId newReaderSession()
+{
+    std::random_device random;
+    return {random(), random(), random(), random()};
+}
+
 struct QueryConsumption
 {
     std::shared_ptr<PlaybackQuery> query;
@@ -22,7 +29,7 @@ struct QueryConsumption
     {
         query->closeCallbacks();
         query->consumed.store(true, std::memory_order_release);
-        cleanup(service, query->queryId);
+        cleanup(service, query->queryId.id);
     }
 };
 struct QueryOwnership
@@ -50,8 +57,22 @@ public:
     {}
     rpc::RpcResult<int> run(rpc::OperationContext& operation) override
     {
-        auto result = route_->send_story_playback_request(*owner_, operation, native_, receiver_, *query_, attempt_);
-        int status = result.reply ? (*result.reply == query_->queryId ? CL_SUCCESS : CL_ERR_NO_PLAYERS) : result.status;
+        auto result = query_->tail ? route_->send_story_tail_request(*owner_,
+                                                                     operation,
+                                                                     native_,
+                                                                     receiver_,
+                                                                     *query_,
+                                                                     query_->after,
+                                                                     query_->maxEvents,
+                                                                     attempt_)
+                                   : route_->send_story_playback_request(*owner_,
+                                                                         operation,
+                                                                         native_,
+                                                                         receiver_,
+                                                                         *query_,
+                                                                         attempt_);
+        int status =
+                result.reply ? (*result.reply == query_->queryId.id ? CL_SUCCESS : CL_ERR_NO_PLAYERS) : result.status;
         query_->submissionStatus = status;
         query_->submissionKnown = result.reply.has_value() || !result.may_have_dispatched;
         query_->submissionReady.store(true, std::memory_order_release);
@@ -108,6 +129,7 @@ ClientQueryService::ClientQueryService(thallium::engine& engine,
     , context_(std::move(context))
     , queryServiceEngine(engine)
     , queryServiceId(id)
+    , theSession(newReaderSession())
 {}
 void ClientQueryService::registerProcedures(std::function<void(ClientQueryService&, bool)> const& observer)
 {
@@ -184,7 +206,13 @@ int ClientQueryService::dispatch_query(std::shared_ptr<PlaybackQuery> const& que
         }
         auto expected = PlaybackQuery::Complete;
         if(query->phase.compare_exchange_strong(expected, PlaybackQuery::Consuming, std::memory_order_acq_rel))
+        {
+            // A tail reply's status is the int the player sent. complete is not
+            // meaningful there, so a short tail series is still success.
+            if(query->tail)
+                return query->replyStatus;
             return query->complete ? CL_SUCCESS : CL_ERR_PARTIAL_RESULT;
+        }
         if(expected == PlaybackQuery::Abandoned)
             return CL_ERR_QUERY_TIMED_OUT;
         if(!observedSubmission && query->submissionReady.load(std::memory_order_acquire) && query->submissionKnown &&
@@ -218,23 +246,37 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                                std::vector<Event>* output,
                                Client::EventCallback callback,
                                ReplayInfo* info,
+                               TailQueryArgs* tail,
                                rpc::RpcDeadline const& deadline,
                                std::shared_ptr<ReplayEntry> entry)
 {
+    auto finish = [info, tail](int status)
+    {
+        if(tail && tail->info)
+            tail->info->status = status;
+        return finishReplay(info, status);
+    };
     resetReplayInfo(info);
+    if(tail && tail->info)
+    {
+        tail->info->status = CL_ERR_UNKNOWN;
+        tail->info->next = tail->after;
+        tail->info->frontier = 0;
+        tail->info->holding_back.clear();
+    }
     if(!output && !callback)
-        return finishReplay(info, CL_ERR_INVALID_ARG);
+        return finish(CL_ERR_INVALID_ARG);
     if(!entry)
-        return finishReplay(info, CL_ERR_RPC_CAPACITY);
+        return finish(CL_ERR_RPC_CAPACITY);
     auto owner = context_.lock();
     if(!owner)
-        return finishReplay(info, CL_ERR_RPC_CAPACITY);
+        return finish(CL_ERR_RPC_CAPACITY);
     std::shared_ptr<PlaybackQuery> query;
     std::shared_ptr<PlaybackQueryRpcClient> route;
     {
         std::unique_lock<std::timed_mutex> lock(queryServiceMutex, std::defer_lock);
         if(!lock.try_lock_until(deadline.expiresAt()) || deadline.expired())
-            return finishReplay(info, CL_ERR_QUERY_TIMED_OUT);
+            return finish(CL_ERR_QUERY_TIMED_OUT);
         for(auto found = activeQueryMap.begin(); found != activeQueryMap.end();)
             if(found->second->consumed.load(std::memory_order_acquire))
                 found = activeQueryMap.erase(found);
@@ -242,22 +284,22 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                 ++found;
         auto found = acquiredStoryMap.find({chronicle, story});
         if(found == acquiredStoryMap.end())
-            return finishReplay(info, CL_ERR_NOT_ACQUIRED);
+            return finish(CL_ERR_NOT_ACQUIRED);
         auto permit = owner->replayQueries.acquire();
         // Keep the signed error half of the uint32 ACK space disjoint from IDs.
         // IDs survive native context replacement, including erased/expired queries.
         if(!permit)
-            return finishReplay(info, CL_ERR_RPC_CAPACITY);
+            return finish(CL_ERR_RPC_CAPACITY);
         auto index = queryIndex.load(std::memory_order_acquire);
         for(;;)
         {
             if(index >= uint64_t(std::numeric_limits<int32_t>::max()))
-                return finishReplay(info, CL_ERR_RPC_CAPACITY);
+                return finish(CL_ERR_RPC_CAPACITY);
             if(queryIndex.compare_exchange_weak(index, index + 1, std::memory_order_acq_rel))
                 break;
         }
         auto retained = std::make_shared<QueryOwnership>(entry, std::move(*permit));
-        query = std::make_shared<PlaybackQuery>(static_cast<uint32_t>(index + 1),
+        query = std::make_shared<PlaybackQuery>(PlaybackQueryId{static_cast<uint32_t>(index + 1), theSession},
                                                 deadline.expiresAt(),
                                                 found->second.first,
                                                 chronicle,
@@ -266,16 +308,39 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                                                 end,
                                                 std::move(callback));
         query->retention = std::move(retained);
+        // Tag the query before it is visible to the receive callback.
+        if(tail)
+        {
+            query->tail = true;
+            query->after = tail->after;
+            query->maxEvents = tail->maxEvents;
+        }
         route = found->second.second;
-        activeQueryMap.emplace(query->queryId, query);
+        activeQueryMap.emplace(query->queryId.id, query);
     }
     // This guard cannot allocate after the query has been published.
     QueryConsumption handoff{query, this, [](ClientQueryService* service, uint32_t id) { service->stop_query(id); }};
     int status = dispatch_query(query, route, owner, deadline, entry->policy.policy().attempt_ms);
+    // The receive worker publishes next, frontier, replyStatus and events
+    // before its release store of Complete. Read them only after this thread
+    // has won Complete -> Consuming. A deadline or submission error leaves
+    // the phase elsewhere and must not touch those fields.
+    if(tail && tail->info && query->phase.load(std::memory_order_acquire) == PlaybackQuery::Consuming)
+    {
+        if(deadline.expired())
+            return finish(CL_ERR_QUERY_TIMED_OUT);
+        if(output)
+            *output = std::move(query->events);
+        tail->info->next = query->next;
+        tail->info->frontier = query->frontier;
+        tail->info->holding_back = std::move(query->holding_back);
+        query->discard = false;
+        return finish(status);
+    }
     if((status == CL_SUCCESS || status == CL_ERR_PARTIAL_RESULT) && output)
     {
         if(deadline.expired())
-            return finishReplay(info, CL_ERR_QUERY_TIMED_OUT);
+            return finish(CL_ERR_QUERY_TIMED_OUT);
         *output = std::move(query->events);
         if(info)
         {
@@ -286,7 +351,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
     }
     if(status != CL_SUCCESS && status != CL_ERR_PARTIAL_RESULT)
         query->phase.store(PlaybackQuery::Abandoned, std::memory_order_release);
-    return finishReplay(info, status);
+    return finish(status);
 }
 int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
@@ -296,7 +361,7 @@ int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      rpc::RpcDeadline const& deadline,
                                      std::shared_ptr<ReplayEntry> entry)
 {
-    return replay(chronicle, story, start, end, &output, {}, nullptr, deadline, std::move(entry));
+    return replay(chronicle, story, start, end, &output, {}, nullptr, nullptr, deadline, std::move(entry));
 }
 int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
@@ -307,7 +372,7 @@ int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      rpc::RpcDeadline const& deadline,
                                      std::shared_ptr<ReplayEntry> entry)
 {
-    return replay(chronicle, story, start, end, &output, {}, &info, deadline, std::move(entry));
+    return replay(chronicle, story, start, end, &output, {}, &info, nullptr, deadline, std::move(entry));
 }
 int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
@@ -317,7 +382,37 @@ int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      rpc::RpcDeadline const& deadline,
                                      std::shared_ptr<ReplayEntry> entry)
 {
-    return replay(chronicle, story, start, end, nullptr, std::move(callback), nullptr, deadline, std::move(entry));
+    return replay(chronicle,
+                  story,
+                  start,
+                  end,
+                  nullptr,
+                  std::move(callback),
+                  nullptr,
+                  nullptr,
+                  deadline,
+                  std::move(entry));
+}
+int ClientQueryService::tail_story(ChronicleName const& chronicle,
+                                   StoryName const& story,
+                                   TailPosition const& after,
+                                   uint32_t maxEvents,
+                                   std::vector<Event>& output,
+                                   TailInfo& info,
+                                   rpc::RpcDeadline const& deadline,
+                                   std::shared_ptr<ReplayEntry> entry)
+{
+    TailQueryArgs args{after, maxEvents, &info};
+    return replay(chronicle,
+                  story,
+                  after.time,
+                  std::numeric_limits<uint64_t>::max(),
+                  &output,
+                  {},
+                  nullptr,
+                  &args,
+                  deadline,
+                  std::move(entry));
 }
 std::shared_ptr<PlaybackQueryRpcClient> ClientQueryService::addPlaybackQueryClient(ServiceId const& player)
 {
@@ -392,6 +487,11 @@ void ClientQueryService::receive_query_response(tl::request const& request, tl::
             context->answer(uint64_t{0});
             return;
         }
+        if(context->response.session != theSession)
+        {
+            context->answer(uint64_t{0});
+            return;
+        }
         std::shared_ptr<PlaybackQuery> query;
         {
             std::lock_guard<std::timed_mutex> lock(queryServiceMutex);
@@ -451,6 +551,14 @@ void ClientQueryService::receive_query_response(tl::request const& request, tl::
                 query->complete = context->response.complete;
                 query->complete_through = context->response.complete_through;
                 query->holding_back = std::move(context->response.holding_back);
+                if(query->tail)
+                {
+                    query->next = context->response.next;
+                    query->frontier = context->response.frontier;
+                    query->replyStatus = context->response.status;
+                    if(context->response.status != CL_SUCCESS)
+                        std::vector<Event>{}.swap(query->events);
+                }
                 expected = PlaybackQuery::Publishing;
                 if(delivered && std::chrono::steady_clock::now() < query->deadline)
                     published = query->phase.compare_exchange_strong(expected,

@@ -101,3 +101,14 @@ int chronolog::Client::ReplayStory(std::string const& chronicle_name,
     return chronologClientImpl
             ->replay_story(chronicle_name, story_name, start_time, end_time, std::move(callback), started);
 }
+
+int chronolog::Client::TailStory(std::string const& chronicle_name,
+                                 std::string const& story_name,
+                                 chronolog::TailPosition const& after,
+                                 std::size_t max_events,
+                                 std::vector<chronolog::Event>& event_series,
+                                 chronolog::TailInfo& info)
+{
+    auto started = chronolog::rpc::RpcDeadline::Clock::now();
+    return chronologClientImpl->tail_story(chronicle_name, story_name, after, max_events, event_series, info, started);
+}

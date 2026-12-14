@@ -53,6 +53,13 @@ public:
                      uint64_t,
                      Client::EventCallback,
                      Clock::time_point = Clock::now());
+    int tail_story(ChronicleName const&,
+                   StoryName const&,
+                   TailPosition const&,
+                   std::size_t,
+                   std::vector<Event>&,
+                   TailInfo&,
+                   Clock::time_point = Clock::now());
     // Private producers: acquire while this facade is alive. Work retains the
     // actual context, never a facade/output buffer or an engine copy alone.
     std::shared_ptr<ClientRpcContext> context() const noexcept { return context_; }
@@ -90,6 +97,14 @@ private:
                             std::vector<Event>&,
                             ReplayInfo*,
                             Clock::time_point);
+    // Reader-mode admission shared by ReplayStory and TailStory: native lease,
+    // reader mode, optional callback check, policy snapshot, replay deadline
+    // and reader admission. Invoke runs only after those succeed.
+    template <typename Invoke>
+    int withReaderCall(Clock::time_point started,
+                       bool checkCallback,
+                       Client::EventCallback const* callback,
+                       Invoke&& invoke);
     static MetadataOperationState::Kind mutationKind(Action);
     static std::mutex factoryMutex_;
     static std::weak_ptr<ClientRpcContext> instance_;

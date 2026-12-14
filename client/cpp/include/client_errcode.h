@@ -23,7 +23,7 @@ enum ClientErrorCode
     CL_ERR_PROTOCOL_VERSION_MISMATCH = -13, // Client and server disagree on the wire-protocol version
     CL_ERR_EVENT_TOO_LATE = -14,            // Keeper refused the event: timestamp is below its admission floor
     CL_ERR_EVENT_TOO_EARLY = -15,           // Timestamp more than ingest_early_bound_secs ahead of the keeper's clock
-    // -16 and -17 are reserved.
+    // -16, -17, and -29 are reserved.
     CL_ERR_PARTIAL_RESULT = -18, // Query returned fewer records than it had promised
     // A durable write (Durability::Durable) gets one of the next three codes.
     CL_ERR_DURABILITY_UNAVAILABLE = -19,     // The keeper has no WAL, its WAL failed, or it lacks the RPC.
@@ -43,7 +43,8 @@ enum ClientErrorCode
     CL_ERR_SHUTDOWN_INCOMPLETE = -27,        // Shutdown expired while owned work remains
     CL_ERR_NATIVE_RUNTIME_UNSUPPORTED = -28, // Preexisting native runtime cannot be adopted
     CL_ERR_DESTROY_PENDING =
-            -30 // A destroy of this name is waiting for a grapher that is not registered; try again later
+            -30, // A destroy of this name is waiting for a grapher that is not registered; try again later
+    CL_ERR_FRONTIER_UNAVAILABLE = -31 // A keeper of the story runs ingest_window_mode off and reports no frontier
 };
 
 // Convert enum value to its name (for logging)
@@ -107,6 +108,8 @@ inline const char* to_string(ClientErrorCode e)
             return "CL_ERR_NATIVE_RUNTIME_UNSUPPORTED";
         case CL_ERR_DESTROY_PENDING:
             return "CL_ERR_DESTROY_PENDING";
+        case CL_ERR_FRONTIER_UNAVAILABLE:
+            return "CL_ERR_FRONTIER_UNAVAILABLE";
         default:
             return "UnknownClientErrorCode";
     }
@@ -144,6 +147,7 @@ inline const char* to_string_client(int code)
         case CL_ERR_SHUTDOWN_INCOMPLETE:
         case CL_ERR_NATIVE_RUNTIME_UNSUPPORTED:
         case CL_ERR_DESTROY_PENDING:
+        case CL_ERR_FRONTIER_UNAVAILABLE:
             return to_string(static_cast<chronolog::ClientErrorCode>(code));
         default:
             return "UnknownClientErrorCode";
