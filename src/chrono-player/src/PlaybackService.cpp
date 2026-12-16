@@ -14,6 +14,7 @@
 #include <QueryResponseTransferAgent.h>
 #include <ReplayCoverage.h>
 #include <TailCut.h>
+#include <private/PlaybackSubmitAck.h>
 
 namespace tl = thallium;
 namespace chl = chronolog;
@@ -266,6 +267,28 @@ void chronolog::PlaybackService::playback_service_available(tl::request const& r
     catch(...)
     {}
 }
+namespace
+{
+// Answers a query the player will not run, so that its client does not wait out
+// the replay deadline. The client may be gone, so the answer is given up at
+// attempt, the deadline for admitting and answering the request. Margo may
+// still wait for Mercury to settle a cancelled send after that.
+void refuseQuery(tl::request const& request, uint32_t answer, chronolog::rpc::RpcDeadline const& attempt) noexcept
+{
+    auto left = std::chrono::duration<double, std::milli>(attempt.remaining());
+    // No time left: the attempt is over, so send nothing. The client then
+    // waits out its replay deadline, as for a lost answer.
+    if(left.count() <= 0)
+        return;
+    try
+    {
+        chronolog::rpc::respondWithin(request, answer, left);
+    }
+    catch(...)
+    {}
+}
+} // namespace
+
 void chronolog::PlaybackService::story_playback_request(tl::request const& request,
                                                         ServiceId const& receiver,
                                                         PlaybackQueryId const& query,
@@ -311,16 +334,25 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
     auto started = rpc::RpcDeadline::Clock::now();
     auto owner = owner_.lock();
     auto entry = owner ? owner->enter() : std::optional<PlaybackRpcOwner::Entry>{};
+    auto attempt = rpc::RpcDeadline::fromStart(
+            started,
+            std::chrono::milliseconds(owner ? owner->policy.attempt_ms : RpcTimeoutPolicy{}.attempt_ms));
     if(!entry)
+    {
+        refuseQuery(request, kPlaybackNotServing, attempt);
         return;
+    }
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(owner->policy.replay_ms));
-    auto admission = owner->reserveQuery(deadline);
-    if(!admission)
-        return;
+    auto admission = owner->reserveQuery(deadline, attempt);
     auto runtime = owner->runtime.lock();
-    if(!runtime)
+    if(!admission || !runtime)
+    {
+        // Closing, or else the admission lock, a query permit, a
+        // response-source permit or a runtime slot was not free in time.
+        admission.reset();
+        refuseQuery(request, !runtime || owner->closing() ? kPlaybackNotServing : kPlaybackAtCapacity, attempt);
         return;
-    auto ackDeadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(owner->policy.attempt_ms));
+    }
     try
     {
         auto work = std::make_shared<PlaybackQueryWork>(owner,
@@ -336,12 +368,22 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
                                                         name,
                                                         start,
                                                         end,
-                                                        ackDeadline,
+                                                        attempt,
                                                         std::move(tail));
-        runtime->submit<int>(std::move(admission->coordinator), std::move(work)).releaseToRuntime();
+        auto pending = runtime->submit<int>(std::move(admission->coordinator), std::move(work));
+        if(pending.queued())
+        {
+            pending.releaseToRuntime();
+            return;
+        }
     }
     catch(...)
     {}
+    // No job was queued, so nothing else will answer. Give back what admission
+    // still holds before the send; work already handed to the runtime is
+    // cleaned up by its worker.
+    admission.reset();
+    refuseQuery(request, kPlaybackAtCapacity, attempt);
 }
 chronolog::QueryResponseAgent*
 chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
@@ -448,6 +490,9 @@ chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> con
         size_t const want = std::min<size_t>(2, keepers.size() - next);
         std::vector<rpc::RpcReservation> reserved;
         std::vector<rpc::BulkPermits::Permit> hotPermits;
+        // Allocated here, not under the admission lock.
+        reserved.reserve(want);
+        hotPermits.reserve(want);
         while(reserved.size() < want && !hotDeadline.expired())
         {
             {

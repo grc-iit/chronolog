@@ -4,6 +4,7 @@
 #include <PlaybackQueryResponse.h>
 #include <random>
 #include <chrono_monitor.h>
+#include <private/PlaybackSubmitAck.h>
 #include <private/RpcBulkSerialization.h>
 #include <thread>
 #include <exception>
@@ -48,8 +49,10 @@ public:
                     std::shared_ptr<PlaybackQuery> query,
                     std::shared_ptr<PlaybackQueryRpcClient> route,
                     ServiceId receiver,
-                    uint64_t attempt)
-        : owner_(std::move(owner))
+                    uint64_t attempt,
+                    std::function<void(bool)> aroundPublish)
+        : aroundPublish_(std::move(aroundPublish))
+        , owner_(std::move(owner))
         , query_(std::move(query))
         , route_(std::move(route))
         , receiver_(std::move(receiver))
@@ -71,17 +74,21 @@ public:
                                                                          receiver_,
                                                                          *query_,
                                                                          attempt_);
-        int status =
-                result.reply ? (*result.reply == query_->queryId.id ? CL_SUCCESS : CL_ERR_NO_PLAYERS) : result.status;
+        int status = result.reply ? playbackSubmitStatus(*result.reply, query_->queryId.id) : result.status;
+        if(aroundPublish_)
+            aroundPublish_(false);
         query_->submissionStatus = status;
         query_->submissionKnown = result.reply.has_value() || !result.may_have_dispatched;
         query_->submissionReady.store(true, std::memory_order_release);
+        if(aroundPublish_)
+            aroundPublish_(true);
         if(result.reply || !result.may_have_dispatched)
             return {CL_SUCCESS, result.may_have_dispatched, status};
         return {result.status, true, {}};
     }
 
 private:
+    std::function<void(bool)> aroundPublish_;
     std::shared_ptr<ClientRpcContext> owner_;
     std::shared_ptr<PlaybackQuery> query_;
     std::shared_ptr<PlaybackQueryRpcClient> route_;
@@ -89,6 +96,11 @@ private:
     uint64_t attempt_;
     rpc::RpcCallState native_; // Native fields die before their actual owner.
 };
+// What the replay returns for a submission that failed within its budget.
+int refusedStatus(int submissionStatus)
+{
+    return submissionStatus == CL_ERR_RPC_CAPACITY ? CL_ERR_RPC_CAPACITY : CL_ERR_NO_PLAYERS;
+}
 void pause(rpc::RpcDeadline const& deadline)
 {
     auto remaining = deadline.remaining();
@@ -193,10 +205,14 @@ int ClientQueryService::dispatch_query(std::shared_ptr<PlaybackQuery> const& que
     auto reserved = runtime->reserve(control);
     if(!reserved)
         return reserved.status() == CL_ERR_DEADLINE_EXCEEDED ? CL_ERR_QUERY_TIMED_OUT : reserved.status();
-    auto pending =
-            runtime->submit<int>(std::move(reserved),
-                                 std::make_shared<SubmitQueryWork>(owner, query, route, queryServiceId, attemptMs));
-    bool observedSubmission = false;
+    auto pending = runtime->submit<int>(std::move(reserved),
+                                        std::make_shared<SubmitQueryWork>(owner,
+                                                                          query,
+                                                                          route,
+                                                                          queryServiceId,
+                                                                          attemptMs,
+                                                                          aroundSubmissionPublish_));
+    bool observedSubmission = false, waitedOut = false;
     for(;;)
     {
         if(deadline.expired())
@@ -221,16 +237,21 @@ int ClientQueryService::dispatch_query(std::shared_ptr<PlaybackQuery> const& que
             observedSubmission = true;
             pending = {}; // Settled native/local replies can release the slot.
             if(query->submissionStatus != CL_SUCCESS)
-                return CL_ERR_NO_PLAYERS;
+                return refusedStatus(query->submissionStatus);
         }
-        else if(!observedSubmission && control.expired())
+        else if(!observedSubmission && !waitedOut && control.expired())
         {
             // This wait is already expired. It independently abandons queued
             // native work without holding up a completed private response.
+            if(beforeExpiredWait_)
+                beforeExpiredWait_();
+            // The worker may publish the submission after this wait gave up on
+            // its job, so the loop keeps watching for it.
             auto submission = pending.wait();
-            observedSubmission = true;
+            waitedOut = true;
             if(submission.reply && *submission.reply != CL_SUCCESS)
-                return *submission.reply == CL_ERR_DEADLINE_EXCEEDED ? CL_ERR_QUERY_TIMED_OUT : CL_ERR_NO_PLAYERS;
+                return *submission.reply == CL_ERR_DEADLINE_EXCEEDED ? CL_ERR_QUERY_TIMED_OUT
+                                                                     : refusedStatus(*submission.reply);
             if(!submission.may_have_dispatched && !submission.reply)
                 return submission.status == CL_ERR_RPC_CAPACITY ? CL_ERR_RPC_CAPACITY : CL_ERR_QUERY_TIMED_OUT;
         }

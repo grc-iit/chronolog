@@ -116,7 +116,8 @@ TEST_F(PlayerQueries, ClosureRejectsNewEntriesAndReservationsWithoutDispatch)
 {
     ASSERT_TRUE(owner->quiesceQueries(rpc::RpcDeadline::after(100ms)));
     EXPECT_FALSE(owner->enter());
-    EXPECT_FALSE(owner->reserveQuery(rpc::RpcDeadline::after(100ms)));
+    auto deadline = rpc::RpcDeadline::after(100ms);
+    EXPECT_FALSE(owner->reserveQuery(deadline, deadline));
     EXPECT_TRUE(owner->queriesSettled.load());
 }
 TEST_F(PlayerQueries, HeldOriginalC6CannotProveAndLaterWaitUsesItsCleanup)

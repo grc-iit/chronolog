@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -179,6 +180,7 @@ struct Job final: JobBase
 
 void holdReservedWork(std::shared_ptr<RuntimeState> const&, std::size_t, std::shared_ptr<void>) noexcept;
 std::shared_ptr<void> reservedWork(std::shared_ptr<RuntimeState> const&, std::size_t) noexcept;
+bool takeJobAllocationFailure(std::shared_ptr<RuntimeState> const&) noexcept;
 void queueReservedWork(std::shared_ptr<RuntimeState> const&, std::size_t, std::shared_ptr<JobBase>) noexcept;
 } // namespace detail
 
@@ -207,6 +209,11 @@ public:
         return *this;
     }
     ~RpcPending() { reset(); }
+
+    // Whether this handle holds a job now. Right after submit, false means no
+    // job was queued and the work will not run. It is also false after
+    // releaseToRuntime() or wait(), even if the job ran or can still run.
+    bool queued() const noexcept { return job_ != nullptr; }
 
     // Only for an admitted server continuation owning its request and actual
     // native owner. There is no caller result; normal expiry and quarantine
@@ -283,6 +290,15 @@ public:
     // The number of slots, fixed at construction.
     std::size_t capacity() const noexcept;
     RpcReservation reserve(RpcDeadline const&) noexcept;
+    // Gives up at admitBy, or at deadline if that comes first; the reserved
+    // work keeps deadline. reserve refuses a full runtime after a few
+    // microseconds and does not wait for a slot until either deadline.
+    RpcReservation reserve(RpcDeadline const& admitBy, RpcDeadline const& deadline) noexcept;
+
+    // For tests: the next job allocation in submit on this runtime fails as if
+    // memory ran out, and jobAllocationFailurePending turns false once it has.
+    void failNextJobAllocation() noexcept;
+    bool jobAllocationFailurePending() const noexcept;
 
     // Convenience for lightweight descriptors with NONBLOCKING destruction, or
     // separately rooted resources. Rejection may drop this argument on caller.
@@ -323,6 +339,8 @@ public:
         try
         {
             auto owned = std::static_pointer_cast<OwnedRpcWork<Reply>>(detail::reservedWork(owner, slot));
+            if(detail::takeJobAllocationFailure(owner))
+                throw std::bad_alloc();
             job = std::make_shared<detail::Job<Reply>>(deadline, std::move(owned));
         }
         catch(...)

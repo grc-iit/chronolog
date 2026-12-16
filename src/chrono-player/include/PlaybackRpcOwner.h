@@ -10,7 +10,9 @@
 #include <mutex>
 #include <RpcPolicy.h>
 #include <thallium.hpp>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 namespace chronolog
@@ -130,13 +132,34 @@ public:
         rpc::RpcReservation coordinator, response;
         rpc::BulkPermits::Permit queryPermit, sourcePermit;
     };
-    std::optional<QueryAdmission> reserveQuery(rpc::RpcDeadline const& deadline)
+    // The longest admission waits for admissionMutex. Its holders are this
+    // function and the hot fetch waves in PlaybackService::prepareQuery. Under
+    // the lock they take permits (atomic counts) and runtime slots; reserve()
+    // spins for at most a few microseconds on a full runtime and may destroy
+    // finished jobs whose callers are done, which runs no native cleanup. They
+    // also move or drop permits and reservations (dropping a reservation only
+    // queues its cleanup). None of them blocks, sleeps, allocates or yields
+    // under the lock; quiesceQueries takes it and lets it go at once. A longer
+    // wait means the holder is not running, and a refusal the client can retry
+    // serves it better than an answer after its attempt expired.
+    static constexpr std::chrono::milliseconds AdmissionLockWait{10};
+    // Gives up admission at admitBy. It waits for the admission lock at most
+    // AdmissionLockWait or a quarter of the time left before admitBy, so that
+    // most of the attempt is left for the answer; when that quarter is under
+    // 1 ms it only tries the lock once. The reserved work keeps deadline.
+    std::optional<QueryAdmission> reserveQuery(rpc::RpcDeadline const& deadline, rpc::RpcDeadline const& admitBy)
     {
         auto sharedRuntime = runtime.lock();
         if(!sharedRuntime || closing())
             return std::nullopt;
         std::unique_lock<std::timed_mutex> lock(admissionMutex, std::defer_lock);
-        if(!lock.try_lock_until(deadline.expiresAt()) || deadline.expired() || closing())
+        // One absolute cutoff, from the same clock reading as the budget, so
+        // that a pause before the wait does not lengthen it.
+        auto now = rpc::RpcDeadline::Clock::now();
+        auto left = admitBy.expiresAt() > now ? admitBy.expiresAt() - now : rpc::RpcDeadline::Clock::duration::zero();
+        auto wait = std::min<rpc::RpcDeadline::Clock::duration>(AdmissionLockWait, left / 4);
+        bool locked = wait < std::chrono::milliseconds(1) ? lock.try_lock() : lock.try_lock_until(now + wait);
+        if(!locked || admitBy.expired() || deadline.expired() || closing())
             return std::nullopt;
         auto query = queryPermits.acquire();
         if(!query)
@@ -144,10 +167,10 @@ public:
         auto source = responseSources.acquire();
         if(!source)
             return std::nullopt;
-        auto coordinator = sharedRuntime->reserve(deadline);
+        auto coordinator = sharedRuntime->reserve(admitBy, deadline);
         if(!coordinator)
             return std::nullopt;
-        auto response = sharedRuntime->reserve(deadline);
+        auto response = sharedRuntime->reserve(admitBy, deadline);
         if(!response)
             return std::nullopt;
         return QueryAdmission{std::move(coordinator), std::move(response), std::move(*query), std::move(*source)};

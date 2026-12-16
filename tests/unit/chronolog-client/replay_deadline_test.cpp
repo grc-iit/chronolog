@@ -1,5 +1,6 @@
 #include "ClientQueryService.h"
 #include <gtest/gtest.h>
+#include <private/PlaybackSubmitAck.h>
 #include <atomic>
 #include <future>
 #include <thread>
@@ -37,4 +38,15 @@ TEST(ReplayCallbacks, CloseWaitsForActiveCallbackThenReleasesItsCapture)
     EXPECT_TRUE(observed.expired());
     EXPECT_FALSE(state.callback);
     EXPECT_FALSE(state.beginCallback());
+}
+
+TEST(PlaybackSubmitAck, TheQueryIdIsSuccessAndTheReservedValueIsCapacity)
+{
+    using namespace chronolog;
+    EXPECT_EQ(playbackSubmitStatus(7, 7), CL_SUCCESS);
+    EXPECT_EQ(playbackSubmitStatus(kPlaybackAtCapacity, 7), CL_ERR_RPC_CAPACITY);
+    // The reserved value is in the signed half of the word, which no query id uses.
+    EXPECT_GT(kPlaybackAtCapacity, uint32_t{INT32_MAX});
+    EXPECT_EQ(playbackSubmitStatus(kPlaybackNotServing, 7), CL_ERR_NO_PLAYERS);
+    EXPECT_EQ(playbackSubmitStatus(8, 7), CL_ERR_NO_PLAYERS);
 }

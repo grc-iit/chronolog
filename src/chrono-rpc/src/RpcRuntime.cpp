@@ -135,6 +135,8 @@ struct RuntimeState
     std::size_t started = 0;
     std::atomic<bool> starting{true};
     std::atomic<bool> reaped{false};
+    // Set only by tests; see RpcRuntime::failNextJobAllocation.
+    std::atomic<bool> failNextJobAllocation{false};
     struct WorkerArgument
     {
         RuntimeState* owner;
@@ -408,6 +410,12 @@ std::shared_ptr<void> reservedWork(std::shared_ptr<RuntimeState> const& owner, s
     return owner->slots[slot].cleanup;
 }
 
+bool takeJobAllocationFailure(std::shared_ptr<RuntimeState> const& owner) noexcept
+{
+    return owner->failNextJobAllocation.load(std::memory_order_relaxed) &&
+           owner->failNextJobAllocation.exchange(false, std::memory_order_acq_rel);
+}
+
 void queueReservedWork(std::shared_ptr<RuntimeState> const& owner,
                        std::size_t slot,
                        std::shared_ptr<JobBase> job) noexcept
@@ -490,10 +498,23 @@ RpcRuntime::~RpcRuntime() { state_->close(); }
 
 std::size_t RpcRuntime::capacity() const noexcept { return state_->capacity; }
 
-RpcReservation RpcRuntime::reserve(RpcDeadline const& deadline) noexcept
+void RpcRuntime::failNextJobAllocation() noexcept
+{
+    state_->failNextJobAllocation.store(true, std::memory_order_release);
+}
+
+bool RpcRuntime::jobAllocationFailurePending() const noexcept
+{
+    return state_->failNextJobAllocation.load(std::memory_order_acquire);
+}
+
+RpcReservation RpcRuntime::reserve(RpcDeadline const& deadline) noexcept { return reserve(deadline, deadline); }
+
+RpcReservation RpcRuntime::reserve(RpcDeadline const& admitBy, RpcDeadline const& deadline) noexcept
 {
     state_->admissionStarted.store(true, std::memory_order_release);
-    if(deadline.expired())
+    auto expired = [&] { return admitBy.expired() || (&admitBy != &deadline && deadline.expired()); };
+    if(expired())
         return RpcReservation(CL_ERR_DEADLINE_EXCEEDED);
     auto observed = state_->admissions.load(std::memory_order_acquire);
     // A slot passes through several short states on its way back to Empty
@@ -506,17 +527,27 @@ RpcReservation RpcRuntime::reserve(RpcDeadline const& deadline) noexcept
     {
         while(!(observed & Closed) && (observed & CountMask) < state_->capacity)
         {
-            if(deadline.expired())
+            if(expired())
                 return RpcReservation(CL_ERR_DEADLINE_EXCEEDED);
             if(state_->admissions.compare_exchange_weak(observed, observed + 1, std::memory_order_acq_rel))
             {
                 for(std::size_t i = 0; i != state_->capacity; ++i)
                 {
                     auto phase = detail::Phase::Empty;
-                    if(state_->slots[i].phase.compare_exchange_strong(phase,
-                                                                      detail::Phase::Reserved,
-                                                                      std::memory_order_acq_rel))
-                        return RpcReservation(state_, i, deadline);
+                    if(!state_->slots[i].phase.compare_exchange_strong(phase,
+                                                                       detail::Phase::Reserved,
+                                                                       std::memory_order_acq_rel))
+                        continue;
+                    // This caller may have paused since its last check. A
+                    // deadline that passed meanwhile gives the unused slot
+                    // back, in release's order: Empty, then the count.
+                    if(&admitBy != &deadline && expired())
+                    {
+                        state_->slots[i].phase.store(detail::Phase::Empty, std::memory_order_release);
+                        state_->admissions.fetch_sub(1, std::memory_order_acq_rel);
+                        return RpcReservation(CL_ERR_DEADLINE_EXCEEDED);
+                    }
+                    return RpcReservation(state_, i, deadline);
                 }
                 // A completed release publishes Empty before decrementing the count.
                 // A finite scan can still lose to a concurrent reservation; refuse.
@@ -529,7 +560,7 @@ RpcReservation RpcRuntime::reserve(RpcDeadline const& deadline) noexcept
         // short retry has passed.
         if(observed & Closed)
             return RpcReservation(CL_ERR_RPC_CAPACITY);
-        if(deadline.expired())
+        if(expired())
             return RpcReservation(CL_ERR_DEADLINE_EXCEEDED);
         auto now = RpcDeadline::Clock::now();
         if(!spinUntil)
