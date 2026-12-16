@@ -22,8 +22,12 @@ public:
     }
     // start_after with has_id set asks the keeper for events strictly after
     // that identity. The default, and every replay, sends no identity.
-    HotRangeResponse
-    fetchRange(StoryId story, uint64_t start, uint64_t end, uint64_t max, TailPosition start_after = {})
+    HotRangeResponse fetchRange(StoryId story,
+                                uint64_t start,
+                                uint64_t end,
+                                uint64_t max,
+                                TailPosition start_after = {},
+                                bool include_open = false)
     {
         auto deadline = rpc::RpcDeadline::after(cap_);
         auto owner = owner_.lock();
@@ -33,7 +37,15 @@ public:
         auto reservation = runtime->reserve(deadline);
         if(!reservation)
             return unansweredResponse();
-        auto pending = fetchRangeAsync(std::move(reservation), story, start, end, max, {}, {}, std::move(start_after));
+        auto pending = fetchRangeAsync(std::move(reservation),
+                                       story,
+                                       start,
+                                       end,
+                                       max,
+                                       {},
+                                       {},
+                                       std::move(start_after),
+                                       include_open);
         return waitForRange(pending);
     }
     rpc::RpcPending<HotRangeResponse> fetchRangeAsync(rpc::RpcReservation reservation,
@@ -43,7 +55,8 @@ public:
                                                       uint64_t max,
                                                       std::shared_ptr<rpc::FanoutIssueBarrier> barrier = {},
                                                       std::optional<rpc::BulkPermits::Permit> permit = {},
-                                                      TailPosition start_after = {})
+                                                      TailPosition start_after = {},
+                                                      bool include_open = false)
     {
         auto owner = owner_.lock();
         auto runtime = owner ? owner->runtime.lock() : nullptr;
@@ -67,7 +80,8 @@ public:
                                                                          max,
                                                                          std::move(barrier),
                                                                          std::move(*permit),
-                                                                         std::move(start_after)));
+                                                                         std::move(start_after),
+                                                                         include_open));
     }
     HotRangeResponse waitForRange(rpc::RpcPending<HotRangeResponse>& pending)
     {
@@ -109,7 +123,8 @@ private:
               uint64_t max,
               std::shared_ptr<rpc::FanoutIssueBarrier> barrier,
               rpc::BulkPermits::Permit permit,
-              TailPosition start_after)
+              TailPosition start_after,
+              bool include_open)
             : permit_(std::move(permit))
             , barrier_(std::move(barrier))
             , owner_(std::move(owner))
@@ -120,6 +135,7 @@ private:
             , end_(end)
             , max_(max)
             , start_after_(std::move(start_after))
+            , include_open_(include_open)
         {}
         rpc::RpcResult<HotRangeResponse> run(rpc::OperationContext& operation) override
         {
@@ -154,7 +170,7 @@ private:
                 // Nothing between the issue and wait() throws, so leaving this
                 // scope means wait() has returned and Mercury is done with it.
                 rpc::SettledOnExit settled{operation};
-                pending_.emplace(call_->timed_async(*timeout, story_, start_, end_, max_, start_after_));
+                pending_.emplace(call_->timed_async(*timeout, story_, start_, end_, max_, start_after_, include_open_));
                 arrived = true;
                 if(barrier_)
                     barrier_->arriveAndWait(operation.deadline());
@@ -178,6 +194,7 @@ private:
         StoryId story_;
         uint64_t start_, end_, max_;
         TailPosition start_after_;
+        bool include_open_;
         std::optional<thallium::endpoint> endpoint_;
         std::optional<thallium::provider_handle> peer_;
         using Call = decltype(std::declval<thallium::remote_procedure>().on(std::declval<thallium::provider_handle>()));

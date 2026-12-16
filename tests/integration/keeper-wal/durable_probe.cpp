@@ -526,8 +526,7 @@ int send_crafted(std::string const& chronicle,
 
 // --fetch-watch: polls one keeper's story_range_fetch for [range_start,
 // range_end) until the wall clock reaches until_ns, so a script can tell when
-// the keeper sealed the chunk holding the range: the keeper serves only sealed
-// chunks while live_tail_read is false.
+// the keeper sealed the chunk holding the range. Request sealed chunks only.
 int fetch_watch(std::string const& chronicle,
                 std::string const& story,
                 uint64_t range_start,
@@ -567,7 +566,8 @@ int fetch_watch(std::string const& chronicle,
                                                                         range_start,
                                                                         range_end,
                                                                         max_events,
-                                                                        chronolog::TailPosition{});
+                                                                        chronolog::TailPosition{},
+                                                                        false);
             for(auto const* part: {&response.events, &response.unconfirmed_events})
             {
                 for(auto const& event: *part)
