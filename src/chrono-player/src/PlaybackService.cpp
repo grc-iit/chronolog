@@ -487,7 +487,8 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     auto storyRoster = theActiveDataStore.getStoryRoster(story);
     auto const& keepers = storyRoster.keepers;
     // No start identity: a replay still fetches the whole [start, end).
-    HotFanout fanout = fetchHotRanges(owner, runtime, storyRoster, story, start, end, 262144, TailPosition{}, deadline);
+    HotFanout fanout =
+            fetchHotRanges(owner, runtime, storyRoster, story, start, end, 262144, TailPosition{}, deadline, true);
     auto& hot = fanout.hot;
     bool const allAnswered = fanout.allAnswered, anyTruncated = fanout.anyTruncated;
     // The coverage reads the replies' last events, which splitHotRange moves
@@ -547,7 +548,8 @@ chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> con
                                            uint64_t end,
                                            uint64_t max_events,
                                            TailPosition const& start_after,
-                                           rpc::RpcDeadline const& deadline)
+                                           rpc::RpcDeadline const& deadline,
+                                           bool include_open)
 {
     auto const& keepers = storyRoster.keepers;
     auto hotDeadline = KeeperHotFetchClient::fanoutDeadline(deadline,
@@ -629,7 +631,8 @@ chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> con
                                                 max_events,
                                                 barrier,
                                                 std::optional<rpc::BulkPermits::Permit>(std::move(hotPermits[i])),
-                                                start_after));
+                                                start_after,
+                                                include_open));
         for(size_t i = 0; i < pending.size(); ++i)
         {
             fanout.replyOf[fetched[i]] = fanout.hot.size();
