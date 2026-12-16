@@ -100,7 +100,7 @@ A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5
 
 3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
-3.8.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it.
+3.8.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it. The 3.9.0 replay request also adds an internal field for live reads; upgrade ChronoPlayers and ChronoKeepers together, since an older keeper silently serves sealed events only.
 :::
 
 ```python
@@ -179,6 +179,7 @@ Client.ReplayStory(chronicle_name: str,
 ```
 
 - Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
+- The story must be acquired by this client with `AcquireStory`; otherwise the call returns `-5` (`CL_ERR_NOT_ACQUIRED`) and sends no request.
 - Events are appended to `event_series` (an `EventList` instance that must be created by the caller) in chronological order.
 - Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, or another error code on failure.
 - Returns `-18` (`CL_ERR_PARTIAL_RESULT`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
@@ -193,6 +194,12 @@ Client.ReplayStoryInfo(chronicle: str,
 ```
 
 Range read with coverage. Returns `(status, events, complete_through, holding_back)`.
+
+The story must be acquired by this client with `AcquireStory`; otherwise the call returns
+`CL_ERR_NOT_ACQUIRED` and sends no request. With keeper `live_tail_read` enabled, replay
+also returns events from open, unsealed keeper chunks. They do not raise
+`complete_through`. `TailStory` remains sealed-only; see [ReplayInfo](../cpp/api.md#replayinfo)
+and [Story Tail](#story-tail).
 
 - `status` is the status `ReplayStory` returns for the same reply. No error code was added.
 - `events` is a new `EventList`. The caller does not pass one in.
@@ -326,6 +333,8 @@ to a file and resumes from it.
 
 `StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story.
 
+The binding releases the Python GIL around blocking client calls, including connect, disconnect, metadata operations, replay, playback and tail reads. Other Python threads can run while those calls wait. After a successful release or disconnect, using the handle raises `StoryReleasedError` (a `RuntimeError`). The handle keeps its `Client` alive, and `DestroyStory` does not end handles. A release or disconnect that returns `CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED` may also end them. If a handle call cannot get the lock within its time budget, it returns `CL_ERR_DEADLINE_EXCEEDED`, except `log_event(record)`, which returns 0, and `append_event`, which returns `AppendResult{CL_ERR_DEADLINE_EXCEEDED, NotSubmitted}`. `log_event(record, options)` returns `CL_ERR_DEADLINE_EXCEEDED` with event time 0, and playback returns the same code without changing its output. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.
+
 ```python
 StoryHandle.log_event(event_string: str) -> int
 ```
@@ -401,8 +410,9 @@ StoryHandle.playback(n: int, events: EventList) -> int
 - **On-Demand Playback**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
 - **Not a tail**: `playback` returns the last `n` events in keeper memory, with no resume position and no completeness claim. To read every event of a story once, in order, use [`Client.TailStory` or `StoryTail`](#story-tail).
 - `events` is an `EventList` instance populated in place with the returned `Event` objects in ascending order.
-- Returns `0` (`CL_SUCCESS`) on success, `-7` (`CL_ERR_NO_KEEPERS`), `-12` (`CL_ERR_QUERY_TIMED_OUT`), `-18` (`CL_ERR_PARTIAL_RESULT`), or `-1` (`CL_ERR_UNKNOWN`).
+- Returns `0` (`CL_SUCCESS`) on success, `-7` (`CL_ERR_NO_KEEPERS`), `-12` (`CL_ERR_QUERY_TIMED_OUT`), `-18` (`CL_ERR_PARTIAL_RESULT`), `-22` (`CL_ERR_DEADLINE_EXCEEDED`), or `-1` (`CL_ERR_UNKNOWN`).
 - Supported in writer-only client mode (`ClientPortalServiceConf` only).
+- Playback uses this client's acquired story. After `ReleaseStory` or `Disconnect`, the old handle raises `StoryReleasedError`. Use the handle a new `AcquireStory` returns before reading it.
 
 
 ---
@@ -452,7 +462,12 @@ Event.time()       -> int   # event timestamp (uint64_t)
 Event.client_id()  -> int   # originating client ID
 Event.index()      -> int   # per-client sequence index (uint32_t)
 Event.log_record() -> str   # the log record string
+Event.log_record_bytes() -> bytes  # record bytes, without UTF-8 decoding
 ```
+
+`log_record()` decodes the record as UTF-8 and can raise `UnicodeDecodeError`.
+Use `log_record_bytes()` for arbitrary binary records, including records with
+NUL bytes.
 
 ---
 

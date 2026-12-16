@@ -23,3 +23,27 @@ wait ends. A 3.9.0 client with a 3.8.0 player still waits out `replay_ms`.
 
 See [Event Replay](client/cpp/api.md#event-replay) and
 [Deadline and capacity codes](client/cpp/error-codes.md#deadline-and-capacity-codes).
+
+## Replay reads open keeper chunks
+
+With `live_tail_read` enabled on a keeper, `ReplayStory` and `ReplayStoryInfo` can return events
+from its open, unsealed chunks. These events do not raise `complete_through`. `TailStory` continues
+to return sealed events only. Upgrade players and keepers together: the `story_range_fetch` request
+changed, and an older keeper silently serves only sealed events. The client protocol remains 7.
+
+See [ReplayInfo](client/cpp/api.md#replayinfo) and
+[Story Tail](client/cpp/api.md#story-tail).
+
+## Python client calls release the GIL
+
+Blocking calls in the Python binding release the GIL. `Event.log_record_bytes()` returns the record
+bytes without decoding them as UTF-8. Calls through a `StoryHandle` after release or disconnect
+raise `StoryReleasedError`. A handle keeps its `Client` alive, so the client cannot be destroyed
+while a handle holds it. `DestroyStory` does not end handles; a successful `ReleaseStory` or
+`Disconnect` does. Either call can also end them when it returns
+`CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED`.
+
+A handle call that cannot get the lock within its time budget returns `CL_ERR_DEADLINE_EXCEEDED`,
+except `log_event(record)`, which returns 0, and `append_event`, which returns `AppendResult` with
+outcome `NotSubmitted`. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also
+return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.

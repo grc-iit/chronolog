@@ -153,6 +153,7 @@ int Client::ReplayStory(std::string const& chronicle_name,
 ```
 
 - Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
+- The story must be acquired by this client with `AcquireStory`; otherwise the call returns `CL_ERR_NOT_ACQUIRED` and sends no request.
 - Events are appended to `event_series` in chronological order.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
 - One `replay_ms` budget (180 s by default) covers the whole call: admission, lookup, the request and the player's answer. Each RPC within it is capped at `attempt_ms`. When the budget runs out the call returns `CL_ERR_QUERY_TIMED_OUT`, and nothing is written to `event_series` after that; if it ran out before the query was admitted it can return `CL_ERR_DEADLINE_EXCEEDED`. At most two replays run at a time per process; a third returns `CL_ERR_RPC_CAPACITY`.
@@ -172,6 +173,8 @@ int Client::ReplayStory(std::string const& chronicle_name,
 Same call as the vector overload above, and fills `info` from the reply. The returned status is the status the vector overload returns for the same reply, and `info.status` equals it. No error code was added for this overload. The codes listed on the vector overload are the codes this one returns.
 
 `info.complete_through` is a time. Every event of `[start, complete_through)` that will ever be readable is in `event_series`: every event a keeper admitted and still holds, or that the archive has, and no keeper will admit another below it. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release). The value is clamped to `end`. It is 0 when the player can claim no bound. With the template it trails the keepers' clocks by about 5 to 16 seconds. The guarantee has the limits in [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). A keeper's own claim, including a truncated reply and `frontier_state`, is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier).
+
+With keeper `live_tail_read` enabled, replay can also return events from open, unsealed keeper chunks. Those events do not raise `complete_through`. `TailStory` remains sealed-only. See [ReplayInfo](#replayinfo) and [Story Tail](#story-tail).
 
 When the archive read fails, the player caps `complete_through` at the replay's start, so nothing in the range is claimed, and appends a `holding_back` entry for the archive. A start of 0 is run as 1, because no event has timestamp 0, and the cap is then 1.
 
@@ -652,12 +655,14 @@ int StoryHandle::playback(size_t n, std::vector<Event>& events);
 - **Two-Phase Scatter/Gather**: Scatters sequence queries across all assigned keepers, selects the global last-$n$, and fetches only winning payloads over the wire. The keepers are asked in waves of as many as the client has free RPC slots (two), so a story with more than two keepers is read two at a time. Both phases share one `tail_ms` budget (5 s by default).
 - **Ordering**: Events in `events` are populated in ascending `EventSequence` order (`(chrono_time, clientId, index)`).
 - **Writer-Mode Supported**: Works with clients instantiated with `ClientPortalServiceConf` only (no `ClientQueryServiceConf` needed).
+- The story handle must still be acquired by this client. After `ReleaseStory` or `Disconnect`, use the handle a new `AcquireStory` returns before playback.
 - **Return Values**:
   - `CL_SUCCESS` (`0`): Playback succeeded. If the story has fewer than `n` events in keeper memory, returns all of them.
   - `CL_ERR_NO_KEEPERS` (`-7`): No keepers are assigned to this story.
   - `CL_ERR_QUERY_TIMED_OUT` (`-12`): Keeper RPC timed out during phase 1 or phase 2.
   - `CL_ERR_RPC_CAPACITY` (`-24`): no RPC slot was free; nothing was sent.
   - `CL_ERR_PARTIAL_RESULT` (`-18`): Promised events were evicted from keeper memory between phase 1 and phase 2 due to capacity limits. `events` contains the events that were successfully retrieved.
+  - `CL_ERR_NOT_ACQUIRED` (`-5`): This client's story is not acquired.
 
 
 ---

@@ -100,7 +100,7 @@ the archive part in bounded steps; see [Tail reads](./chronoplayer.md#tail-reads
   which the grapher appends to before it confirms a chunk written, and reads what the manifest gained
   just before each replay. A file is therefore findable by the time its keepers are told they may
   free the chunk.
-- A replay sees an event once its chunk has sealed on the keeper (about `story_chunk_duration_secs`
+- By default, a replay sees an event once its chunk has sealed on the keeper (about `story_chunk_duration_secs`
   plus `ingest_late_bound_secs` after the chunk starts, or plus `acceptance_window_secs` with
   `ingest_window_mode` `off`), without waiting for the grapher to write it.
 - A keeper that does not answer within 5 seconds is left out. Its watermark is then unknown, so the
