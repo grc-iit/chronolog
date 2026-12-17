@@ -132,7 +132,9 @@ The table below lists the default ports for every service across all ChronoLog c
 | **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (queries) |
 | **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper (sealed chunks) |
 | **ChronoClient** | `VisorClientPortalService` | 5555 | 55 | → ChronoVisor |
-| **ChronoClient** | `ClientQueryService` | 5557 | 57 | ← ChronoPlayer (responses) |
+| **ChronoClient** | `ClientQueryService` | 0 (ephemeral) | 57 | ← ChronoPlayer (responses) |
+
+The reader's query service uses an ephemeral port by default. Set a fixed port in the client configuration when a firewall requires a specific opening, or allow the ephemeral range for traffic from ChronoPlayer to the reader. On Linux, `net.ipv4.ip_local_port_range` defines that range (`sysctl net.ipv4.ip_local_port_range`).
 
 ## Multi-Node Setup
 
@@ -173,4 +175,4 @@ On the client host, `VisorClientPortalService.service_ip` must point to `node01`
 }
 ```
 
-**Firewall**: ensure all ports listed in the table above are open between the relevant hosts. For `ofi+tcp` and `ofi+sockets`, all communication is TCP; the port numbers are exactly the `service_base_port` values.
+**Firewall**: ensure the fixed service ports listed in the table above are open between the relevant hosts. For `ofi+tcp` and `ofi+sockets`, all communication is TCP; the port numbers are exactly the `service_base_port` values. Also allow the reader query port described above.

@@ -64,7 +64,7 @@ ClientQueryServiceConf(proto, ip, port, provider_id)
 |-------|---------|
 | `proto` | `"ofi+tcp"` |
 | `ip` | `"127.0.0.1"` |
-| `port` | `5557` |
+| `port` | `0` (ephemeral) |
 | `provider_id` | `57` |
 
 ---
@@ -94,6 +94,7 @@ Client.Connect() -> int
 
 - Establish a session with ChronoVisor. The client advertises its wire-protocol version as part of the handshake.
 - Returns `0` (`CL_SUCCESS`) on success, `-13` (`CL_ERR_PROTOCOL_VERSION_MISMATCH`) if the server rejects the client's protocol version, or another error code on failure.
+- In reader mode, returns `-32` (`CL_ERR_QUERY_SERVICE_UNAVAILABLE`) if the query service cannot bind or start. The log names the requested address and the failing Margo call. Writer mode is unaffected.
 
 :::warning
 A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.8.0, and run the visor, keepers, graphers and players at the same version.
@@ -182,6 +183,7 @@ Client.ReplayStory(chronicle_name: str,
 - Events are appended to `event_series` (an `EventList` instance that must be created by the caller) in chronological order.
 - Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, or another error code on failure.
 - Returns `-18` (`CL_ERR_PARTIAL_RESULT`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
+- Returns `-32` (`CL_ERR_QUERY_SERVICE_UNAVAILABLE`) if the reader query service failed to bind or start during `Connect()`.
 - Returns `-24` (`CL_ERR_RPC_CAPACITY`) at once when ChronoPlayer is at capacity: it runs at most two queries at a time, for all its clients. The query was not run; retry after a short delay.
 - When every keeper answered and one of them reports no persisted watermark, this call also returns archived events a restarted keeper had already freed. The status stays `0` unless a reply was truncated or the archive read failed. See [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
 
@@ -194,7 +196,7 @@ Client.ReplayStoryInfo(chronicle: str,
 
 Range read with coverage. Returns `(status, events, complete_through, holding_back)`.
 
-- `status` is the status `ReplayStory` returns for the same reply. No error code was added.
+- `status` is the status `ReplayStory` returns for the same reply, including `CL_ERR_QUERY_SERVICE_UNAVAILABLE` (`-32`) if the reader query service failed to start during `Connect()`.
 - `events` is a new `EventList`. The caller does not pass one in.
 - `complete_through` is the time below which every event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release).
 - `holding_back` is a list of `(keeper, reason)`. `keeper` is `ServiceId{protocol:ip:port:provider}`, or `""` for the archive and for no roster. A call that gets no reply returns an empty list, and `status` says why (not reader mode, not connected, not acquired, no capacity, a failed submission, or a timeout).
@@ -263,6 +265,7 @@ Client.TailStory(chronicle: str,
   (`CL_ERR_NOT_ACQUIRED`). `AcquireStory` creates a missing story, so a misspelled story name gives
   an empty tail, not an error.
 - `max_events` 0 returns `-2` (`CL_ERR_INVALID_ARG`). The player clamps the limit to [1, 262144].
+- Returns `-32` (`CL_ERR_QUERY_SERVICE_UNAVAILABLE`) if the reader query service failed to bind or start during `Connect()`.
 - `status` is `0`, or `-31` (`CL_ERR_FRONTIER_UNAVAILABLE`) when a keeper of the story answers that
   it runs `ingest_window_mode` `off`: no events, `info.next` equal to `position`, `info.frontier` 0. A stall
   is a reply whose delivery bound is at or before `position`: `0` with no events, `info.next` equal
