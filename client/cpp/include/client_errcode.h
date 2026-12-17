@@ -44,7 +44,9 @@ enum ClientErrorCode
     CL_ERR_NATIVE_RUNTIME_UNSUPPORTED = -28, // Preexisting native runtime cannot be adopted
     CL_ERR_DESTROY_PENDING =
             -30, // A destroy of this name is waiting for a grapher that is not registered; try again later
-    CL_ERR_FRONTIER_UNAVAILABLE = -31 // A keeper of the story runs ingest_window_mode off and reports no frontier
+    CL_ERR_FRONTIER_UNAVAILABLE = -31, // A keeper of the story runs ingest_window_mode off and reports no frontier
+    CL_ERR_QUERY_SERVICE_UNAVAILABLE =
+            -32 // Reader query service failed to bind or initialize its Margo server/provider
 };
 
 // Convert enum value to its name (for logging)
@@ -110,6 +112,8 @@ inline const char* to_string(ClientErrorCode e)
             return "CL_ERR_DESTROY_PENDING";
         case CL_ERR_FRONTIER_UNAVAILABLE:
             return "CL_ERR_FRONTIER_UNAVAILABLE";
+        case CL_ERR_QUERY_SERVICE_UNAVAILABLE:
+            return "CL_ERR_QUERY_SERVICE_UNAVAILABLE";
         default:
             return "UnknownClientErrorCode";
     }
@@ -148,6 +152,7 @@ inline const char* to_string_client(int code)
         case CL_ERR_NATIVE_RUNTIME_UNSUPPORTED:
         case CL_ERR_DESTROY_PENDING:
         case CL_ERR_FRONTIER_UNAVAILABLE:
+        case CL_ERR_QUERY_SERVICE_UNAVAILABLE:
             return to_string(static_cast<chronolog::ClientErrorCode>(code));
         default:
             return "UnknownClientErrorCode";

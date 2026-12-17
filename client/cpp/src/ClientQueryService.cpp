@@ -510,6 +510,17 @@ void ClientQueryService::receive_query_response(tl::request const& request, tl::
         }
         if(context->response.session != theSession)
         {
+            LOG_WARNING("[ClientQueryService] rejected replay response for query_id {}: session "
+                        "{}:{}:{}:{} != expected {}:{}:{}:{}",
+                        context->response.query_id,
+                        context->response.session[0],
+                        context->response.session[1],
+                        context->response.session[2],
+                        context->response.session[3],
+                        theSession[0],
+                        theSession[1],
+                        theSession[2],
+                        theSession[3]);
             context->answer(uint64_t{0});
             return;
         }

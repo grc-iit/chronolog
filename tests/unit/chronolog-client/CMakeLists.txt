@@ -212,6 +212,22 @@ set_target_properties(chronolog_client_tail_story_test PROPERTIES OUTPUT_NAME ch
 gtest_discover_tests(chronolog_client_tail_story_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
 
+# Reader query service port 0 (ephemeral), fixed port, and bind-failure (-32) handling (#719)
+add_executable(chronolog_client_reader_port_test reader_port_test.cpp)
+target_include_directories(chronolog_client_reader_port_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/src
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(chronolog_client_reader_port_test PRIVATE
+    CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>"
+    CHRONOLOG_DEFAULT_CLIENT_CONF_TEMPLATE="${CMAKE_SOURCE_DIR}/conf/default_client_conf.json.in")
+target_link_libraries(chronolog_client_reader_port_test PRIVATE GTest::gtest chronolog_client chrono_rpc thallium)
+add_dependencies(chronolog_client_reader_port_test client_native_peer)
+set_target_properties(chronolog_client_reader_port_test PROPERTIES OUTPUT_NAME chronolog-test-client-reader-port)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(chronolog_client_reader_port_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Durability error codes
 add_executable(chronolog_client_errcode_durability_test
     client_errcode_durability_test.cpp
