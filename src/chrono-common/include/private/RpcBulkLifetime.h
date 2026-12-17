@@ -9,7 +9,10 @@
 #include <functional>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 namespace chronolog::rpc
 {
@@ -47,6 +50,114 @@ hg_return_t respondTimed(thallium::request const& request, Reply const& reply, u
     }
     return respondWithin(request, reply, std::chrono::duration<double, std::milli>(static_cast<double>(timeoutMs)));
 }
+
+// A registration and its bytes that a bulk send still exposes after the
+// forward returned by throwing. The slot and the permit are released; this
+// hold keeps the memory. release() runs after margo_finalize_and_wait and
+// before the engine is dropped, while Mercury is still there. A transport
+// error does not prove a live peer has finished reading, and freeing the
+// registration does not wait for a read that the provider has already queued.
+// Mercury has no target-side completion event for an exposed bulk handle once
+// the forward has returned, so parked sources cannot be freed until progress
+// stops at finalize. To bound retained RAM and memory registrations on a
+// long-lived player, the hold caps both entry count and total payload bytes
+// and pre-reserves its storage up front so keep() never allocates or throws;
+// once full or released, keep() declines without consuming region and the
+// caller falls back to quarantining its slot and permit.
+class ExposedSourceHold
+{
+public:
+    static constexpr std::size_t kDefaultMaxEntries = 64;
+    static constexpr std::size_t kDefaultMaxBytes = std::size_t{64} << 20;
+
+    struct KeepResult
+    {
+        bool kept = false;
+        std::size_t entries = 0;
+        std::size_t maxEntries = 0;
+        std::size_t bytes = 0;
+        std::size_t maxBytes = 0;
+    };
+
+    explicit ExposedSourceHold(std::size_t maxEntries = kDefaultMaxEntries, std::size_t maxBytes = kDefaultMaxBytes)
+        : maxEntries_(maxEntries)
+        , maxBytes_(maxBytes)
+    {
+        held_.reserve(maxEntries_);
+    }
+
+    // Call before exposure to override the defaults (for example in tests).
+    void resetLimits(std::size_t maxEntries, std::size_t maxBytes)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!held_.empty() || released_)
+            throw std::logic_error("Cannot change ExposedSourceHold limits after use");
+        held_.reserve(maxEntries);
+        maxEntries_ = maxEntries;
+        maxBytes_ = maxBytes;
+    }
+
+    // Parks region until release() if the hold is open and within both caps.
+    // Never allocates; leaves region untouched when kept is false (templated on
+    // T so passing a typed std::shared_ptr<T> does not materialize a temporary
+    // std::shared_ptr<void> before the cap check).
+    template <class T>
+    KeepResult keep(std::shared_ptr<T>&& region, std::size_t bytes = 0) noexcept
+    {
+        static_assert(std::is_nothrow_constructible_v<std::shared_ptr<void>, std::shared_ptr<T>&&>);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!region || released_ || held_.size() >= maxEntries_ || bytes > maxBytes_ - totalBytes_)
+            return {false, held_.size(), maxEntries_, totalBytes_, maxBytes_};
+        held_.push_back(std::shared_ptr<void>(std::move(region)));
+        totalBytes_ += bytes;
+        return {true, held_.size(), maxEntries_, totalBytes_, maxBytes_};
+    }
+
+    void release() noexcept
+    {
+        std::vector<std::shared_ptr<void>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+            totalBytes_ = 0;
+            dropped.swap(held_);
+        }
+    }
+
+    std::size_t size() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_.size();
+    }
+    std::size_t bytes() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return totalBytes_;
+    }
+    std::size_t maxEntries() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return maxEntries_;
+    }
+    std::size_t maxBytes() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return maxBytes_;
+    }
+    bool released() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return released_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::size_t maxEntries_;
+    std::size_t maxBytes_;
+    std::size_t totalBytes_ = 0;
+    bool released_ = false;
+    std::vector<std::shared_ptr<void>> held_;
+};
 
 // Separate from the control capacity. Payload sizes are not capped.
 class BulkPermits
