@@ -14,6 +14,9 @@ public:
     ClientNativeRuntime(ClientNativeRuntime const&) = delete;
     ~ClientNativeRuntime() = default;
     int initialize(std::string address, int mode);
+    int initErrno() const noexcept { return native_.initErrno(); }
+    bool initReturnedNull() const noexcept { return native_.initReturnedNull(); }
+    bool initReturnedLiveMid() const noexcept { return native_.initReturnedLiveMid(); }
     void finalize() { native_.finalize(); }
     void awaitApplicationReferences() const { native_.awaitApplicationReferences(); }
     void cleanup();

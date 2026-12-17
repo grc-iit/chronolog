@@ -94,6 +94,8 @@ public:
     ClientPortalServiceConf const portalConf;
     ClientQueryServiceConf const queryConf;
     bool const readerMode;
+    uint16_t boundQueryPort = 0;
+    std::string queryListenAddress;
     std::timed_mutex metadataMutex;
     MetadataOperationState mutations;
     bool connected = false;

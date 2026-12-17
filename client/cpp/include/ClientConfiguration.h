@@ -61,7 +61,7 @@ struct ClientQueryServiceConf
 {
     std::string PROTO_CONF = "ofi+tcp";
     std::string IP = "127.0.0.1";
-    uint16_t PORT = 5557;
+    uint16_t PORT = 0; // 0 = bind any free port
     uint16_t PROVIDER_ID = 57;
 };
 

@@ -323,8 +323,9 @@ int main(int argc, char** argv)
     {
         auto* retained = client.context->reader;
         int retry = client.initialize();
-        bool success = initialized == chl::CL_ERR_UNKNOWN && retry == chl::CL_ERR_UNKNOWN && observed && rooted &&
-                       retained && retained == client.context->reader;
+        bool success = initialized == chl::CL_ERR_QUERY_SERVICE_UNAVAILABLE &&
+                       retry == chl::CL_ERR_QUERY_SERVICE_UNAVAILABLE && observed && rooted && retained &&
+                       retained == client.context->reader;
         std::cout << "init=" << initialized << " retry=" << retry << " observed=" << observed << " root=" << rooted
                   << " reader=" << (retained != nullptr) << std::endl;
         if(!success)

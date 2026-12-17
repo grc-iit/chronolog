@@ -6,6 +6,10 @@
 #include "rpcVisorClient.h"
 #include <margo.h>
 #include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <limits>
+#include <system_error>
 #include <unistd.h>
 #include <thread>
 #include <chrono_monitor.h>
@@ -31,6 +35,67 @@ constexpr char const* names[] = {"Connect",
                                  "story_playback_request",
                                  "story_tail_request"};
 static_assert(sizeof(names) / sizeof(names[0]) == ClientRpcProcedures::Count, "one name per procedure");
+
+bool resolveBoundPort(margo_instance_id mid, uint16_t& port, std::string& boundAddress, std::string& error)
+{
+    if(mid == MARGO_INSTANCE_NULL)
+    {
+        error = "margo instance is null";
+        return false;
+    }
+    hg_addr_t selfAddr = HG_ADDR_NULL;
+    hg_return_t hret = margo_addr_self(mid, &selfAddr);
+    if(hret != HG_SUCCESS)
+    {
+        error = std::string("margo_addr_self failed: ") + HG_Error_to_string(hret);
+        return false;
+    }
+    struct AddrGuard
+    {
+        margo_instance_id mid;
+        hg_addr_t addr;
+        ~AddrGuard()
+        {
+            if(addr != HG_ADDR_NULL)
+                margo_addr_free(mid, addr);
+        }
+    } guard{mid, selfAddr};
+
+    hg_size_t size = 0;
+    hret = margo_addr_to_string(mid, nullptr, &size, selfAddr);
+    if(hret != HG_SUCCESS || size == 0)
+    {
+        error = std::string("margo_addr_to_string(size) failed: ") + HG_Error_to_string(hret);
+        return false;
+    }
+    std::string text(size, '\0');
+    hret = margo_addr_to_string(mid, text.data(), &size, selfAddr);
+    if(hret != HG_SUCCESS)
+    {
+        error = std::string("margo_addr_to_string failed: ") + HG_Error_to_string(hret);
+        return false;
+    }
+    text.resize(std::strlen(text.c_str()));
+    boundAddress = text;
+
+    auto const colon = text.rfind(':');
+    if(colon == std::string::npos)
+    {
+        error = "bound address has no port separator: " + text;
+        return false;
+    }
+    unsigned parsed = 0;
+    char const* const begin = text.data() + colon + 1;
+    char const* const end = text.data() + text.size();
+    auto const decoded = std::from_chars(begin, end, parsed);
+    if(decoded.ec != std::errc{} || decoded.ptr != end || parsed == 0 || parsed > std::numeric_limits<uint16_t>::max())
+    {
+        error = "bound address has invalid port: " + text;
+        return false;
+    }
+    port = static_cast<uint16_t>(parsed);
+    return true;
+}
 } // namespace
 ClientRpcProcedures::ClientRpcProcedures(thallium::engine& engine)
     : registrations_(engine)
@@ -96,20 +161,95 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
         queryIp = query_service_ip(queryConf.IP, towards);
     euid = geteuid();
     identity.ip = client_host_ipv4(readerMode ? std::optional<std::string>(queryIp.ip) : std::nullopt, towards);
-    identity.port = readerMode ? queryConf.PORT : uint16_t{0};
+    identity.port = 0;
     identity.instance = static_cast<uint16_t>(getpid() & 0xffffu);
     if(deadline.expired())
         return CL_ERR_DEADLINE_EXCEEDED;
+    std::string const requestedQueryAddress =
+            readerMode ? queryConf.PROTO_CONF + "://" + queryIp.ip + ":" + std::to_string(queryConf.PORT)
+                       : std::string{};
     if(!engine)
     {
-        auto address = readerMode ? queryConf.PROTO_CONF + "://" + queryIp.ip + ":" + std::to_string(queryConf.PORT)
-                                  : portalConf.PROTO_CONF;
-        initializeStatus_ = native_.initialize(std::move(address), readerMode ? MARGO_SERVER_MODE : MARGO_CLIENT_MODE);
-        if(initializeStatus_ != CL_SUCCESS)
+        if(readerMode)
         {
-            return initializeStatus_;
+            int const initStatus = native_.initialize(requestedQueryAddress, MARGO_SERVER_MODE);
+            if(initStatus != CL_SUCCESS)
+            {
+                if(initStatus == CL_ERR_UNKNOWN)
+                {
+                    // CL_ERR_UNKNOWN is also the status when the Thallium
+                    // wrapper throws after a live MID, or when native setup
+                    // fails before margo_init_ext returns. Say which one the
+                    // observed-null flag and the MID actually show.
+                    if(native_.initReturnedNull())
+                    {
+                        int const err = native_.initErrno();
+                        if(err != 0)
+                        {
+                            LOG_ERROR("[ClientRpcContext] Failed to initialize reader query service at {}: "
+                                      "margo_init_ext returned MARGO_INSTANCE_NULL "
+                                      "(incidental errno={}: {})",
+                                      requestedQueryAddress,
+                                      err,
+                                      std::system_category().message(err));
+                        }
+                        else
+                        {
+                            LOG_ERROR("[ClientRpcContext] Failed to initialize reader query service at {}: "
+                                      "margo_init_ext returned MARGO_INSTANCE_NULL",
+                                      requestedQueryAddress);
+                        }
+                    }
+                    else if(native_.initReturnedLiveMid())
+                    {
+                        LOG_ERROR("[ClientRpcContext] Failed to initialize reader query service at {}: "
+                                  "margo_init_ext returned a live MID, then initialization failed",
+                                  requestedQueryAddress);
+                    }
+                    else
+                    {
+                        LOG_ERROR("[ClientRpcContext] Failed to initialize reader query service at {}: "
+                                  "initialization failed before margo_init_ext returned",
+                                  requestedQueryAddress);
+                    }
+                    initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+                }
+                else
+                {
+                    initializeStatus_ = initStatus;
+                }
+                return initializeStatus_;
+            }
+        }
+        else
+        {
+            initializeStatus_ = native_.initialize(portalConf.PROTO_CONF, MARGO_CLIENT_MODE);
+            if(initializeStatus_ != CL_SUCCESS)
+            {
+                return initializeStatus_;
+            }
         }
         engine = native_.engine();
+    }
+    if(readerMode)
+    {
+        uint16_t port = 0;
+        std::string boundAddress;
+        std::string portError;
+        if(!resolveBoundPort(engine->get_margo_instance(), port, boundAddress, portError))
+        {
+            LOG_ERROR("[ClientRpcContext] Failed to determine bound port for reader query service at {}: {}",
+                      requestedQueryAddress,
+                      portError);
+            initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+            return initializeStatus_;
+        }
+        boundQueryPort = port;
+        identity.port = boundQueryPort;
+        queryListenAddress = queryConf.PROTO_CONF + "://" + queryIp.ip + ":" + std::to_string(boundQueryPort);
+        LOG_INFO("[ClientRpcContext] Reader query service listening at {} (margo self {})",
+                 queryListenAddress,
+                 boundAddress);
     }
     if(!procedures)
         procedures = std::make_shared<ClientRpcProcedures>(*engine);
@@ -119,21 +259,36 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
         {
             reader = ClientQueryService::CreateClientQueryService(
                     *engine,
-                    ServiceId(queryConf.PROTO_CONF, queryIp.ip, queryConf.PORT, queryConf.PROVIDER_ID),
+                    ServiceId(queryConf.PROTO_CONF, queryIp.ip, boundQueryPort, queryConf.PROVIDER_ID),
                     procedures,
                     shared_from_this());
             if(!reader)
             {
-                initializeStatus_ = CL_ERR_UNKNOWN;
+                LOG_ERROR("[ClientRpcContext] Failed to create reader query service at {}: CreateClientQueryService "
+                          "returned null",
+                          queryListenAddress);
+                initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
                 return initializeStatus_;
             }
+        }
+        catch(std::exception const& error)
+        {
+            // A nonnull provider root after partial registration is not a
+            // successful initialization. Never retry into a partial reader.
+            LOG_ERROR("[ClientRpcContext] Failed to create reader query service at {}: {}",
+                      queryListenAddress,
+                      error.what());
+            initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+            return initializeStatus_;
         }
         catch(...)
         {
             // A nonnull provider root after partial registration is not a
             // successful initialization. Never retry into a partial reader.
-            initializeStatus_ = CL_ERR_UNKNOWN;
-            throw;
+            LOG_ERROR("[ClientRpcContext] Failed to create reader query service at {}: unknown exception",
+                      queryListenAddress);
+            initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+            return initializeStatus_;
         }
     }
     auto address = portalConf.PROTO_CONF + "://" + portalConf.IP + ":" + std::to_string(portalConf.PORT);
@@ -150,6 +305,8 @@ std::pair<int, ClientQueryService*> ClientRpcContext::admitReader(rpc::RpcDeadli
     std::unique_lock<std::timed_mutex> lock(initializeMutex_, std::defer_lock);
     if(!lock.try_lock_until(deadline.expiresAt()) || deadline.expired())
         return {CL_ERR_DEADLINE_EXCEEDED, nullptr};
+    if(initializeStatus_ == CL_ERR_QUERY_SERVICE_UNAVAILABLE)
+        return {CL_ERR_QUERY_SERVICE_UNAVAILABLE, nullptr};
     return {reader ? CL_SUCCESS : CL_ERR_NO_PLAYERS, reader};
 }
 
