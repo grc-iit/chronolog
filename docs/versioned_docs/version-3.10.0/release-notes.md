@@ -8,6 +8,8 @@ title: "Release notes"
 
 With `live_tail_read` enabled on a keeper, C++ `ReplayStory` and Python
 `ReplayStory` and `ReplayStoryInfo` can return events from its open chunks.
+An acknowledged event can take up to about 1 s to reach an open chunk at the
+keeper's next collection pass. Replay can then read the event before the chunk seals.
 Open events leave `complete_through` unchanged. `TailStory` continues to read
 sealed chunks. See [ReplayInfo](client/cpp/api.md#replayinfo) and
 [Story Tail](client/cpp/api.md#story-tail).
@@ -19,8 +21,15 @@ Other Python threads can run while blocking client calls wait.
 and invalid UTF-8. An acquired `StoryHandle` keeps its `Client` alive. Calls
 through a handle ended by `ReleaseStory` or `Disconnect` raise
 `StoryReleasedError`. A native release or disconnect with an uncertain outcome
-can also end handles. See [Python StoryHandle](client/python/api.md#storyhandle-class)
-for lock deadlines and return values.
+can also end handles. `DestroyStory` leaves their lifetime to `ReleaseStory`
+and `Disconnect`.
+
+A handle lock timeout returns `CL_ERR_DEADLINE_EXCEEDED`. The one-argument
+`log_event` returns 0 and `append_event` returns an `AppendResult` with outcome
+`NotSubmitted` and status `CL_ERR_DEADLINE_EXCEEDED`. `AcquireStory`,
+`ReleaseStory`, `DestroyStory` and `Disconnect` can also return
+`CL_ERR_DEADLINE_EXCEEDED` while waiting for the lock. See
+[Python StoryHandle](client/python/api.md#storyhandle-class).
 
 ## Upgrade
 
