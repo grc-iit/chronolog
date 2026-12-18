@@ -27,7 +27,10 @@ See [Event Replay](client/cpp/api.md#event-replay) and
 ## Replay reads open keeper chunks
 
 With `live_tail_read` enabled on a keeper, `ReplayStory` and `ReplayStoryInfo` can return events
-from its open, unsealed chunks. These events do not raise `complete_through`. `TailStory` continues
+from its open, unsealed chunks. Replay can miss an acknowledged event for up to
+about 1 s until the keeper's next collection pass puts it in the open chunk,
+where replay can read it before the chunk seals.
+Open events do not raise `complete_through`. `TailStory` continues
 to return sealed events only. Upgrade players and keepers together: the `story_range_fetch` request
 changed, and an older keeper silently serves only sealed events. The client protocol remains 7.
 

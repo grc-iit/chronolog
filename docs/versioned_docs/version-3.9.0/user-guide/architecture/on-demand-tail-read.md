@@ -353,7 +353,10 @@ Archival no longer waits for the tail: every chunk is sent to ChronoGrapher as s
 By default, events become visible in `playback()` once their chunk seals (with `ingest_window_mode` `reject`, about `story_chunk_duration_secs + ingest_late_bound_secs` after the chunk starts, so normally 5–16 s after an event's timestamp with the template). For latency-critical streaming applications, ChronoKeeper provides the optional **`live_tail_read`** setting. It also lets a ChronoPlayer replay fetch events from the keeper's open chunks; those provisional events do not advance `complete_through`. `TailStory` continues to read sealed events only. See [ReplayInfo](../../client/cpp/api.md#replayinfo) and [Story Tail](../../client/cpp/api.md#story-tail).
 
 - **Mechanism**: `KeeperStoryPipeline` implements the `ActiveTailSource` interface, registering with `KeeperChunkRetentionStore`. When enabled, `getTailSequences` merges event identities from two sources: up to $n$ of the newest from the sealed tail index and up to $n$ of the newest from the unsealed active timeline (`storyTimelineMap`). It removes duplicates and keeps the newest $n$ in ascending order. When `getTailEvents` cannot find an identity in the sealed index, it falls back to `findActiveEvent()` under `sequencingMutex`.
-- **Visibility Latency**: Send-to-visible latency drops from around 10 seconds to **~0.5 s on average, bounded by ~1 s**. An event becomes readable only once `collectIngestedEvents()` merges it into `storyTimelineMap`, and that maintenance tick runs once per second, so the tick interval — not the RPC — sets this floor.
+- **Visibility delay**. Replay can miss an acknowledged event for up to about
+  1 s until the keeper's next collection pass puts it in the open chunk, where
+  replay can read it before the chunk seals. The same collection delay applies
+  to live playback.
 - **Provisional Ordering**: Because events of an open chunk arrive out of order from distributed clients, active window reads are provisional (a late event may sort behind an already-seen event until sealed).
 
 ---
@@ -371,6 +374,6 @@ To prevent data loss when stories are released, retired, or unhooked:
 | Metric | Replay (`ReplayStory`) | Playback (`playback`) | Live Keeper Reads (`live_tail_read = true`) |
 |---|---|---|---|
 | **Query Latency** | ~1000–2500 ms (disk / HDF5) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
-| **Visibility Delay** | After chunk seal by default; open keeper events are also returned when `live_tail_read` is on | After chunk seal by default | **~0.5 s mean, ~1 s max** (one ingestion tick for keeper reads) |
+| **Visibility Delay** | After chunk seal by default. When `live_tail_read` is on, replay can read open events after the next keeper collection pass (up to about 1 s after acknowledgment). | After chunk seal by default | **~0.5 s mean, ~1 s max** (one keeper collection pass) |
 | **Network Overhead** | Full range transfer via Player | Exactly $N$ payloads | Depends on reads; playback sends exactly $N$ payloads |
 | **Consistency** | Archive and sealed events are final; open keeper events are provisional | Strictly ordered / final by default; open events are provisional when enabled | Provisional until the chunk seals |

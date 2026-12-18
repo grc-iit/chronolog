@@ -197,9 +197,11 @@ Range read with coverage. Returns `(status, events, complete_through, holding_ba
 
 The story must be acquired by this client with `AcquireStory`; otherwise the call returns
 `CL_ERR_NOT_ACQUIRED` and sends no request. With keeper `live_tail_read` enabled, replay
-also returns events from open, unsealed keeper chunks. They do not raise
-`complete_through`. `TailStory` remains sealed-only; see [ReplayInfo](../cpp/api.md#replayinfo)
-and [Story Tail](#story-tail).
+can also return events from open, unsealed keeper chunks. Replay can miss an
+acknowledged event for up to about 1 s until the keeper's next collection pass
+puts it in the open chunk, where replay can read it before the chunk seals.
+Open events do not raise `complete_through`. `TailStory` remains sealed-only.
+See [ReplayInfo](../cpp/api.md#replayinfo) and [Story Tail](#story-tail).
 
 - `status` is the status `ReplayStory` returns for the same reply. No error code was added.
 - `events` is a new `EventList`. The caller does not pass one in.
