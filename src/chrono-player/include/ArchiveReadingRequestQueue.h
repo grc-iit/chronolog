@@ -3,6 +3,7 @@
 
 #include <string>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <deque>
 #include <functional>
@@ -17,6 +18,7 @@ namespace chronolog
 {
 
 class QueryResponseAgent;
+struct PlaybackQueryResponse;
 
 // A tail's archive read is bounded: the reading agent reads the story's files
 // in start-time order and stops once the events accept takes reach
@@ -49,19 +51,24 @@ public:
     chrono_time endTime;
     // set for a tail, empty for a replay
     std::optional<ArchiveReadBound> bound;
+    // The response this read was queued for. Its query ID may be stashed
+    // again once the wait for this read has expired and the record is gone.
+    std::weak_ptr<PlaybackQueryResponse> responseIdentity;
 
     ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
                           PlaybackQueryId query_id,
                           ChronicleName const& chronicle,
                           StoryName const& story,
                           chrono_time const& start,
-                          chrono_time const& end)
+                          chrono_time const& end,
+                          std::shared_ptr<PlaybackQueryResponse> const& response)
         : queryResponseAgent(query_response_agent)
         , queryId(query_id)
         , chronicleName(chronicle)
         , storyName(story)
         , startTime(start)
         , endTime(end)
+        , responseIdentity(response)
     {}
 
     ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
@@ -70,8 +77,9 @@ public:
                           StoryName const& story,
                           chrono_time const& start,
                           chrono_time const& end,
+                          std::shared_ptr<PlaybackQueryResponse> const& response,
                           ArchiveReadBound read_bound)
-        : ArchiveReadingRequest(query_response_agent, query_id, chronicle, story, start, end)
+        : ArchiveReadingRequest(query_response_agent, query_id, chronicle, story, start, end, response)
     {
         bound.emplace(std::move(read_bound));
     }
