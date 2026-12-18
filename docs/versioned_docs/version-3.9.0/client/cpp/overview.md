@@ -63,7 +63,7 @@ Default values:
 | `ClientPortalServiceConf` | `PROVIDER_ID` | `55` |
 | `ClientQueryServiceConf` | `PROTO_CONF` | `"ofi+tcp"` |
 | `ClientQueryServiceConf` | `IP` | `"127.0.0.1"` |
-| `ClientQueryServiceConf` | `PORT` | `5557` |
+| `ClientQueryServiceConf` | `PORT` | `0` (ephemeral) |
 | `ClientQueryServiceConf` | `PROVIDER_ID` | `57` |
 
 ### Connection Lifecycle

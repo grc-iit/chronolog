@@ -32,11 +32,14 @@ TEST(ClientErrcode, TailFrontierCodeAndUniqueNames)
     EXPECT_EQ(chronolog::CL_ERR_FRONTIER_UNAVAILABLE, -31);
     EXPECT_STREQ(chronolog::to_string(chronolog::CL_ERR_FRONTIER_UNAVAILABLE), "CL_ERR_FRONTIER_UNAVAILABLE");
     EXPECT_STREQ(chronolog::to_string_client(-31), "CL_ERR_FRONTIER_UNAVAILABLE");
+    EXPECT_EQ(chronolog::CL_ERR_QUERY_SERVICE_UNAVAILABLE, -32);
+    EXPECT_STREQ(chronolog::to_string(chronolog::CL_ERR_QUERY_SERVICE_UNAVAILABLE), "CL_ERR_QUERY_SERVICE_UNAVAILABLE");
+    EXPECT_STREQ(chronolog::to_string_client(-32), "CL_ERR_QUERY_SERVICE_UNAVAILABLE");
     // -29 stays reserved.
     EXPECT_STREQ(chronolog::to_string_client(-29), "UnknownClientErrorCode");
 
     std::set<std::string> names;
-    for(int code = -31; code <= 0; ++code)
+    for(int code = -32; code <= 0; ++code)
     {
         std::string const name = chronolog::to_string_client(code);
         if(code == -16 || code == -17 || code == -29)

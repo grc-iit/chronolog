@@ -55,7 +55,7 @@ The entire client configuration lives under a top-level `chrono_client` key:
       "rpc": {
         "protocol_conf": "ofi+tcp",
         "service_ip": "127.0.0.1",
-        "service_base_port": 5557,
+        "service_base_port": 0,
         "service_provider_id": 57
       }
     },
@@ -101,8 +101,10 @@ Configures the client's local endpoint used for query responses from ChronoPlaye
 |---|---|---|
 | `protocol_conf` | `"ofi+tcp"` | Transport protocol (must match the rest of the deployment). |
 | `service_ip` | `"127.0.0.1"` | IP address the client binds for receiving query responses. A loopback address is replaced when `VisorClientPortalService.service_ip` is not loopback: the client then listens on this host's address on the route to the visor, so one client conf serves clients on every host. Any other address is used as given; a host name is resolved to its IPv4 address. |
-| `service_base_port` | `5557` | Port the client listens on for playback query responses. Two reader-mode clients on the same host need different ports: the second one cannot start on a port already in use. |
+| `service_base_port` | `0` | Port the client listens on for playback query responses. `0` asks the operating system to choose an available port when the client binds; the client advertises that bound port to ChronoVisor and uses it for replay and tail responses. Set a fixed port when your firewall requires it. |
 | `service_provider_id` | `57` | Thallium provider ID for this service endpoint. |
+
+Reader query ports are ephemeral by default. If a firewall filters traffic between clients and ChronoPlayer, configure a fixed port and allow it through, or open the ephemeral port range. On Linux, the kernel range is set by `net.ipv4.ip_local_port_range` (read it with `sysctl net.ipv4.ip_local_port_range`).
 
 ### `Monitoring`
 

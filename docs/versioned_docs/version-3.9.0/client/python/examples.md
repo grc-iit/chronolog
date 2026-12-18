@@ -66,7 +66,7 @@ print("\nclient.Disconnect() returned:", return_code)
 
 ## Reader Client
 
-This example demonstrates WRITER + READER mode: writing events and then replaying them back using `ReplayStory`. It corresponds to the `reader_client.py` file in the source tree.
+This example demonstrates WRITER + READER mode: writing events and then replaying them back using `ReplayStory`. It is adapted from `reader_client.py` in the source tree; this snippet uses port `0` to request an available port, while that script defaults to `5557`.
 
 ```python
 import py_chronolog_client
@@ -75,7 +75,7 @@ print("Basic test for py_chronolog_client reader")
 
 # Configure both the portal service (writes) and the query service (reads)
 client_conf = py_chronolog_client.ClientPortalServiceConf("ofi+tcp", "127.0.0.1", 5555, 55)
-query_conf  = py_chronolog_client.ClientQueryServiceConf("ofi+tcp", "127.0.0.1", 5557, 57)
+query_conf  = py_chronolog_client.ClientQueryServiceConf("ofi+tcp", "127.0.0.1", 0, 57)
 
 # Passing both configs enables WRITER + READER mode
 client = py_chronolog_client.Client(client_conf, query_conf)
@@ -115,7 +115,7 @@ print("\nclient.Disconnect() returned:", return_code)
 
 | Step | What it does |
 |------|-------------|
-| **`ClientQueryServiceConf`** | Required for reader mode. The address and port the client listens on for ChronoPlayer's replay results (default port `5557`). |
+| **`ClientQueryServiceConf`** | Required for reader mode. The address and port the client listens on for ChronoPlayer's replay and tail responses (default port `0`, chosen at bind). |
 | **`Client(client_conf, query_conf)`** | Passing both configs enables WRITER + READER mode and unlocks `ReplayStory`. |
 | **`EventList()`** | An empty container that `ReplayStory` populates. Supports `len()` and iteration. |
 | **`ReplayStory`** | Fetches every event whose timestamp falls in the half-open range `[start, end)`, from the archive and, for the most recent ones, from keeper memory. Returns `-11` if the client is not in READER mode. |
@@ -247,7 +247,8 @@ the counts of missing, repeated and unexpected events, or `read once but not in 
 `$CLIENT_CONF` is the path of a client configuration JSON file. The core of the reader is the short
 script below. It runs from the examples directory, so it can import the helpers `load_position`,
 `save_position` and `record_text` from `tail_gapfree_reader.py`, and it connects to the visor and
-player at the script's default addresses. It reads until a call fails or it is interrupted.
+player at the script's default addresses. It reads until a call fails or it is interrupted. This
+snippet uses query port `0`; `tail_gapfree_reader.py` defaults to `5557`.
 
 ```python
 import sys
@@ -260,7 +261,7 @@ CL_ERR_RPC_CAPACITY = -24  # no free RPC slot; the binding does not export the c
 path = "tail.pos"
 chronicle, story = "py_chronicle", "my_story"
 portal = py_chronolog_client.ClientPortalServiceConf("ofi+tcp", "127.0.0.1", 5555, 55)
-query = py_chronolog_client.ClientQueryServiceConf("ofi+tcp", "127.0.0.1", 5557, 57)
+query = py_chronolog_client.ClientQueryServiceConf("ofi+tcp", "127.0.0.1", 0, 57)
 client = py_chronolog_client.Client(portal, query)  # reader mode
 if client.Connect() != 0:
     sys.exit("Connect failed")

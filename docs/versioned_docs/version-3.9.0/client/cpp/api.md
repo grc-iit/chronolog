@@ -55,6 +55,7 @@ int Client::Connect();
 
 - Establish a session with ChronoVisor. The client advertises `CLIENT_PROTOCOL_VERSION` as part of the handshake.
 - Returns `CL_SUCCESS` on success, `CL_ERR_PROTOCOL_VERSION_MISMATCH` if the server rejects the client's protocol version, or another error code on failure.
+- In reader mode, returns `CL_ERR_QUERY_SERVICE_UNAVAILABLE` (`-32`) if the query service cannot bind or start. The log names the requested address and the failing Margo call. Writer mode is unaffected.
 - The first `Connect` of the process starts ChronoLog's Argobots and Margo runtime. It returns `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` (`-28`) without sending anything if Argobots or Margo is already running in the process, for example when MPI was built with MPICH `+argobots`; that refusal is permanent for the process. Do not initialize or finalize Argobots or Margo yourself, and keep the client library loaded until the process exits.
 
 ```cpp
@@ -155,6 +156,7 @@ int Client::ReplayStory(std::string const& chronicle_name,
 - Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
 - Events are appended to `event_series` in chronological order.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
+- Returns `CL_ERR_QUERY_SERVICE_UNAVAILABLE` (`-32`) if the reader query service failed to bind or start during `Connect()`.
 - One `replay_ms` budget (180 s by default) covers the whole call: admission, lookup, the request and the player's answer. Each RPC within it is capped at `attempt_ms`. When the budget runs out the call returns `CL_ERR_QUERY_TIMED_OUT`, and nothing is written to `event_series` after that; if it ran out before the query was admitted it can return `CL_ERR_DEADLINE_EXCEEDED`. At most two replays run at a time per process; a third returns `CL_ERR_RPC_CAPACITY`.
 - Returns `CL_ERR_RPC_CAPACITY` (`-24`) at once when ChronoPlayer is at capacity: it runs at most two queries at a time, for all its clients. The query was not run and nothing is written to `event_series`; retry after a short delay. In 3.8.0, the player did not answer such a query, and the call returned `CL_ERR_QUERY_TIMED_OUT` after `replay_ms`.
 - Returns `CL_ERR_PARTIAL_RESULT` (`-18`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
@@ -170,6 +172,8 @@ int Client::ReplayStory(std::string const& chronicle_name,
 ```
 
 Same call as the vector overload above, and fills `info` from the reply. The returned status is the status the vector overload returns for the same reply, and `info.status` equals it. No error code was added for this overload. The codes listed on the vector overload are the codes this one returns.
+
+If the reader query service failed to bind or start during `Connect()`, this overload returns `CL_ERR_QUERY_SERVICE_UNAVAILABLE` (`-32`) and sets `info.status` to the same code.
 
 `info.complete_through` is a time. Every event of `[start, complete_through)` that will ever be readable is in `event_series`: every event a keeper admitted and still holds, or that the archive has, and no keeper will admit another below it. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release). The value is clamped to `end`. It is 0 when the player can claim no bound. With the template it trails the keepers' clocks by about 5 to 16 seconds. The guarantee has the limits in [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). A keeper's own claim, including a truncated reply and `frontier_state`, is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier).
 
@@ -324,7 +328,7 @@ for a story with no events yet, or a stall.
   with `ReplayInfo`: `CL_ERR_NOT_READER_MODE`, `CL_ERR_NO_PLAYERS` (not connected, or a failed
   submission), `CL_ERR_DEADLINE_EXCEEDED` or `CL_ERR_RPC_CAPACITY` (reader admission, or a player at capacity
   that did not run the query),
-  `CL_ERR_NOT_ACQUIRED` and `CL_ERR_QUERY_TIMED_OUT`.
+  `CL_ERR_NOT_ACQUIRED`, `CL_ERR_QUERY_TIMED_OUT` and `CL_ERR_QUERY_SERVICE_UNAVAILABLE`.
 
 #### `TailInfo`
 
