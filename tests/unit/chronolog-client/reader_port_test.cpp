@@ -11,8 +11,10 @@
 //     without crashing. The test does not require errno text.
 //   - Writer-mode clients are unaffected.
 //
-// Separate child processes (posix_spawn of this executable in --reader-worker mode)
-// are used throughout; never two Clients in one process.
+// Separate child processes (posix_spawn of this executable) are used for the
+// port cases. The child is selected by CHRONOLOG_READER_PORT_WORKER=1, which
+// only that spawn sets. One in-process client covers a registration failure
+// after margo_init. Never two live Clients in one process.
 // For OFI TCP select its local interface explicitly: FI_TCP_IFACE=lo.
 #include "ChronologClientImpl.h"
 #include "ClientNativePeer.h"
@@ -35,6 +37,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <stdexcept>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +53,22 @@
 extern char** environ;
 
 using namespace chronolog;
+
+namespace chronolog
+{
+struct ClientRpcContextTestAccess
+{
+    static void failReaderRegistration(ClientRpcContext& owner)
+    {
+        owner.readerRegistrationObserver_ = [](ClientQueryService&, bool defined)
+        {
+            if(!defined)
+                throw std::runtime_error("forced reader provider registration failure");
+        };
+    }
+    static rpc::NativeRetirementSnapshot retirement(ClientRpcContext const& owner) { return owner.native_.snapshot(); }
+};
+} // namespace chronolog
 
 namespace
 {
@@ -154,24 +173,29 @@ public:
         posix_spawn_file_actions_adddup2(&actions, fromChild[1], STDOUT_FILENO);
 
         std::string exe = "/proc/self/exe";
-        std::string flag = "--reader-worker";
         std::string m = mode;
         std::string proto = protocol;
         std::string vPort = std::to_string(visorPort);
         std::string vProv = std::to_string(visorProvider);
         std::string qPort = std::to_string(queryPort);
         std::string log = logPath;
-        char* argv[] = {exe.data(),
-                        flag.data(),
-                        m.data(),
-                        proto.data(),
-                        vPort.data(),
-                        vProv.data(),
-                        qPort.data(),
-                        log.data(),
-                        nullptr};
+        char* argv[] =
+                {exe.data(), m.data(), proto.data(), vPort.data(), vProv.data(), qPort.data(), log.data(), nullptr};
 
-        int rc = ::posix_spawn(&pid_, exe.c_str(), &actions, nullptr, argv, environ);
+        // The variable is set only in the child's environment. gtest discovery
+        // and this parent process do not see it, so main stays a GTest binary.
+        std::string workerEnv = "CHRONOLOG_READER_PORT_WORKER=1";
+        std::vector<char*> childEnv;
+        childEnv.push_back(workerEnv.data());
+        for(char** entry = environ; entry != nullptr && *entry != nullptr; ++entry)
+        {
+            if(std::strncmp(*entry, "CHRONOLOG_READER_PORT_WORKER=", 29) == 0)
+                continue;
+            childEnv.push_back(*entry);
+        }
+        childEnv.push_back(nullptr);
+
+        int rc = ::posix_spawn(&pid_, exe.c_str(), &actions, nullptr, argv, childEnv.data());
         posix_spawn_file_actions_destroy(&actions);
         ::close(toChild[0]);
         ::close(fromChild[1]);
@@ -286,15 +310,15 @@ int runWorker(int argc, char** argv)
     ::prctl(PR_SET_PDEATHSIG, SIGTERM);
     if(::getppid() == 1)
         return 2;
-    if(argc != 8)
+    if(argc != 7)
         return 2;
 
-    std::string const mode = argv[2];
-    std::string const protocol = argv[3];
-    uint16_t const visorPort = static_cast<uint16_t>(std::stoul(argv[4]));
-    uint16_t const visorProvider = static_cast<uint16_t>(std::stoul(argv[5]));
-    uint16_t const queryPort = static_cast<uint16_t>(std::stoul(argv[6]));
-    std::string const logPath = argv[7];
+    std::string const mode = argv[1];
+    std::string const protocol = argv[2];
+    uint16_t const visorPort = static_cast<uint16_t>(std::stoul(argv[3]));
+    uint16_t const visorProvider = static_cast<uint16_t>(std::stoul(argv[4]));
+    uint16_t const queryPort = static_cast<uint16_t>(std::stoul(argv[5]));
+    std::string const logPath = argv[6];
 
     chrono_monitor::initialize("file", logPath, LogLevel::info, "reader_port_worker", 1024000, 1, LogLevel::warn);
 
@@ -736,13 +760,75 @@ TEST_P(ReaderPortTest, WriterModeIsUnaffected)
     ::unlink(log.c_str());
 }
 
+// CreateClientQueryService assigns the provider, then registerProcedures throws
+// before define(). Connect must return -32 with the engine already finalized
+// and the handler stream and pool retired. A second Connect on this context
+// returns that same stored error. The process generation stays until the
+// facade owner runs cleanup(), as it does after margo_init returns null.
+TEST(ReaderPortRetirement, RegistrationFailureFinalizesEngineAndRejectsTheNextConnect)
+{
+    ASSERT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
+
+    ClientPortalServiceConf portal;
+    portal.PROTO_CONF = "ofi+tcp";
+    portal.IP = "127.0.0.1";
+    portal.PORT = 5555;
+    portal.PROVIDER_ID = 55;
+    ClientQueryServiceConf query{"ofi+tcp", "127.0.0.1", 0, 75};
+
+    auto facade = ChronologClientImpl::GetClientImplInstance(portal, READER_MODE, query);
+    auto context = facade->context();
+    struct Finish
+    {
+        std::shared_ptr<ChronologClientImpl>& facade;
+        std::shared_ptr<ClientRpcContext>& context;
+        ~Finish()
+        {
+            facade.reset();
+            if(context)
+                test::until([&] { return context->cleanupComplete.load(); });
+        }
+    } finish{facade, context};
+
+    ClientRpcContextTestAccess::failReaderRegistration(*context);
+    int const connectRc = facade->Connect();
+    EXPECT_EQ(connectRc, CL_ERR_QUERY_SERVICE_UNAVAILABLE);
+    ASSERT_NE(context->boundQueryPort, 0u) << "reader setup failed before a live MID bound a port";
+    EXPECT_EQ(context->engine, nullptr);
+    EXPECT_EQ(context->reader, nullptr);
+
+    auto proof = ClientRpcContextTestAccess::retirement(*context);
+    EXPECT_EQ(1u, proof.initializedMids);
+    EXPECT_EQ(1u, proof.finalizedMids);
+    EXPECT_EQ(1u, proof.finalizeCalls);
+    EXPECT_EQ(1u, proof.finalizeReturns);
+    EXPECT_EQ(1u, proof.rpcStreamsCreated);
+    EXPECT_EQ(proof.rpcStreamsCreated, proof.rpcStreamsRetired);
+    EXPECT_EQ(1u, proof.poolsCreated);
+    EXPECT_EQ(proof.poolsCreated, proof.poolsRetired);
+    EXPECT_EQ(0u, proof.primaryReleases);
+    EXPECT_FALSE(proof.complete);
+    EXPECT_EQ(ABT_SUCCESS, ABT_initialized());
+
+    EXPECT_EQ(CL_ERR_QUERY_SERVICE_UNAVAILABLE, facade->Connect());
+
+    facade.reset();
+    ASSERT_TRUE(test::until([&] { return context->cleanupComplete.load(); }));
+    EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
+    auto after = ClientRpcContextTestAccess::retirement(*context);
+    EXPECT_EQ(1u, after.primaryReleases);
+    EXPECT_TRUE(after.abtUninitialized);
+    EXPECT_TRUE(after.complete);
+}
+
 INSTANTIATE_TEST_SUITE_P(Transports, ReaderPortTest, ::testing::Values("ofi+tcp", "ofi+sockets"));
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    if(argc >= 2 && std::strcmp(argv[1], "--reader-worker") == 0)
+    char const* worker = std::getenv("CHRONOLOG_READER_PORT_WORKER");
+    if(worker != nullptr && std::strcmp(worker, "1") == 0)
         return runWorker(argc, argv);
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
