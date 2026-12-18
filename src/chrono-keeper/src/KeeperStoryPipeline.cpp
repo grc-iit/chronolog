@@ -99,33 +99,23 @@ chl::StoryIngestionHandle* chl::KeeperStoryPipeline::getActiveIngestionHandle() 
 chronolog::KeeperStoryPipeline::~KeeperStoryPipeline()
 {
     LOG_DEBUG("[KeeperStoryPipeline] Destructor called for StoryID={}", storyId);
-    // Unregister BEFORE finalize(): unregister takes only activeSourcesMutex and a
-    // concurrent tail read holds that mutex across its whole active-timeline call,
-    // so this blocks until any in-flight read finishes (keeping `this` alive), and
-    // it never nests activeSourcesMutex inside sequencingMutex (finalize's lock).
-    theTailStore.unregisterActiveSource(storyId, this);
     finalize();
 }
 ///////////////////////
 
-void chronolog::KeeperStoryPipeline::finalize()
+void chronolog::KeeperStoryPipeline::finalize() noexcept
 {
-    //by this time activeIngestionHandle is disengaged from the IngestionQueue
-    // as part of KeeperDataStore::shutdown
-    if(activeIngestionHandle != nullptr)
+    if(activeIngestionHandle == nullptr)
     {
-        if(!activeIngestionHandle->getPassiveDeque().empty())
-        {
-            mergeEvents(activeIngestionHandle->getPassiveDeque());
-        }
-        if(!activeIngestionHandle->getActiveDeque().empty())
-        {
-            mergeEvents(activeIngestionHandle->getActiveDeque());
-        }
-        delete activeIngestionHandle;
-        activeIngestionHandle = nullptr;
-        LOG_INFO("[KeeperStoryPipeline] Finalized ingestion handle for storyId: {}", storyId);
+        return;
     }
+
+    // The data store has detached the handle from IngestionQueue.
+    mergeEvents(activeIngestionHandle->getPassiveDeque());
+    mergeEvents(activeIngestionHandle->getActiveDeque());
+    delete activeIngestionHandle;
+    activeIngestionHandle = nullptr;
+    LOG_INFO("[KeeperStoryPipeline] Finalized ingestion handle for storyId: {}", storyId);
 
     //extract any remianing non-empty StoryChunks regardless of decay_time
     // an active pipeline is guaranteed to have at least 2 chunks at any moment...
@@ -156,6 +146,12 @@ void chronolog::KeeperStoryPipeline::finalize()
             }
         }
     }
+
+    // Keep the source registered until retention holds the final chunks.
+    // Release sequencingMutex before unregistering: readers hold
+    // activeSourcesMutex while they take sequencingMutex. Unregister waits
+    // for those readers before the pipeline can be destroyed.
+    theTailStore.unregisterActiveSource(storyId, this);
 }
 
 /////////////////////
@@ -240,8 +236,8 @@ void chronolog::KeeperStoryPipeline::collectIngestedEvents()
 }
 
 //////////////////////
-// ActiveTailSource: serve the most-recent events of the active (unsealed)
-// timeline. Both hold sequencingMutex, mutually exclusive with the background
+// ActiveTailSource: read the active (unsealed) timeline.
+// These reads hold sequencingMutex, mutually exclusive with the background
 // merge/decay/finalize operations that mutate storyTimelineMap and the chunks.
 //
 // Note: these do NOT drain the ingestion deque (collectIngestedEvents swaps and
@@ -310,6 +306,38 @@ uint64_t chronolog::KeeperStoryPipeline::TimelineStart() const
 {
     std::lock_guard lock(sequencingMutex);
     return timelineStartLocked();
+}
+
+std::vector<chronolog::LogEvent>
+chronolog::KeeperStoryPipeline::activeRange(uint64_t start, uint64_t end, std::size_t max)
+{
+    std::vector<LogEvent> events;
+    if(start >= end || max == 0)
+    {
+        return events;
+    }
+
+    std::lock_guard<std::mutex> lock(sequencingMutex);
+    auto chunk = storyTimelineMap.upper_bound(start);
+    if(chunk != storyTimelineMap.begin())
+    {
+        --chunk;
+    }
+    for(; chunk != storyTimelineMap.end() && chunk->first < end && events.size() < max; ++chunk)
+    {
+        if(chunk->second == nullptr)
+        {
+            continue;
+        }
+        auto const& entries = *chunk->second;
+        for(auto event = entries.lower_bound(start);
+            event != entries.end() && event->second.time() < end && events.size() < max;
+            ++event)
+        {
+            events.push_back(event->second);
+        }
+    }
+    return events;
 }
 
 void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_time)

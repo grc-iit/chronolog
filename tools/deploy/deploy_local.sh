@@ -58,6 +58,9 @@ RESTART_VISOR=false
 # The keeper WAL is on with --wal or WAL_ENABLED=1 in the environment, so the
 # integration scripts can run with it without passing a new flag.
 WAL_ENABLED="${WAL_ENABLED:-0}"
+# live_tail_read is on in each generated keeper config with --live-tail or
+# LIVE_TAIL=1. The template file is left as it is.
+LIVE_TAIL="${LIVE_TAIL:-0}"
 
 # Helper Methods -----------------------------------------------------------------------------------
 # ofi+tcp binds the first interface libfabric picks unless FI_TCP_IFACE names
@@ -109,6 +112,8 @@ generate_config_files() {
     local wal_root=$8
     # The visor's catalog file, absolute; empty leaves the template's value.
     local catalog_db_path=${9:-}
+    # Non-empty sets live_tail_read on each generated keeper config only.
+    local live_tail=${10:-}
 
     mkdir -p "${monitor_dir}"
 
@@ -245,6 +250,13 @@ generate_config_files() {
                 "$keeper_output_file" > "${keeper_output_file}.tmp"
             mv -f "${keeper_output_file}.tmp" "$keeper_output_file"
             echo "Keeper ${keeper_index} WAL directory: ${keeper_wal_dir}"
+        fi
+
+        if [[ -n "${live_tail}" ]]; then
+            jq '.chrono_keeper.DataStoreInternals.live_tail_read = true' \
+                "$keeper_output_file" > "${keeper_output_file}.tmp"
+            mv -f "${keeper_output_file}.tmp" "$keeper_output_file"
+            echo "Keeper ${keeper_index} live_tail_read: true"
         fi
     done
 
@@ -491,7 +503,11 @@ start() {
     if wal_enabled; then
         wal_root=$(realpath -m "${WORK_DIR}/wal")
     fi
-    generate_config_files "${NUM_KEEPERS}" "${CONF_FILE}" "${CONF_DIR}" "${OUTPUT_DIR}" "${NUM_RECORDING_GROUPS}" "${MONITOR_DIR}" "${CLIENT_CONF_FILE}" "${wal_root}" "$(visor_catalog_path)"
+    local live_tail=""
+    if live_tail_enabled; then
+        live_tail=1
+    fi
+    generate_config_files "${NUM_KEEPERS}" "${CONF_FILE}" "${CONF_DIR}" "${OUTPUT_DIR}" "${NUM_RECORDING_GROUPS}" "${MONITOR_DIR}" "${CLIENT_CONF_FILE}" "${wal_root}" "$(visor_catalog_path)" "${live_tail}"
     echo -e "${INFO}Starting ChronoLog...${NC}"
     start_service "${VISOR_BIN}" "${CONF_DIR}/chrono-visor-conf.json" visor "chrono-visor.launch.log"
     for (( i=1; i<=NUM_RECORDING_GROUPS; i++ )); do
@@ -625,6 +641,10 @@ wal_enabled() {
     [[ "${WAL_ENABLED}" == "1" || "${WAL_ENABLED}" == "true" ]]
 }
 
+live_tail_enabled() {
+    [[ "${LIVE_TAIL}" == "1" || "${LIVE_TAIL}" == "true" ]]
+}
+
 usage() {
     echo "Usage: $0 [options]"
     echo ""
@@ -640,6 +660,7 @@ usage() {
     echo "  -k|--keepers <number>            Total number of keeper processes (default: 1)"
     echo "  -r|--record-groups <number>      Number of recording groups/graphers (default: 1)"
     echo "  --wal                            Turn the keeper WAL on, in work_dir/wal/keeper-<n> (also WAL_ENABLED=1)"
+    echo "  --live-tail                      Turn live_tail_read on in each generated keeper config (also LIVE_TAIL=1)"
     echo "  --force                          With --clean, remove keeper WAL directories that hold unconfirmed events"
     echo ""
     echo "Directory Settings:"
@@ -702,6 +723,9 @@ parse_args() {
                 shift ;;
             --wal)
                 WAL_ENABLED=1
+                shift ;;
+            --live-tail)
+                LIVE_TAIL=1
                 shift ;;
             --force)
                 force=true

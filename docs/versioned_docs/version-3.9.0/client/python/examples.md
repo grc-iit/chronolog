@@ -123,7 +123,11 @@ print("\nclient.Disconnect() returned:", return_code)
 | **`event.log_record()`** | The string payload that was passed to `log_event`. |
 
 :::note
-Events logged by `log_event` are held by the keepers in chunks that reach the archive later. A replay reads the newest ones from keeper memory, but allow some time between writing and replaying: an event becomes visible to a replay once its chunk is sealed.
+Events logged by `log_event` are held by the keepers in chunks that reach the archive later. By default, a replay reads the newest ones from keeper memory after their chunks seal.
+With keeper `live_tail_read` enabled, replay can read open chunks.
+Replay can miss an acknowledged event for up to about 1 s until the keeper's
+next collection pass puts it in the open chunk, where replay can read it before
+the chunk seals. Open events do not advance `complete_through`.
 :::
 
 ### Expected Console Output

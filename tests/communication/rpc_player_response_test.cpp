@@ -147,6 +147,7 @@ int main(int argc, char** argv)
         std::atomic<bool> release{false}, stop{false};
         // tail: the keeper reports ingest_window_mode off
         std::atomic<bool> modeOff{false};
+        std::atomic<bool> wrongFetchMode{false};
         std::atomic<unsigned> fetches{0}, responses{0}, received{0};
         std::mutex lastMutex;
         chl::PlaybackQueryResponse lastResponse;
@@ -182,9 +183,12 @@ int main(int argc, char** argv)
                                          uint64_t,
                                          uint64_t,
                                          uint64_t,
-                                         chl::TailPosition const& start_after)
+                                         chl::TailPosition const& start_after,
+                                         bool include_open)
             {
                 ++state->fetches;
+                if(include_open == tailCall)
+                    state->wrongFetchMode = true;
                 while(!state->release) margo_thread_sleep(state->keepers->get_margo_instance(), 1);
                 chl::HotRangeResponse reply;
                 if(roundTrip || tailCall)
@@ -192,6 +196,8 @@ int main(int argc, char** argv)
                     reply.final_below = 175;
                     reply.frontier_state = chl::FrontierState::CLAIM;
                 }
+                if(roundTrip && include_open)
+                    reply.unconfirmed_events.emplace_back(story, 180, 4, 2, "open");
                 if(tailCall)
                 {
                     // events at 150 and 160 held unconfirmed; the keeper serves
@@ -214,7 +220,13 @@ int main(int argc, char** argv)
             uint16_t{31});
     auto keeper2 = state->keepers->define(
             "story_range_fetch",
-            [state](tl::request const& request, chl::StoryId, uint64_t, uint64_t, uint64_t, chl::TailPosition const&)
+            [state](tl::request const& request,
+                    chl::StoryId,
+                    uint64_t,
+                    uint64_t,
+                    uint64_t,
+                    chl::TailPosition const&,
+                    bool)
             {
                 ++state->fetches;
                 while(!state->release) margo_thread_sleep(state->keepers->get_margo_instance(), 1);
@@ -224,7 +236,13 @@ int main(int argc, char** argv)
             uint16_t{32});
     auto keeper3 = state->keepers->define(
             "story_range_fetch",
-            [state](tl::request const& request, chl::StoryId, uint64_t, uint64_t, uint64_t, chl::TailPosition const&)
+            [state](tl::request const& request,
+                    chl::StoryId,
+                    uint64_t,
+                    uint64_t,
+                    uint64_t,
+                    chl::TailPosition const&,
+                    bool)
             {
                 ++state->fetches;
                 chl::HotRangeResponse reply;
@@ -275,7 +293,10 @@ int main(int argc, char** argv)
                     if(request)
                     {
                         std::list<chl::StoryChunk*> empty;
-                        request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId, empty);
+                        request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                      empty,
+                                                                                      chl::CL_SUCCESS,
+                                                                                      request->endTime);
                         delete request;
                     }
                     else
@@ -292,62 +313,76 @@ int main(int argc, char** argv)
     if(tailCall)
     {
         auto tailRemote = state->client->define("story_tail_request");
-        uint32_t ack = tailRemote.on(peer).timed(1000ms,
-                                                 serviceId(*state->client, 41),
-                                                 chl::PlaybackQueryId{8, session},
-                                                 chl::StoryId{19},
-                                                 std::string("chron"),
-                                                 std::string("story"),
-                                                 chl::TailPosition::After(chl::Event(150, 4, 0)),
-                                                 uint32_t{10});
-        auto until = Clock::now() + 1s;
-        while((state->received < 1 || hotCount(*owner, 0) != 0) && Clock::now() < until)
-            std::this_thread::sleep_for(1ms);
+        unsigned expectedReplies = 0;
+        auto requestTail = [&](uint32_t query, chl::TailPosition const& position)
+        {
+            uint32_t const ack = tailRemote.on(peer).timed(1000ms,
+                                                           serviceId(*state->client, 41),
+                                                           chl::PlaybackQueryId{query, session},
+                                                           chl::StoryId{19},
+                                                           std::string("chron"),
+                                                           std::string("story"),
+                                                           position,
+                                                           uint32_t{10});
+            ++expectedReplies;
+            auto const until = Clock::now() + 1s;
+            while((state->received < expectedReplies || hotCount(*owner, 0) != 0) && Clock::now() < until)
+                std::this_thread::sleep_for(1ms);
+            std::lock_guard<std::mutex> lock(state->lastMutex);
+            return std::make_pair(ack, state->lastResponse);
+        };
+        auto const after = chl::TailPosition::After(chl::Event(150, 4, 0));
+        struct TailCase
+        {
+            chl::TailPosition position;
+            chl::TailPosition next;
+            std::vector<chl::Event> events;
+        };
+        std::vector<TailCase> const cases{
+                {chl::TailPosition::FromStart(), chl::TailPosition::FromTime(120), {}},
+                {chl::TailPosition::FromTime(160), chl::TailPosition::FromTime(175), {{160, 4, 1}}},
+                {after, chl::TailPosition::FromTime(175), {{160, 4, 1}}}};
+        uint32_t query = 8;
+        bool ok = true;
+        for(auto const& [position, next, events]: cases)
+        {
+            auto const [ack, reply] = requestTail(query, position);
+            ok = ack == query && state->received == expectedReplies && !state->wrongFetchMode &&
+                 reply.query_id == query && reply.session == session && reply.complete && reply.events == events &&
+                 reply.next == next && !reply.next.has_id && reply.frontier == 175u &&
+                 reply.status == chl::CL_SUCCESS && reply.holding_back.size() == 1u &&
+                 reply.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
+            if(!ok)
+            {
+                std::cerr << "FAIL tail reply for position " << position.time << ":" << position.has_id
+                          << " ack=" << ack << " received=" << state->received << " events=" << reply.events.size()
+                          << " include_open=" << state->wrongFetchMode << " frontier=" << reply.frontier << std::endl;
+                break;
+            }
+            ++query;
+        }
+        if(ok)
+        {
+            state->modeOff = true;
+            auto const [ack, reply] = requestTail(query, after);
+            ok = ack == query && state->received == expectedReplies && !state->wrongFetchMode &&
+                 reply.query_id == query && reply.session == session &&
+                 reply.status == chl::CL_ERR_FRONTIER_UNAVAILABLE && reply.events.empty() && reply.next == after &&
+                 reply.next.has_id && reply.frontier == 0u && reply.holding_back.size() == 1u &&
+                 reply.holding_back[0].reason == chl::HoldingBackReason::MODE_OFF;
+            if(!ok)
+            {
+                std::cerr << "FAIL mode-off tail reply ack=" << ack << " received=" << state->received
+                          << " status=" << reply.status << " events=" << reply.events.size() << std::endl;
+            }
+        }
         state->stop = true;
         archives->join();
         archiveStream->join();
-        std::unique_lock<std::mutex> lock(state->lastMutex);
-        auto const& reply = state->lastResponse;
-        bool ok = ack == 8 && state->received == 1 && reply.query_id == 8 && reply.session == session &&
-                  reply.complete && reply.events.size() == 1u && reply.events[0].time() == 160u &&
-                  reply.events[0].index() == 1u && reply.next == chl::TailPosition::FromTime(175) &&
-                  !reply.next.has_id && reply.frontier == 175u && reply.status == chl::CL_SUCCESS &&
-                  reply.holding_back.size() == 1u && reply.holding_back[0].reason == chl::HoldingBackReason::CLAIM;
         if(!ok)
-        {
-            std::cerr << "FAIL tail reply ack=" << ack << " received=" << state->received
-                      << " events=" << reply.events.size() << " next=" << reply.next.time << ":" << reply.next.has_id
-                      << " frontier=" << reply.frontier << std::endl;
             return 1;
-        }
-        // the reply lock is not held across the call: the receiver takes it
-        lock.unlock();
-        state->modeOff = true;
-        auto const after = chl::TailPosition::After(chl::Event(150, 4, 0));
-        uint32_t refusedAck = tailRemote.on(peer).timed(1000ms,
-                                                        serviceId(*state->client, 41),
-                                                        chl::PlaybackQueryId{9, session},
-                                                        chl::StoryId{19},
-                                                        std::string("chron"),
-                                                        std::string("story"),
-                                                        after,
-                                                        uint32_t{10});
-        until = Clock::now() + 1s;
-        while(state->received < 2 && Clock::now() < until) std::this_thread::sleep_for(1ms);
-        lock.lock();
-        bool refused = refusedAck == 9 && state->received == 2 && reply.query_id == 9 && reply.session == session &&
-                       reply.status == chl::CL_ERR_FRONTIER_UNAVAILABLE && reply.events.empty() &&
-                       reply.next == after && reply.next.has_id && reply.frontier == 0u &&
-                       reply.holding_back.size() == 1u &&
-                       reply.holding_back[0].reason == chl::HoldingBackReason::MODE_OFF;
-        if(!refused)
-        {
-            std::cerr << "FAIL mode-off tail reply ack=" << refusedAck << " received=" << state->received
-                      << " status=" << reply.status << " events=" << reply.events.size() << std::endl;
-            return 1;
-        }
-        std::cout << "PASS story_tail_request answers with the events after the position, next, frontier and "
-                     "status; a keeper in mode off gives CL_ERR_FRONTIER_UNAVAILABLE"
+        std::cout << "PASS story_tail_request uses sealed fetches from the start, a time, and an identity; "
+                     "a keeper in mode off gives CL_ERR_FRONTIER_UNAVAILABLE"
                   << std::endl;
         return 0;
     }
@@ -369,8 +404,9 @@ int main(int argc, char** argv)
         archiveStream->join();
         std::lock_guard<std::mutex> lock(state->lastMutex);
         auto const expectedKeeper = chl::to_string(serviceId(*state->keepers, 31));
-        bool ok = ack == 7 && state->received == 1 && state->lastResponse.query_id == 7 &&
+        bool ok = ack == 7 && state->received == 1 && !state->wrongFetchMode && state->lastResponse.query_id == 7 &&
                   state->lastResponse.session == session && state->lastResponse.complete &&
+                  state->lastResponse.events.size() == 1 && state->lastResponse.events.front().time() == 180u &&
                   state->lastResponse.complete_through == 175u && state->lastResponse.holding_back.size() == 1u &&
                   state->lastResponse.holding_back[0].keeper == expectedKeeper &&
                   state->lastResponse.holding_back[0].reason == chl::HoldingBackReason::CLAIM;

@@ -85,9 +85,10 @@ struct FetchKeeper
                 std::string const& transport,
                 chl::SealedFrontierFunction custom_frontier = {},
                 std::size_t tail_capacity = 1024,
-                std::chrono::milliseconds archive_visibility_delay = std::chrono::milliseconds(0))
+                std::chrono::milliseconds archive_visibility_delay = std::chrono::milliseconds(0),
+                bool live_tail_read = false)
         : window(mode, kLate, kEarly, [this] { return now.load(); })
-        , retained(extraction, tail_capacity, 0, false, archive_visibility_delay)
+        , retained(extraction, tail_capacity, 0, live_tail_read, archive_visibility_delay)
         , store(queue,
                 extraction,
                 retained,
@@ -163,7 +164,7 @@ struct FetchKeeper
                                 uint64_t max_events = 4096,
                                 chl::StoryId id = kStory)
     {
-        return fetchRpc->on(*keeperHandle)(id, start, end, max_events, chl::TailPosition{});
+        return fetchRpc->on(*keeperHandle)(id, start, end, max_events, chl::TailPosition{}, false);
     }
 
     chl::HotRangeResponse fetchFromEmptyFrontierService(uint64_t start = 0,
@@ -171,7 +172,7 @@ struct FetchKeeper
                                                         uint64_t max_events = 4096,
                                                         chl::StoryId id = kStory)
     {
-        return fetchRpc->on(*emptyFrontierHandle)(id, start, end, max_events, chl::TailPosition{});
+        return fetchRpc->on(*emptyFrontierHandle)(id, start, end, max_events, chl::TailPosition{}, false);
     }
 
     std::atomic<uint64_t> now{kStart + kLate};
@@ -247,6 +248,49 @@ void expectLateChunkReply(FetchKeeper& keeper, std::size_t unconfirmed)
 }
 
 } // namespace
+
+TEST_P(KeeperFinalBelow, ReplayCanReadOpenEventsWithoutAdvancingFrontier)
+{
+    for(bool live_tail_read: {false, true})
+    {
+        FetchKeeper keeper(chl::IngestWindowMode::Reject, GetParam(), {}, 1024, {}, live_tail_read);
+        keeper.startRecording();
+        keeper.admit(kLateEventTime - 1);
+        keeper.admit(kLateEventTime, 2);
+        keeper.admit(kLateEventTime, 1);
+        keeper.admit(kLateEventTime + 1);
+        keeper.store.collectIngestedEvents();
+
+        auto endpoint = keeper.fetchRpc->on(*keeper.keeperHandle);
+        auto const fetch = [&](chl::TailPosition const& position, bool include_open) -> chl::HotRangeResponse
+        { return endpoint(kStory, kLateEventTime, kLateEventTime + 1, uint64_t{10}, position, include_open); };
+        auto const replay = fetch({}, true);
+        EXPECT_TRUE(replay.events.empty());
+        ASSERT_EQ(replay.unconfirmed_events.size(), live_tail_read ? 2u : 0u);
+        if(live_tail_read)
+        {
+            EXPECT_EQ(replay.unconfirmed_events,
+                      (std::vector<chl::LogEvent>{{kStory, kLateEventTime, 1, 1, "payload"},
+                                                  {kStory, kLateEventTime, 1, 2, "payload"}}));
+        }
+        EXPECT_EQ(replay.hot_floor, std::numeric_limits<uint64_t>::max());
+        EXPECT_FALSE(replay.truncated);
+        EXPECT_EQ(replay.final_below, kStart);
+        EXPECT_EQ(replay.frontier_state, chl::FrontierState::CLAIM);
+
+        for(auto const& position: {chl::TailPosition::FromStart(),
+                                   chl::TailPosition::FromTime(kLateEventTime),
+                                   chl::TailPosition::After(chl::Event(kStart, 1, 0))})
+        {
+            auto const tail = fetch(position, false);
+            EXPECT_TRUE(tail.events.empty());
+            EXPECT_TRUE(tail.unconfirmed_events.empty());
+            EXPECT_FALSE(tail.truncated);
+            EXPECT_EQ(tail.final_below, replay.final_below);
+            EXPECT_EQ(tail.frontier_state, replay.frontier_state);
+        }
+    }
+}
 
 TEST(HotRangeResponseSerialization, DefaultMakesNoClaim)
 {

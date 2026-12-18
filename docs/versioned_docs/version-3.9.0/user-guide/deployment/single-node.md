@@ -73,6 +73,7 @@ Exactly one mode must be specified per invocation:
 | `-p, --keeper-bin <path>` | `<work-dir>/bin/chrono-keeper` | Path to the ChronoKeeper binary |
 | `-a, --player-bin <path>` | `<work-dir>/bin/chrono-player` | Path to the ChronoPlayer binary |
 | `--wal` | off | Turn the keeper WAL on, with each keeper's WAL in `<work-dir>/wal/keeper-<n>` (`WAL_ENABLED=1` does the same). Needed for durable writes; see [Keeper WAL](../architecture/keeper-wal.md) |
+| `--live-tail` | off | Turn `live_tail_read` on in each generated keeper config (also `LIVE_TAIL=1`). |
 | `--force` | off | With `--clean`, also remove keeper WAL directories that hold unconfirmed events |
 | `-f, --conf-file <path>` | `<work-dir>/conf/default-chrono-conf.json` | Main configuration template. The generated per-component confs go in its directory, also with `--work-dir`; give `--stop`, `--restart-keeper`, `--restart-visor` and `--clean` the same `-f` |
 | `-n, --client-conf-file <path>` | `<work-dir>/conf/default-chrono-client-conf.json` | Client configuration template |

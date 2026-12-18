@@ -123,7 +123,8 @@ private:
                              uint64_t end,
                              uint64_t max_events,
                              TailPosition const& start_after,
-                             rpc::RpcDeadline const&);
+                             rpc::RpcDeadline const&,
+                             bool include_open = false);
     // Each roster keeper with its reply, for storyCoverage; points into fanout.
     static std::vector<KeeperReply> rosterReplies(std::vector<ServiceId> const& keepers, HotFanout const& fanout);
     using RegistrationObserver = std::function<void(PlaybackService&, bool)>;

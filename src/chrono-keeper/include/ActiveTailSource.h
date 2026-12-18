@@ -16,7 +16,7 @@ namespace chronolog
 // KeeperChunkRetentionStore does not have to depend on the full pipeline definition (which
 // itself depends on KeeperChunkRetentionStore).
 //
-// Both methods are expected to synchronize against the pipeline's own timeline
+// Reads synchronize against the pipeline's own timeline
 // mutex so they are safe to call concurrently with background ingestion/decay.
 class ActiveTailSource
 {
@@ -31,6 +31,9 @@ public:
     // return true; otherwise return false. The payload is copied under lock so
     // the returned event stays valid regardless of subsequent seal/decay.
     virtual bool findActiveEvent(EventSequence const& seq, LogEvent& out) = 0;
+
+    // Copy up to max open events from [start, end) in EventSequence order.
+    virtual std::vector<LogEvent> activeRange(uint64_t start, uint64_t end, std::size_t max) = 0;
 };
 
 } // namespace chronolog

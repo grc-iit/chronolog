@@ -15,6 +15,33 @@
 #include <signal.h>
 #include <memory>
 using namespace chronolog;
+namespace
+{
+// False when the gate was armed and the Python counter did not advance
+// gilGateTicks times after this call. The handler then answers an error so
+// the client returns instead of waiting out its RPC budget.
+bool gilGateOpen(test::PeerState* state, margo_instance_id mid)
+{
+    unsigned const need = state->gilGateTicks.load(std::memory_order_acquire);
+    if(need == 0)
+        return true;
+    uint64_t const base = state->gilBeats.load(std::memory_order_acquire);
+    unsigned timeoutMs = state->gilGateTimeoutMs.load(std::memory_order_acquire);
+    if(timeoutMs == 0)
+        timeoutMs = 3000;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while(state->gilBeats.load(std::memory_order_acquire) - base < need)
+    {
+        if(std::chrono::steady_clock::now() >= deadline)
+        {
+            state->gilGateTimeouts.fetch_add(1, std::memory_order_acq_rel);
+            return false;
+        }
+        margo_thread_sleep(mid, 5);
+    }
+    return true;
+}
+} // namespace
 int main(int argc, char** argv)
 {
     prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -42,6 +69,11 @@ int main(int argc, char** argv)
             [state, mid](thallium::request const& req, uint32_t, ClientId id, uint32_t)
             {
                 ++state->connects;
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(ConnectResponseMsg(CL_ERR_UNKNOWN, id, 0));
+                    return;
+                }
                 if(state->delayConnect.load())
                     margo_thread_sleep(mid, 150);
                 int status = CL_SUCCESS;
@@ -59,6 +91,11 @@ int main(int argc, char** argv)
             [state, mid](thallium::request const& req, ClientId id)
             {
                 ++state->disconnects;
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(CL_ERR_UNKNOWN);
+                    return;
+                }
                 if(state->delayDisconnect.load())
                     margo_thread_sleep(mid, 150);
                 if(state->registryFaithful.load())
@@ -91,9 +128,16 @@ int main(int argc, char** argv)
             provider));
     calls.push_back(engine.define(
             "ReleaseStory",
-            [state](thallium::request const& req, ClientId, std::string const&, std::string const&)
+            [state, mid](thallium::request const& req, ClientId, std::string const&, std::string const&)
             {
                 ++state->releases;
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(CL_ERR_UNKNOWN);
+                    return;
+                }
+                if(state->delay.load())
+                    margo_thread_sleep(mid, 150);
                 req.respond(CL_SUCCESS);
             },
             provider));
@@ -101,6 +145,25 @@ int main(int argc, char** argv)
             "CreateChronicle",
             [state, mid](thallium::request const& req, ClientId, std::string const&)
             {
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(CL_ERR_UNKNOWN);
+                    return;
+                }
+                if(state->delay.load())
+                    margo_thread_sleep(mid, 150);
+                req.respond(CL_SUCCESS);
+            },
+            provider));
+    calls.push_back(engine.define(
+            "DestroyChronicle",
+            [state, mid](thallium::request const& req, ClientId, std::string const&)
+            {
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(CL_ERR_UNKNOWN);
+                    return;
+                }
                 if(state->delay.load())
                     margo_thread_sleep(mid, 150);
                 req.respond(CL_SUCCESS);
@@ -112,6 +175,11 @@ int main(int argc, char** argv)
             {
                 ++state->destroys;
                 state->destroyedGeneration = state->storyGeneration.load();
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(CL_ERR_UNKNOWN);
+                    return;
+                }
                 if(state->delay.load())
                     margo_thread_sleep(mid, 150);
                 req.respond(CL_SUCCESS);
@@ -121,9 +189,28 @@ int main(int argc, char** argv)
             "ShowChronicles",
             [state, mid](thallium::request const& req, ClientId)
             {
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(std::make_pair(static_cast<int>(CL_ERR_UNKNOWN), std::vector<std::string>{}));
+                    return;
+                }
                 if(state->delay.load())
                     margo_thread_sleep(mid, 150);
                 req.respond(std::make_pair(CL_SUCCESS, std::vector<std::string>{"late"}));
+            },
+            provider));
+    calls.push_back(engine.define(
+            "ShowStories",
+            [state, mid](thallium::request const& req, ClientId, std::string const&)
+            {
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(std::make_pair(static_cast<int>(CL_ERR_UNKNOWN), std::vector<std::string>{}));
+                    return;
+                }
+                if(state->delay.load())
+                    margo_thread_sleep(mid, 150);
+                req.respond(std::make_pair(CL_SUCCESS, std::vector<std::string>{"a"}));
             },
             provider));
     std::array<margo_instance_id, 3> keepers{MARGO_INSTANCE_NULL, MARGO_INSTANCE_NULL, MARGO_INSTANCE_NULL};
@@ -169,6 +256,8 @@ int main(int argc, char** argv)
                 [state, mid, i](thallium::request const& req, StoryId, uint64_t)
                 {
                     ++state->sequenceCalls;
+                    if(!gilGateOpen(state, mid))
+                        return;
                     if(auto delay = state->sequenceDelayMs.load();
                        delay && (state->delaySequenceMask.load() & (1u << i)))
                         margo_thread_sleep(mid, delay);
@@ -204,6 +293,11 @@ int main(int argc, char** argv)
                 [state, mid, i, save](thallium::request const& req, LogEvent const& event)
                 {
                     ++state->records;
+                    if(!gilGateOpen(state, mid))
+                    {
+                        req.respond(static_cast<int>(CL_ERR_UNKNOWN));
+                        return;
+                    }
                     if(auto delay = state->recordDelayMs.load())
                         margo_thread_sleep(mid, delay);
                     while(state->blockRecords.load()) margo_thread_sleep(mid, 1);
@@ -256,16 +350,23 @@ int main(int argc, char** argv)
     auto receiveQueryResponse = engine.define("receive_query_response");
     calls.push_back(engine.define(
             "story_playback_request",
-            [state, &engine, &receiveQueryResponse](thallium::request const& req,
-                                                    ServiceId const& receiver,
-                                                    PlaybackQueryId const& query,
-                                                    StoryId,
-                                                    std::string const&,
-                                                    std::string const&,
-                                                    uint64_t,
-                                                    uint64_t)
+            [state, &engine, &receiveQueryResponse, mid](thallium::request const& req,
+                                                         ServiceId const& receiver,
+                                                         PlaybackQueryId const& query,
+                                                         StoryId,
+                                                         std::string const&,
+                                                         std::string const&,
+                                                         uint64_t,
+                                                         uint64_t)
             {
                 ++state->replayCalls;
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(query.id + 1);
+                    return;
+                }
+                if(state->delay.load())
+                    margo_thread_sleep(mid, 150);
                 if(state->replayBadAck.load())
                 {
                     req.respond(query.id + 1);
@@ -395,6 +496,11 @@ int main(int argc, char** argv)
                                                                   std::string const& story)
             {
                 ++state->acquisitions;
+                if(!gilGateOpen(state, mid))
+                {
+                    req.respond(AcquireStoryResponseMsg(CL_ERR_UNKNOWN, 0, {}, ServiceId(), 0));
+                    return;
+                }
                 if(state->delay.load())
                     margo_thread_sleep(mid, 150);
                 if(state->registryFaithful.load() && state->acquireStatus.load() == CL_SUCCESS && state->roster.load())

@@ -225,7 +225,8 @@ public:
     // keeper's hot floor, last-seen persisted watermark, and sealed frontier
     // with its state. start_after, when it names an event, keeps only events
     // strictly after that event in EventSequence order. A position with no
-    // identity leaves the range as it is. Replays send no identity.
+    // identity leaves the range as it is. Replays send no identity and set
+    // include_open to request open events when live_tail_read is enabled.
     // The player fans this out over the story's keeper roster and splits the
     // replay with splitHotRange.
     void story_range_fetch(tl::request const& request,
@@ -233,7 +234,8 @@ public:
                            uint64_t start_time,
                            uint64_t end_time,
                            uint64_t max_events,
-                           TailPosition const& start_after)
+                           TailPosition const& start_after,
+                           bool include_open)
     {
         auto owner = owner_.lock();
         auto entry = owner ? owner->enterPublic() : std::optional<rpc::RpcBulkOwner::Entry>{};
@@ -246,8 +248,12 @@ public:
         // dropStory on destroy), whereas sampling after fetchRange could claim
         // a chunk sealed between the snapshot and the read.
         SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
-        HotRangeResponse response =
-                theTailStore.fetchRange(story_id, start_time, end_time, (std::size_t)max_events, start_after);
+        HotRangeResponse response = theTailStore.fetchRange(story_id,
+                                                            start_time,
+                                                            end_time,
+                                                            (std::size_t)max_events,
+                                                            start_after,
+                                                            include_open);
         // A truncated reply keeps the sample: fetchRange sent a prefix, in
         // EventSequence order, of the events it could send. With a start
         // identity that prefix is the events strictly after it, so the claim
@@ -256,13 +262,16 @@ public:
         response.frontier_state = frontier.state;
         std::string const start_identity =
                 start_after.has_id ? to_string(eventOrderPoint(start_after)) : std::string("none");
-        LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} start_after={} -> {} event(s), "
+        LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} start_after={} include_open={} "
+                  "-> {} confirmed, {} unconfirmed, "
                   "hot_floor={}, known_W={}, truncated={}, final_below={}, frontier_state={}",
                   story_id,
                   start_time,
                   end_time,
                   start_identity,
+                  include_open,
                   response.events.size(),
+                  response.unconfirmed_events.size(),
                   response.hot_floor,
                   response.known_W,
                   response.truncated,
