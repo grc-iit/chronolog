@@ -763,8 +763,10 @@ TEST_P(ReaderPortTest, WriterModeIsUnaffected)
 // CreateClientQueryService assigns the provider, then registerProcedures throws
 // before define(). Connect must return -32 with the engine already finalized
 // and the handler stream and pool retired. A second Connect on this context
-// returns that same stored error. The process generation stays until the
-// facade owner runs cleanup(), as it does after margo_init returns null.
+// returns that same stored error and does not start another MID. The process
+// generation stays until the facade owner runs cleanup(), as it does after
+// margo_init returns null. One created MID, one finalize, and one created and
+// retired stream and pool is the whole native lifetime of this context.
 TEST(ReaderPortRetirement, RegistrationFailureFinalizesEngineAndRejectsTheNextConnect)
 {
     ASSERT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
@@ -792,7 +794,10 @@ TEST(ReaderPortRetirement, RegistrationFailureFinalizesEngineAndRejectsTheNextCo
 
     ClientRpcContextTestAccess::failReaderRegistration(*context);
     int const connectRc = facade->Connect();
-    EXPECT_EQ(connectRc, CL_ERR_QUERY_SERVICE_UNAVAILABLE);
+    // Fatal: a deadline return means the worker may still be initializing or
+    // retiring the engine. Reading boundQueryPort, engine, or reader after
+    // that races the worker.
+    ASSERT_EQ(connectRc, CL_ERR_QUERY_SERVICE_UNAVAILABLE);
     ASSERT_NE(context->boundQueryPort, 0u) << "reader setup failed before a live MID bound a port";
     EXPECT_EQ(context->engine, nullptr);
     EXPECT_EQ(context->reader, nullptr);
@@ -810,12 +815,30 @@ TEST(ReaderPortRetirement, RegistrationFailureFinalizesEngineAndRejectsTheNextCo
     EXPECT_FALSE(proof.complete);
     EXPECT_EQ(ABT_SUCCESS, ABT_initialized());
 
-    EXPECT_EQ(CL_ERR_QUERY_SERVICE_UNAVAILABLE, facade->Connect());
+    ASSERT_EQ(CL_ERR_QUERY_SERVICE_UNAVAILABLE, facade->Connect());
+    auto retried = ClientRpcContextTestAccess::retirement(*context);
+    // A second Connect that starts and retires another MID, and still returns
+    // -32, moves these counts off one. Equality of created and retired is not
+    // enough: both would be two.
+    EXPECT_EQ(1u, retried.initializedMids);
+    EXPECT_EQ(1u, retried.finalizedMids);
+    EXPECT_EQ(1u, retried.finalizeCalls);
+    EXPECT_EQ(1u, retried.rpcStreamsCreated);
+    EXPECT_EQ(1u, retried.rpcStreamsRetired);
+    EXPECT_EQ(1u, retried.poolsCreated);
+    EXPECT_EQ(1u, retried.poolsRetired);
 
     facade.reset();
     ASSERT_TRUE(test::until([&] { return context->cleanupComplete.load(); }));
     EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
     auto after = ClientRpcContextTestAccess::retirement(*context);
+    EXPECT_EQ(1u, after.initializedMids);
+    EXPECT_EQ(1u, after.finalizedMids);
+    EXPECT_EQ(1u, after.finalizeCalls);
+    EXPECT_EQ(1u, after.rpcStreamsCreated);
+    EXPECT_EQ(1u, after.rpcStreamsRetired);
+    EXPECT_EQ(1u, after.poolsCreated);
+    EXPECT_EQ(1u, after.poolsRetired);
     EXPECT_EQ(1u, after.primaryReleases);
     EXPECT_TRUE(after.abtUninitialized);
     EXPECT_TRUE(after.complete);
