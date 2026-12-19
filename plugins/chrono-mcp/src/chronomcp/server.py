@@ -1,4 +1,4 @@
-"""ChronoLog MCP server: open, close, list, status, recall, latest, remember, and reconcile.
+"""ChronoLog MCP server: open, close, list, status, recall, latest, follow, checkpoint, remember, and reconcile.
 
 ``FastMCP("chronolog")`` serves stdio and streamable HTTP. The process starts without a ChronoLog
 stack; a tool whose backend is not connected returns verdict ``unbound``. Writable opens need
@@ -43,11 +43,13 @@ from chronomcp.backend import (
     CL_ERR_SHUTDOWN_INCOMPLETE,
     CL_SUCCESS,
     DEFAULT_WRITE_ATTEMPTS,
+    Position,
     DEFAULT_WRITE_TIMEOUT_MS,
     RELEASE_SETTLED_STATUSES,
     describe,
     verdict_of,
 )
+from chronomcp.follow import Gathered, Sub, follow as follow_stories, shape_follow
 from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S
 from chronomcp.reads import latest as read_latest, recall as read_recall
 from chronomcp.remember import (
@@ -67,8 +69,8 @@ from chronomcp.results import (
     json_size,
     result,
 )
-from chronomcp.state import State, StateError
-from chronomcp.tokens import context_id, decode_ref, encode_ref
+from chronomcp.state import State, StateError, processed_key
+from chronomcp.tokens import context_id, decode_follow, decode_ref, encode_checkpoint, encode_ref
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DEFAULT_IDLE_S = 1800.0
@@ -334,6 +336,9 @@ class ChronologApp:
             write_attempts=write_attempts,
             reconcile_page_size=reconcile_page_size,
         )
+        # Follow's own clock. Idle close keeps ``_monotonic``. Tests replace these two.
+        self._follow_clock = time.monotonic
+        self._follow_sleep = asyncio.sleep
 
     def start_background(self) -> None:
         """Start the idle-close thread. Idle expiry itself is ``close_idle``, which tests call directly."""
@@ -661,12 +666,14 @@ class ChronologApp:
         except StateError as exc:
             return self._fail(exc.verdict, exc.verdict)
         while True:
-            response = await self._open_once(agent, chronicle, story, access, create, processed)
+            response = await self._open_once(
+                agent, chronicle, story, access, create, processed, resume=resume and checkpoint_id is None,
+            )
             if response is not None:
                 return response
 
     async def _open_once(self, agent: str, chronicle: str, story: str, access: str, create: bool,
-                         processed: Any) -> str | None:
+                         processed: Any, *, resume: bool) -> str | None:
         """Reuse the open session or acquire and publish a new one. None: the session to reuse was
         closed meanwhile, start over.
 
@@ -674,11 +681,12 @@ class ChronologApp:
         an orphan record or to a session. A session is published only by the step that returns its
         handle, so a call that is cancelled or fails cannot leave one behind.
         """
+        resumed = processed if resume else None
         with self._lock:
             reusable = self._touch_existing(agent, chronicle, story, access) is not None
         if reusable:
             recovery = await self._recovery_ids(agent, chronicle, story)
-            response = self._reuse(agent, chronicle, story, access, recovery)
+            response = self._reuse(agent, chronicle, story, access, recovery, resumed)
             if response is not None:
                 return response
         try:
@@ -727,7 +735,7 @@ class ChronologApp:
             return outcome.response
         if refused is not None:
             return self._fail("unbound", refused)
-        return self._reuse(agent, chronicle, story, access, recovery)
+        return self._reuse(agent, chronicle, story, access, recovery, resumed)
 
     def _closed_reason(self) -> str | None:
         """Why this server can no longer connect or admit operations. None while admission is open."""
@@ -753,14 +761,17 @@ class ChronologApp:
         return existing
 
     def _reuse(self, agent: str, chronicle: str, story: str, access: str,
-               recovery: tuple[list[str], list[str]]) -> str | None:
+               recovery: tuple[list[str], list[str]], resumed: Any) -> str | None:
         """Answer with the session that is open now, or None when there is none."""
         with self._lock:
             refused = self._refusal()
             if refused is not None:
                 return self._fail("unbound", refused)
             existing = self._touch_existing(agent, chronicle, story, access)
-            return None if existing is None else self._opened(existing, recovery, already_open=True)
+            if existing is None:
+                return None
+            _advance_processed(existing, resumed)
+            return self._opened(existing, recovery, already_open=True)
 
     @_context_tool
     async def context_close(self, session_handle: str) -> str:
@@ -1156,6 +1167,109 @@ class ChronologApp:
             return self._fail("unbound", str(exc))
         return self._deliver(session_handle, hold_token, text)
 
+    @_context_tool
+    async def context_follow(self, subscriptions: list, timeout_s: float = 10,
+                             max_events: int = DEFAULT_MAX_EVENTS, max_json_bytes: int | None = None,
+                             view: str = "compact") -> str:
+        """Tail each subscription in turn until any has events or the shared deadline passes."""
+        try:
+            timeout, budget, limit, view = self._follow_args(timeout_s, max_events, max_json_bytes, view)
+            subs = self._follow_subs(subscriptions)
+        except _ServerClosed as exc:
+            return self._fail("unbound", str(exc))
+        except ValueError as exc:
+            return self._fail("invalid_argument", str(exc))
+        refused = await self._require_connected()
+        if refused is not None:
+            return refused
+        try:
+            gathered = await follow_stories(
+                self.backend, subs, timeout_s=timeout, max_events=limit, clock=self._follow_clock,
+                sleep=self._follow_sleep, observe=self._observe_follow(),
+            )
+        except BackendUnbound as exc:
+            return self._fail("unbound", str(exc))
+        return self._finish_follow(gathered, budget, view)
+
+    def _follow_args(self, timeout_s: Any, max_events: Any, max_json_bytes: Any,
+                     view: Any) -> tuple[float, int, int, str]:
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise ValueError("timeout_s must be a number of seconds greater than 0 and at most 60")
+        if not math.isfinite(timeout_s) or not 0 < float(timeout_s) <= 60:
+            raise ValueError("timeout_s must be a number of seconds greater than 0 and at most 60")
+        if view not in ("compact", "full"):
+            raise ValueError("view must be compact or full")
+        limit = bound(max_events, 1, 262144, "max_events")
+        if max_json_bytes is None:
+            budget = self.max_json_bytes
+        else:
+            budget = bound(max_json_bytes, MIN_JSON_BYTES, MAX_JSON_BYTES, "max_json_bytes")
+        return float(timeout_s), budget, limit, view
+
+    def _follow_subs(self, subscriptions: Any) -> list[Sub]:
+        """Resolve sessions and tokens. No connect and no tail: a bad argument must not read."""
+        if not isinstance(subscriptions, list) or not subscriptions:
+            raise ValueError("subscriptions must be a non-empty list")
+        seen: set[str] = set()
+        subs: list[Sub] = []
+        with self._lock:
+            closed = self._closed_reason()
+            if closed is not None:
+                raise _ServerClosed(closed)
+            for item in subscriptions:
+                if not isinstance(item, dict):
+                    raise ValueError("each subscription must be an object with session_handle")
+                handle = item.get("session_handle")
+                if not isinstance(handle, str) or not handle:
+                    raise ValueError("session_handle must be a string")
+                if handle in seen:
+                    raise ValueError(f"duplicate session_handle {handle!r}")
+                seen.add(handle)
+                session = self._sessions.get(handle)
+                if session is None or session.closed or session.release_attempted:
+                    raise ValueError(f"unknown session_handle {handle!r}")
+                context = context_id(session.chronicle, session.story)
+                mode, given = _follow_from(item.get("from", "now"), context)
+                session.last_used = self._monotonic()
+                subs.append(Sub(handle, session.chronicle, session.story, context, session.hold_token, mode, given))
+        return subs
+
+    def _observe_follow(self):
+        async def observe(chronicle: str, story: str, status: int, frontier: int,
+                          holding: list[tuple[str, str]]) -> None:
+            await self.observe_frontier(chronicle, story, frontier, status=status, holding_back=holding)
+
+        return observe
+
+    def _finish_follow(self, gathered: Gathered, budget: int, view: str) -> str:
+        """Shape, then accept the JSON only if the sessions still hold. No await after the check."""
+        dropped: set[str] = set()
+        while True:
+            text = shape_follow(gathered, dropped, budget, view)
+            with self._lock:
+                refused = self._refusal()
+                if refused is not None:
+                    return self._fail("unbound", refused)
+                current: set[str] = set()
+                held = 0
+                for sub in gathered.subs:
+                    session = self._sessions.get(sub.handle)
+                    still = (session is not None and not session.closed and not session.release_attempted
+                             and session.hold_token == sub.hold_token)
+                    if still:
+                        held += 1
+                    else:
+                        current.add(sub.handle)
+                if held == 0:
+                    return finalize_result(
+                        result(verdict_of(CL_ERR_NOT_ACQUIRED), False, message="session closed; open it again",
+                               session_handle=None, holding_back=[], events=[]),
+                        self.max_json_bytes,
+                    )
+                if current == dropped:
+                    return text
+                dropped = current
+
     def _deliver(self, session_handle: str, hold_token: int, text: str) -> str:
         """``text`` if the session that asked still holds its story, else a reply without events.
 
@@ -1240,6 +1354,127 @@ class ChronologApp:
                                 max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
         """Resolve unknown operations to LANDED, ABSENT, or UNKNOWN."""
         return await self._remember.context_reconcile(session_handle, operation_ids, max_read_calls)
+
+    @_context_tool
+    async def context_checkpoint(self, session_handle: str | None = None, processed: list | None = None) -> str:
+        """Save processed follow tokens in the state file. A read_only session stores nothing."""
+        with self._lock:
+            closed = self._closed_reason()
+            state = self.state
+        if closed is not None:
+            return self._fail("unbound", closed)
+        if not self.identity or state is None:
+            if self.state_error:
+                return self._fail(self.state_error, self.state_error)
+            text = "resume needs a stable --identity (CHRONOLOG_MCP_IDENTITY)"
+            return self._fail(text, text)
+        if not state.writable:
+            text = state.verdict or (
+                f"identity lock held by pid {state.holder_pid or os.getpid()}; state is read-only")
+            return self._fail(text, text)
+        if processed is None:
+            processed = []
+        if not isinstance(processed, list) or any(not isinstance(item, str) for item in processed):
+            return self._fail("invalid_argument", "processed must be a list of follow tokens")
+        try:
+            plan = self._checkpoint_plan(session_handle, processed)
+        except ValueError as exc:
+            return self._fail("invalid_argument", str(exc))
+        if plan is None:
+            return self._ok("nothing persisted: read_only sessions are not checkpointed", stored="none",
+                            checkpoint_id=None, sessions=[])
+        checkpoint_id, contexts = plan
+
+        def save() -> str:
+            rows = [{"agent": item["agent"], "story": item["story"], "position": item["position"]}
+                    for item in contexts]
+            return state.save_checkpoint(rows, checkpoint_id)
+
+        try:
+            saved = await asyncio.to_thread(save)
+        except StateError as exc:
+            return self._fail(exc.verdict, exc.verdict)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            return self._fail("error", f"checkpoint write failed: {detail}")
+        with self._lock:
+            for item in contexts:
+                session = self._sessions.get(item["handle"])
+                if (session is not None and not session.closed and not session.release_attempted
+                        and session.hold_token == item["hold"]):
+                    _advance_processed(session, item["position"])
+        return self._ok("checkpoint durable", stored="durable", checkpoint_id=saved,
+                        acknowledged=[item["position"]["token"] for item in contexts],
+                        sessions=[item["handle"] for item in contexts])
+
+    def _checkpoint_plan(self, session_handle: str | None, processed: list) -> tuple[str, list[dict[str, Any]]] | None:
+        """The checkpoint id and rows to fsync, or None when every selected session is read_only.
+
+        A read_only selection returns before any token is checked. Nothing is written on refusal.
+        """
+        with self._lock:
+            if session_handle is None:
+                chosen = [session for session in self._sessions.values()
+                          if not session.closed and not session.release_attempted]
+                if not chosen:
+                    raise ValueError("no open session")
+            else:
+                if not isinstance(session_handle, str) or not session_handle:
+                    raise ValueError("session_handle must be a string")
+                session = self._sessions.get(session_handle)
+                if session is None or session.closed or session.release_attempted:
+                    raise ValueError(f"unknown session_handle {session_handle!r}")
+                chosen = [session]
+            writable = [session for session in chosen if session.access == "read_write"]
+            if not writable:
+                return None
+            snapshot = [(session.handle, session.agent, session.chronicle, session.story, session.hold_token)
+                        for session in writable]
+        grouped: dict[str, list[tuple[str, str, int]]] = {}
+        for handle, agent, chronicle, story, hold in snapshot:
+            grouped.setdefault(context_id(chronicle, story), []).append((handle, agent, hold))
+        if session_handle is None:
+            parts = []
+            for story, matches in grouped.items():
+                if len(matches) < 2:
+                    continue
+                handles = ", ".join(item[0] for item in matches)
+                parts.append(f"{story} ({handles})")
+            if parts:
+                raise ValueError("checkpoint is ambiguous without session_handle: " + "; ".join(parts))
+        by_context = {story: matches[0] for story, matches in grouped.items()}
+        if not processed:
+            raise ValueError("processed must list a follow token for a read_write session")
+        assigned: dict[str, tuple[tuple[str, str, int], Any, str]] = {}
+        order: list[str] = []
+        for text in processed:
+            try:
+                pos = decode_follow(text)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            match = by_context.get(pos.story)
+            if match is None:
+                raise ValueError("a processed token belongs to no selected session")
+            if pos.story not in assigned:
+                order.append(pos.story)
+            assigned[pos.story] = (match, pos, text)
+        contexts = []
+        for story_key in order:
+            (handle, agent, hold), pos, text = assigned[story_key]
+            contexts.append({
+                "handle": handle,
+                "agent": agent,
+                "story": story_key,
+                "hold": hold,
+                "position": {
+                    "token": text,
+                    "time": str(pos.time),
+                    "has_id": pos.has_id,
+                    "client_id": str(pos.client_id),
+                    "index": str(pos.index),
+                },
+            })
+        return encode_checkpoint(contexts[0]["story"], secrets.token_hex(16)), contexts
 
     # Instance tools
 
@@ -1756,10 +1991,85 @@ def _recovery_story(chronicle: str, story: str) -> str:
     return context_id(chronicle, story)
 
 
+def _advance_processed(session: _Session, position: Any) -> None:
+    """Merge a durable position into the session while holding the app lock."""
+    if position is None:
+        return
+    old = processed_key(session.processed)
+    new = processed_key(position)
+    if old is None or (new is not None and new >= old):
+        session.processed = position
+
+
+class _ServerClosed(Exception):
+    """Admission is closed. The follow tool answers unbound, not invalid_argument."""
+
+
+def _follow_from(origin: Any, context: str) -> tuple[str, Position | None]:
+    """``now``, ``beginning``, or the TailPosition an f1 token names for this context."""
+    if origin is None or origin == "now":
+        return "now", None
+    if origin == "beginning":
+        return "beginning", None
+    if not isinstance(origin, str):
+        raise ValueError("from must be now, beginning, or an f1 token")
+    try:
+        pos = decode_follow(origin, expected_story=context)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+    return "token", Position(pos.time, pos.has_id, pos.client_id, pos.index)
+
+
 def _label_error(value: object, what: str) -> str | None:
     if not isinstance(value, str) or LABEL.fullmatch(value) is None:
         return f"{what} must match {LABEL.pattern}"
     return None
+
+
+def _argument_error(exc: BaseException) -> str:
+    """Name each rejected field. Pydantic's message is the type or the missing-field reason."""
+    errors = getattr(exc, "errors", None)
+    parts: list[str] = []
+    if callable(errors):
+        for err in errors():
+            loc = err.get("loc") or ()
+            field = ".".join(str(part) for part in loc) if loc else "arguments"
+            parts.append(f"{field}: {err.get('msg') or 'invalid'}")
+    return "; ".join(parts) if parts else "invalid arguments"
+
+
+def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
+    """Validate raw arguments against the published schema before binding the call."""
+    from jsonschema import Draft202012Validator
+    from pydantic import ValidationError
+
+    metadata = tool.fn_metadata
+    validator = Draft202012Validator(tool.parameters)
+
+    async def call(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
+        errors = []
+        for error in validator.iter_errors(arguments_to_validate):
+            if error.validator == "required":
+                errors.append(error.message)
+            else:
+                field = ".".join(str(part) for part in error.absolute_path) or "arguments"
+                errors.append(f"{field}: does not match the tool schema")
+        if errors:
+            return app._fail("invalid_argument", "; ".join(errors))
+
+        # Bind defaults without FastMCP's preprocessing, which can parse schema-valid strings as JSON.
+        try:
+            parsed = metadata.arg_model.model_validate(arguments_to_validate)
+        except ValidationError as exc:
+            return app._fail("invalid_argument", _argument_error(exc))
+        arguments = parsed.model_dump_one_level()
+        arguments.update(arguments_to_pass_directly or {})
+        if fn_is_async:
+            return await fn(**arguments)
+        return fn(**arguments)
+
+    # FastMCP builds the schemas from the registered signatures.
+    object.__setattr__(metadata, "call_fn_with_arg_validation", call)
 
 
 def build_mcp(app: ChronologApp):
@@ -1817,6 +2127,17 @@ def build_mcp(app: ChronologApp):
             max_read_calls=max_read_calls, view=view,
         )
 
+    @mcp.tool()
+    async def context_follow(subscriptions: list, timeout_s: float = 10, max_events: int = DEFAULT_MAX_EVENTS,
+                             max_json_bytes: int | None = None, view: str = "compact") -> str:
+        """Wait for new events on one or more open contexts. Never complete; resume with next_follow_token."""
+        return await app.context_follow(subscriptions, timeout_s, max_events, max_json_bytes, view)
+
+    @mcp.tool()
+    async def context_checkpoint(session_handle: str | None = None, processed: list | None = None) -> str:
+        """Remember follow positions for the selected read_write sessions and return a checkpoint_id."""
+        return await app.context_checkpoint(session_handle, processed)
+
     # Remember and reconcile tools
 
     @mcp.tool()
@@ -1867,6 +2188,8 @@ def build_mcp(app: ChronologApp):
         return await app.instance_control(action, name, create, keepers, groups, wal, live_tail, keeper, force,
                                           on_last_detach, idle_grace_s)
 
+    for tool in mcp._tool_manager.list_tools():
+        _answer_invalid_arguments(app, tool)
     return mcp
 
 

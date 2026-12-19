@@ -57,6 +57,18 @@ def test_round_trip(memory, content, encoding, data):
     )
 
 
+def test_a_record_exactly_at_the_limit_is_accepted(memory, monkeypatch):
+    """Acceptance is the encoded size equaling the limit. The 256 MiB allocation stays slow."""
+    assert envelope.MAX_RECORD_BYTES == (256 << 20) - 36
+    overhead = len(encode(replace(memory, content="")).encode())
+    payload = "a" * 8
+    monkeypatch.setattr(envelope, "MAX_RECORD_BYTES", overhead + len(payload.encode()))
+    record = encode(replace(memory, content=payload))
+    assert len(record.encode()) == envelope.MAX_RECORD_BYTES
+    assert decode(record).data == payload
+
+
+@pytest.mark.slow
 def test_largest_record(memory):
     overhead = len(encode(replace(memory, content="")).encode())
     content = "a" * (envelope.MAX_RECORD_BYTES - overhead)

@@ -42,7 +42,7 @@ def main() -> int:
     def hold():
         deadline = time.monotonic() + 20
         while script.get("hold") and not pathlib.Path(script["hold"]).exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
+            time.sleep(0.001)
 
     def publish(record, state, **rest):
         fields = {key: record[key] for key in (*lifecycle.IDENTITY, "deployment_id")}
@@ -75,11 +75,13 @@ def main() -> int:
             child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
             child_pid = child.pid
-        for _ in range(250):
+        # Poll quickly, but keep the old ~5 s window for the process identity to show up.
+        identity_deadline = time.monotonic() + 5
+        while time.monotonic() < identity_deadline:
             observed = lifecycle.process_identity(child_pid)
             if observed and observed.get("executable") == str(binary) and observed.get("argv"):
                 break
-            time.sleep(0.02)
+            time.sleep(0.001)
         record = lifecycle.record_process(work, child_pid, binary, config, component)
         if ready:
             publish(record, "Running")
@@ -92,10 +94,11 @@ def main() -> int:
             os.waitpid(record["pid"], 0)  # a child of this process stays a zombie otherwise
         except ChildProcessError:
             pass
-        for _ in range(250):
+        gone_deadline = time.monotonic() + 5
+        while time.monotonic() < gone_deadline:
             if lifecycle.proved_gone(record):
                 return
-            time.sleep(0.02)
+            time.sleep(0.001)
 
     if "-d" in argv:
         hold()
@@ -153,7 +156,7 @@ def main() -> int:
             pending = list(manifest["records"])
             while pending and time.monotonic() < deadline:
                 pending = [record for record in pending if not lifecycle.proved_gone(record)]
-                time.sleep(0.02)
+                time.sleep(0.001)
             manifest["state"] = "stopped"
             lifecycle.atomic_json(manifest_path, manifest)
             print(json.dumps({"operation": "stop", "aggregate": True, "status": -27, "reason": "budget expired"}))

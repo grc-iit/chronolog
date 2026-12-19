@@ -728,6 +728,8 @@ def test_fastmcp_registers_chronolog_tools(tmp_path):
         "context_status",
         "context_recall",
         "context_latest",
+        "context_follow",
+        "context_checkpoint",
         "context_remember",
         "context_reconcile",
         "instance_list",
@@ -775,6 +777,7 @@ _CHILD = textwrap.dedent(
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
 @pytest.mark.parametrize("mode", ["eof", "sigterm", "sigint"])
+@pytest.mark.slow
 def test_stdio_stop_closes_sessions_and_flushes_state(tmp_path, mode):
     home = tmp_path / "home"
     marker = tmp_path / "ready"
@@ -873,6 +876,7 @@ def _free_port() -> int:
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
 @pytest.mark.parametrize("mode", ["sigterm", "sigint"])
+@pytest.mark.slow
 def test_http_stop_closes_sessions_and_flushes_state(tmp_path, mode):
     home = tmp_path / "home"
     marker = tmp_path / "ready"
@@ -1190,6 +1194,7 @@ _UNRESOLVED_STDIO_CHILD = textwrap.dedent(
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+@pytest.mark.slow
 def test_stdio_stop_reports_unresolved_teardown_on_stderr_before_exit(tmp_path):
     home = tmp_path / "home"
     marker = tmp_path / "ready"
@@ -1457,6 +1462,7 @@ def test_shutdown_retry_cutoff_is_atomic_with_inflight_close_completion(tmp_path
     assert stories == ["notes", "other", "notes"]
 
 
+@pytest.mark.slow
 def test_idle_thread_survives_worker_start_failure_and_retries_next_scan(tmp_path, monkeypatch, capsys):
     clock = Clock()
     cluster, backend, app = _make(tmp_path, idle_close_s=0.05, clock=clock)

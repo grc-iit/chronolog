@@ -54,3 +54,7 @@ packages = ["src/chronomcp"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "slow: real-clock, process-table, or max-size tests; skipped unless --run-slow",
+]

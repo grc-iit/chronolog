@@ -35,6 +35,17 @@ COMPONENTS = ("visor", "grapher", "player", "keeper")
 WAIT_S = 15.0
 
 
+def _swap_source(text: str, replacements: tuple[tuple[str, str, int], ...]) -> str:
+    """Replace each original snippet once per expected occurrence. A silent miss is a failure."""
+    for old, new, count in replacements:
+        found = text.count(old)
+        assert found == count, (old, found, count)
+        text = text.replace(old, new)
+        assert text.count(old) == 0, old
+        assert text.count(new) == count, (new, text.count(new), count)
+    return text
+
+
 def _rpc(port, provider):
     return {"rpc": {"protocol_conf": "ofi+tcp", "service_ip": "127.0.0.1", "service_base_port": port,
                     "service_provider_id": provider}}
@@ -50,11 +61,30 @@ class Tree:
             (root / name).mkdir(parents=True)
         for name in ("chronolog_instance.py", "deployment_lifecycle.py"):
             shutil.copy(DEPLOY / name, root / "tools/deploy" / name)
+        # The copied command is the real script with a shorter poll. The refusal wait keeps a
+        # scheduling margin: a child that is a little slow must still be a refusal, not "stopping".
+        # Verdicts do not depend on the installed 0.1 s poll or the 2 s refusal wait.
+        instance_py = root / "tools/deploy" / "chronolog_instance.py"
+        instance_py.write_text(_swap_source(instance_py.read_text(), (
+            ("\nREFUSAL_WAIT_S = 2.0\n", "\nREFUSAL_WAIT_S = 1.0\n", 1),
+            ("\nPOLL_S = 0.1\n", "\nPOLL_S = 0.01\n", 1),
+        )))
+        lifecycle_py = root / "tools/deploy" / "deployment_lifecycle.py"
+        lifecycle_py.write_text(_swap_source(lifecycle_py.read_text(), (
+            ("min(.05,", "min(.005,", 3),
+            ("min(.02,", "min(.002,", 2),
+            ("sleep(.05)", "sleep(.005)", 1),
+        )))
         (root / "tools/deploy/deploy_local.sh").write_text(
             f'#!/bin/bash\nexec {sys.executable} {PLUGIN / "tests/stub_deploy.py"} "$@"\n')
         (root / "bin/chronolog-instance").symlink_to("../tools/deploy/chronolog_instance.py")
+        bash = os.path.realpath("/bin/bash")
         for component in COMPONENTS:
-            shutil.copy(os.path.realpath("/bin/bash"), root / "bin" / f"chrono-{component}")
+            dest = root / "bin" / f"chrono-{component}"
+            try:
+                os.link(bash, dest)
+            except OSError:
+                shutil.copy(bash, dest)
         os.mkfifo(root / "fifo")
         self.template(wal=False, live_tail=False)
         self.client(port=5555)
@@ -126,7 +156,7 @@ def _until(condition, what):
         if value:
             return value
         assert time.monotonic() < deadline, f"timed out waiting for {what}"
-        time.sleep(0.02)
+        time.sleep(0.001)
 
 
 def _stop_processes(root):
@@ -181,6 +211,22 @@ def holders():
     for child in started:
         child.kill()
         child.communicate(timeout=WAIT_S)
+
+
+@pytest.mark.parametrize(("assignment", "changed"), [
+    ("REFUSAL_WAIT_S = 2.0", "REFUSAL_WAIT_S = 2.01"),
+    ("POLL_S = 0.1", "POLL_S = 0.15"),
+])
+def test_tree_scaling_rejects_a_partial_assignment(tmp_path, monkeypatch, assignment, changed):
+    scripts = tmp_path / "source"
+    scripts.mkdir()
+    source = (DEPLOY / "chronolog_instance.py").read_text()
+    (scripts / "chronolog_instance.py").write_text(source.replace(assignment, changed))
+    shutil.copy(DEPLOY / "deployment_lifecycle.py", scripts)
+    monkeypatch.setattr(sys.modules[__name__], "DEPLOY", scripts)
+
+    with pytest.raises(AssertionError, match=assignment.split()[0]):
+        Tree(tmp_path / "install")
 
 
 # chronolog-instance status
@@ -379,8 +425,8 @@ def test_up_returns_the_launch_logs_when_a_daemon_exits(tree):
 def test_up_gives_up_when_a_daemon_does_not_get_ready(tree):
     tree.script(start="never_ready")
     started = time.monotonic()
-    reply = tree.run("up", "--ready-timeout", "1.5", code=1)
-    assert 1.5 <= time.monotonic() - started < 10
+    reply = tree.run("up", "--ready-timeout", "0.3", code=1)
+    assert 0.3 <= time.monotonic() - started < 10
     assert reply["verdict"] == "failed"
     assert reply["deploy_status"] == 0
     assert reply["state"] == "starting" and "keeper 1" in reply["message"]
@@ -396,14 +442,15 @@ def test_up_fails_at_once_when_a_daemon_died_after_the_deploy_script(tree):
     assert reply["state"] == "partial" and "keeper 1" in reply["message"]
 
 
+@pytest.mark.slow
 def test_a_deploy_script_past_the_deadline_keeps_the_lock(tree):
     tree.script(hold=str(tree.root / "go"))
-    reply = tree.run("up", "--ready-timeout", "0.5", code=1)
+    reply = tree.run("up", "--ready-timeout", "0.2", code=1)
     assert reply["deploy_status"] is None and reply["state"] == "starting"
     assert tree.run("status")["state"] == "starting"
     busy = tree.run("up", code=1)
     assert busy["verdict"] == "busy"
-    assert busy["operation"]["command"] == "chronolog-instance up --ready-timeout 0.5"
+    assert busy["operation"]["command"] == "chronolog-instance up --ready-timeout 0.2"
     (tree.root / "go").touch()
     tree.wait_state("ready")
 
@@ -411,6 +458,7 @@ def test_a_deploy_script_past_the_deadline_keeps_the_lock(tree):
 # chronolog-instance down
 
 
+@pytest.mark.slow
 def test_down_returns_at_once_and_holds_the_lock_until_the_stop_is_done(tree):
     tree.run("up")
     tree.script(hold=str(tree.root / "go"))
@@ -433,6 +481,7 @@ def test_down_returns_at_once_and_holds_the_lock_until_the_stop_is_done(tree):
     assert len([call for call in tree.calls() if "-s" in call["argv"]]) == 1
 
 
+@pytest.mark.slow
 def test_status_reports_an_incomplete_stop_and_down_retries_it(tree):
     tree.run("up")
     tree.script(stop=27)
@@ -462,6 +511,7 @@ def test_a_stop_the_lifecycle_refuses_names_the_daemons_left_and_kills_none(tree
     assert all(daemon["state"] == "alive" for daemon in status["daemons"] if not daemon["gone"])
 
 
+@pytest.mark.slow
 def test_the_down_tool_returns_the_lifecycles_refusal(tree):
     _cluster, backend, app = _app(tree)
 
@@ -476,6 +526,7 @@ def test_the_down_tool_returns_the_lifecycles_refusal(tree):
     assert backend.state == "closed"
 
 
+@pytest.mark.slow
 def test_down_refused_before_the_stop_began_says_so(tree):
     """The lifecycle refuses a stop while another command holds control.lock; the manifest stays running."""
     tree.run("up")
@@ -502,6 +553,7 @@ def test_down_reports_a_refusal_when_every_daemon_has_gone(tree):
     assert tree.run("status")["state"] == "stopped"
 
 
+@pytest.mark.slow
 def test_a_restarted_keeper_ends_the_report_of_a_refused_stop(tree):
     tree.run("up")
     tree.kill(tree.pid("keeper"))
@@ -511,6 +563,7 @@ def test_a_restarted_keeper_ends_the_report_of_a_refused_stop(tree):
     assert reply["state"] == "ready" and reply["reason"] is None and "still_running" not in reply
 
 
+@pytest.mark.slow
 def test_status_reports_unconfirmed_wal_events_after_a_stop(tree):
     tree.run("up", "--wal")
     tree.script(stop=1)
@@ -522,6 +575,7 @@ def test_status_reports_unconfirmed_wal_events_after_a_stop(tree):
     assert "last_stop" not in tree.run("up", "--wal")
 
 
+@pytest.mark.slow
 def test_down_is_refused_by_an_attached_server_unless_forced(tree, holders):
     tree.run("up")
     holder = holders(tree, "writer-b")
@@ -536,6 +590,7 @@ def test_down_is_refused_by_an_attached_server_unless_forced(tree, holders):
 # attach leases
 
 
+@pytest.mark.slow
 def test_a_lease_lists_its_server_and_a_dead_holder_does_not_count(tree, holders):
     tree.run("up")
     one, two = holders(tree, "one"), holders(tree, "two")
@@ -566,6 +621,7 @@ def test_status_leaves_a_lease_that_is_being_taken(tree):
     assert fresh.exists() and not old.exists()
 
 
+@pytest.mark.slow
 def test_attach_is_refused_while_a_stop_runs(tree):
     tree.run("up")
     tree.script(hold=str(tree.root / "go"))
@@ -651,6 +707,7 @@ def _bounded(coroutine):
     return asyncio.run(asyncio.wait_for(coroutine, 60))
 
 
+@pytest.mark.slow
 def test_the_sprints_up_call_starts_connects_and_attaches(tree):
     _cluster, backend, app = _app(tree)
 
@@ -1016,6 +1073,7 @@ def test_a_config_left_by_a_stopped_deployment_is_not_a_match(tree):
     assert (up["verdict"], up["changed"], up["instance"]["connected"]) == ("ready", True, True)
 
 
+@pytest.mark.slow
 def test_context_tools_refuse_without_lease_on_own_portal_when_not_live_running(tree, monkeypatch):
     """Context tools connect without a lease only for another known deployment or NFS, never on this
     work directory's own portal when no live Running visor is confirmed."""
@@ -1092,6 +1150,7 @@ def test_context_tools_refuse_without_lease_on_own_portal_when_not_live_running(
     _bounded(app.shutdown())
 
 
+@pytest.mark.slow
 def test_up_uses_generated_portal_while_deployment_is_running(tree):
     """While running, up compares the server's portal with the generated client config, not an edited template."""
     tree.run("up")
@@ -1146,6 +1205,7 @@ def test_visor_identity_rejects_stale_status_file_from_earlier_process(tree):
     assert tree.run("status")["attached"] == []
 
 
+@pytest.mark.slow
 def test_up_and_attach_refuse_after_cancelled_detach_closes_admission(tree):
     """Once _stop is set (e.g. a cancelled detach paused in teardown), up, attach, and _connect_leased refuse."""
     # Subcase A: unbound server on stopped tree -> cancelled detach -> up must refuse without starting.
@@ -1221,6 +1281,7 @@ def test_up_and_attach_refuse_after_cancelled_detach_closes_admission(tree):
     assert tree.run("status")["attached"] == []
 
 
+@pytest.mark.slow
 def test_failed_attach_reports_changed_false(tree, monkeypatch):
     """When attach or a no-op up fails to connect, changed must be False."""
     tree.run("up")
@@ -1234,6 +1295,7 @@ def test_failed_attach_reports_changed_false(tree, monkeypatch):
     assert backend.state == "unbound"
 
 
+@pytest.mark.slow
 def test_down_disconnects_and_drops_lease_before_running_down(tree):
     """down closes sessions, flushes state, disconnects, drops the lease, and only then runs down."""
     tree.run("up")
@@ -1255,7 +1317,7 @@ def test_down_disconnects_and_drops_lease_before_running_down(tree):
 
     def traced_disconnect():
         events.append(("disconnect_start", app._instance.lease is not None))
-        time.sleep(0.25)
+        time.sleep(0.05)
         res = real_disconnect()
         events.append(("disconnect_end", app._instance.lease is not None))
         return res
@@ -1293,6 +1355,7 @@ def test_down_disconnects_and_drops_lease_before_running_down(tree):
     assert events[5] == ("down_cmd", "closed", None)
 
 
+@pytest.mark.slow
 def test_down_waits_for_live_teardown_after_caller_cancellation(tree):
     _cluster, _backend, app = _app(tree, shutdown_budget_s=0.15, timeout_s=0.2)
 
@@ -1331,6 +1394,7 @@ def test_down_waits_for_live_teardown_after_caller_cancellation(tree):
     assert after["verdict"] == "detached"
 
 
+@pytest.mark.slow
 def test_down_waits_for_release_under_metadata_lock_and_slow_disconnect(tree):
     tree.run("up")
     _cluster, backend, app = _app(tree, shutdown_budget_s=0.16, timeout_s=0.04)
@@ -1489,6 +1553,7 @@ def test_up_refusal_hint_does_not_suggest_restart_keeper_when_non_keeper_also_di
     assert "by hand" in reply["message"]
 
 
+@pytest.mark.slow
 def test_shutdown_waits_for_admitted_down_popen_before_returning(tree, monkeypatch):
     """app.shutdown() waits (bounded) for an admitted down to start chronolog-instance down before exiting."""
     tree.run("up")
@@ -1500,7 +1565,7 @@ def test_shutdown_waits_for_admitted_down_popen_before_returning(tree, monkeypat
     def slow_detach():
         real_detach()
         if threading.current_thread().name == "chronolog-mcp-stop":
-            time.sleep(0.25)
+            time.sleep(0.05)
 
     def traced_popen(cmd, *args, **kwargs):
         if isinstance(cmd, list) and "down" in cmd:
@@ -1539,6 +1604,7 @@ def test_shutdown_waits_for_admitted_down_popen_before_returning(tree, monkeypat
 
 @pytest.mark.skipif(importlib.util.find_spec("mcp") is None or importlib.util.find_spec("uvicorn") is None,
                     reason="mcp and uvicorn are not installed")
+@pytest.mark.slow
 def test_serve_http_waits_for_admitted_down_before_reraising_sigterm(tree, monkeypatch):
     """serve_http must not re-raise SIGTERM before an admitted down has started chronolog-instance down."""
     from chronomcp.server import build_mcp, serve_http
@@ -1553,7 +1619,7 @@ def test_serve_http_waits_for_admitted_down_before_reraising_sigterm(tree, monke
     def slow_detach():
         real_detach()
         if threading.current_thread().name == "chronolog-mcp-stop":
-            time.sleep(0.25)
+            time.sleep(0.05)
 
     def traced_popen(cmd, *args, **kwargs):
         if isinstance(cmd, list) and "down" in cmd:
@@ -1602,6 +1668,7 @@ def test_serve_http_waits_for_admitted_down_before_reraising_sigterm(tree, monke
 
 @pytest.mark.skipif(importlib.util.find_spec("mcp") is None or importlib.util.find_spec("uvicorn") is None,
                     reason="mcp and uvicorn are not installed")
+@pytest.mark.slow
 def test_serve_http_captures_a_second_sigterm_until_down_launches(tree, monkeypatch):
     import uvicorn
 
@@ -1668,6 +1735,7 @@ def test_serve_http_captures_a_second_sigterm_until_down_launches(tree, monkeypa
     assert events == ["popen", ("replay", signal.SIGTERM), ("replay", signal.SIGTERM)]
 
 
+@pytest.mark.slow
 def test_down_passes_launch_callback_without_inspecting_run(tree):
     tree.run("up")
     _cluster, _backend, app = _app(tree)
@@ -1685,6 +1753,7 @@ def test_down_passes_launch_callback_without_inspecting_run(tree):
     tree.wait_state("stopped")
 
 
+@pytest.mark.slow
 def test_stop_thread_waits_for_idle_join_and_shutdown_bounds_pass0_and_inflight(tree):
     """The stop thread accounts for the idle-thread join before Disconnect, and shutdown bounds pass 0."""
     tree.run("up")
@@ -1694,14 +1763,18 @@ def test_stop_thread_waits_for_idle_join_and_shutdown_bounds_pass0_and_inflight(
     real_detach = app._instance.detach
     real_run = app._instance.run
 
-    # Simulate an idle thread that spends 0.8 s finishing an in-flight scan when _stop is set
-    # (longer than shutdown_budget_s + 0.5 s = 0.7 s, well inside the 5 s idle join budget).
+    # The idle scan stays in flight until the test releases it, which is after stop is set and
+    # before Disconnect. An early stop timeout that skips the join disconnects first.
+    idle_in = threading.Event()
+    idle_release = threading.Event()
+
     def slow_idle():
         app._stop.wait(30)
-        time.sleep(0.8)
+        idle_in.set()
+        assert idle_release.wait(5), "idle scan was not released"
 
     def traced_disconnect():
-        events.append(("disconnect", app._instance.lease is not None))
+        events.append(("disconnect", app._instance.lease is not None, idle_release.is_set()))
         time.sleep(0.05)
         return real_disconnect()
 
@@ -1724,13 +1797,23 @@ def test_stop_thread_waits_for_idle_join_and_shutdown_bounds_pass0_and_inflight(
     async def scenario_idle():
         app.start_background()
         await _control(app, "attach")
-        return await _control(app, "down")
+        down = asyncio.create_task(_control(app, "down"))
+        assert await asyncio.to_thread(idle_in.wait, 5)
+        try:
+            # Keep the scan in flight past the old 0.7 s stop cutoff.
+            await asyncio.sleep(0.8)
+            assert events == [], events
+            assert not down.done()
+        finally:
+            idle_release.set()
+        return await down
 
     reply = _bounded(scenario_idle())
     assert reply["verdict"] == "stopping"
     tree.wait_state("stopped")
     assert [e[0] for e in events] == ["disconnect", "lease_dropped", "down_cmd"], events
     assert events[0][1] is True
+    assert events[0][2] is True, events
 
     # Pass 0 release loop and inflight join are bounded by the shutdown deadline.
     tree.run("up")
@@ -1769,6 +1852,7 @@ def test_stop_thread_waits_for_idle_join_and_shutdown_bounds_pass0_and_inflight(
     assert elapsed < 2.0
 
 
+@pytest.mark.slow
 def test_pass_zero_does_not_send_a_release_queued_past_its_deadline(tree):
     tree.run("up")
     _cluster, backend, app = _app(tree, shutdown_budget_s=0.4)
@@ -1806,6 +1890,7 @@ def test_pass_zero_does_not_send_a_release_queued_past_its_deadline(tree):
     assert backend.state == "closed"
 
 
+@pytest.mark.slow
 def test_up_portal_check_is_atomic_with_locked_start_decision(tree):
     """If a deployment stops between preflight and instance.lock, up still refuses before starting."""
     tree.run("up")
@@ -1870,6 +1955,7 @@ def test_missing_wrapper_refuses_a_generated_portal_with_backend_defaults(tree):
     assert backend.state == "unbound"
 
 
+@pytest.mark.slow
 def test_instance_list_includes_lease_error_before_any_connect_attempt(tree):
     """Every instance record with connected=False carries lease_error, including before any connect attempt."""
     _cluster, _backend, app = _app(tree)
@@ -1888,6 +1974,7 @@ def test_instance_list_includes_lease_error_before_any_connect_attempt(tree):
     assert after["connected"] is False and isinstance(after.get("lease_error"), str) and "restart" in after["lease_error"]
 
 
+@pytest.mark.slow
 def test_the_lease_mutex_never_blocks_the_event_loop(tree):
     tree.run("up")
     _cluster, _backend, app = _app(tree)
@@ -1906,10 +1993,10 @@ def test_the_lease_mutex_never_blocks_the_event_loop(tree):
 
     async def scenario():
         await _control(app, "attach")
-        return await ticks_while(app.instance_list(), 1.0), await ticks_while(app.shutdown(), 1.0)
+        return await ticks_while(app.instance_list(), 0.25), await ticks_while(app.shutdown(), 0.25)
 
     listing, shutdown = _bounded(scenario())
-    assert listing > 30 and shutdown > 30
+    assert listing > 10 and shutdown > 10
 
 
 def test_a_lease_file_that_cannot_be_removed_is_still_released(tree, monkeypatch):
@@ -2261,6 +2348,7 @@ def test_down_closes_this_server_and_stops_the_deployment(tree):
     assert len(tree.starts()) == 1
 
 
+@pytest.mark.slow
 def test_a_refused_down_leaves_this_server_connected(tree, holders):
     _cluster, backend, app = _app(tree)
 
@@ -2284,6 +2372,7 @@ def test_a_refused_down_leaves_this_server_connected(tree, holders):
     assert backend.state == "closed"
 
 
+@pytest.mark.slow
 def test_down_goes_on_when_the_disconnect_is_not_confirmed(tree):
     from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED
 
@@ -2366,6 +2455,7 @@ def test_a_second_control_call_is_busy_and_a_cancelled_up_still_finishes(tree):
 
 @pytest.mark.skipif(shutil.which("flock") is None or shutil.which("jq") is None, reason="needs flock and jq")
 @pytest.mark.parametrize("helper_s", ["15", "1"])
+@pytest.mark.slow
 def test_the_integration_scripts_cleanup_outlasts_a_deploy_helper(tree, helper_s):
     """`up` is killed while its deploy script has yet to launch. Runs only the script's functions."""
     text = INTEGRATION.read_text()
@@ -2401,6 +2491,7 @@ def test_the_integration_scripts_cleanup_outlasts_a_deploy_helper(tree, helper_s
 
 
 @pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+@pytest.mark.slow
 def test_cleanup_does_not_drop_the_daemon_lock_for_a_helper_it_cannot_name(tree):
     """A decoy pid returned by lock_holders is verified and spared; an unnamable helper keeps cleanup
     alive (ignoring INT/TERM) so DAEMONS_LOCK is never dropped while the helper lives."""
@@ -2453,6 +2544,7 @@ wait_helpers {quoted} 1
     daemon_lock = tree.root.parent / "daemons.lock"
     clock = tree.root / "clock"
     ready = tree.root / "daemon-lock-held"
+    sampled = tree.root / "seconds-sampled"
     log_path = tree.root / "cleanup.log"
     clock.write_text(str(int(time.time())))
     done = None
@@ -2461,7 +2553,11 @@ wait_helpers {quoted} 1
             done = subprocess.Popen(
                 ["bash", "-c", "set -u\n" + functions + f"""
 lock_holders() {{ echo "cannot list holders of $1" >&2; return 1; }}
-seconds() {{ cat "{clock}"; }}
+seconds() {{
+    value=$(cat "{clock}")
+    if [ ! -f "{sampled}" ]; then touch "{sampled}"; fi
+    printf '%s\\n' "$value"
+}}
 idle() {{ command sleep 0.02; }}
 DAEMONS_LOCK={daemon_lock}
 exec 9>"$DAEMONS_LOCK"
@@ -2472,6 +2568,8 @@ RUN_DIR={tree.root.parent} FIRST={quoted} SECOND={tree.root.parent}/none
 cleanup
 """], stdout=log_file, stderr=subprocess.STDOUT, text=True)
         _until(ready.exists, "cleanup to hold the daemon lock")
+        # The first seconds() sample is the deadline. Jump only after that child has read it.
+        _until(sampled.exists, "cleanup to sample seconds()")
         clock.write_text(str(int(time.time()) + 1000))
         _until(lambda: "holding DAEMONS_LOCK" in log_path.read_text(), "cleanup to hold DAEMONS_LOCK")
         assert done.poll() is None, log_path.read_text()
@@ -2496,6 +2594,7 @@ cleanup
 
 
 @pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+@pytest.mark.slow
 def test_cleanup_kills_forked_lock_holder_and_inner_control_lock_helper(tree):
     """Cleanup repeats until a forked lock-holding child and an inner deploy_local.sh holding only
     control.lock (plus a deployment_lifecycle.py helper) are all gone."""

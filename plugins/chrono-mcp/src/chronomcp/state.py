@@ -526,6 +526,21 @@ def _lookup(document: dict, agent: str, story: str) -> dict | None:
     return context
 
 
+def processed_key(position) -> tuple[int, int, int, int] | None:
+    """Tail order, the same tuple as ``Position.key``. None when ``position`` is not one."""
+    if not isinstance(position, dict) or "time" not in position:
+        return None
+    try:
+        event_time = int(position["time"])
+        client_id = int(position.get("client_id") or 0)
+        index = int(position.get("index") or 0)
+    except (TypeError, ValueError):
+        return None
+    if position.get("has_id") is True:
+        return (event_time, 1, client_id, index)
+    return (event_time, 0, 0, 0)
+
+
 def _sweep_temps(directory: pathlib.Path) -> None:
     try:
         names = os.listdir(directory)
@@ -988,6 +1003,13 @@ class State:
             self._require_writable()
             if checkpoint_id in self._doc["checkpoints"]:
                 raise StateError("checkpoint id already recorded")
+            for item in copied:
+                found = _lookup(self._doc, item["agent"], item["story"])
+                stored = None if found is None else found.get("processed")
+                old = processed_key(stored)
+                new = processed_key(item["position"])
+                if old is not None and new is not None and new < old:
+                    raise StateError("processed position regressed")
             checkpoints = dict(self._doc["checkpoints"])
             checkpoints[checkpoint_id] = {"contexts": copied}
             updated = dict(self._doc)

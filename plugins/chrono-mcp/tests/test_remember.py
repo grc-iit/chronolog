@@ -2197,6 +2197,29 @@ def _unconfirmed_state(app, monkeypatch):
     return real_fsync
 
 
+class _Contention:
+    """Reports when a second caller blocks on the lock the first caller already holds."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.waiting = threading.Event()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if self._inner.locked():
+            self.waiting.set()
+        return self._inner.acquire(blocking, timeout)
+
+    def release(self):
+        return self._inner.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
 @pytest.mark.parametrize("call", ["open", "status", "resume"])
 def test_open_and_status_confirm_state_off_the_event_loop(tmp_path, monkeypatch, call):
     """Each call gets its own unconfirmed state, so each one runs the slow sync itself."""
@@ -2211,20 +2234,20 @@ def test_open_and_status_confirm_state_off_the_event_loop(tmp_path, monkeypatch,
         syncing = threading.Event()
         slow_syncs = [0]
 
+        checked = threading.Event()
+        release_sleep = threading.Event()
+
         def slow_dir_fsync(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 slow_syncs[0] += 1
                 syncing.set()
-                time.sleep(0.5)
+                # The stall starts only after the loop has sampled a gap, and for resume only
+                # after the open is already waiting on this lock.
+                release_sleep.wait(2)
+                time.sleep(0.12)
             return real_fsync(fd)
 
         monkeypatch.setattr(os, "fsync", slow_dir_fsync)
-        reader = None
-        if call == "resume":
-            # Another thread holds the state lock across the sync while this open reads its position.
-            reader = threading.Thread(target=app.state.unresolved, args=("self", "chronolog/notes"))
-            reader.start()
-            assert syncing.wait(timeout=2)
         gaps: list[float] = []
 
         async def ticker():
@@ -2232,14 +2255,37 @@ def test_open_and_status_confirm_state_off_the_event_loop(tmp_path, monkeypatch,
             while True:
                 await asyncio.sleep(0.01)
                 gaps.append(loop.time() - last)
+                checked.set()
                 last = loop.time()
 
         ticking = asyncio.create_task(ticker())
-        await asyncio.sleep(0)
-        if call == "status":
-            body = _loads(await app.context_status(session_handle=h))
+        assert await asyncio.to_thread(checked.wait, 2)
+        reader = None
+        if call == "resume":
+            # The sync holds the state lock and does not sleep until this open is waiting on it.
+            waiting = _Contention(app.state._mutex)
+            app.state._mutex = waiting
+            reader = threading.Thread(target=app.state.unresolved, args=("self", "chronolog/notes"))
+            reader.start()
+            assert syncing.wait(timeout=2)
+
+            async def invoke():
+                return _loads(await app.context_open(name="notes", resume=True))
+
+            task = asyncio.create_task(invoke())
+            assert await asyncio.to_thread(waiting.waiting.wait, 2)
+            release_sleep.set()
+            body = await task
         else:
-            body = _loads(await app.context_open(name="notes", resume=(call == "resume")))
+            async def invoke():
+                if call == "status":
+                    return _loads(await app.context_status(session_handle=h))
+                return _loads(await app.context_open(name="notes", resume=False))
+
+            task = asyncio.create_task(invoke())
+            assert await asyncio.to_thread(syncing.wait, 2)
+            release_sleep.set()
+            body = await task
         await asyncio.sleep(0.02)
         ticking.cancel()
         if reader is not None:
@@ -2250,7 +2296,7 @@ def test_open_and_status_confirm_state_off_the_event_loop(tmp_path, monkeypatch,
     assert body["verdict"] in ("open", "ok")
     assert body["unresolved_operation_ids"] == []
     assert slow_syncs == 1
-    assert longest_gap < 0.35
+    assert longest_gap < 0.10
 
 
 def test_query_timeout_after_truncated_page_keeps_the_cursor(tmp_path):
