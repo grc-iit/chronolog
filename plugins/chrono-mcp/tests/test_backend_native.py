@@ -1,0 +1,466 @@
+"""ChronologBackend over a stand-in for py_chronolog_client, and endpoint loading.
+
+The stand-in has the binding's Python surface (client/python/py_chronolog_client.cpp): the call shapes,
+TailPosition fields, EventList, Event accessors, StoryReleasedError and HoldingBackReason enum values.
+A run against the real module is a separate smoke test.
+"""
+
+import asyncio
+import enum
+import json
+import os
+import socket
+import sys
+import types
+
+import pytest
+
+from chronomcp.backend import (
+    CL_ERR_DEADLINE_EXCEEDED,
+    CL_ERR_DURABILITY_UNKNOWN,
+    CL_ERR_NOT_ACQUIRED,
+    CL_ERR_OUTCOME_UNCONFIRMED,
+    CL_ERR_RPC_CAPACITY,
+    CL_SUCCESS,
+    DEFAULT_QUERY,
+    BackendUnbound,
+    ChronologBackend,
+    ConfigError,
+    Endpoints,
+    Event,
+    Position,
+    ServiceEndpoint,
+    load_endpoints,
+    parse_endpoint,
+)
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class _Reason(enum.Enum):
+    NONE = 0
+    NO_ANSWER = 1
+    NO_ROSTER = 4
+    CLAIM = 6
+
+
+class _NativeEvent:
+    def __init__(self, time, client_id, index, record):
+        self._values = (time, client_id, index, record)
+
+    def time(self):
+        return self._values[0]
+
+    def client_id(self):
+        return self._values[1]
+
+    def index(self):
+        return self._values[2]
+
+    def log_record_bytes(self):
+        return self._values[3]
+
+
+class _TailPosition:
+    def __init__(self):
+        self.time, self.has_id, self.client_id, self.index = 0, False, 0, 0
+
+
+class _Options:
+    def __init__(self):
+        self.durability, self.timeout_ms, self.attempts = "accepted", 10000, 3
+
+
+def _module(calls, *, connect_status=CL_SUCCESS):
+    module = types.ModuleType("stand_in_py_chronolog_client")
+    module.Durability = types.SimpleNamespace(Accepted="accepted", Durable="durable")
+    module.LogEventOptions = _Options
+    module.TailPosition = _TailPosition
+    module.EventList = list
+    module.HoldingBackReason = _Reason
+
+    class StoryReleasedError(RuntimeError):
+        pass
+
+    module.StoryReleasedError = StoryReleasedError
+
+    def conf(kind):
+        def make(protocol, host, port, provider):
+            calls.append((kind, protocol, host, port, provider))
+            return (kind, protocol, host, port, provider)
+        return make
+
+    module.ClientPortalServiceConf = conf("portal")
+    module.ClientQueryServiceConf = conf("query")
+
+    class Handle:
+        released = False
+
+        def log_event(self, record, options):
+            if Handle.released:
+                raise StoryReleasedError("ended")
+            calls.append(("log_event", record, options.durability, options.timeout_ms, options.attempts))
+            return (CL_ERR_DURABILITY_UNKNOWN, 77)
+
+        def playback(self, n, events):
+            if Handle.released:
+                raise StoryReleasedError("ended")
+            events.append(_NativeEvent(5, 6, 7, b"\xff\x00"))
+            return CL_SUCCESS
+
+    module.Handle = Handle
+
+    class Client:
+        def __init__(self, portal, query):
+            calls.append(("Client", portal, query))
+
+        def Connect(self):
+            calls.append(("Connect",))
+            return connect_status
+
+        def Disconnect(self):
+            calls.append(("Disconnect",))
+            return CL_SUCCESS
+
+        def CreateChronicle(self, chronicle):
+            return CL_SUCCESS
+
+        def ShowStories(self, chronicle):
+            return (CL_SUCCESS, ["b", "a"])
+
+        def AcquireStory(self, chronicle, story):
+            calls.append(("AcquireStory", chronicle, story))
+            return (CL_SUCCESS, Handle())
+
+        def ReleaseStory(self, chronicle, story):
+            calls.append(("ReleaseStory", chronicle, story))
+            return CL_SUCCESS
+
+        def ReplayStoryInfo(self, chronicle, story, start, end):
+            calls.append(("ReplayStoryInfo", chronicle, story, start, end))
+            return (CL_SUCCESS, [_NativeEvent(10, 2, 3, b"r")], 9, [("svc", _Reason.CLAIM), ("", _Reason.NO_ROSTER)])
+
+        def TailStory(self, chronicle, story, position, max_events):
+            calls.append(("TailStory", position.time, position.has_id, position.client_id, position.index,
+                          max_events))
+            following = _TailPosition()
+            following.time, following.has_id, following.client_id, following.index = 11, True, 2, 4
+            info = types.SimpleNamespace(status=CL_SUCCESS, next=following, frontier=20,
+                                         holding_back=[("svc", _Reason.NO_ANSWER)])
+            return (CL_SUCCESS, [_NativeEvent(11, 2, 4, b"t")], info)
+
+    module.Client = Client
+    return module
+
+
+@pytest.fixture
+def portal():
+    """A listening TCP socket standing in for the visor's portal port."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    yield listener.getsockname()[1]
+    listener.close()
+
+
+def _closed_port():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def _endpoints(port):
+    return Endpoints(ServiceEndpoint("ofi+tcp", "127.0.0.1", port, 55), DEFAULT_QUERY, "test")
+
+
+def test_connects_with_both_service_confs_after_the_portal_accepts(portal):
+    calls = []
+    backend = ChronologBackend(_endpoints(portal), module=_module(calls))
+    run(backend.connect())
+    assert calls[:3] == [
+        ("portal", "ofi+tcp", "127.0.0.1", portal, 55),
+        ("query", "ofi+tcp", "127.0.0.1", 0, 57),
+        ("Client", ("portal", "ofi+tcp", "127.0.0.1", portal, 55), ("query", "ofi+tcp", "127.0.0.1", 0, 57)),
+    ]
+    assert calls[3] == ("Connect",)
+    assert backend.state == "connected"
+
+
+def test_closed_portal_makes_no_client():
+    calls = []
+    backend = ChronologBackend(_endpoints(_closed_port()), module=_module(calls), probe_timeout_s=0.5)
+    with pytest.raises(BackendUnbound) as info:
+        run(backend.connect())
+    assert not info.value.permanent
+    assert "does not accept connections" in str(info.value)
+    assert calls == []
+
+
+def test_one_client_for_every_connect_attempt(portal):
+    calls = []
+    module = _module(calls, connect_status=-13)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+    for _ in range(2):
+        with pytest.raises(BackendUnbound):
+            run(backend.connect())
+    assert [c[0] for c in calls].count("Client") == 1
+    assert [c[0] for c in calls].count("Connect") == 2
+
+
+def test_unconfirmed_connect_is_permanent(portal):
+    calls = []
+    backend = ChronologBackend(_endpoints(portal), module=_module(calls, connect_status=CL_ERR_OUTCOME_UNCONFIRMED))
+    with pytest.raises(BackendUnbound) as info:
+        run(backend.connect())
+    assert info.value.permanent
+    with pytest.raises(BackendUnbound):
+        run(backend.connect())
+    assert [c[0] for c in calls].count("Connect") == 1
+
+
+def test_missing_module_is_a_permanent_unbound(portal, monkeypatch):
+    monkeypatch.setitem(sys.modules, "py_chronolog_client", None)
+    backend = ChronologBackend(_endpoints(portal))
+    with pytest.raises(BackendUnbound) as info:
+        run(backend.connect())
+    assert info.value.permanent
+    assert "PYTHONPATH" in str(info.value)
+
+
+def test_calls_and_conversions(portal):
+    calls = []
+    module = _module(calls)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+
+    async def scenario():
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        assert await backend.list_stories("c") == (CL_SUCCESS, ["a", "b"])
+        assert await backend.acquire("c", "s") == CL_SUCCESS
+        written = await backend.write("c", "s", "rec", durability="durable", timeout_ms=500, attempts=2)
+        accepted = await backend.write("c", "s", b"raw", durability="accepted")
+        replay = await backend.replay("c", "s", 1, 100)
+        tail = await backend.tail("c", "s", Position(9, True, 2, 3), 64)
+        playback = await backend.playback("c", "s", 4)
+        return written, accepted, replay, tail, playback
+
+    written, accepted, replay, tail, playback = run(scenario())
+    assert written == (CL_ERR_DURABILITY_UNKNOWN, 77)
+    assert ("log_event", "rec", "durable", 500, 2) in calls
+    assert ("log_event", b"raw", "accepted", 10000, 3) in calls
+    assert replay == (CL_SUCCESS, [Event(10, 2, 3, b"r")], 9, [("svc", "claim"), ("", "no_roster")])
+    assert ("ReplayStoryInfo", "c", "s", 1, 100) in calls
+    assert ("TailStory", 9, True, 2, 3, 64) in calls
+    assert tail == (CL_SUCCESS, [Event(11, 2, 4, b"t")], Position(11, True, 2, 4), 20, [("svc", "no_answer")])
+    assert playback == (CL_SUCCESS, [Event(5, 6, 7, b"\xff\x00")])
+
+
+def test_released_handle_reads_as_not_acquired(portal):
+    calls = []
+    module = _module(calls)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+    run(backend.acquire("c", "s"))
+    module.Handle.released = True
+    assert run(backend.write("c", "s", "x")) == (CL_ERR_NOT_ACQUIRED, 0)
+    assert run(backend.playback("c", "s", 1)) == (CL_ERR_NOT_ACQUIRED, [])
+
+
+def test_close_disconnects_once(portal):
+    calls = []
+    backend = ChronologBackend(_endpoints(portal), module=_module(calls))
+    run(backend.acquire("c", "s"))
+    assert run(backend.close()) == CL_SUCCESS
+    assert run(backend.close()) == CL_SUCCESS
+    assert [c[0] for c in calls].count("Disconnect") == 1
+    with pytest.raises(BackendUnbound):
+        run(backend.write("c", "s", "x"))
+
+
+def test_unconfirmed_connect_retains_connection_until_disconnect_confirms(portal):
+    """Round 5 finding 2 against a native-shaped binding double: Connect returns -23 while the
+    native client may still retain the connection; close() calls Disconnect until it succeeds."""
+    calls = []
+    module = _module(calls, connect_status=CL_ERR_OUTCOME_UNCONFIRMED)
+    disconnect_replies = [CL_ERR_DEADLINE_EXCEEDED, CL_SUCCESS]
+    orig_client = module.Client
+
+    class UnconfirmedClient(orig_client):
+        def Disconnect(self):
+            calls.append(("Disconnect",))
+            return disconnect_replies.pop(0)
+
+    module.Client = UnconfirmedClient
+    backend = ChronologBackend(_endpoints(portal), module=module)
+    with pytest.raises(BackendUnbound) as info:
+        run(backend.connect())
+    assert info.value.permanent
+    assert not backend.teardown_settled
+    assert run(backend.close()) == CL_ERR_DEADLINE_EXCEEDED
+    assert not backend.teardown_settled
+    assert run(backend.close()) == CL_SUCCESS
+    assert backend.teardown_settled
+    assert run(backend.close()) == CL_SUCCESS
+    assert [c[0] for c in calls].count("Disconnect") == 2
+
+
+def test_native_write_and_playback_retries_stay_tied_to_original_handle(portal):
+    """Round 5 blocker against a native-shaped binding double with distinct handles per acquire:
+    releasing and re-acquiring during a retry pause must never invoke the replacement handle."""
+    calls = []
+    module = _module(calls)
+    handles = []
+    orig_client = module.Client
+
+    class PerAcquireHandle:
+        def __init__(self, hid):
+            self.hid = hid
+            self.released = False
+            self.writes = 0
+            self.playbacks = 0
+
+        def log_event(self, record, options):
+            self.writes += 1
+            if self.released:
+                raise module.StoryReleasedError("ended")
+            if self.hid == 1 and self.writes == 1:
+                return (CL_ERR_RPC_CAPACITY, 0)
+            return (CL_SUCCESS, 100 + self.hid)
+
+        def playback(self, n, events):
+            self.playbacks += 1
+            if self.released:
+                raise module.StoryReleasedError("ended")
+            if self.hid == 2 and self.playbacks == 1:
+                return CL_ERR_RPC_CAPACITY
+            events.append(_NativeEvent(5, 6, 7, b"ok"))
+            return CL_SUCCESS
+
+    class TrackingClient(orig_client):
+        def AcquireStory(self, chronicle, story):
+            calls.append(("AcquireStory", chronicle, story))
+            handle = PerAcquireHandle(len(handles) + 1)
+            handles.append(handle)
+            return (CL_SUCCESS, handle)
+
+        def ReleaseStory(self, chronicle, story):
+            calls.append(("ReleaseStory", chronicle, story))
+            for handle in handles:
+                handle.released = True
+            return CL_SUCCESS
+
+    module.Client = TrackingClient
+    now = [100.0]
+    backend_box = []
+
+    async def replace_during_pause(seconds):
+        now[0] += seconds
+        assert await backend_box[0].release("c", "s") == CL_SUCCESS
+        assert await backend_box[0].acquire("c", "s") == CL_SUCCESS
+
+    backend = ChronologBackend(_endpoints(portal), module=module, sleep=replace_during_pause,
+                               monotonic=lambda: now[0])
+    backend_box.append(backend)
+
+    async def scenario():
+        assert await backend.acquire("c", "s") == CL_SUCCESS  # handle 1
+        assert await backend.write("c", "s", "x", deadline=now[0] + 5) == (CL_ERR_NOT_ACQUIRED, 0)
+        assert handles[1].writes == 0  # replacement handle 2 was never written to
+        assert await backend.playback("c", "s", 1, deadline=now[0] + 5) == (CL_ERR_NOT_ACQUIRED, [])
+        assert handles[2].playbacks == 0  # replacement handle 3 was never played back
+
+    run(scenario())
+
+
+# Endpoints
+
+
+def test_endpoints_from_the_client_config_template(tmp_path):
+    template = os.path.join(REPO, "conf", "default_client_conf.json.in")
+    conf = tmp_path / "client.json"
+    conf.write_text(open(template, encoding="utf-8").read(), encoding="utf-8")
+    endpoints = load_endpoints(str(conf), environ={})
+    assert endpoints.portal == ServiceEndpoint("ofi+tcp", "127.0.0.1", 5555, 55)
+    assert endpoints.query.provider_id == 57
+    assert endpoints.query.port == json.loads(conf.read_text())["chrono_client"]["ClientQueryService"]["rpc"][
+        "service_base_port"]
+    assert endpoints.source == str(conf)
+
+
+def test_environment_selects_the_file_and_overrides_it(tmp_path):
+    conf = tmp_path / "client.json"
+    conf.write_text(json.dumps({"chrono_client": {"VisorClientPortalService": {"rpc": {
+        "protocol_conf": "ofi+sockets", "service_ip": "10.0.0.1", "service_base_port": 6000,
+        "service_provider_id": 60}}}}))
+    endpoints = load_endpoints(environ={"CHRONOLOG_CLIENT_CONF": str(conf)})
+    assert endpoints.portal == ServiceEndpoint("ofi+sockets", "10.0.0.1", 6000, 60)
+    assert endpoints.query == DEFAULT_QUERY
+    endpoints = load_endpoints(str(conf), environ={"CHRONOLOG_PORTAL": "10.0.0.2",
+                                                   "CHRONOLOG_QUERY": "127.0.0.1:7000/70"})
+    assert endpoints.portal == ServiceEndpoint("ofi+sockets", "10.0.0.2", 6000, 60)
+    assert endpoints.query == ServiceEndpoint("ofi+tcp", "127.0.0.1", 7000, 70)
+    assert endpoints.source == f"{conf} + CHRONOLOG_PORTAL + CHRONOLOG_QUERY"
+
+
+def test_defaults_without_file_or_environment():
+    endpoints = load_endpoints(environ={})
+    assert endpoints.portal == ServiceEndpoint("ofi+tcp", "127.0.0.1", 5555, 55)
+    assert endpoints.query == ServiceEndpoint("ofi+tcp", "127.0.0.1", 0, 57)
+    assert endpoints.source == "defaults"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("ofi+tcp://192.168.1.5:5555/55", ServiceEndpoint("ofi+tcp", "192.168.1.5", 5555, 55)),
+        ("host.example", ServiceEndpoint("ofi+tcp", "host.example", 5555, 55)),
+        ("host:6000", ServiceEndpoint("ofi+tcp", "host", 6000, 55)),
+        ("na+sm://host/9", ServiceEndpoint("na+sm", "host", 5555, 9)),
+        ("[::1]:6000", ServiceEndpoint("ofi+tcp", "::1", 6000, 55)),
+    ],
+)
+def test_parse_endpoint(text, expected):
+    assert parse_endpoint(text, ServiceEndpoint("ofi+tcp", "127.0.0.1", 5555, 55), "X") == expected
+
+
+@pytest.mark.parametrize("text", ["", "host:port", "host:70000", "://host", "host/x", "[::1"])
+def test_parse_endpoint_refuses(text):
+    with pytest.raises(ConfigError):
+        parse_endpoint(text, DEFAULT_QUERY, "CHRONOLOG_QUERY")
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["not json", "[]", json.dumps({"chrono_client": {"ClientQueryService": {"rpc": {"service_base_port": "x"}}}}),
+     json.dumps({"chrono_client": {"ClientQueryService": {"rpc": {"service_base_port": 70000}}}}),
+     json.dumps({"chrono_client": {"ClientQueryService": 5}})],
+)
+def test_bad_client_config_is_refused(tmp_path, content):
+    conf = tmp_path / "client.json"
+    conf.write_text(content)
+    with pytest.raises(ConfigError):
+        load_endpoints(str(conf), environ={})
+
+
+def test_missing_client_config_is_refused(tmp_path):
+    with pytest.raises(ConfigError) as info:
+        load_endpoints(str(tmp_path / "absent.json"), environ={})
+    assert "absent.json" in str(info.value)
+
+
+@pytest.mark.parametrize("field", ["service_base_port", "service_provider_id", "service_ip", "protocol_conf"])
+def test_null_field_in_client_config_is_refused(tmp_path, field):
+    conf = tmp_path / "client.json"
+    conf.write_text(json.dumps({"chrono_client": {"ClientQueryService": {"rpc": {field: None}}}}))
+    with pytest.raises(ConfigError):
+        load_endpoints(str(conf), environ={})
+
+
+@pytest.mark.parametrize("text", ["host:\u00b2", "host:\u0665", "host/\u00b3"])
+def test_non_ascii_digits_are_refused(text):
+    with pytest.raises(ConfigError):
+        parse_endpoint(text, DEFAULT_QUERY, "CHRONOLOG_QUERY")

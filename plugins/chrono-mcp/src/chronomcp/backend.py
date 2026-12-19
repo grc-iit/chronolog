@@ -1,0 +1,1158 @@
+"""ChronoLog access for the MCP server: one py_chronolog_client.Client per process.
+
+`Backend` holds what the real and the fake backend share: connecting on first use, the unbound and closed
+states, counted acquisitions, the retry of refused reads, and running every blocking call in a worker thread
+so the MCP event loop stays free. `ChronologBackend` fills in the native calls over `py_chronolog_client`,
+which is imported only when the backend first connects. The fake in `tests/fake_backend.py` fills them in
+with an in-memory model.
+
+Concurrency: calls that change or list metadata (Connect, CreateChronicle, AcquireStory, ReleaseStory,
+ShowStories, Disconnect) run one at a time under one lock. The native client refuses a metadata change
+while another one naming an overlapping chronicle or story is in flight (`MetadataOperationState.h`), so
+running them together would give spurious `CL_ERR_OUTCOME_UNCONFIRMED`. Reads and writes run concurrently:
+the binding releases the GIL in every blocking call and keeps handles valid across a concurrent release.
+The client admits two queries at a time, and `CL_ERR_RPC_CAPACITY` beyond that is retried.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import enum
+import json
+import os
+import pathlib
+import random
+import socket
+import threading
+import time
+from typing import Any, Awaitable, Callable, Iterable, NamedTuple
+
+# Return codes, client/cpp/include/client_errcode.h. -32 comes with the reader port (PR A).
+CL_SUCCESS = 0
+CL_ERR_UNKNOWN = -1
+CL_ERR_INVALID_ARG = -2
+CL_ERR_NOT_EXIST = -3
+CL_ERR_ACQUIRED = -4
+CL_ERR_NOT_ACQUIRED = -5
+CL_ERR_CHRONICLE_EXISTS = -6
+CL_ERR_NO_KEEPERS = -7
+CL_ERR_NO_CONNECTION = -8
+CL_ERR_NOT_AUTHORIZED = -9
+CL_ERR_NO_PLAYERS = -10
+CL_ERR_NOT_READER_MODE = -11
+CL_ERR_QUERY_TIMED_OUT = -12
+CL_ERR_PROTOCOL_VERSION_MISMATCH = -13
+CL_ERR_EVENT_TOO_LATE = -14
+CL_ERR_EVENT_TOO_EARLY = -15
+CL_ERR_PARTIAL_RESULT = -18
+CL_ERR_DURABILITY_UNAVAILABLE = -19
+CL_ERR_DURABILITY_FULL = -20
+CL_ERR_DURABILITY_UNKNOWN = -21
+CL_ERR_DEADLINE_EXCEEDED = -22
+CL_ERR_OUTCOME_UNCONFIRMED = -23
+CL_ERR_RPC_CAPACITY = -24
+CL_ERR_CLOCK_UNAVAILABLE = -25
+CL_ERR_TIMESTAMP_EXHAUSTED = -26
+CL_ERR_SHUTDOWN_INCOMPLETE = -27
+CL_ERR_NATIVE_RUNTIME_UNSUPPORTED = -28
+CL_ERR_DESTROY_PENDING = -30
+CL_ERR_FRONTIER_UNAVAILABLE = -31
+CL_ERR_QUERY_SERVICE_UNAVAILABLE = -32
+
+STATUS_NAMES: dict[int, str] = {
+    value: name for name, value in globals().items() if name.startswith("CL_") and isinstance(value, int)
+}
+
+# Verdict and message for each return code.
+_MEANINGS: dict[int, tuple[str, str]] = {
+    CL_SUCCESS: ("ok", ""),
+    CL_ERR_UNKNOWN: ("error", "the operation failed"),
+    CL_ERR_INVALID_ARG: ("invalid_argument", "an argument was refused"),
+    CL_ERR_NOT_EXIST: ("not_found", "the chronicle or story does not exist"),
+    CL_ERR_ACQUIRED: ("conflict", "the story is acquired"),
+    CL_ERR_NOT_ACQUIRED: ("not_acquired", "this server does not hold the story; open the context again"),
+    CL_ERR_CHRONICLE_EXISTS: ("ok", "the chronicle exists"),
+    CL_ERR_NO_KEEPERS: ("unavailable", "no keeper is available for the story"),
+    CL_ERR_NO_CONNECTION: ("unbound", "the client is not connected to ChronoVisor"),
+    CL_ERR_NOT_AUTHORIZED: ("rejected", "not authorized"),
+    CL_ERR_NO_PLAYERS: ("unavailable", "no ChronoPlayer is available, or it is closing"),
+    CL_ERR_NOT_READER_MODE: ("error", "the client is not in reader mode"),
+    CL_ERR_QUERY_TIMED_OUT: ("timeout", "the query timed out"),
+    CL_ERR_PROTOCOL_VERSION_MISMATCH: ("unavailable", "the client and the server speak different protocol versions; "
+                                                      "use one install for both"),
+    CL_ERR_EVENT_TOO_LATE: ("rejected", "this host's clock differs from the keeper's by more than the ingest window"),
+    CL_ERR_EVENT_TOO_EARLY: ("rejected", "this host's clock differs from the keeper's by more than the ingest window"),
+    CL_ERR_PARTIAL_RESULT: ("partial", "the reply holds fewer events than the range has"),
+    CL_ERR_DURABILITY_UNAVAILABLE: ("rejected", "the keeper WAL is off: deploy with --wal or use durability=accepted"),
+    CL_ERR_DURABILITY_FULL: ("rejected", "the keeper WAL is full; nothing was stored, retry later"),
+    CL_ERR_DURABILITY_UNKNOWN: ("unknown", "the event may be stored; call context_reconcile"),
+    CL_ERR_DEADLINE_EXCEEDED: ("timeout", "the local operation budget expired"),
+    CL_ERR_OUTCOME_UNCONFIRMED: ("unknown", "the operation was sent and its outcome is not confirmed"),
+    CL_ERR_RPC_CAPACITY: ("unavailable", "the client or the player has no free query slot; retry later"),
+    CL_ERR_CLOCK_UNAVAILABLE: ("error", "the event time could not be read"),
+    CL_ERR_TIMESTAMP_EXHAUSTED: ("error", "no larger local timestamp can be assigned"),
+    CL_ERR_SHUTDOWN_INCOMPLETE: ("error", "shutdown expired while work remains"),
+    CL_ERR_NATIVE_RUNTIME_UNSUPPORTED: ("unbound", "a native runtime already exists in this process"),
+    CL_ERR_DESTROY_PENDING: ("unavailable", "a destroy of this name is pending; try again later"),
+    CL_ERR_FRONTIER_UNAVAILABLE: ("frontier_unavailable", "a keeper of the story runs ingest_window_mode off and "
+                                                          "reports no frontier"),
+    CL_ERR_QUERY_SERVICE_UNAVAILABLE: ("unbound", "the client's query service could not bind its port"),
+}
+
+READ_RETRY_STATUSES = frozenset({CL_ERR_RPC_CAPACITY, CL_ERR_NO_PLAYERS})
+# A write refused for capacity was not sent (chronolog_client.h, log_event), so sending it again is safe.
+WRITE_RETRY_STATUSES = frozenset({CL_ERR_RPC_CAPACITY})
+RETRY_PAUSE_S = (0.020, 0.100)
+
+# After these Connect outcomes the process's client context refuses every later Connect: an unconfirmed
+# Connect leaves a metadata record that blocks every later change (MetadataOperationState.h), and a failed
+# query service bind or a foreign native runtime is kept for the process (ClientRpcContext.cpp initialize).
+PERMANENT_CONNECT_STATUSES = frozenset({
+    CL_ERR_OUTCOME_UNCONFIRMED,
+    CL_ERR_NATIVE_RUNTIME_UNSUPPORTED,
+    CL_ERR_QUERY_SERVICE_UNAVAILABLE,
+})
+
+DURABILITIES = frozenset({"durable", "accepted"})
+DEFAULT_WRITE_TIMEOUT_MS = 10000
+DEFAULT_WRITE_ATTEMPTS = 3
+
+class BackendState(str, enum.Enum):
+    """Explicit backend lifecycle states (guarded by Backend._state_lock)."""
+
+    UNBOUND = "unbound"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    CLOSING = "closing"
+    CLOSED = "closed"
+
+
+class StoryState(str, enum.Enum):
+    """Explicit per-story ownership states (guarded by Backend._state_lock)."""
+
+    NONE = "none"
+    ACQUIRING = "acquiring"
+    HELD = "held"
+    UNCERTAIN = "uncertain"
+    RELEASING = "releasing"
+
+
+UNBOUND = BackendState.UNBOUND.value
+CONNECTED = BackendState.CONNECTED.value
+CLOSED = BackendState.CLOSED.value
+
+# ReleaseStory statuses that prove the visor no longer holds the story for this client.
+_RELEASE_SETTLED_STATUSES = frozenset({CL_SUCCESS, CL_ERR_NOT_ACQUIRED, CL_ERR_NOT_EXIST})
+# Connect outcomes that may leave a live native connection requiring Disconnect on close().
+_CONNECT_MAY_HAVE_CONNECTED = frozenset({CL_SUCCESS, CL_ERR_OUTCOME_UNCONFIRMED})
+
+_U32_MAX = (1 << 32) - 1
+_U64_MAX = (1 << 64) - 1
+_START_HINT = ("start the deployment with instance_control action=up, or run "
+               "tools/deploy/deploy_local.sh -d in the install tree")
+_RESTART_HINT = "restart the MCP server to connect again"
+
+
+def status_name(code: int) -> str:
+    """The client_errcode.h name of a return code, or "status <n>" for a code this server does not know."""
+    return STATUS_NAMES.get(code, f"status {code}")
+
+
+def verdict_of(code: int) -> str:
+    """The verdict a tool reports for a return code; "error" for an unknown code."""
+    return _MEANINGS.get(code, ("error", ""))[0]
+
+
+def describe(code: int) -> str:
+    """Name, number and meaning of a return code, e.g. "CL_ERR_RPC_CAPACITY (-24): ..."."""
+    meaning = _MEANINGS.get(code, ("error", "a return code this server does not know"))[1]
+    text = f"{status_name(code)} ({code})" if code in STATUS_NAMES else f"status {code}"
+    return f"{text}: {meaning}" if meaning else text
+
+
+class BackendUnbound(Exception):
+    """The backend has no connection. `permanent` means this process cannot get one."""
+
+    def __init__(self, message: str, *, permanent: bool = False):
+        super().__init__(message)
+        self.permanent = permanent
+
+
+class ConfigError(ValueError):
+    """The client config file or an endpoint value cannot be used."""
+
+
+def _require_uint(value: Any, high: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= high:
+        raise ValueError(f"{name} must be an integer between 0 and {high}")
+    return value
+
+
+class Event(NamedTuple):
+    """One event as both backends return it. `record` is the raw logRecord."""
+
+    time: int
+    client_id: int
+    index: int
+    record: bytes
+
+    def key(self) -> tuple[int, int, int, int]:
+        return (self.time, 1, self.client_id, self.index)
+
+
+class Position(NamedTuple):
+    """A TailPosition: a time with no identity (before every event at that time) or an event's identity."""
+
+    time: int
+    has_id: bool = False
+    client_id: int = 0
+    index: int = 0
+
+    @classmethod
+    def from_start(cls) -> "Position":
+        return cls(0)
+
+    @classmethod
+    def from_time(cls, event_time: int) -> "Position":
+        return cls(_require_uint(event_time, _U64_MAX, "time"))
+
+    @classmethod
+    def after(cls, event: Event) -> "Position":
+        return cls(event.time, True, event.client_id, event.index)
+
+    def key(self) -> tuple[int, int, int, int]:
+        """Event order (EventOrder.h compareEventOrder): a time with no identity sorts before its events."""
+        return (self.time, 1, self.client_id, self.index) if self.has_id else (self.time, 0, 0, 0)
+
+    def checked(self) -> "Position":
+        _require_uint(self.time, _U64_MAX, "time")
+        if not isinstance(self.has_id, bool):
+            raise ValueError("has_id must be a bool")
+        _require_uint(self.client_id, _U64_MAX, "client_id")
+        _require_uint(self.index, _U32_MAX, "index")
+        return self
+
+
+class WriteResult(NamedTuple):
+    status: int
+    event_time: int
+
+
+class ListResult(NamedTuple):
+    status: int
+    stories: list[str]
+
+
+class ReplayResult(NamedTuple):
+    status: int
+    events: list[Event]
+    complete_through: int
+    holding_back: list[tuple[str, str]]
+
+
+class TailResult(NamedTuple):
+    status: int
+    events: list[Event]
+    next: Position
+    frontier: int
+    holding_back: list[tuple[str, str]]
+
+
+class PlaybackResult(NamedTuple):
+    status: int
+    events: list[Event]
+
+
+_REASON_NAMES = ("none", "no_answer", "mode_off", "restart_gate", "no_roster", "archive_unreadable", "claim",
+                 "truncated")
+
+
+def reason_name(reason: Any) -> str:
+    """HoldingBackReason (pybind enum, int or name) as the HoldingBack.h name, e.g. "no_answer"."""
+    if isinstance(reason, str):
+        return reason.lower()
+    name = getattr(reason, "name", None)
+    if isinstance(name, str):
+        return name.lower()
+    value = getattr(reason, "value", reason)
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < len(_REASON_NAMES):
+        return _REASON_NAMES[value]
+    return "unknown"
+
+
+def holding_back_pairs(items: Iterable[tuple[Any, Any]]) -> list[tuple[str, str]]:
+    """(keeper, reason) pairs with the keeper as a string ("" for no keeper) and the reason by name."""
+    return [(str(keeper or ""), reason_name(reason)) for keeper, reason in items]
+
+
+# Endpoints
+
+
+@dataclass(frozen=True)
+class ServiceEndpoint:
+    protocol: str
+    host: str
+    port: int
+    provider_id: int
+
+    def address(self) -> str:
+        return f"{self.protocol}://{self.host}:{self.port}"
+
+    def text(self) -> str:
+        return f"{self.address()}/{self.provider_id}"
+
+
+@dataclass(frozen=True)
+class Endpoints:
+    portal: ServiceEndpoint
+    query: ServiceEndpoint
+    source: str
+
+
+DEFAULT_PORTAL = ServiceEndpoint("ofi+tcp", "127.0.0.1", 5555, 55)
+# Port 0: any free port (reader port, PR A), so several MCP servers can run on one host.
+DEFAULT_QUERY = ServiceEndpoint("ofi+tcp", "127.0.0.1", 0, 57)
+
+
+def parse_endpoint(text: str, default: ServiceEndpoint, name: str) -> ServiceEndpoint:
+    """Parse `[protocol://]host[:port][/provider_id]`; omitted parts keep `default`'s value."""
+    rest = text.strip()
+    if not rest:
+        raise ConfigError(f"{name} is empty")
+    protocol = default.protocol
+    if "://" in rest:
+        protocol, rest = rest.split("://", 1)
+    provider = default.provider_id
+    if "/" in rest:
+        rest, provider_text = rest.rsplit("/", 1)
+        provider = _parse_number(provider_text, 0xFFFF, name, "provider id")
+    host, port = rest, default.port
+    if rest.startswith("["):
+        close = rest.find("]")
+        if close < 0:
+            raise ConfigError(f"{name}: unclosed '[' in {text!r}")
+        host, tail = rest[1:close], rest[close + 1:]
+        if tail:
+            if not tail.startswith(":"):
+                raise ConfigError(f"{name}: expected ':' after ']' in {text!r}")
+            port = _parse_number(tail[1:], 0xFFFF, name, "port")
+    elif ":" in rest:
+        host, port_text = rest.rsplit(":", 1)
+        port = _parse_number(port_text, 0xFFFF, name, "port")
+    if not protocol or not host:
+        raise ConfigError(f"{name}: expected [protocol://]host[:port][/provider_id], got {text!r}")
+    return ServiceEndpoint(protocol, host, port, provider)
+
+
+def _parse_number(text: str, high: int, name: str, part: str) -> int:
+    if not (text.isascii() and text.isdigit()) or int(text) > high:
+        raise ConfigError(f"{name}: {part} must be an integer between 0 and {high}, got {text!r}")
+    return int(text)
+
+
+def _endpoint_from_conf(section: Any, default: ServiceEndpoint, name: str) -> ServiceEndpoint:
+    if section is None:
+        return default
+    rpc = section.get("rpc") if isinstance(section, dict) else None
+    if not isinstance(rpc, dict):
+        raise ConfigError(f"{name}: expected an object with an 'rpc' object")
+    fields = {"protocol_conf": str, "service_ip": str, "service_base_port": int, "service_provider_id": int}
+    for field, kind in fields.items():
+        if field in rpc and (not isinstance(rpc[field], kind) or isinstance(rpc[field], bool)):
+            raise ConfigError(f"{name}.rpc.{field} must be a {kind.__name__}")
+    port = rpc.get("service_base_port", default.port)
+    provider = rpc.get("service_provider_id", default.provider_id)
+    if not 0 <= port <= 0xFFFF or not 0 <= provider <= 0xFFFF:
+        raise ConfigError(f"{name}.rpc: port and provider id must be between 0 and 65535")
+    return ServiceEndpoint(rpc.get("protocol_conf", default.protocol), rpc.get("service_ip", default.host), port,
+                           provider)
+
+
+def load_endpoints(client_conf: str | os.PathLike[str] | None = None,
+                   environ: dict[str, str] | None = None) -> Endpoints:
+    """Endpoints from a client config file (`--client-conf`, else `CHRONOLOG_CLIENT_CONF`), with
+    `CHRONOLOG_PORTAL` and `CHRONOLOG_QUERY` (`[protocol://]host[:port][/provider_id]`) taking precedence.
+    Without a file the portal defaults to the template's visor and the query service to port 0."""
+    env = os.environ if environ is None else environ
+    path = client_conf if client_conf is not None else (env.get("CHRONOLOG_CLIENT_CONF") or None)
+    portal, query = DEFAULT_PORTAL, DEFAULT_QUERY
+    sources = []
+    if path is not None:
+        path = pathlib.Path(path)
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise ConfigError(f"cannot read client config {path}: {error.strerror or error}") from error
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ConfigError(f"client config {path} is not JSON: {error}") from error
+        client = document.get("chrono_client") if isinstance(document, dict) else None
+        if not isinstance(client, dict):
+            raise ConfigError(f"client config {path} has no 'chrono_client' object")
+        portal = _endpoint_from_conf(client.get("VisorClientPortalService"), portal, "VisorClientPortalService")
+        query = _endpoint_from_conf(client.get("ClientQueryService"), query, "ClientQueryService")
+        sources.append(str(path))
+    if env.get("CHRONOLOG_PORTAL"):
+        portal = parse_endpoint(env["CHRONOLOG_PORTAL"], portal, "CHRONOLOG_PORTAL")
+        sources.append("CHRONOLOG_PORTAL")
+    if env.get("CHRONOLOG_QUERY"):
+        query = parse_endpoint(env["CHRONOLOG_QUERY"], query, "CHRONOLOG_QUERY")
+        sources.append("CHRONOLOG_QUERY")
+    source = " + ".join(sources) or "defaults"
+    return Endpoints(portal, query, source)
+
+
+# The shared backend
+
+
+_NOT_STARTED = object()
+
+
+class _AcquireAttempt:
+    """Per-acquire ownership token and worker/caller hand-off state (guarded by Backend._state_lock)."""
+
+    __slots__ = ("token", "cancelled", "finished", "needs_cleanup")
+
+    def __init__(self, token: int):
+        self.token = token
+        self.cancelled = False
+        self.finished = False
+        self.needs_cleanup = False
+
+
+class _StoryEntry:
+    """Explicit per-story state in Backend._stories (guarded by Backend._state_lock).
+
+    Invariants:
+    - HELD always carries a non-None native handle, a positive acquisition token identifying the
+      AcquireStory that produced it, and confirmed_count + len(pending_tokens) >= 1.
+    - ACQUIRING, UNCERTAIN and RELEASING never carry a usable handle and always carry a positive
+      ownership token.
+    - NONE is represented by absence of the key from Backend._stories.
+    """
+
+    __slots__ = ("state", "handle", "token", "confirmed_count", "pending_tokens")
+
+    def __init__(self, state: StoryState, *, handle: Any = None, token: int = 0,
+                 confirmed_count: int = 0, pending_tokens: Iterable[int] = ()):
+        if state is StoryState.NONE:
+            raise AssertionError("NONE is represented by removing the story entry")
+        if token <= 0:
+            raise AssertionError(f"{state.value} requires a positive ownership token")
+        if state is StoryState.HELD:
+            if handle is None:
+                raise AssertionError("HELD requires a non-None native handle")
+            pending = set(pending_tokens)
+            if confirmed_count < 0 or confirmed_count + len(pending) < 1:
+                raise AssertionError("HELD requires at least one holder")
+            self.token = token
+            self.handle = handle
+            self.confirmed_count = confirmed_count
+            self.pending_tokens = pending
+        else:
+            if handle is not None:
+                raise AssertionError(f"{state.value} cannot hold a native handle")
+            self.token = token
+            self.handle = None
+            self.confirmed_count = 0
+            self.pending_tokens = set()
+        self.state = state
+
+    @property
+    def total_holds(self) -> int:
+        return self.confirmed_count + len(self.pending_tokens) if self.state is StoryState.HELD else 0
+
+
+class Backend:
+    """What both backends share. Subclasses implement the `_native_*` calls and `_portal_accepts`; they run in
+    worker threads and return plain statuses and results (no exceptions for ChronoLog failures).
+
+    Lock order is strictly `_metadata` then `_state_lock`. `_state_lock` is never held across any blocking
+    native RPC or TCP probe, and data calls never acquire `_metadata`.
+    """
+
+    def __init__(self, *, sleep: Callable[[float], Awaitable[Any]] | None = None,
+                 monotonic: Callable[[], float] | None = None, rng: random.Random | None = None):
+        self._metadata = threading.Lock()
+        self._state_lock = threading.Condition()
+        self._backend_state = BackendState.UNBOUND
+        self._reason = "not connected yet"
+        self._disconnect_needed = False
+        self._inflight = 0
+        self._stories: dict[tuple[str, str], _StoryEntry] = {}
+        self._next_token = 0
+        self._sleep = sleep or asyncio.sleep
+        self._monotonic = monotonic or time.monotonic
+        self._rng = rng or random.Random()
+
+    # state
+
+    @property
+    def state(self) -> str:
+        """"unbound", "connected" or "closed"."""
+        with self._state_lock:
+            if self._backend_state is BackendState.CONNECTED:
+                return CONNECTED
+            if self._backend_state in (BackendState.CLOSING, BackendState.CLOSED):
+                return CLOSED
+            return UNBOUND
+
+    @property
+    def backend_state(self) -> BackendState:
+        """Exact lifecycle state: unbound, connecting, connected, closing or closed."""
+        with self._state_lock:
+            return self._backend_state
+
+    def story_state(self, chronicle: str, story: str) -> StoryState:
+        """Exact per-story ownership state: none, acquiring, held, uncertain or releasing."""
+        with self._state_lock:
+            entry = self._stories.get((chronicle, story))
+            return StoryState.NONE if entry is None else entry.state
+
+    @property
+    def unbound_reason(self) -> str | None:
+        with self._state_lock:
+            return None if self._backend_state is BackendState.CONNECTED else self._reason
+
+    @property
+    def teardown_settled(self) -> bool:
+        """True when this process holds nothing at the visor: unbound, permanent connect failure,
+        or Disconnect confirmed."""
+        with self._state_lock:
+            return self._backend_state in (BackendState.UNBOUND, BackendState.CLOSED)
+
+    def held(self) -> dict[tuple[str, str], int]:
+        """Acquisition counts per (chronicle, story) for stories currently in HELD."""
+        with self._state_lock:
+            return {key: entry.total_holds for key, entry in self._stories.items()
+                    if entry.state is StoryState.HELD}
+
+    def describe_endpoints(self) -> str:
+        return ""
+
+    def _next_token_locked(self) -> int:
+        self._next_token += 1
+        return self._next_token
+
+    def _check_usable_locked(self) -> None:
+        if self._backend_state in (BackendState.CLOSING, BackendState.CLOSED):
+            raise BackendUnbound(self._reason, permanent=True)
+
+    def _require_connected_locked(self) -> None:
+        if self._backend_state is not BackendState.CONNECTED:
+            permanent = self._backend_state in (BackendState.CLOSING, BackendState.CLOSED)
+            raise BackendUnbound(self._reason, permanent=permanent)
+
+    # connection
+
+    async def connect(self) -> None:
+        """Connect if not yet connected. Raises BackendUnbound while the deployment does not answer."""
+        with self._state_lock:
+            if self._backend_state is BackendState.CONNECTED:
+                return
+            # a closing or closed backend answers at once, without waiting for the metadata lock
+            self._check_usable_locked()
+        await asyncio.to_thread(self._connect_sync)
+
+    def _connect_sync(self) -> None:
+        with self._metadata:
+            with self._state_lock:
+                if self._backend_state is BackendState.CONNECTED:
+                    return
+                self._check_usable_locked()
+                assert self._backend_state is BackendState.UNBOUND
+                self._backend_state = BackendState.CONNECTING
+            try:
+                portal_ok = self._portal_accepts()
+            except BaseException:
+                with self._state_lock:
+                    if self._backend_state is BackendState.CONNECTING:
+                        self._backend_state = BackendState.UNBOUND
+                raise
+            if not portal_ok:
+                reason = f"ChronoVisor at {self.describe_endpoints()} does not accept connections; {_START_HINT}"
+                with self._state_lock:
+                    self._check_usable_locked()
+                    self._backend_state = BackendState.UNBOUND
+                    self._reason = reason
+                    raise BackendUnbound(self._reason, permanent=False)
+            try:
+                status = self._native_connect()
+            except BackendUnbound as error:
+                with self._state_lock:
+                    self._check_usable_locked()
+                    self._reason = str(error)
+                    self._backend_state = BackendState.CLOSED if error.permanent else BackendState.UNBOUND
+                    raise BackendUnbound(self._reason, permanent=error.permanent) from error
+            except BaseException:
+                with self._state_lock:
+                    if self._backend_state is BackendState.CONNECTING:
+                        self._backend_state = BackendState.UNBOUND
+                raise
+            with self._state_lock:
+                if status in _CONNECT_MAY_HAVE_CONNECTED:
+                    self._disconnect_needed = True
+                if status == CL_SUCCESS:
+                    # close() may have moved CONNECTING -> CLOSING while _native_connect ran. The
+                    # connection exists either way so Disconnect must run; closure and its reason
+                    # stay permanent.
+                    self._check_usable_locked()
+                    self._backend_state = BackendState.CONNECTED
+                    self._reason = ""
+                    return
+                # Any failure while close() raced must preserve CLOSING/CLOSED and its reason.
+                self._check_usable_locked()
+                if status == CL_ERR_OUTCOME_UNCONFIRMED:
+                    # Connect was dispatched without a confirmed answer: the native worker may still
+                    # publish Connect and renew the lease. Keep permanently closed with teardown
+                    # unsettled (CLOSING) until close()'s Disconnect confirms it.
+                    self._backend_state = BackendState.CLOSING
+                    self._reason = (f"Connect returned {describe(status)}; this process cannot connect, "
+                                    f"{_RESTART_HINT}")
+                    raise BackendUnbound(self._reason, permanent=True)
+                if status in PERMANENT_CONNECT_STATUSES:
+                    self._backend_state = BackendState.CLOSED
+                    self._reason = (f"Connect returned {describe(status)}; this process cannot connect, "
+                                    f"{_RESTART_HINT}")
+                    raise BackendUnbound(self._reason, permanent=True)
+                self._backend_state = BackendState.UNBOUND
+                self._reason = f"Connect returned {describe(status)}; {_START_HINT}"
+                raise BackendUnbound(self._reason, permanent=False)
+
+    def _confirmed_acquisition_token(self, chronicle: str, story: str) -> int | None:
+        with self._state_lock:
+            self._require_connected_locked()
+            entry = self._stories.get((chronicle, story))
+            if entry is None or entry.state is not StoryState.HELD or entry.confirmed_count == 0:
+                return None
+            return entry.token
+
+    def _dispatch(self, call: Callable[[], Any], deadline: float | None) -> Any:
+        """Worker-thread entry of a data call: start it only while connected and before `deadline`.
+        Returns _NOT_STARTED when the deadline has passed; a started call keeps its outcome."""
+        with self._state_lock:
+            self._require_connected_locked()
+            if deadline is not None and self._monotonic() >= deadline:
+                return _NOT_STARTED
+            self._inflight += 1
+        try:
+            return call()
+        finally:
+            with self._state_lock:
+                self._inflight -= 1
+                self._state_lock.notify_all()
+
+    def _dispatch_handle(self, chronicle: str, story: str, acquisition_token: int, call: Callable[[Any], Any],
+                         deadline: float | None, not_acquired: Any) -> Any:
+        """Worker-thread entry of a handle-based data call (write, playback): checks connection,
+        deadline, confirmed HELD ownership and that the story is still on `acquisition_token`
+        atomically under `_state_lock`."""
+        key = (chronicle, story)
+        with self._state_lock:
+            self._require_connected_locked()
+            if deadline is not None and self._monotonic() >= deadline:
+                return _NOT_STARTED
+            entry = self._stories.get(key)
+            if (entry is None or entry.state is not StoryState.HELD
+                    or entry.confirmed_count == 0 or entry.token != acquisition_token):
+                return not_acquired
+            handle = entry.handle
+            self._inflight += 1
+        try:
+            return call(handle)
+        finally:
+            with self._state_lock:
+                self._inflight -= 1
+                self._state_lock.notify_all()
+
+    async def close(self, *, deadline: float | None = None) -> int:
+        """Stay unbound for good, wait for data calls already started (until `deadline`,
+        time.monotonic seconds; None: until they end, each is bounded by its native budget), then
+        Disconnect, which releases every story this client holds. Returns Disconnect's status, CL_SUCCESS
+        when there is nothing to disconnect. A failed Disconnect keeps the backend in `closing` with
+        `teardown_settled` False and the acquisitions in `held()`; calling close again sends Disconnect
+        again."""
+        return await asyncio.to_thread(self._close_sync, deadline)
+
+    def _close_sync(self, deadline: float | None) -> int:
+        with self._state_lock:
+            # Closed is permanent and keeps its first close reason on every path.
+            if self._backend_state not in (BackendState.CLOSING, BackendState.CLOSED):
+                self._backend_state = BackendState.CLOSING
+                self._reason = f"the backend was closed; {_RESTART_HINT}"
+            if self._backend_state is BackendState.CLOSED:
+                return CL_SUCCESS
+        with self._metadata:
+            with self._state_lock:
+                if self._backend_state is BackendState.CLOSED:
+                    return CL_SUCCESS
+                if not self._disconnect_needed:
+                    self._backend_state = BackendState.CLOSED
+                    self._stories.clear()
+                    return CL_SUCCESS
+                while self._inflight:
+                    wait = None if deadline is None else deadline - self._monotonic()
+                    if wait is not None and wait <= 0:
+                        break
+                    self._state_lock.wait(0.05 if wait is None else min(wait, 0.05))
+            status = self._native_disconnect()
+            with self._state_lock:
+                if status == CL_SUCCESS:
+                    self._disconnect_needed = False
+                    self._stories.clear()
+                    self._backend_state = BackendState.CLOSED
+            return status
+
+    def _metadata_call(self, call: Callable[..., Any], *args: Any) -> Any:
+        with self._metadata:
+            with self._state_lock:
+                self._require_connected_locked()
+            return call(*args)
+
+    # stories
+
+    async def ensure_story(self, chronicle: str, story: str) -> int:
+        """Create the chronicle, treating "exists" as success. The visor creates the story on its first
+        AcquireStory (ChronicleMetaDirectory::prepare_acquisition); 3.x has no CreateStory."""
+        _require_names(chronicle, story)
+        await self.connect()
+        status = await asyncio.to_thread(self._metadata_call, self._native_create_chronicle, chronicle)
+        return CL_SUCCESS if status == CL_ERR_CHRONICLE_EXISTS else status
+
+    async def list_stories(self, chronicle: str) -> ListResult:
+        _require_names(chronicle)
+        await self.connect()
+        status, stories = await asyncio.to_thread(self._metadata_call, self._native_show_stories, chronicle)
+        return ListResult(status, sorted(stories) if status == CL_SUCCESS else [])
+
+    def _run_release_under_metadata(self, chronicle: str, story: str, token: int) -> int:
+        """Caller holds `_metadata` and has already placed `(chronicle, story)` in `RELEASING(token)`.
+        Runs `_native_release` and transitions `RELEASING` to `NONE` (settled) or `UNCERTAIN(token)`."""
+        key = (chronicle, story)
+        try:
+            status = self._native_release(chronicle, story)
+        except BaseException:
+            with self._state_lock:
+                entry = self._stories.get(key)
+                if entry is not None and entry.state is StoryState.RELEASING and entry.token == token:
+                    self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=token)
+            raise
+        with self._state_lock:
+            entry = self._stories.get(key)
+            if entry is not None and entry.state is StoryState.RELEASING and entry.token == token:
+                if status in _RELEASE_SETTLED_STATUSES:
+                    del self._stories[key]
+                else:
+                    # Handle was dropped on entering RELEASING (and the binding ends it on
+                    # OUTCOME_UNCONFIRMED or a native DEADLINE_EXCEEDED; a lock timeout leaves
+                    # the story held at the visor). Either way cleanup stays pending until a later
+                    # ReleaseStory or close()'s Disconnect settles it.
+                    self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=token)
+        return status
+
+    async def acquire(self, chronicle: str, story: str) -> int:
+        """Acquire the story, or count one more holder of it. Every context acquires its story, including read_only.
+
+        Each acquire gets a unique ownership token. If the caller is cancelled, the acquisition is not
+        kept: a worker that has not started skips it, one inside a native call undoes it under the
+        metadata lock, and a finished worker is undone by a cleanup thread that checks its token so
+        it can never touch a newer holder or a newer unconfirmed acquire."""
+        _require_names(chronicle, story)
+        await self.connect()
+        with self._state_lock:
+            self._require_connected_locked()
+            attempt = _AcquireAttempt(self._next_token_locked())
+        work = asyncio.get_running_loop().run_in_executor(
+            None, self._metadata_call, self._acquire_sync, chronicle, story, attempt)
+        try:
+            status = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            work.add_done_callback(lambda fut: fut.cancelled() or fut.exception())
+            with self._state_lock:
+                attempt.cancelled = True
+                spawn_undo = attempt.finished and attempt.needs_cleanup
+            if spawn_undo:
+                threading.Thread(target=self._undo_acquire, args=(chronicle, story, attempt.token),
+                                 daemon=False).start()
+            raise
+        return self._claim_acquire(chronicle, story, attempt, status)
+
+    def _claim_acquire(self, chronicle: str, story: str, attempt: _AcquireAttempt, status: int) -> int:
+        if status != CL_SUCCESS:
+            return status
+        key = (chronicle, story)
+        with self._state_lock:
+            self._require_connected_locked()
+            entry = self._stories.get(key)
+            if entry is None or entry.state is not StoryState.HELD or attempt.token not in entry.pending_tokens:
+                raise AssertionError(f"expected HELD with pending token {attempt.token} for {key}")
+            entry.pending_tokens.remove(attempt.token)
+            entry.confirmed_count += 1
+        return CL_SUCCESS
+
+    def _undo_acquire(self, chronicle: str, story: str, token: int) -> None:
+        try:
+            self._metadata_call(self._undo_acquire_sync, chronicle, story, token)
+        except BackendUnbound:
+            pass
+
+    def _undo_acquire_sync(self, chronicle: str, story: str, token: int) -> None:
+        """Undo a cancelled acquire identified by `token` (caller holds `_metadata`). Never touches a
+        story whose current state does not carry `token`."""
+        key = (chronicle, story)
+        with self._state_lock:
+            entry = self._stories.get(key)
+            if entry is None:
+                return
+            if entry.state is StoryState.HELD:
+                if token not in entry.pending_tokens:
+                    return
+                entry.pending_tokens.remove(token)
+                if entry.total_holds > 0:
+                    return
+                self._stories[key] = _StoryEntry(StoryState.RELEASING, token=token)
+            elif entry.state is StoryState.UNCERTAIN:
+                if entry.token != token:
+                    return
+                self._stories[key] = _StoryEntry(StoryState.RELEASING, token=token)
+            else:
+                return
+        self._run_release_under_metadata(chronicle, story, token)
+
+    def _acquire_sync(self, chronicle: str, story: str, attempt: _AcquireAttempt | None = None) -> int:
+        key = (chronicle, story)
+        with self._state_lock:
+            self._require_connected_locked()
+            if attempt is None:
+                attempt = _AcquireAttempt(self._next_token_locked())
+            if attempt.cancelled:
+                attempt.finished = True
+                attempt.needs_cleanup = False
+                return CL_ERR_DEADLINE_EXCEEDED
+            entry = self._stories.get(key)
+            if entry is not None and entry.state is StoryState.HELD:
+                entry.pending_tokens.add(attempt.token)
+                attempt.finished = True
+                attempt.needs_cleanup = True
+                return CL_SUCCESS
+            cleanup_token = 0
+            if entry is not None and entry.state is StoryState.UNCERTAIN:
+                cleanup_token = entry.token
+                self._stories[key] = _StoryEntry(StoryState.RELEASING, token=cleanup_token)
+            elif entry is None:
+                self._stories[key] = _StoryEntry(StoryState.ACQUIRING, token=attempt.token)
+            else:
+                raise AssertionError(f"unexpected story state {entry.state} under metadata lock for {key}")
+
+        if cleanup_token:
+            rel_status = self._run_release_under_metadata(chronicle, story, cleanup_token)
+            with self._state_lock:
+                if rel_status not in _RELEASE_SETTLED_STATUSES:
+                    attempt.finished = True
+                    attempt.needs_cleanup = False
+                    self._require_connected_locked()
+                    return rel_status
+                if self._backend_state is not BackendState.CONNECTED:
+                    attempt.finished = True
+                    attempt.needs_cleanup = False
+                    self._require_connected_locked()
+                if attempt.cancelled:
+                    attempt.finished = True
+                    attempt.needs_cleanup = False
+                    return CL_ERR_DEADLINE_EXCEEDED
+                assert key not in self._stories
+                self._stories[key] = _StoryEntry(StoryState.ACQUIRING, token=attempt.token)
+
+        try:
+            status, handle = self._native_acquire(chronicle, story)
+        except BaseException:
+            with self._state_lock:
+                entry = self._stories.get(key)
+                if entry is not None and entry.state is StoryState.ACQUIRING and entry.token == attempt.token:
+                    self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=attempt.token)
+                attempt.finished = True
+                attempt.needs_cleanup = False
+            raise
+
+        undo_inline = False
+        with self._state_lock:
+            if status == CL_SUCCESS and handle is None:
+                status = CL_ERR_UNKNOWN
+                self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=attempt.token)
+                uncertain_outcome = True
+            elif status == CL_SUCCESS:
+                self._stories[key] = _StoryEntry(StoryState.HELD, handle=handle, token=attempt.token,
+                                                 pending_tokens={attempt.token})
+                uncertain_outcome = False
+            elif status == CL_ERR_OUTCOME_UNCONFIRMED:
+                self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=attempt.token)
+                uncertain_outcome = True
+            else:
+                self._stories.pop(key, None)
+                uncertain_outcome = False
+
+            if self._backend_state is not BackendState.CONNECTED:
+                attempt.finished = True
+                attempt.needs_cleanup = False
+                self._require_connected_locked()
+
+            if status == CL_SUCCESS or uncertain_outcome:
+                if attempt.cancelled:
+                    self._stories[key] = _StoryEntry(StoryState.RELEASING, token=attempt.token)
+                    attempt.finished = True
+                    attempt.needs_cleanup = False
+                    undo_inline = True
+                else:
+                    attempt.finished = True
+                    attempt.needs_cleanup = True
+            else:
+                attempt.finished = True
+                attempt.needs_cleanup = False
+
+        if undo_inline:
+            self._run_release_under_metadata(chronicle, story, attempt.token)
+        return status
+
+    async def release(self, chronicle: str, story: str) -> int:
+        """Drop one holder; the last one releases the story."""
+        _require_names(chronicle, story)
+        await self.connect()
+        return await asyncio.to_thread(self._metadata_call, self._release_sync, chronicle, story)
+
+    def _release_sync(self, chronicle: str, story: str) -> int:
+        key = (chronicle, story)
+        with self._state_lock:
+            self._require_connected_locked()
+            entry = self._stories.get(key)
+            if entry is None or entry.state is not StoryState.HELD or entry.confirmed_count == 0:
+                return CL_ERR_NOT_ACQUIRED
+            entry.confirmed_count -= 1
+            if entry.total_holds > 0:
+                return CL_SUCCESS
+            rel_token = self._next_token_locked()
+            self._stories[key] = _StoryEntry(StoryState.RELEASING, token=rel_token)
+        return self._run_release_under_metadata(chronicle, story, rel_token)
+
+    # data
+
+    async def _attempts(self, call: Callable[..., Any], retry: frozenset[int], deadline: float | None,
+                        refused: Any, *, handle_key: tuple[str, str] | None = None,
+                        acquisition_token: int | None = None, not_acquired: Any = None) -> Any:
+        """Run `call` in a worker thread; while it returns a status in `retry`, pause 20-100 ms and run it
+        again. `deadline` is time.monotonic seconds (None: one attempt). No attempt starts at or after the
+        deadline, checked when the worker starts: then the last attempt's outcome is returned, or `refused`
+        (CL_ERR_DEADLINE_EXCEEDED, nothing sent) when none started."""
+        last = refused
+        while True:
+            if handle_key is None:
+                outcome = await asyncio.to_thread(self._dispatch, call, deadline)
+            else:
+                assert acquisition_token is not None
+                outcome = await asyncio.to_thread(
+                    self._dispatch_handle, handle_key[0], handle_key[1], acquisition_token, call, deadline,
+                    not_acquired)
+            if outcome is _NOT_STARTED:
+                return last
+            if outcome[0] not in retry or deadline is None:
+                return outcome
+            last = outcome
+            pause = self._rng.uniform(*RETRY_PAUSE_S)
+            if self._monotonic() + pause >= deadline:
+                return outcome
+            await self._sleep(pause)
+
+    async def write(self, chronicle: str, story: str, record: str | bytes, *, durability: str = "durable",
+                    timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS, attempts: int = DEFAULT_WRITE_ATTEMPTS,
+                    deadline: float | None = None) -> WriteResult:
+        """`log_event(record, options, event_time)`: (status, event_time). event_time is set with CL_SUCCESS
+        and CL_ERR_DURABILITY_UNKNOWN only. `timeout_ms` and `attempts` apply to durable writes."""
+        if durability not in DURABILITIES:
+            raise ValueError(f"durability must be one of {sorted(DURABILITIES)}")
+        _require_uint(timeout_ms, _U32_MAX, "timeout_ms")
+        _require_uint(attempts, _U32_MAX, "attempts")
+        await self.connect()
+        acquisition_token = self._confirmed_acquisition_token(chronicle, story)
+        if acquisition_token is None:
+            return WriteResult(CL_ERR_NOT_ACQUIRED, 0)
+        return await self._attempts(
+            lambda handle: self._native_write(handle, record, durability, timeout_ms, attempts),
+            WRITE_RETRY_STATUSES, deadline, WriteResult(CL_ERR_DEADLINE_EXCEEDED, 0),
+            handle_key=(chronicle, story), acquisition_token=acquisition_token,
+            not_acquired=WriteResult(CL_ERR_NOT_ACQUIRED, 0))
+
+    async def replay(self, chronicle: str, story: str, start: int, end: int, *,
+                     deadline: float | None = None) -> ReplayResult:
+        """`ReplayStoryInfo` over [start, end): (status, events, complete_through, holding_back)."""
+        _require_uint(start, _U64_MAX, "start")
+        _require_uint(end, _U64_MAX, "end")
+        await self.connect()
+        return await self._attempts(lambda: self._native_replay(chronicle, story, start, end), READ_RETRY_STATUSES,
+                                    deadline, ReplayResult(CL_ERR_DEADLINE_EXCEEDED, [], 0, []))
+
+    async def tail(self, chronicle: str, story: str, position: Position, max_events: int, *,
+                   deadline: float | None = None) -> TailResult:
+        """`TailStory` after `position`: (status, events, next, frontier, holding_back)."""
+        position = Position(*position).checked()
+        _require_uint(max_events, _U64_MAX, "max_events")
+        await self.connect()
+        return await self._attempts(lambda: self._native_tail(chronicle, story, position, max_events),
+                                    READ_RETRY_STATUSES, deadline,
+                                    TailResult(CL_ERR_DEADLINE_EXCEEDED, [], position, 0, []))
+
+    async def playback(self, chronicle: str, story: str, n: int, *, deadline: float | None = None) -> PlaybackResult:
+        """`StoryHandle.playback(n)`: the newest n events from the keepers' memory, oldest first."""
+        _require_uint(n, _U64_MAX, "n")
+        await self.connect()
+        acquisition_token = self._confirmed_acquisition_token(chronicle, story)
+        if acquisition_token is None:
+            return PlaybackResult(CL_ERR_NOT_ACQUIRED, [])
+        return await self._attempts(
+            lambda handle: self._native_playback(handle, n), READ_RETRY_STATUSES, deadline,
+            PlaybackResult(CL_ERR_DEADLINE_EXCEEDED, []),
+            handle_key=(chronicle, story), acquisition_token=acquisition_token,
+            not_acquired=PlaybackResult(CL_ERR_NOT_ACQUIRED, []))
+
+    # native calls, run in worker threads
+
+    def _portal_accepts(self) -> bool:
+        raise NotImplementedError
+
+    def _native_connect(self) -> int:
+        raise NotImplementedError
+
+    def _native_disconnect(self) -> int:
+        raise NotImplementedError
+
+    def _native_create_chronicle(self, chronicle: str) -> int:
+        raise NotImplementedError
+
+    def _native_show_stories(self, chronicle: str) -> tuple[int, list[str]]:
+        raise NotImplementedError
+
+    def _native_acquire(self, chronicle: str, story: str) -> tuple[int, Any]:
+        raise NotImplementedError
+
+    def _native_release(self, chronicle: str, story: str) -> int:
+        raise NotImplementedError
+
+    def _native_write(self, handle: Any, record: str | bytes, durability: str, timeout_ms: int,
+                      attempts: int) -> WriteResult:
+        raise NotImplementedError
+
+    def _native_replay(self, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
+        raise NotImplementedError
+
+    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int) -> TailResult:
+        raise NotImplementedError
+
+    def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
+        raise NotImplementedError
+
+
+def _require_names(*names: str) -> None:
+    for name in names:
+        if not isinstance(name, str) or not name:
+            raise ValueError("chronicle and story names must be non-empty strings")
+
+
+# The real backend
+
+
+class ChronologBackend(Backend):
+    """The backend over `py_chronolog_client`, one reader-mode Client per process."""
+
+    def __init__(self, endpoints: Endpoints, *, module: Any = None, probe_timeout_s: float = 1.0, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.endpoints = endpoints
+        self._module = module
+        self._client = None
+        self._probe_timeout_s = probe_timeout_s
+
+    def describe_endpoints(self) -> str:
+        return self.endpoints.portal.text()
+
+    def _load(self) -> Any:
+        if self._module is None:
+            try:
+                import py_chronolog_client
+            except ImportError as error:
+                raise BackendUnbound(
+                    f"cannot import py_chronolog_client ({error}); run the server with the install tree's "
+                    f"lib directory on PYTHONPATH and LD_LIBRARY_PATH (bin/chronolog-mcp sets both)",
+                    permanent=True) from error
+            self._module = py_chronolog_client
+        return self._module
+
+    def _portal_accepts(self) -> bool:
+        portal = self.endpoints.portal
+        try:
+            with socket.create_connection((portal.host, portal.port), timeout=self._probe_timeout_s):
+                return True
+        except OSError:
+            return False
+
+    def _native_connect(self) -> int:
+        module = self._load()
+        if self._client is None:
+            portal, query = self.endpoints.portal, self.endpoints.query
+            self._client = module.Client(
+                module.ClientPortalServiceConf(portal.protocol, portal.host, portal.port, portal.provider_id),
+                module.ClientQueryServiceConf(query.protocol, query.host, query.port, query.provider_id))
+        return int(self._client.Connect())
+
+    def _native_disconnect(self) -> int:
+        # The Client object is kept: dropping the last one starts the context's cleanup (chronolog_client.h).
+        return int(self._client.Disconnect())
+
+    def _native_create_chronicle(self, chronicle: str) -> int:
+        return int(self._client.CreateChronicle(chronicle))
+
+    def _native_show_stories(self, chronicle: str) -> tuple[int, list[str]]:
+        status, names = self._client.ShowStories(chronicle)
+        return int(status), [str(name) for name in names]
+
+    def _native_acquire(self, chronicle: str, story: str) -> tuple[int, Any]:
+        status, handle = self._client.AcquireStory(chronicle, story)
+        return int(status), handle
+
+    def _native_release(self, chronicle: str, story: str) -> int:
+        return int(self._client.ReleaseStory(chronicle, story))
+
+    def _native_write(self, handle: Any, record: str | bytes, durability: str, timeout_ms: int,
+                      attempts: int) -> WriteResult:
+        module = self._module
+        options = module.LogEventOptions()
+        options.durability = module.Durability.Durable if durability == "durable" else module.Durability.Accepted
+        options.timeout_ms = timeout_ms
+        options.attempts = attempts
+        try:
+            status, event_time = handle.log_event(record, options)
+        except module.StoryReleasedError:
+            return WriteResult(CL_ERR_NOT_ACQUIRED, 0)
+        return WriteResult(int(status), int(event_time))
+
+    def _native_replay(self, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
+        status, events, complete_through, holding_back = self._client.ReplayStoryInfo(chronicle, story, start, end)
+        return ReplayResult(int(status), _events(events), int(complete_through), holding_back_pairs(holding_back))
+
+    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int) -> TailResult:
+        after = self._module.TailPosition()
+        after.time, after.has_id, after.client_id, after.index = position
+        status, events, info = self._client.TailStory(chronicle, story, after, max_events)
+        following = info.next
+        return TailResult(int(status), _events(events),
+                          Position(int(following.time), bool(following.has_id), int(following.client_id),
+                                   int(following.index)),
+                          int(info.frontier), holding_back_pairs(info.holding_back))
+
+    def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
+        module = self._module
+        events = module.EventList()
+        try:
+            status = int(handle.playback(n, events))
+        except module.StoryReleasedError:
+            return PlaybackResult(CL_ERR_NOT_ACQUIRED, [])
+        return PlaybackResult(status, _events(events) if status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT) else [])
+
+
+def _events(native: Iterable[Any]) -> list[Event]:
+    return [Event(int(e.time()), int(e.client_id()), int(e.index()), bytes(e.log_record_bytes())) for e in native]

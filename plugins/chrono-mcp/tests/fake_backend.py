@@ -1,0 +1,705 @@
+"""In-memory double of a 3.x deployment and of the MCP backend over it.
+
+`FakeCluster` is the deployment: chronicles, stories, keepers, a clock the test moves, and scripted answers.
+`FakeBackend` is one MCP server process's client over it: a `Backend` subclass, so connecting, retries,
+deadlines, close and acquisition counting are the real code, and only the native calls are modelled here.
+A server restart is a new `FakeBackend` on the same cluster (new client id, no memory of earlier stamps).
+
+What it models, and where the rule comes from (paths in the ChronoLog tree):
+
+- Stamping: an event's time is the host clock (`FakeBackend.host_offset_ns` from the keeper clock), strictly
+  increasing per process, also across refused writes (client/cpp/src/ChronologTimer.cpp:42). A keeper
+  refuses a time below the story frontier (CL_ERR_EVENT_TOO_LATE) or more than `early_bound_s` ahead of its
+  clock (CL_ERR_EVENT_TOO_EARLY), and the write stores nothing. Each event goes to one keeper, in turn.
+- Write outcomes: `script_write` makes the next write return a given status. CL_ERR_DURABILITY_UNKNOWN
+  (with the stamp) and CL_ERR_OUTCOME_UNCONFIRMED (event_time 0, as an unanswered accepted append,
+  StorytellerClient.cpp:249) land the event `lands_after_s` later on the keeper clock, or never with None.
+  Any other scripted status stores nothing. An event that will land holds the frontier below its time
+  until it lands: no keeper admits an event below its frontier, and a keeper replaying its WAL reports no
+  claim until it is done (design 6.2).
+- The frontier: per story `clock - lag_s`, never decreasing; a keeper frozen by `freeze_keeper` keeps the
+  value it had. Keeper bounds and the story bound follow ReplayCoverage.h: a keeper that does not claim
+  (no_answer, restart_gate, mode_off) has bound 0 (keeperBound, :76-90), a truncated reply is bounded at its
+  last served event, or start when it served none (:97-117), the story bound is the lowest keeper bound,
+  and every keeper whose bound is 0 or equals the story bound is in holding_back (storyCoverage, :121-147).
+  No roster gives bound 0 and ("", "no_roster") (:124-128).
+- The archive: `archive(chronicle, story, below)` confirms the events below `below` into archive files of
+  `archive_file_s` (aligned) and moves the boundary B there; keepers then hold only events at or above B.
+- Replay: archived events of [start, end) plus the in-memory events of the keepers that answer, those
+  above a keeper's own frontier only with `live_tail_read` (design 6.1). complete_through is the story
+  bound clamped to end (:146). The reply is incomplete, CL_ERR_PARTIAL_RESULT, when a keeper did not
+  answer or was truncated (HotRangeSplit.h:111 planReplay). The archive is read when B is above the
+  read start, or a keeper did not answer (planReplay, :111-128); the read start is 1 when the request
+  started at 0 (HotRangeSplit.h:65). `archive_unreadable` fails that read: the reply is partial,
+  complete_through is capped at the read start, holding_back gains archive_unreadable, and no archived
+  event is returned (QueryResponseTransferAgent.cpp:64-68, ArchiveReadingAgent.cpp:96-104).
+  `truncate_next_replay(keep)` truncates the first keeper's reply at `keep` events.
+- Tail (PlaybackService.cpp:598-649, tail design 5.4): each keeper serves at most max_events of its sealed
+  in-memory events after `after` (:605 fetchHotRanges), and a keeper with more is truncated; mode off
+  gives CL_ERR_FRONTIER_UNAVAILABLE only when a rostered keeper answers MODE_OFF
+  (PlaybackService.cpp:610, TailCut.h:138-142). With no roster the reply is CL_SUCCESS, frontier 0,
+  the unchanged cursor and holding_back no_roster (ReplayCoverage.h:124-128, TailCut.h:143-160).
+  The archive read covers [max(after.time, 1), min(B, story bound end))
+  file by file, each whole, and stops once max_events events after `after` are read, its stop point X
+  being the start of the first file not read, or the read's end when all were read (TailCut.h:51-75
+  planTailArchiveRead; HDF5ArchiveReadingAgent.h:86-96 readArchivedStoryBounded);
+  `archive_unreadable` fails that read (X = after.time). The cut ports cutTail (TailCut.h:128-193).
+- playback(n): the newest n events in the memory of the keepers that answer, within `playback_window_s`
+  of the clock when set. No keeper answering gives CL_ERR_QUERY_TIMED_OUT and no events; some not
+  answering gives CL_ERR_PARTIAL_RESULT (client/cpp/src/KeeperTailReader.cpp:256-259).
+- replay, tail and playback need the calling process's own acquisition (CL_ERR_NOT_ACQUIRED).
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import itertools
+import threading
+import time
+from typing import Any
+
+from chronomcp.backend import (
+    CL_ERR_CHRONICLE_EXISTS,
+    CL_ERR_DURABILITY_UNAVAILABLE,
+    CL_ERR_DURABILITY_UNKNOWN,
+    CL_ERR_EVENT_TOO_EARLY,
+    CL_ERR_EVENT_TOO_LATE,
+    CL_ERR_FRONTIER_UNAVAILABLE,
+    CL_ERR_INVALID_ARG,
+    CL_ERR_NOT_ACQUIRED,
+    CL_ERR_NOT_EXIST,
+    CL_ERR_OUTCOME_UNCONFIRMED,
+    CL_ERR_PARTIAL_RESULT,
+    CL_ERR_QUERY_TIMED_OUT,
+    CL_SUCCESS,
+    Backend,
+    Event,
+    PlaybackResult,
+    Position,
+    ReplayResult,
+    TailResult,
+    WriteResult,
+)
+
+NS = 1_000_000_000
+# TailCut.h:29 kTailMaxEvents
+TAIL_MAX_EVENTS = 262144
+KEEPER_STATES = frozenset({"claim", "no_answer", "restart_gate", "mode_off"})
+# write statuses after which the event may still be stored (chronolog_client.h, log_event)
+UNCERTAIN_WRITES = frozenset({CL_ERR_DURABILITY_UNKNOWN, CL_ERR_OUTCOME_UNCONFIRMED})
+
+Key = tuple[int, int, int, int]
+
+
+class FakeClock:
+    """The keeper clock, in nanoseconds; only the test moves it."""
+
+    def __init__(self, start_ns: int = 1_700_000_000 * NS):
+        self._now = start_ns
+        self._lock = threading.Lock()
+
+    def now_ns(self) -> int:
+        with self._lock:
+            return self._now
+
+    def advance(self, seconds: float = 0, ns: int = 0) -> int:
+        with self._lock:
+            self._now += int(seconds * NS) + ns
+            return self._now
+
+    def set_ns(self, value: int) -> None:
+        with self._lock:
+            self._now = value
+
+
+@dataclass
+class _Scripted:
+    status: int
+    lands_after_s: float | None = 0
+
+
+@dataclass
+class _Pending:
+    event: Event
+    keeper: str
+    land_at: int
+
+
+@dataclass
+class _Story:
+    events: dict[Key, Event] = field(default_factory=dict)
+    owner: dict[Key, str] = field(default_factory=dict)
+    archived: set[Key] = field(default_factory=set)
+    # archive files (start, end), in start order; every archived event lies in one
+    files: list[tuple[int, int]] = field(default_factory=list)
+    boundary: int = 0
+    pending: list[_Pending] = field(default_factory=list)
+    natural: int = 0
+    holders: set[int] = field(default_factory=set)
+    no_roster: bool = False
+
+    def in_memory(self, keeper: str | None = None) -> list[Event]:
+        return sorted((e for k, e in self.events.items()
+                       if k not in self.archived and (keeper is None or self.owner[k] == keeper)), key=Event.key)
+
+
+def _bound_end(bound: Key) -> int:
+    """TailCut.h:37-40 boundEndTime: an identity at time t reaches into t."""
+    return bound[0] + 1 if bound[1] and bound[0] < (1 << 64) - 1 else bound[0]
+
+
+class FakeCluster:
+    """A 3.x deployment in memory. Public attributes may be changed by the test at any time."""
+
+    def __init__(self, clock: FakeClock | None = None, *, lag_s: float = 16, early_bound_s: float = 30,
+                 keepers: list[str] | None = None, live_tail_read: bool = True, wal: bool = True,
+                 portal_up: bool = True, archive_file_s: float = 10):
+        self.clock = clock or FakeClock()
+        self.lag_s = lag_s
+        self.early_bound_s = early_bound_s
+        self.keepers = list(keepers or ["keeper-1"])
+        self.live_tail_read = live_tail_read
+        self.wal = wal
+        self.portal_up = portal_up
+        self.archive_file_s = archive_file_s
+        self.archive_unreadable = False
+        self.playback_window_s: float | None = None
+        self.metadata_delay_s = 0.0
+        self.connect_statuses: deque[int] = deque()
+        self.acquire_statuses: deque[int] = deque()
+        self.release_statuses: deque[int] = deque()
+        self.disconnect_statuses: deque[int] = deque()
+        self.read_statuses: dict[str, deque[int]] = {"replay": deque(), "tail": deque(), "playback": deque()}
+        self.read_calls = {"replay": 0, "tail": 0, "playback": 0}
+        self.create_chronicle_statuses: list[int] = []
+        self.connects = self.disconnects = self.acquires = self.releases = self.write_calls = 0
+        self.max_concurrent_metadata = 0
+        self.writes_waiting = 0
+        self.metadata_waiting = 0
+        # ("write", status) and ("disconnect", status) in the order the calls ended
+        self.log: list[tuple[str, int]] = []
+        self._lock = threading.RLock()
+        self._chronicles: dict[str, dict[str, _Story]] = {}
+        self._keeper_state = {keeper: "claim" for keeper in self.keepers}
+        # keeper -> the frontier it reports for each story while frozen, by id(story)
+        self._keeper_frozen: dict[str, dict[int, int]] = {}
+        self._keeper_turn = itertools.count()
+        self._writes: deque[_Scripted] = deque()
+        self._replay_keep: deque[int] = deque()
+        self._client_ids = itertools.count(1001)
+        self._metadata_now = 0
+        self._write_gate = threading.Event()
+        self._write_gate.set()
+        self._metadata_gate = threading.Event()
+        self._metadata_gate.set()
+
+    # test controls
+
+    def script_write(self, status: int, lands_after_s: float | None = 0) -> None:
+        """The next write returns `status`. With CL_ERR_DURABILITY_UNKNOWN (returning the stamp) or
+        CL_ERR_OUTCOME_UNCONFIRMED (returning 0) the event lands `lands_after_s` seconds later on the
+        keeper clock (0: at once), or never with None. Any other status stores nothing."""
+        with self._lock:
+            self._writes.append(_Scripted(status, lands_after_s))
+
+    def land_pending(self) -> None:
+        """Land every event that will land, now."""
+        with self._lock:
+            for story in self._all_stories():
+                for pending in story.pending:
+                    self._store(story, pending.event, pending.keeper)
+                story.pending.clear()
+
+    @property
+    def mode_off(self) -> bool:
+        return all(state == "mode_off" for state in self._keeper_state.values())
+
+    @mode_off.setter
+    def mode_off(self, value: bool) -> None:
+        for keeper in self.keepers:
+            self.set_keeper(keeper, "mode_off" if value else "claim")
+
+    def set_keeper(self, keeper: str, state: str) -> None:
+        """`claim` (answers with its frontier; ends a freeze), `no_answer`, `restart_gate` or `mode_off`."""
+        if state not in KEEPER_STATES:
+            raise ValueError(f"keeper state must be one of {sorted(KEEPER_STATES)}")
+        with self._lock:
+            self._keeper_state[keeper] = state
+            self._keeper_frozen.pop(keeper, None)
+
+    def freeze_keeper(self, keeper: str) -> None:
+        """The keeper keeps answering, with the frontier it has now (a stall)."""
+        with self._lock:
+            self._settle()
+            self._keeper_frozen[keeper] = {id(story): story.natural for story in self._all_stories()}
+
+    def unfreeze_keeper(self, keeper: str) -> None:
+        with self._lock:
+            self._keeper_frozen.pop(keeper, None)
+
+    def drop_rosters(self) -> None:
+        """A player restart: every story has no roster until someone acquires it."""
+        with self._lock:
+            for story in self._all_stories():
+                story.no_roster = True
+
+    def truncate_next_replay(self, keep: int) -> None:
+        with self._lock:
+            self._replay_keep.append(keep)
+
+    def archive(self, chronicle: str, story: str, below: int) -> None:
+        """Confirm the events below `below` into archive files; B becomes `below`. Only sealed events are
+        archived, so `below` may not pass the story's frontier."""
+        with self._lock:
+            self._settle()
+            found = self._chronicles[chronicle][story]
+            if below > found.natural:
+                raise ValueError("only events below the frontier can be archived")
+            size = int(self.archive_file_s * NS)
+            files = set(found.files)
+            for key, event in found.events.items():
+                if key not in found.archived and event.time < below:
+                    found.archived.add(key)
+                    start = event.time - event.time % size
+                    files.add((max(start, found.boundary), min(start + size, below)))
+            found.files = sorted(files)
+            found.boundary = max(found.boundary, below)
+
+    def gate_writes(self) -> None:
+        """Writes block inside the native call until open_writes()."""
+        self._write_gate.clear()
+
+    def open_writes(self) -> None:
+        self._write_gate.set()
+
+    def gate_metadata(self) -> None:
+        """Connect, CreateChronicle, AcquireStory, ReleaseStory, ShowStories and Disconnect block inside the
+        native call until open_metadata()."""
+        self._metadata_gate.clear()
+
+    def open_metadata(self) -> None:
+        self._metadata_gate.set()
+
+    # inspection
+
+    def stored(self, chronicle: str, story: str) -> list[Event]:
+        with self._lock:
+            self._settle()
+            return sorted(self._chronicles[chronicle][story].events.values(), key=Event.key)
+
+    def holders(self, chronicle: str, story: str) -> set[int]:
+        with self._lock:
+            return set(self._chronicles[chronicle][story].holders)
+
+    def frontier(self, chronicle: str, story: str) -> int:
+        """The story bound's time, as a replay would report it now."""
+        with self._lock:
+            self._settle()
+            return self._coverage(self._chronicles[chronicle][story])[0][0]
+
+    # model
+
+    def _all_stories(self):
+        for stories in self._chronicles.values():
+            yield from stories.values()
+
+    def _store(self, story: _Story, event: Event, keeper: str) -> None:
+        story.events[event.key()] = event
+        story.owner[event.key()] = keeper
+
+    def _settle(self) -> None:
+        now = self.clock.now_ns()
+        for story in self._all_stories():
+            for pending in [p for p in story.pending if p.land_at <= now]:
+                self._store(story, pending.event, pending.keeper)
+            story.pending = [p for p in story.pending if p.land_at > now]
+            target = now - int(self.lag_s * NS)
+            for pending in story.pending:
+                target = min(target, pending.event.time)
+            story.natural = max(story.natural, target)
+
+    def _claim(self, story: _Story, keeper: str) -> int | None:
+        """The keeper's frontier (final_below), or None when it makes no claim."""
+        if self._keeper_state.get(keeper, "claim") != "claim":
+            return None
+        frozen = self._keeper_frozen.get(keeper)
+        return story.natural if frozen is None else frozen.setdefault(id(story), story.natural)
+
+    def _coverage(self, story: _Story, truncations: dict[str, Key] | None = None):
+        """(story bound key, holding_back) per ReplayCoverage.h keeperBound and storyCoverage."""
+        if story.no_roster or not self.keepers:
+            return (0, 0, 0, 0), [("", "no_roster")]
+        bounds = []
+        for keeper in self.keepers:
+            claim = self._claim(story, keeper)
+            if claim is None:
+                bounds.append((keeper, (0, 0, 0, 0), self._keeper_state[keeper]))
+                continue
+            bound, reason = (claim, 0, 0, 0), "claim"
+            truncation = (truncations or {}).get(keeper)
+            if truncation is not None and truncation < bound:
+                bound, reason = truncation, "truncated"
+            bounds.append((keeper, bound, reason))
+        lowest = min(bound for _, bound, _ in bounds)
+        holding = [(keeper, reason) for keeper, bound, reason in bounds if bound[0] == 0 or bound == lowest]
+        return lowest, holding
+
+    def _answering(self) -> list[str]:
+        return [k for k in self.keepers if self._keeper_state.get(k, "claim") != "no_answer"]
+
+    def _modeoff_anywhere(self) -> bool:
+        return any(state == "mode_off" for state in self._keeper_state.values())
+
+    def _story(self, chronicle: str, story: str) -> _Story | None:
+        return self._chronicles.get(chronicle, {}).get(story)
+
+    def _held_by(self, chronicle: str, story: str, client_id: int) -> _Story | int:
+        found = self._story(chronicle, story)
+        if found is None:
+            return CL_ERR_NOT_EXIST
+        if client_id not in found.holders:
+            return CL_ERR_NOT_ACQUIRED
+        return found
+
+    def _metadata(self):
+        cluster = self
+
+        class _Section:
+            def __enter__(self):
+                with cluster._lock:
+                    cluster._metadata_now += 1
+                    cluster.max_concurrent_metadata = max(cluster.max_concurrent_metadata, cluster._metadata_now)
+                    cluster.metadata_waiting += 1
+                cluster._metadata_gate.wait()
+                with cluster._lock:
+                    cluster.metadata_waiting -= 1
+                if cluster.metadata_delay_s:
+                    time.sleep(cluster.metadata_delay_s)
+
+            def __exit__(self, *exc):
+                with cluster._lock:
+                    cluster._metadata_now -= 1
+                return False
+
+        return _Section()
+
+    # the deployment's side of each native call
+
+    def connect(self) -> tuple[int, int]:
+        with self._metadata(), self._lock:
+            self.connects += 1
+            status = self.connect_statuses.popleft() if self.connect_statuses else CL_SUCCESS
+            return status, next(self._client_ids) if status == CL_SUCCESS else 0
+
+    def disconnect(self, client_id: int) -> int:
+        """A scripted failure (disconnect_statuses) releases nothing."""
+        with self._metadata(), self._lock:
+            self.disconnects += 1
+            status = self.disconnect_statuses.popleft() if self.disconnect_statuses else CL_SUCCESS
+            if status == CL_SUCCESS:
+                for story in self._all_stories():
+                    story.holders.discard(client_id)
+            self.log.append(("disconnect", status))
+            return status
+
+    def create_chronicle(self, chronicle: str) -> int:
+        with self._metadata(), self._lock:
+            status = CL_ERR_CHRONICLE_EXISTS if chronicle in self._chronicles else CL_SUCCESS
+            self._chronicles.setdefault(chronicle, {})
+            self.create_chronicle_statuses.append(status)
+            return status
+
+    def show_stories(self, chronicle: str) -> tuple[int, list[str]]:
+        with self._metadata(), self._lock:
+            if chronicle not in self._chronicles:
+                return CL_ERR_NOT_EXIST, []
+            return CL_SUCCESS, list(self._chronicles[chronicle])
+
+    def acquire(self, chronicle: str, story: str, client_id: int) -> int:
+        with self._metadata(), self._lock:
+            self.acquires += 1
+            # Apply a pre-dispatch scripted refusal before touching catalog, roster or holders.
+            # CL_ERR_OUTCOME_UNCONFIRMED models a dispatched acquire that may still hold the story
+            # (MetadataOperationState.h:15-18).
+            scripted = self.acquire_statuses.popleft() if self.acquire_statuses else None
+            if scripted is not None and scripted not in (CL_SUCCESS, CL_ERR_OUTCOME_UNCONFIRMED):
+                return scripted
+            if chronicle not in self._chronicles:
+                return CL_ERR_NOT_EXIST
+            found = self._chronicles[chronicle].setdefault(story, _Story())
+            self._settle()
+            found.holders.add(client_id)
+            found.no_roster = False
+            return CL_SUCCESS if scripted is None else scripted
+
+    def release(self, chronicle: str, story: str, client_id: int) -> int:
+        with self._metadata(), self._lock:
+            self.releases += 1
+            scripted = self.release_statuses.popleft() if self.release_statuses else None
+            # Pre-dispatch and unsettled refusals (e.g. CL_ERR_RPC_CAPACITY, CL_ERR_DEADLINE_EXCEEDED)
+            # leave the fake visor holder in place. Settled replies (CL_SUCCESS, CL_ERR_NOT_ACQUIRED,
+            # CL_ERR_NOT_EXIST) and dispatched CL_ERR_OUTCOME_UNCONFIRMED leave the holder absent.
+            if scripted is not None and scripted not in (
+                    CL_SUCCESS, CL_ERR_NOT_ACQUIRED, CL_ERR_NOT_EXIST, CL_ERR_OUTCOME_UNCONFIRMED):
+                return scripted
+            found = self._story(chronicle, story)
+            held = found is not None and client_id in found.holders
+            if found is not None:
+                found.holders.discard(client_id)
+            if scripted is not None:
+                return scripted
+            return CL_SUCCESS if held else CL_ERR_NOT_ACQUIRED
+
+    def write(self, process: "FakeBackend", chronicle: str, story: str, record: bytes, durability: str) -> WriteResult:
+        with self._lock:
+            self.writes_waiting += 1
+        self._write_gate.wait()
+        with self._lock:
+            self.writes_waiting -= 1
+            self.write_calls += 1
+            result = self._write(process, chronicle, story, record, durability)
+            self.log.append(("write", result.status))
+            return result
+
+    def _write(self, process: "FakeBackend", chronicle: str, story: str, record: bytes,
+               durability: str) -> WriteResult:
+        self._settle()
+        found = self._held_by(chronicle, story, process.client_id)
+        if isinstance(found, int):
+            return WriteResult(CL_ERR_NOT_ACQUIRED, 0)
+        scripted = self._writes.popleft() if self._writes else None
+        if durability == "durable" and not self.wal:
+            return WriteResult(CL_ERR_DURABILITY_UNAVAILABLE, 0)
+        if scripted is not None and scripted.status != CL_SUCCESS and scripted.status not in UNCERTAIN_WRITES:
+            return WriteResult(scripted.status, 0)
+        event = Event(process.stamp(), process.client_id, process.next_index(), record)
+        now = self.clock.now_ns()
+        if not self._modeoff_anywhere() and event.time < found.natural:
+            return WriteResult(CL_ERR_EVENT_TOO_LATE, 0)
+        if event.time > now + int(self.early_bound_s * NS):
+            return WriteResult(CL_ERR_EVENT_TOO_EARLY, 0)
+        keeper = self.keepers[next(self._keeper_turn) % len(self.keepers)]
+        if scripted is not None and scripted.status in UNCERTAIN_WRITES:
+            if scripted.lands_after_s is not None:
+                found.pending.append(_Pending(event, keeper, now + int(scripted.lands_after_s * NS)))
+                self._settle()
+            return WriteResult(scripted.status,
+                               event.time if scripted.status == CL_ERR_DURABILITY_UNKNOWN else 0)
+        self._store(found, event, keeper)
+        return WriteResult(CL_SUCCESS, event.time)
+
+    def _scripted_read(self, kind: str) -> int | None:
+        self.read_calls[kind] += 1
+        queue = self.read_statuses[kind]
+        return queue.popleft() if queue else None
+
+    def replay(self, client_id: int, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
+        with self._lock:
+            scripted = self._scripted_read("replay")
+            if scripted is not None:
+                return ReplayResult(scripted, [], 0, [])
+            found = self._held_by(chronicle, story, client_id)
+            if isinstance(found, int):
+                return ReplayResult(found, [], 0, [])
+            self._settle()
+            # HotRangeSplit.h:65 replayStartTime, and planReplay :111-128: the archive is read when B
+            # is above that start, or a keeper of the roster did not answer.
+            read_start = 1 if start == 0 else start
+            answering = [] if found.no_roster else self._answering()
+            keeper_missed = not found.no_roster and len(answering) < len(self.keepers)
+            archive_needed = read_start < end and (found.boundary > read_start or keeper_missed)
+            archive_failed = archive_needed and self.archive_unreadable
+            events = [] if archive_failed else [found.events[k] for k in found.archived]
+            for keeper in answering:
+                claim = self._claim(found, keeper)
+                for event in found.in_memory(keeper):
+                    if self.live_tail_read or (claim is not None and event.time < claim):
+                        events.append(event)
+            events = sorted((e for e in events if start <= e.time < end), key=Event.key)
+            complete = found.no_roster or len(answering) == len(self.keepers)
+            truncations = {}
+            if self._replay_keep:
+                keep = self._replay_keep.popleft()
+                events = events[:keep]
+                complete = False
+                truncations[self.keepers[0]] = events[-1].key() if events else (start, 0, 0, 0)
+            bound, holding = self._coverage(found, truncations)
+            status = CL_SUCCESS if complete else CL_ERR_PARTIAL_RESULT
+            complete_through = min(bound[0], end)
+            if archive_failed:
+                # QueryResponseTransferAgent.cpp:64-68. A failed read returns no archived events
+                # (ArchiveReadingAgent.cpp:96-104).
+                status = CL_ERR_PARTIAL_RESULT
+                complete_through = min(complete_through, read_start)
+                holding = [*holding, ("", "archive_unreadable")]
+            return ReplayResult(status, events, complete_through, holding)
+
+    def tail(self, client_id: int, chronicle: str, story: str, after: Position, max_events: int) -> TailResult:
+        with self._lock:
+            scripted = self._scripted_read("tail")
+            if scripted is not None:
+                return TailResult(scripted, [], after, 0, [])
+            if max_events == 0:
+                # chronolog_client.h TailStory: refused before sending
+                return TailResult(CL_ERR_INVALID_ARG, [], after, 0, [])
+            found = self._held_by(chronicle, story, client_id)
+            if isinstance(found, int):
+                return TailResult(found, [], after, 0, [])
+            self._settle()
+            limit = min(max(max_events, 1), TAIL_MAX_EVENTS)  # TailCut.h:32 tailMaxEvents
+            start = max(after.time, 1)  # PlaybackService.cpp:603 replayStartTime
+            # PlaybackService.cpp:605: each keeper serves at most `limit` sealed events after `after`
+            hot, truncations = [], {}
+            for keeper in ([] if found.no_roster else self._answering()):
+                claim = self._claim(found, keeper)
+                if claim is None:
+                    continue
+                mine = [e for e in found.in_memory(keeper) if e.key() > after.key() and e.time < claim]
+                hot.extend(mine[:limit])
+                if len(mine) > limit:
+                    truncations[keeper] = mine[limit - 1].key()
+            story_bound, holding = self._coverage(found, truncations)
+            # PlaybackService.cpp:609-610: mode off only when a rostered keeper answered MODE_OFF.
+            # An empty roster is not that case (ReplayCoverage.h:124-128). TailCut.h:138-142 then
+            # returns no events, next = after and frontier 0; otherwise cutTail keeps CL_SUCCESS.
+            if not found.no_roster and self._modeoff_anywhere():
+                return TailResult(CL_ERR_FRONTIER_UNAVAILABLE, [], after, 0, holding)
+            archive_stop, archived = None, []
+            # TailCut.h:60-75 planTailArchiveRead
+            if story_bound > after.key():
+                read_start, read_end = start, min(found.boundary, _bound_end(story_bound))
+                if read_start < read_end:
+                    if self.archive_unreadable:
+                        archive_stop = after.time
+                        holding.append(("", "archive_unreadable"))
+                    else:
+                        archive_stop, archived = self._read_archive(found, after, read_start, read_end, limit)
+            return _cut_tail(after, limit, story_bound, archive_stop, hot, archived, holding)
+
+    def _read_archive(self, story: _Story, after: Position, start: int, end: int, limit: int):
+        """Tail design 5.4 step 4: files in start order, each read whole, stopping once the events after
+        `after` reach `limit`. Returns (X, events): X is the start of the first file not read, `end` when
+        every file was read."""
+        events, count = [], 0
+        for file_start, file_end in story.files:
+            if file_end <= start or file_start >= end:
+                continue
+            if count >= limit:
+                return file_start, events
+            in_file = [story.events[k] for k in story.archived if file_start <= k[0] < file_end]
+            events.extend(in_file)
+            count += sum(1 for e in in_file if e.key() > after.key())
+        return end, events
+
+    def playback(self, client_id: int, chronicle: str, story: str, n: int) -> PlaybackResult:
+        with self._lock:
+            scripted = self._scripted_read("playback")
+            if scripted is not None:
+                return PlaybackResult(scripted, [])
+            found = self._held_by(chronicle, story, client_id)
+            if isinstance(found, int):
+                return PlaybackResult(found, [])
+            self._settle()
+            answering = self._answering()
+            if not answering:
+                return PlaybackResult(CL_ERR_QUERY_TIMED_OUT, [])
+            events = sorted((e for keeper in answering for e in found.in_memory(keeper)), key=Event.key)
+            if self.playback_window_s is not None:
+                oldest = self.clock.now_ns() - int(self.playback_window_s * NS)
+                events = [e for e in events if e.time >= oldest]
+            status = CL_SUCCESS if len(answering) == len(self.keepers) else CL_ERR_PARTIAL_RESULT
+            return PlaybackResult(status, events[-n:] if n else [])
+
+
+def _position_of(key: Key) -> Position:
+    return Position(key[0], True, key[2], key[3]) if key[1] else Position(key[0])
+
+
+def _cut_tail(after: Position, max_events: int, story_bound: Key, archive_stop: int | None, hot: list[Event],
+              archived: list[Event], holding: list[tuple[str, str]]) -> TailResult:
+    """cutTail, src/chrono-player/include/TailCut.h:128-193 (tail design 5.4 steps 5-8)."""
+    # :143 frontier is the story bound's time (an identity at time t counts as t)
+    frontier = story_bound[0]
+    start = after.key()
+    # :146-156 the delivery bound U is the lower of the story bound and the archive bound X (after's time
+    # when the read failed; applyTailCut :201-202 names the archive in holding_back)
+    delivery = story_bound
+    if archive_stop is not None:
+        delivery = min(delivery, (archive_stop, 0, 0, 0))
+    # :157-160 nothing after `after` can be delivered: no events, next = after
+    if delivery <= start:
+        return TailResult(CL_SUCCESS, [], after, frontier, holding)
+    # :162-177 events of both lists after `after` and at or below U, in event order, each once
+    merged = sorted({e.key(): e for e in hot + archived if start < e.key() <= delivery}.values(), key=Event.key)
+    if len(merged) > max_events:
+        # :179-183 cut at max_events: next is the last delivered event's identity
+        merged = merged[:max_events]
+        following = Position.after(merged[-1])
+    else:
+        # :184-190 otherwise next is U, with its identity when it has one
+        following = _position_of(delivery)
+    return TailResult(CL_SUCCESS, merged, following, frontier, holding)
+
+
+class FakeBackend(Backend):
+    """One MCP server process's backend over a FakeCluster."""
+
+    def __init__(self, cluster: FakeCluster, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.cluster = cluster
+        self.client_id = 0
+        self.host_offset_ns = 0
+        self._last_stamp = 0
+        self._next_index = 0
+
+    def describe_endpoints(self) -> str:
+        return "ofi+tcp://fake:5555/55"
+
+    def stamp(self) -> int:
+        stamp = max(self.cluster.clock.now_ns() + self.host_offset_ns, self._last_stamp + 1)
+        self._last_stamp = stamp
+        return stamp
+
+    def next_index(self) -> int:
+        index = self._next_index
+        self._next_index += 1
+        return index
+
+    def _portal_accepts(self) -> bool:
+        return self.cluster.portal_up
+
+    def _native_connect(self) -> int:
+        status, client_id = self.cluster.connect()
+        if status == CL_SUCCESS:
+            self.client_id = client_id
+        return status
+
+    def _native_disconnect(self) -> int:
+        return self.cluster.disconnect(self.client_id)
+
+    def _native_create_chronicle(self, chronicle: str) -> int:
+        return self.cluster.create_chronicle(chronicle)
+
+    def _native_show_stories(self, chronicle: str) -> tuple[int, list[str]]:
+        return self.cluster.show_stories(chronicle)
+
+    def _native_acquire(self, chronicle: str, story: str) -> tuple[int, Any]:
+        status = self.cluster.acquire(chronicle, story, self.client_id)
+        return status, ((chronicle, story) if status == CL_SUCCESS else None)
+
+    def _native_release(self, chronicle: str, story: str) -> int:
+        return self.cluster.release(chronicle, story, self.client_id)
+
+    def _native_write(self, handle: Any, record: str | bytes, durability: str, timeout_ms: int,
+                      attempts: int) -> WriteResult:
+        data = record.encode("utf-8") if isinstance(record, str) else bytes(record)
+        return self.cluster.write(self, handle[0], handle[1], data, durability)
+
+    def _native_replay(self, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
+        return self.cluster.replay(self.client_id, chronicle, story, start, end)
+
+    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int) -> TailResult:
+        return self.cluster.tail(self.client_id, chronicle, story, position, max_events)
+
+    def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
+        return self.cluster.playback(self.client_id, handle[0], handle[1], n)
