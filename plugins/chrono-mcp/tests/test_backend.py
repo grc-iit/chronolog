@@ -1532,3 +1532,93 @@ def test_explicit_backend_and_story_states_are_observable_at_gates():
         assert backend.story_state("c", "s") == "none"
 
     run(_guarded(cluster, scenario()))
+
+
+def test_release_hold_retries_uncertain_release_without_reacquiring():
+    cluster = FakeCluster()
+    backend = FakeBackend(cluster)
+
+    async def scenario():
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        res = await backend.acquire_hold("c", "s")
+        assert res.status == CL_SUCCESS and res.token > 0
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        assert await backend.release_hold("c", "s", res.token) == CL_ERR_RPC_CAPACITY
+        assert backend.story_state("c", "s") == "uncertain"
+        assert cluster.holders("c", "s") == {backend.client_id}
+        acquires_before = cluster.acquires
+        assert await backend.release_hold("c", "s", res.token) == CL_SUCCESS
+        assert cluster.acquires == acquires_before
+        assert backend.story_state("c", "s") == "none"
+        assert cluster.holders("c", "s") == set()
+
+    run(scenario())
+
+
+def test_stale_release_hold_does_not_release_newer_acquisition_or_uncertainty():
+    cluster = FakeCluster()
+    backend = FakeBackend(cluster)
+
+    async def scenario():
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        first = await backend.acquire_hold("c", "s")
+        assert first.status == CL_SUCCESS
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        assert await backend.release_hold("c", "s", first.token) == CL_ERR_RPC_CAPACITY
+        assert backend.story_state("c", "s") == "uncertain"
+
+        second = await backend.acquire_hold("c", "s")
+        assert second.status == CL_SUCCESS and second.token != first.token
+        assert backend.held() == {("c", "s"): 1}
+        releases_before = cluster.releases
+        assert await backend.release_hold("c", "s", first.token) == CL_ERR_NOT_ACQUIRED
+        assert cluster.releases == releases_before
+        assert backend.held() == {("c", "s"): 1}
+        assert cluster.holders("c", "s") == {backend.client_id}
+
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        assert await backend.release_hold("c", "s", second.token) == CL_ERR_RPC_CAPACITY
+        assert backend.story_state("c", "s") == "uncertain"
+        releases_before = cluster.releases
+        assert await backend.release_hold("c", "s", first.token) == CL_ERR_NOT_ACQUIRED
+        assert cluster.releases == releases_before
+        assert backend.story_state("c", "s") == "uncertain"
+
+        assert await backend.release_hold("c", "s", second.token) == CL_SUCCESS
+        assert backend.story_state("c", "s") == "none"
+        assert cluster.holders("c", "s") == set()
+
+    run(scenario())
+
+
+def test_release_hold_is_idempotent_among_shared_holders():
+    cluster = FakeCluster()
+    backend = FakeBackend(cluster)
+
+    async def scenario():
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        first = await backend.acquire_hold("c", "s")
+        second = await backend.acquire_hold("c", "s")
+        assert first.status == CL_SUCCESS and second.status == CL_SUCCESS
+        assert first.token != second.token
+        assert backend.held() == {("c", "s"): 2}
+        assert await backend.release_hold("c", "s", first.token) == CL_SUCCESS
+        assert backend.held() == {("c", "s"): 1}
+        assert await backend.release_hold("c", "s", first.token) == CL_ERR_NOT_ACQUIRED
+        assert backend.held() == {("c", "s"): 1}
+        assert cluster.releases == 0
+        assert backend.release_hold_sync("c", "s", second.token) == CL_SUCCESS
+        assert backend.held() == {}
+        assert cluster.releases == 1
+
+    run(scenario())
+
+
+def test_release_hold_rejects_invalid_tokens():
+    cluster = FakeCluster()
+    backend = FakeBackend(cluster)
+    for bad in (0, -1, True, "1", None):
+        with pytest.raises(ValueError):
+            run(backend.release_hold("c", "s", bad))
+        with pytest.raises(ValueError):
+            backend.release_hold_sync("c", "s", bad)

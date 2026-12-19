@@ -896,3 +896,42 @@ def test_frontier_seen_at_does_not_move_backward(tmp_path):
         assert state.frontier("notes") == {"value": 2000, "seen_at": 50}
     finally:
         state.close()
+
+
+def test_fsync_syncs_existing_state_without_adding_records(tmp_path, monkeypatch):
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=1)
+        before_bytes = state.path.read_bytes()
+        before_ino = os.lstat(state.path).st_ino
+        synced_kinds = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd):
+            mode = os.fstat(fd).st_mode
+            synced_kinds.append("dir" if stat.S_ISDIR(mode) else "file")
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", spy_fsync)
+        state.fsync()
+        assert synced_kinds == ["file", "dir"]
+        assert state.path.read_bytes() == before_bytes
+        assert os.lstat(state.path).st_ino == before_ino
+    finally:
+        state.close()
+
+
+def test_fsync_persists_in_memory_frontier_seen_at_and_refuses_read_only(tmp_path):
+    holder = State.open("agent", home=tmp_path)
+    reader = State.open("agent", home=tmp_path)
+    try:
+        holder.set_frontier("notes", 1000, seen_at=50)
+        holder.set_frontier("notes", 1000, seen_at=99)
+        assert reader.frontier("notes") == {"value": 1000, "seen_at": 50}
+        holder.fsync()
+        assert reader.frontier("notes") == {"value": 1000, "seen_at": 99}
+        with pytest.raises(StateError):
+            reader.fsync()
+    finally:
+        reader.close()
+        holder.close()

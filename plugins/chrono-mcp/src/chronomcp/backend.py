@@ -142,7 +142,8 @@ CONNECTED = BackendState.CONNECTED.value
 CLOSED = BackendState.CLOSED.value
 
 # ReleaseStory statuses that prove the visor no longer holds the story for this client.
-_RELEASE_SETTLED_STATUSES = frozenset({CL_SUCCESS, CL_ERR_NOT_ACQUIRED, CL_ERR_NOT_EXIST})
+RELEASE_SETTLED_STATUSES = frozenset({CL_SUCCESS, CL_ERR_NOT_ACQUIRED, CL_ERR_NOT_EXIST})
+_RELEASE_SETTLED_STATUSES = RELEASE_SETTLED_STATUSES
 # Connect outcomes that may leave a live native connection requiring Disconnect on close().
 _CONNECT_MAY_HAVE_CONNECTED = frozenset({CL_SUCCESS, CL_ERR_OUTCOME_UNCONFIRMED})
 
@@ -231,6 +232,13 @@ class Position(NamedTuple):
         _require_uint(self.client_id, _U64_MAX, "client_id")
         _require_uint(self.index, _U32_MAX, "index")
         return self
+
+
+class AcquireResult(NamedTuple):
+    """Status and unique hold token (> 0 on CL_SUCCESS, 0 otherwise) from ``acquire_hold``."""
+
+    status: int
+    token: int
 
 
 class WriteResult(NamedTuple):
@@ -424,16 +432,17 @@ class _StoryEntry:
 
     Invariants:
     - HELD always carries a non-None native handle, a positive acquisition token identifying the
-      AcquireStory that produced it, and confirmed_count + len(pending_tokens) >= 1.
+      AcquireStory that produced it, and len(confirmed_tokens) + len(pending_tokens) >= 1 with
+      disjoint confirmed and pending hold token sets.
     - ACQUIRING, UNCERTAIN and RELEASING never carry a usable handle and always carry a positive
       ownership token.
     - NONE is represented by absence of the key from Backend._stories.
     """
 
-    __slots__ = ("state", "handle", "token", "confirmed_count", "pending_tokens")
+    __slots__ = ("state", "handle", "token", "confirmed_tokens", "pending_tokens")
 
     def __init__(self, state: StoryState, *, handle: Any = None, token: int = 0,
-                 confirmed_count: int = 0, pending_tokens: Iterable[int] = ()):
+                 confirmed_tokens: Iterable[int] = (), pending_tokens: Iterable[int] = ()):
         if state is StoryState.NONE:
             raise AssertionError("NONE is represented by removing the story entry")
         if token <= 0:
@@ -441,25 +450,30 @@ class _StoryEntry:
         if state is StoryState.HELD:
             if handle is None:
                 raise AssertionError("HELD requires a non-None native handle")
+            confirmed = set(confirmed_tokens)
             pending = set(pending_tokens)
-            if confirmed_count < 0 or confirmed_count + len(pending) < 1:
-                raise AssertionError("HELD requires at least one holder")
+            if len(confirmed) + len(pending) < 1 or not confirmed.isdisjoint(pending):
+                raise AssertionError("HELD requires at least one unique holder")
             self.token = token
             self.handle = handle
-            self.confirmed_count = confirmed_count
+            self.confirmed_tokens = confirmed
             self.pending_tokens = pending
         else:
             if handle is not None:
                 raise AssertionError(f"{state.value} cannot hold a native handle")
             self.token = token
             self.handle = None
-            self.confirmed_count = 0
+            self.confirmed_tokens = set()
             self.pending_tokens = set()
         self.state = state
 
     @property
+    def confirmed_count(self) -> int:
+        return len(self.confirmed_tokens) if self.state is StoryState.HELD else 0
+
+    @property
     def total_holds(self) -> int:
-        return self.confirmed_count + len(self.pending_tokens) if self.state is StoryState.HELD else 0
+        return (len(self.confirmed_tokens) + len(self.pending_tokens)) if self.state is StoryState.HELD else 0
 
 
 class Backend:
@@ -749,13 +763,20 @@ class Backend:
                     self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=token)
         return status
 
-    async def acquire(self, chronicle: str, story: str) -> int:
-        """Acquire the story, or count one more holder of it. Every context acquires its story, including read_only.
+    async def acquire_hold(self, chronicle: str, story: str, *,
+                           on_orphan: Callable[[str, str, int], None] | None = None,
+                           on_orphan_settled: Callable[[int], None] | None = None) -> AcquireResult:
+        """Acquire the story, or count one more holder of it, returning ``(status, hold_token)``.
 
-        Each acquire gets a unique ownership token. If the caller is cancelled, the acquisition is not
-        kept: a worker that has not started skips it, one inside a native call undoes it under the
-        metadata lock, and a finished worker is undone by a cleanup thread that checks its token so
-        it can never touch a newer holder or a newer unconfirmed acquire."""
+        Every context acquires, including read_only. Each acquire gets a unique ownership token that
+        ``release_hold`` uses so releasing or retrying one hold can never affect another holder, a
+        newer acquisition, or another token's unsettled release. If the caller is cancelled, the
+        acquisition is not kept: a worker that has not started skips it, one inside a native call
+        undoes it under the metadata lock, and a finished worker is undone by a cleanup thread that
+        checks its token so it can never touch a newer holder or a newer unconfirmed acquire.
+        When ``on_orphan`` is supplied, a finished-worker cancel registers the token before
+        starting the undo thread so the caller retains an orphan record even if ``Thread.start()``
+        fails; ``on_orphan_settled`` is called once the undo settles the token."""
         _require_names(chronicle, story)
         await self.connect()
         with self._state_lock:
@@ -771,14 +792,27 @@ class Backend:
                 attempt.cancelled = True
                 spawn_undo = attempt.finished and attempt.needs_cleanup
             if spawn_undo:
-                threading.Thread(target=self._undo_acquire, args=(chronicle, story, attempt.token),
-                                 daemon=False).start()
+                if on_orphan is not None:
+                    on_orphan(chronicle, story, attempt.token)
+                try:
+                    threading.Thread(
+                        target=self._undo_acquire,
+                        args=(chronicle, story, attempt.token, on_orphan_settled),
+                        daemon=False,
+                    ).start()
+                except BaseException:
+                    if on_orphan is None:
+                        raise
             raise
         return self._claim_acquire(chronicle, story, attempt, status)
 
-    def _claim_acquire(self, chronicle: str, story: str, attempt: _AcquireAttempt, status: int) -> int:
+    async def acquire(self, chronicle: str, story: str) -> int:
+        """Acquire the story, or count one more holder of it. Every context acquires."""
+        return (await self.acquire_hold(chronicle, story)).status
+
+    def _claim_acquire(self, chronicle: str, story: str, attempt: _AcquireAttempt, status: int) -> AcquireResult:
         if status != CL_SUCCESS:
-            return status
+            return AcquireResult(status, 0)
         key = (chronicle, story)
         with self._state_lock:
             self._require_connected_locked()
@@ -786,37 +820,41 @@ class Backend:
             if entry is None or entry.state is not StoryState.HELD or attempt.token not in entry.pending_tokens:
                 raise AssertionError(f"expected HELD with pending token {attempt.token} for {key}")
             entry.pending_tokens.remove(attempt.token)
-            entry.confirmed_count += 1
-        return CL_SUCCESS
+            entry.confirmed_tokens.add(attempt.token)
+        return AcquireResult(CL_SUCCESS, attempt.token)
 
-    def _undo_acquire(self, chronicle: str, story: str, token: int) -> None:
+    def _undo_acquire(self, chronicle: str, story: str, token: int,
+                      on_settled: Callable[[int], None] | None = None) -> None:
         try:
-            self._metadata_call(self._undo_acquire_sync, chronicle, story, token)
+            settled = self._metadata_call(self._undo_acquire_sync, chronicle, story, token)
         except BackendUnbound:
-            pass
+            return
+        if settled and on_settled is not None:
+            on_settled(token)
 
-    def _undo_acquire_sync(self, chronicle: str, story: str, token: int) -> None:
+    def _undo_acquire_sync(self, chronicle: str, story: str, token: int) -> bool:
         """Undo a cancelled acquire identified by `token` (caller holds `_metadata`). Never touches a
-        story whose current state does not carry `token`."""
+        story whose current state does not carry `token`. Returns True when `token` is settled."""
         key = (chronicle, story)
         with self._state_lock:
             entry = self._stories.get(key)
             if entry is None:
-                return
+                return True
             if entry.state is StoryState.HELD:
                 if token not in entry.pending_tokens:
-                    return
+                    return True
                 entry.pending_tokens.remove(token)
                 if entry.total_holds > 0:
-                    return
+                    return True
                 self._stories[key] = _StoryEntry(StoryState.RELEASING, token=token)
             elif entry.state is StoryState.UNCERTAIN:
                 if entry.token != token:
-                    return
+                    return True
                 self._stories[key] = _StoryEntry(StoryState.RELEASING, token=token)
             else:
-                return
-        self._run_release_under_metadata(chronicle, story, token)
+                return True
+        status = self._run_release_under_metadata(chronicle, story, token)
+        return status in _RELEASE_SETTLED_STATUSES
 
     def _acquire_sync(self, chronicle: str, story: str, attempt: _AcquireAttempt | None = None) -> int:
         key = (chronicle, story)
@@ -916,20 +954,61 @@ class Backend:
         """Drop one holder; the last one releases the story."""
         _require_names(chronicle, story)
         await self.connect()
-        return await asyncio.to_thread(self._metadata_call, self._release_sync, chronicle, story)
+        return await asyncio.to_thread(self._metadata_call, self._release_sync, chronicle, story, None)
 
-    def _release_sync(self, chronicle: str, story: str) -> int:
+    async def release_hold(self, chronicle: str, story: str, token: int) -> int:
+        """Drop or settle only the hold identified by ``token``.
+
+        Acts on ``token`` in ``HELD.confirmed_tokens`` (sending ReleaseStory only when it is the
+        last hold) or retries ``ReleaseStory`` on ``UNCERTAIN(token)``. When ``token`` is no longer
+        present (already released or cleaned up before a newer acquisition), returns
+        ``CL_ERR_NOT_ACQUIRED`` with no native call and leaves any newer holder untouched.
+        """
+        _require_names(chronicle, story)
+        _require_positive_token(token)
+        await self.connect()
+        return await asyncio.to_thread(self._metadata_call, self._release_sync, chronicle, story, token)
+
+    def release_hold_sync(self, chronicle: str, story: str, token: int) -> int:
+        """Synchronous counterpart of ``release_hold`` for worker-thread callers."""
+        _require_names(chronicle, story)
+        _require_positive_token(token)
+        return self._metadata_call(self._release_sync, chronicle, story, token)
+
+    def _release_sync(self, chronicle: str, story: str, token: int | None = None) -> int:
         key = (chronicle, story)
         with self._state_lock:
             self._require_connected_locked()
             entry = self._stories.get(key)
-            if entry is None or entry.state is not StoryState.HELD or entry.confirmed_count == 0:
-                return CL_ERR_NOT_ACQUIRED
-            entry.confirmed_count -= 1
-            if entry.total_holds > 0:
-                return CL_SUCCESS
-            rel_token = self._next_token_locked()
-            self._stories[key] = _StoryEntry(StoryState.RELEASING, token=rel_token)
+            if token is None:
+                if entry is None or entry.state is not StoryState.HELD or not entry.confirmed_tokens:
+                    return CL_ERR_NOT_ACQUIRED
+                entry.confirmed_tokens.pop()
+                if entry.total_holds > 0:
+                    return CL_SUCCESS
+                rel_token = self._next_token_locked()
+                self._stories[key] = _StoryEntry(StoryState.RELEASING, token=rel_token)
+            else:
+                if entry is None:
+                    return CL_ERR_NOT_ACQUIRED
+                if entry.state is StoryState.HELD:
+                    if token in entry.confirmed_tokens:
+                        entry.confirmed_tokens.remove(token)
+                    elif token in entry.pending_tokens:
+                        entry.pending_tokens.remove(token)
+                    else:
+                        return CL_ERR_NOT_ACQUIRED
+                    if entry.total_holds > 0:
+                        return CL_SUCCESS
+                    rel_token = token
+                    self._stories[key] = _StoryEntry(StoryState.RELEASING, token=rel_token)
+                elif entry.state is StoryState.UNCERTAIN:
+                    if entry.token != token:
+                        return CL_ERR_NOT_ACQUIRED
+                    rel_token = token
+                    self._stories[key] = _StoryEntry(StoryState.RELEASING, token=rel_token)
+                else:
+                    raise AssertionError(f"unexpected story state {entry.state} under metadata lock for {key}")
         return self._run_release_under_metadata(chronicle, story, rel_token)
 
     # data
@@ -1052,6 +1131,12 @@ def _require_names(*names: str) -> None:
     for name in names:
         if not isinstance(name, str) or not name:
             raise ValueError("chronicle and story names must be non-empty strings")
+
+
+def _require_positive_token(token: Any) -> int:
+    if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
+        raise ValueError("hold token must be a positive integer")
+    return token
 
 
 # The real backend

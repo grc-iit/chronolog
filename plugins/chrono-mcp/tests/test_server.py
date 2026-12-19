@@ -1,113 +1,1584 @@
-"""Tests for Chronolog MCP server configuration and FastMCP 3.0 features."""
+"""Server skeleton: open, close, list, and status on the fake backend."""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import errno
+import importlib.util
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
 
 import pytest
 
-try:
-    from chronomcp.server import (
-        mcp,
-        start_chronolog,
-        record_interaction,
-        stop_chronolog,
-        retrieve_interaction,
-        chronolog_status,
-        logging_workflow,
+from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED, CL_ERR_RPC_CAPACITY
+from chronomcp.state import State
+from chronomcp.tokens import decode_ref, encode_ref
+from tests.fake_backend import FakeBackend, FakeCluster
+
+PLUGIN = pathlib.Path(__file__).resolve().parents[1]
+LABEL_NOTE = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+
+
+class Clock:
+    def __init__(self, now: float = 0.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _loads(raw: str) -> dict:
+    body = json.loads(raw)
+    assert list(body)[:4] == ["verdict", "answer_complete", "has_more", "next_cursor"]
+    assert body["answer_complete"] is True
+    assert body["has_more"] is False
+    assert body["next_cursor"] is None
+    return body
+
+
+def _holders(cluster: FakeCluster, chronicle: str, story: str) -> set[int]:
+    try:
+        return cluster.holders(chronicle, story)
+    except KeyError:
+        return set()
+
+
+def _make(tmp_path, *, portal_up=True, identity="writer-a", chronicle="chronolog", idle_close_s=0.0,
+          clock=None):
+    cluster = FakeCluster(portal_up=portal_up)
+    backend = FakeBackend(cluster)
+    from chronomcp.server import ChronologApp
+
+    app = ChronologApp(
+        backend,
+        identity=identity,
+        chronicle=chronicle,
+        home=tmp_path,
+        idle_close_s=idle_close_s,
+        monotonic=clock,
+        work_dir=str(tmp_path / "work"),
     )
-    from fastmcp.prompts import Message
+    return cluster, backend, app
 
-    HAS_DEPENDENCIES = True
-except ImportError:
-    HAS_DEPENDENCIES = False
 
-pytestmark = pytest.mark.skipif(
-    not HAS_DEPENDENCIES,
-    reason="ChronoLog system dependencies not available",
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_constructing_the_server_does_not_connect(tmp_path):
+    cluster, backend, _app = _make(tmp_path, portal_up=False)
+    assert cluster.connects == 0
+    assert backend.state == "unbound"
+
+
+def test_unbound_tools_name_the_verdict_without_a_stack(tmp_path):
+    cluster, _backend, app = _make(tmp_path, portal_up=False)
+
+    async def scenario():
+        listed = _loads(await app.context_list())
+        opened = _loads(await app.context_open(name="notes", create=True))
+        status = _loads(await app.context_status())
+        return listed, opened, status
+
+    listed, opened, status = _run(scenario())
+    for body in (listed, opened, status):
+        assert body["verdict"] == "unbound"
+        assert "instance_control" in body["message"]
+        assert "deploy_local.sh" in body["message"]
+    assert cluster.acquires == 0
+    assert _holders(cluster, "chronolog", "notes") == set()
+
+
+def test_writable_open_without_identity_refuses_and_reads_still_open(tmp_path):
+    cluster, backend, app = _make(tmp_path, identity=None)
+
+    async def scenario():
+        refused = _loads(await app.context_open(name="notes", create=True))
+        opened = _loads(await app.context_open(name="notes", create=True, access="read_only"))
+        status = _loads(await app.context_status())
+        return refused, opened, status
+
+    refused, opened, status = _run(scenario())
+    assert "--identity" in refused["verdict"]
+    assert refused["session_handle"] is None
+    assert cluster.acquires == 1
+    assert opened["verdict"] == "open"
+    assert opened["access"] == "read_only"
+    assert opened["session_handle"]
+    assert _holders(cluster, "chronolog", "notes") == {backend.client_id}
+    assert status["identity"] is None
+    assert status["state_path"] is None
+    guard = _run(app.require_writable(opened["session_handle"]))
+    assert guard is not None
+    assert "read_only" in _loads(guard)["verdict"]
+
+
+def test_open_acquires_reports_unresolved_ids_and_lists_ref_tokens(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
+
+    async def scenario():
+        opened = _loads(await app.context_open(name="notes", agent="self", create=True))
+        again = _loads(await app.context_open(name="notes", agent="self", create=True))
+        listed = _loads(await app.context_list())
+        status = _loads(await app.context_status(session_handle=opened["session_handle"]))
+        return opened, again, listed, status
+
+    opened, again, listed, status = _run(scenario())
+    assert opened["verdict"] == "open"
+    assert opened["access"] == "read_write"
+    assert opened["agent"] == "self"
+    assert opened["chronicle"] == "chronolog"
+    assert opened["story"] == "notes"
+    assert opened["unresolved_operation_ids"] == ["op-1"]
+    assert opened["permanently_unknown_operation_ids"] == []
+    assert decode_ref(opened["ref_token"]) == decode_ref(encode_ref("chronolog", "notes"))
+    assert again["session_handle"] == opened["session_handle"]
+    assert backend.held()[("chronolog", "notes")] == 1
+    assert listed["verdict"] == "ok"
+    assert listed["chronicle"] == "chronolog"
+    assert listed["stories"] == [{
+        "name": "notes",
+        "ref_token": opened["ref_token"],
+    }]
+    assert cluster.acquires == 1
+    assert status["verdict"] == "ok"
+    assert status["endpoints"]
+    assert status["state_path"] == str(app.state.path)
+    assert status["work_dir"] == str(tmp_path / "work")
+    assert status["sessions"][0]["session_handle"] == opened["session_handle"]
+    assert status["sessions"][0]["unresolved_operation_ids"] == ["op-1"]
+    assert status["sessions"][0]["state"] == "open"
+    assert _run(app.require_writable(opened["session_handle"])) is None
+
+
+def test_create_false_does_not_acquire_a_missing_story(tmp_path):
+    cluster, _backend, app = _make(tmp_path)
+    body = _loads(_run(app.context_open(name="notes", create=False)))
+    assert body["verdict"] == "not_found"
+    assert "notes" in body["message"]
+    assert body["session_handle"] is None
+    assert cluster.acquires == 0
+
+
+def test_labels_are_refused_before_any_connection(tmp_path):
+    cluster, _backend, app = _make(tmp_path)
+    samples = ["", " has-space", "-leading", "_leading", ".hidden", "a" * 65, "café", "a/b"]
+
+    async def scenario():
+        bodies = []
+        for label in samples:
+            bodies.append(_loads(await app.context_open(name="notes", agent=label, create=True)))
+            bodies.append(_loads(await app.context_open(name=label, create=True)))
+            bodies.append(_loads(await app.context_list(chronicle=label)))
+        bodies.append(_loads(await app.context_open(ref_token="not-a-token", create=True)))
+        ref = encode_ref("chronolog", "notes")
+        bodies.append(_loads(await app.context_open(name="other", ref_token=ref, create=True)))
+        return bodies
+
+    for body in _run(scenario()):
+        assert body["verdict"] == "invalid_argument"
+        assert LABEL_NOTE in body["message"] or "token" in body["message"] or "name" in body["message"]
+        assert body["session_handle"] is None
+    assert cluster.connects == 0
+    assert cluster.acquires == 0
+
+
+def test_ref_token_opens_the_named_chronicle(tmp_path):
+    _cluster, backend, app = _make(tmp_path)
+    ref = encode_ref("other", "notes")
+    body = _loads(_run(app.context_open(ref_token=ref, create=True, access="read_only")))
+    assert body["verdict"] == "open"
+    assert body["chronicle"] == "other"
+    assert body["story"] == "notes"
+    assert decode_ref(body["ref_token"], expected_chronicle="other", expected_story="notes")
+    assert backend.held()[("other", "notes")] == 1
+
+
+def test_close_drops_one_hold_and_a_second_close_is_refused(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        writable = _loads(await app.context_open(name="notes", create=True))
+        reading = _loads(await app.context_open(name="notes", create=True, access="read_only"))
+        closed_read = _loads(await app.context_close(reading["session_handle"]))
+        still = backend.held().get(("chronolog", "notes"), 0)
+        visor = _holders(cluster, "chronolog", "notes")
+        closed = _loads(await app.context_close(writable["session_handle"]))
+        again = _loads(await app.context_close(writable["session_handle"]))
+        status = _loads(await app.context_status(session_handle=writable["session_handle"]))
+        return still, visor, closed_read, closed, again, status
+
+    still, visor, closed_read, closed, again, status = _run(scenario())
+    assert closed_read["verdict"] == "closed"
+    assert still == 1
+    assert visor == {backend.client_id}
+    assert closed["verdict"] == "closed"
+    assert backend.held() == {}
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert cluster.disconnects == 0
+    assert again["verdict"] == "invalid_argument"
+    assert status["sessions"][0]["state"] == "closed"
+
+
+def test_status_filters_by_agent(tmp_path):
+    _cluster, _backend, app = _make(tmp_path)
+    app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
+
+    async def scenario():
+        own = _loads(await app.context_open(name="notes", agent="self", create=True))
+        other = _loads(await app.context_open(name="notes", agent="other", create=True, access="read_only"))
+        filtered = _loads(await app.context_status(agent="other"))
+        missing = _loads(await app.context_status(session_handle="h-missing"))
+        return own, other, filtered, missing
+
+    own, other, filtered, missing = _run(scenario())
+    assert [item["session_handle"] for item in filtered["sessions"]] == [other["session_handle"]]
+    assert own["unresolved_operation_ids"] == ["op-1"]
+    assert other["unresolved_operation_ids"] == []
+    assert missing["verdict"] == "invalid_argument"
+
+
+def test_resume_and_checkpoint_restore_processed_positions(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.state.save_checkpoint(
+        [{"agent": "self", "story": "chronolog/other", "position": {"at": 4}}],
+        "checkpoint-other",
+    )
+    app.state.save_checkpoint(
+        [{"agent": "reader", "story": "chronolog/notes", "position": {"at": 5}}],
+        "checkpoint-notes",
+    )
+    # save_checkpoint also stores that position as the context's processed value.
+    app.state.set_processed("self", "chronolog/notes", {"at": 9})
+
+    async def scenario():
+        plain = _loads(await app.context_open(name="notes", agent="plain", create=True))
+        resumed = _loads(await app.context_open(name="notes", agent="self", create=True, resume=True))
+        named = _loads(await app.context_open(
+            name="notes", agent="reader", create=True, access="read_only", checkpoint_id="checkpoint-notes"))
+        missing = _loads(await app.context_open(name="notes", agent="missing", checkpoint_id="missing", create=True))
+        wrong = _loads(await app.context_open(name="notes", agent="reader2", checkpoint_id="checkpoint-other",
+                                              create=True, access="read_only"))
+        return plain, resumed, named, missing, wrong
+
+    plain, resumed, named, missing, wrong = _run(scenario())
+    assert plain["processed"] is None
+    assert resumed["verdict"] == "open"
+    assert resumed["processed"] == {"at": 9}
+    assert named["processed"] == {"at": 5}
+    assert missing["verdict"] == "not_found"
+    assert "checkpoint" in missing["message"]
+    assert wrong["verdict"] == "not_found"
+    # A story already held is counted locally; the visor is acquired once.
+    assert cluster.acquires == 1
+    assert backend.held()[("chronolog", "notes")] == 3
+
+
+def test_resume_without_identity_is_refused(tmp_path):
+    cluster, _backend, app = _make(tmp_path, identity=None)
+    body = _loads(_run(app.context_open(name="notes", create=True, access="read_only", resume=True)))
+    assert "--identity" in body["verdict"]
+    assert body["session_handle"] is None
+    assert cluster.acquires == 0
+
+
+def test_writable_open_reports_a_read_only_state_lock(tmp_path):
+    holder = State.open("writer-a", home=tmp_path)
+    try:
+        cluster, _backend, app = _make(tmp_path)
+        assert app.state.writable is False
+        body = _loads(_run(app.context_open(name="notes", create=True)))
+        assert "read-only" in body["verdict"]
+        assert str(holder.holder_pid or os.getpid()) in body["verdict"]
+        assert body["session_handle"] is None
+        assert cluster.acquires == 0
+        reading = _loads(_run(app.context_open(name="notes", create=True, access="read_only")))
+        assert reading["verdict"] == "open"
+        assert cluster.acquires == 1
+    finally:
+        holder.close()
+
+
+def test_idle_close_releases_both_access_modes(tmp_path):
+    clock = Clock()
+    cluster, backend, app = _make(tmp_path, idle_close_s=10, clock=clock)
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        await app.context_open(name="other", create=True, access="read_only")
+        clock.now = 10
+        await app.close_idle()
+        held_at_limit = dict(backend.held())
+        clock.now = 10.1
+        await app.close_idle()
+        return held_at_limit
+
+    held_at_limit = _run(scenario())
+    assert held_at_limit == {("chronolog", "notes"): 1, ("chronolog", "other"): 1}
+    assert backend.held() == {}
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert _holders(cluster, "chronolog", "other") == set()
+    assert cluster.disconnects == 0
+    assert backend.state == "connected"
+
+
+def test_status_refreshes_the_idle_timer(tmp_path):
+    clock = Clock()
+    _cluster, backend, app = _make(tmp_path, idle_close_s=10, clock=clock)
+
+    async def scenario():
+        opened = _loads(await app.context_open(name="notes", create=True))
+        clock.now = 10
+        await app.context_status(session_handle=opened["session_handle"])
+        clock.now = 20
+        await app.close_idle()
+        still = backend.held().get(("chronolog", "notes"), 0)
+        clock.now = 20.1
+        await app.close_idle()
+        return still
+
+    assert _run(scenario()) == 1
+    assert backend.held() == {}
+
+
+def test_idle_close_zero_disables_expiry(tmp_path):
+    clock = Clock()
+    _cluster, backend, app = _make(tmp_path, idle_close_s=0, clock=clock)
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        clock.now = 10_000
+        await app.close_idle()
+
+    _run(scenario())
+    assert backend.held()[("chronolog", "notes")] == 1
+
+
+def test_close_reports_a_refused_release_and_a_later_close_settles(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        opened = _loads(await app.context_open(name="notes", create=True))
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        refused = _loads(await app.context_close(opened["session_handle"]))
+        held_after_refusal = _holders(cluster, "chronolog", "notes")
+        still = _loads(await app.context_status(session_handle=opened["session_handle"]))
+        settled = _loads(await app.context_close(opened["session_handle"]))
+        again = _loads(await app.context_close(opened["session_handle"]))
+        return opened, refused, held_after_refusal, still, settled, again
+
+    opened, refused, held_after_refusal, still, settled, again = _run(scenario())
+    assert refused["verdict"] == "unavailable"
+    assert refused["session_handle"] is None
+    assert held_after_refusal == {backend.client_id}
+    assert still["sessions"][0]["state"] == "open"
+    assert settled["verdict"] == "closed"
+    assert settled["session_handle"] == opened["session_handle"]
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert again["verdict"] == "invalid_argument"
+
+
+def test_cancelled_close_does_not_strand_the_hold(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        opened = _loads(await app.context_open(name="notes", create=True))
+        cluster.gate_metadata()
+        task = asyncio.create_task(app.context_close(opened["session_handle"]))
+        deadline = time.monotonic() + 5
+        while cluster.metadata_waiting == 0:
+            if time.monotonic() > deadline:
+                raise AssertionError("close did not reach the metadata gate")
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        mid = _loads(await app.context_status(session_handle=opened["session_handle"]))
+        releases_while_queued = cluster.releases
+        cluster.open_metadata()
+        deadline = time.monotonic() + 5
+        final = mid
+        while time.monotonic() < deadline:
+            final = _loads(await app.context_status(session_handle=opened["session_handle"]))
+            if final["sessions"][0]["state"] == "closed" and cluster.releases >= 1:
+                break
+            await asyncio.sleep(0.02)
+        return mid, releases_while_queued, final
+
+    mid, releases_while_queued, final = _run(scenario())
+    assert mid["sessions"][0]["state"] == "open"
+    assert releases_while_queued == 0
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert final["sessions"][0]["state"] == "closed"
+    assert backend.held() == {}
+
+
+def test_shutdown_retries_a_failed_disconnect(tmp_path, capsys):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        cluster.disconnect_statuses.append(CL_ERR_DEADLINE_EXCEEDED)
+        await app.shutdown()
+        after_first = (cluster.disconnects, backend.teardown_settled, _holders(cluster, "chronolog", "notes"))
+        await app.shutdown()
+        after_second = (cluster.disconnects, backend.teardown_settled, _holders(cluster, "chronolog", "notes"))
+        return after_first, after_second
+
+    after_first, after_second = _run(scenario())
+    assert after_first == (2, True, set())
+    assert after_second == (2, True, set())
+    assert capsys.readouterr().err == ""
+    reopened = State.open("writer-a", home=tmp_path)
+    try:
+        assert reopened.writable is True
+    finally:
+        reopened.close()
+
+
+def test_recovery_lookups_are_scoped_to_chronicle_and_story(tmp_path):
+    _cluster, _backend, app = _make(tmp_path)
+    app.state.record_unknown("self", "notes", "op-shared", "digest", 0)
+    app.state.record_unknown("self", "chronolog/notes", "op-chronolog", "digest", 0)
+    app.state.record_unknown("self", "other/notes", "op-other", "digest", 0)
+    app.state.save_checkpoint(
+        [{"agent": "self", "story": "notes", "position": {"at": 3}}],
+        "checkpoint-plain",
+    )
+    app.state.save_checkpoint(
+        [{"agent": "keeper", "story": "chronolog/notes", "position": {"at": 1}}],
+        "checkpoint-chronolog",
+    )
+    app.state.set_processed("self", "chronolog/notes", {"at": 1})
+    app.state.set_processed("self", "other/notes", {"at": 2})
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", agent="self", create=True, resume=True))
+        second = _loads(await app.context_open(
+            ref_token=encode_ref("other", "notes"), agent="self", create=True, access="read_only", resume=True))
+        plain = _loads(await app.context_open(
+            ref_token=encode_ref("other", "notes"), agent="reader", create=True, access="read_only",
+            checkpoint_id="checkpoint-plain"))
+        named = _loads(await app.context_open(
+            name="notes", agent="keeper", create=True, access="read_only", checkpoint_id="checkpoint-chronolog"))
+        stolen = _loads(await app.context_open(
+            ref_token=encode_ref("other", "notes"), agent="reader3", create=True, access="read_only",
+            checkpoint_id="checkpoint-chronolog"))
+        return first, second, plain, named, stolen
+
+    first, second, plain, named, stolen = _run(scenario())
+    assert first["unresolved_operation_ids"] == ["op-chronolog"]
+    assert first["processed"] == {"at": 1}
+    assert second["unresolved_operation_ids"] == ["op-other"]
+    assert second["processed"] == {"at": 2}
+    assert plain["verdict"] == "not_found"
+    assert named["verdict"] == "open"
+    assert named["processed"] == {"at": 1}
+    assert stolen["verdict"] == "not_found"
+
+
+def test_status_rejects_an_invalid_agent_filter(tmp_path):
+    cluster, _backend, app = _make(tmp_path, portal_up=False)
+    unbound = _loads(_run(app.context_status(agent="*")))
+    assert unbound["verdict"] == "invalid_argument"
+    assert LABEL_NOTE in unbound["message"]
+    assert cluster.connects == 0
+
+    _cluster, _backend, connected = _make(tmp_path / "up")
+
+    async def scenario():
+        await connected.context_open(name="notes", agent="self", create=True)
+        bad = _loads(await connected.context_status(agent="*"))
+        empty = _loads(await connected.context_status(agent=""))
+        good = _loads(await connected.context_status(agent="self"))
+        return bad, empty, good
+
+    bad, empty, good = _run(scenario())
+    assert bad["verdict"] == "invalid_argument"
+    assert LABEL_NOTE in bad["message"]
+    assert empty["verdict"] == "invalid_argument"
+    assert good["verdict"] == "ok"
+    assert [item["agent"] for item in good["sessions"]] == ["self"]
+
+
+def test_shutdown_releases_every_session_and_flushes_state(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.state.record_unknown("self", "notes", "op-1", "digest", 0)
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        await app.context_open(name="other", create=True, access="read_only")
+        await app.shutdown()
+
+    _run(scenario())
+    assert backend.held() == {}
+    assert backend.state == "closed"
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert _holders(cluster, "chronolog", "other") == set()
+    reopened = State.open("writer-a", home=tmp_path)
+    try:
+        assert reopened.writable is True
+        assert reopened.unresolved("self", "notes") == ["op-1"]
+    finally:
+        reopened.close()
+
+
+def test_shutdown_stops_the_idle_thread(tmp_path):
+    _cluster, _backend, app = _make(tmp_path, idle_close_s=1800)
+    app.start_background()
+    assert app.idle_thread.is_alive()
+    _run(app.shutdown())
+    app.idle_thread.join(timeout=2)
+    assert not app.idle_thread.is_alive()
+
+
+def test_parse_args_reads_flags_and_environment(monkeypatch):
+    from chronomcp.server import parse_args, select_transport
+
+    for name in ("CHRONOLOG_CHRONICLE", "CHRONOLOG_MCP_IDENTITY", "CHRONOLOG_WORK_DIR", "CHRONOLOG_CLIENT_CONF"):
+        monkeypatch.delenv(name, raising=False)
+    args = parse_args([])
+    assert args.chronicle == "chronolog"
+    assert args.identity is None
+    assert args.max_json_bytes == 24 << 10
+    assert args.timeout == 10
+    assert args.idle_close_s == 1800
+    assert args.transport == "stdio"
+    assert args.host == "127.0.0.1"
+    assert args.port == 8000
+    assert args.allowed_host == []
+    assert args.client_conf is None
+    assert args.work_dir == str(pathlib.Path.home() / "chronolog-install" / "chronolog")
+    monkeypatch.setenv("CHRONOLOG_CHRONICLE", "from-env")
+    monkeypatch.setenv("CHRONOLOG_MCP_IDENTITY", "env-id")
+    monkeypatch.setenv("CHRONOLOG_WORK_DIR", "/tmp/from-env")
+    from_env = parse_args([])
+    assert from_env.chronicle == "from-env"
+    assert from_env.identity == "env-id"
+    assert from_env.work_dir == "/tmp/from-env"
+    overridden = parse_args([
+        "--chronicle", "flag",
+        "--identity", "flag-id",
+        "--work-dir", "/tmp/flag",
+        "--client-conf", "/tmp/client.json",
+        "--max-json-bytes", "14336",
+        "--timeout", "5",
+        "--idle-close-s", "0",
+        "--transport", "http",
+        "--host", "0.0.0.0",
+        "--port", "9000",
+        "--allowed-host", "10.1.2.3",
+        "--allowed-host", "mcp.internal:9000",
+    ])
+    assert overridden.chronicle == "flag"
+    assert overridden.identity == "flag-id"
+    assert overridden.work_dir == "/tmp/flag"
+    assert overridden.client_conf == "/tmp/client.json"
+    assert overridden.max_json_bytes == 14336
+    assert overridden.timeout == 5
+    assert overridden.idle_close_s == 0
+    assert overridden.transport == "http"
+    assert overridden.host == "0.0.0.0"
+    assert overridden.port == 9000
+    assert overridden.allowed_host == ["10.1.2.3", "mcp.internal:9000"]
+    assert select_transport("stdio") == "stdio"
+    assert select_transport("http") == "streamable-http"
+    with pytest.raises(ValueError):
+        parse_args(["--max-json-bytes", "10"])
+    with pytest.raises(ValueError):
+        parse_args(["--timeout", "0"])
+    with pytest.raises(ValueError):
+        parse_args(["--idle-close-s", "-1"])
+    with pytest.raises(ValueError):
+        parse_args(["--chronicle", "bad label"])
+    for bad in ("", "*", "0.0.0.0", "::", "[::]", "http://example.com", "host:0", "host:99999", "a b"):
+        with pytest.raises(ValueError):
+            parse_args(["--allowed-host", bad])
+
+
+_MCP_MISSING = importlib.util.find_spec("mcp") is None
+
+
+def _http_statuses(mcp, host_headers: list[str]) -> list[int]:
+    from starlette.testclient import TestClient
+
+    with TestClient(mcp.streamable_http_app()) as client:
+        codes = []
+        for host_header in host_headers:
+            response = client.post(
+                "/mcp",
+                headers={
+                    "host": host_header,
+                    "content-type": "application/json",
+                    "accept": "application/json, text/event-stream",
+                },
+                content=b"{}",
+            )
+            codes.append(response.status_code)
+        return codes
+
+
+def _http_initialize(mcp, probes: list[tuple[str, str | None]]) -> list[int]:
+    from starlette.testclient import TestClient
+
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    }).encode("utf-8")
+    codes = []
+    with TestClient(mcp.streamable_http_app()) as client:
+        for host_header, origin in probes:
+            headers = {
+                "host": host_header,
+                "content-type": "application/json",
+                "accept": "application/json, text/event-stream",
+            }
+            if origin is not None:
+                headers["origin"] = origin
+            response = client.post("/mcp", headers=headers, content=payload)
+            codes.append(response.status_code)
+    return codes
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+def test_bind_host_and_allowed_host_agree(tmp_path):
+    from chronomcp.server import build_mcp, configure_http
+
+    _cluster, _backend, app = _make(tmp_path)
+    loop = build_mcp(app)
+    configure_http(loop, "127.0.0.1", 8000)
+    loop_codes = _http_statuses(loop, ["10.1.2.3:8000", "127.0.0.1:8000"])
+    assert loop_codes[0] == 421
+    assert loop_codes[1] != 421
+
+    specific = build_mcp(app)
+    configure_http(specific, "10.1.2.3", 9000)
+    assert _http_initialize(specific, [
+        ("10.1.2.3:9000", "http://10.1.2.3:9000"),
+        ("10.9.9.9:9000", None),
+        ("127.0.0.1:9000", None),
+        ("10.1.2.3:9000", "http://10.9.9.9:9000"),
+    ]) == [200, 421, 200, 403]
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+def test_wildcard_http_bind_enforces_explicit_host_and_origin_allowlist(tmp_path):
+    from chronomcp.server import build_mcp, configure_http
+
+    _cluster, _backend, app = _make(tmp_path)
+    wide = build_mcp(app)
+    configure_http(wide, "0.0.0.0", 8000)
+    assert _http_initialize(wide, [
+        ("10.1.2.3:8000", None),
+        ("0.0.0.0:8000", None),
+        ("127.0.0.1:8000", "http://evil.example:8000"),
+        ("127.0.0.1:8000", "http://127.0.0.1:8000"),
+    ]) == [421, 421, 403, 200]
+
+    wide_v6 = build_mcp(app)
+    configure_http(wide_v6, "::", 8000)
+    assert _http_initialize(wide_v6, [
+        ("10.1.2.3:8000", None),
+        ("[::1]:8000", "http://[::1]:8000"),
+    ]) == [421, 200]
+
+    explicit = build_mcp(app)
+    configure_http(explicit, "0.0.0.0", 8000, allowed_hosts=["10.1.2.3", "mcp.internal:9000", "2001:db8::1"])
+    assert _http_initialize(explicit, [
+        ("10.1.2.3:8000", "http://10.1.2.3:8000"),
+        ("10.1.2.3:8000", "https://10.1.2.3:8000"),
+        ("10.1.2.3", "https://10.1.2.3"),
+        ("mcp.internal:9000", "https://mcp.internal:9000"),
+        ("mcp.internal:8000", None),
+        ("[2001:db8::1]:8000", "http://[2001:db8::1]:8000"),
+        ("10.9.9.9:8000", None),
+        ("10.1.2.3:8000", "http://evil.example:8000"),
+        ("127.0.0.1:8000", None),
+    ]) == [200, 200, 200, 200, 421, 200, 421, 403, 200]
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+def test_fastmcp_registers_chronolog_tools(tmp_path):
+    from chronomcp.server import build_mcp
+
+    _cluster, _backend, app = _make(tmp_path)
+    mcp = build_mcp(app)
+    assert mcp.name == "chronolog"
+    listed = asyncio.run(mcp.list_tools())
+    names = {tool.name for tool in listed}
+    assert names == {"context_open", "context_close", "context_list", "context_status"}
+
+
+_CHILD = textwrap.dedent(
+    """
+    import asyncio, json, os, sys
+
+    from chronomcp.server import ChronologApp, build_mcp, serve_stdio
+    from chronomcp.state import State
+    from tests.fake_backend import FakeBackend, FakeCluster
+
+    async def main():
+        home, marker, result = sys.argv[1:4]
+        cluster = FakeCluster()
+        backend = FakeBackend(cluster)
+        app = ChronologApp(backend, identity="writer-a", home=home, chronicle="chronolog", idle_close_s=0)
+        app.state.record_unknown("self", "notes", "op-1", "digest", 0)
+        opened = json.loads(await app.context_open(name="notes", create=True))
+        mcp = build_mcp(app)
+
+        def ready():
+            open(marker, "w").write(opened["session_handle"])
+
+        await serve_stdio(mcp, app, ready=ready)
+        again = State.open("writer-a", home=home)
+        try:
+            payload = {
+                "holders": sorted(cluster.holders("chronolog", "notes")),
+                "backend": backend.state,
+                "writable": again.writable,
+                "unresolved": again.unresolved("self", "notes"),
+            }
+        finally:
+            again.close()
+        open(result, "w").write(json.dumps(payload))
+
+    asyncio.run(main())
+    """
 )
 
 
-class TestServerConfig:
-    """Test FastMCP server configuration"""
-
-    def test_server_name(self):
-        """Test that the MCP server has the correct name"""
-        assert mcp.name == "chronolog"
-
-    def test_server_instructions(self):
-        """Test that the MCP server has instructions set"""
-        assert mcp.instructions is not None
-        assert "ChronoLog" in mcp.instructions
-        assert "distributed logging" in mcp.instructions.lower()
-
-
-class TestToolDecorators:
-    """Test that tools are properly decorated with FastMCP 3.0 features"""
-
-    def test_tools_are_original_functions(self):
-        """In FastMCP 3.0, @mcp.tool() returns the original function"""
-        assert callable(start_chronolog)
-        assert callable(record_interaction)
-        assert callable(stop_chronolog)
-        assert callable(retrieve_interaction)
-
-    def test_start_chronolog_is_async(self):
-        """Test that start_chronolog is still an async function"""
-        import asyncio
-
-        assert asyncio.iscoroutinefunction(start_chronolog)
-
-    def test_record_interaction_is_async(self):
-        """Test that record_interaction is still an async function"""
-        import asyncio
-
-        assert asyncio.iscoroutinefunction(record_interaction)
-
-    def test_stop_chronolog_is_async(self):
-        """Test that stop_chronolog is still an async function"""
-        import asyncio
-
-        assert asyncio.iscoroutinefunction(stop_chronolog)
-
-    def test_retrieve_interaction_is_async(self):
-        """Test that retrieve_interaction is still an async function"""
-        import asyncio
-
-        assert asyncio.iscoroutinefunction(retrieve_interaction)
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+@pytest.mark.parametrize("mode", ["eof", "sigterm", "sigint"])
+def test_stdio_stop_closes_sessions_and_flushes_state(tmp_path, mode):
+    home = tmp_path / "home"
+    marker = tmp_path / "ready"
+    result = tmp_path / "result"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _CHILD, str(home), str(marker), str(result)],
+        cwd=PLUGIN,
+        env={**os.environ, "PYTHONPATH": str(PLUGIN / "src")},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + 15
+    while not marker.exists():
+        if proc.poll() is not None or time.monotonic() > deadline:
+            out, err = proc.communicate()
+            raise AssertionError(f"child exited {proc.returncode} before ready\\n{out!r}\\n{err!r}")
+        time.sleep(0.05)
+    if mode == "eof":
+        proc.stdin.close()
+    elif mode == "sigterm":
+        proc.send_signal(signal.SIGTERM)
+    else:
+        proc.send_signal(signal.SIGINT)
+    try:
+        _out, err = proc.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _out, err = proc.communicate()
+        raise AssertionError(f"child timed out after {mode}\\n{err!r}")
+    assert proc.returncode == 0, err.decode()
+    body = json.loads(result.read_text())
+    assert body["holders"] == []
+    assert body["backend"] == "closed"
+    assert body["writable"] is True
+    assert body["unresolved"] == ["op-1"]
 
 
-class TestResource:
-    """Test the chronolog://status resource"""
+_HTTP_CHILD = textwrap.dedent(
+    """
+    import asyncio, json, os, sys
 
-    def test_chronolog_status_returns_dict(self):
-        """Test that the status resource returns expected data"""
-        result = chronolog_status()
-        assert isinstance(result, dict)
-        assert result["service"] == "chronolog"
-        assert result["status"] == "ready"
-        assert "description" in result
+    from chronomcp.server import ChronologApp, build_mcp, serve_http
+    from chronomcp.state import State
+    from tests.fake_backend import FakeBackend, FakeCluster
+
+    async def main():
+        home, marker, result, port = sys.argv[1:5]
+        cluster = FakeCluster()
+        backend = FakeBackend(cluster)
+        app = ChronologApp(backend, identity="writer-a", home=home, chronicle="chronolog", idle_close_s=0)
+        app.state.record_unknown("self", "notes", "op-1", "digest", 0)
+        opened = json.loads(await app.context_open(name="notes", create=True))
+        mcp = build_mcp(app)
+        real_shutdown = app.shutdown
+
+        async def shutdown():
+            await real_shutdown()
+            again = State.open("writer-a", home=home)
+            try:
+                payload = {
+                    "holders": sorted(cluster.holders("chronolog", "notes")),
+                    "backend": backend.state,
+                    "writable": again.writable,
+                    "unresolved": again.unresolved("self", "notes"),
+                }
+            finally:
+                again.close()
+            with open(result, "w") as handle:
+                handle.write(json.dumps(payload))
+                handle.flush()
+                os.fsync(handle.fileno())
+
+        app.shutdown = shutdown
+
+        def ready():
+            with open(marker, "w") as handle:
+                handle.write(opened["session_handle"])
+                handle.flush()
+                os.fsync(handle.fileno())
+
+        await serve_http(mcp, app, "127.0.0.1", int(port), ready=ready)
+
+    asyncio.run(main())
+    """
+)
 
 
-class TestPrompt:
-    """Test the logging_workflow prompt"""
+def _free_port() -> int:
+    import socket
 
-    def test_logging_workflow_default(self):
-        """Test the prompt with default time range"""
-        messages = logging_workflow()
-        assert isinstance(messages, list)
-        assert len(messages) == 1
-        assert isinstance(messages[0], Message)
-
-    def test_logging_workflow_custom_range(self):
-        """Test the prompt with custom time range"""
-        messages = logging_workflow(time_range="last 24 hours")
-        assert isinstance(messages, list)
-        assert len(messages) == 1
-        assert isinstance(messages[0], Message)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
-class TestMainFunction:
-    """Test the main entry point"""
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+@pytest.mark.parametrize("mode", ["sigterm", "sigint"])
+def test_http_stop_closes_sessions_and_flushes_state(tmp_path, mode):
+    home = tmp_path / "home"
+    marker = tmp_path / "ready"
+    result = tmp_path / "result"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _HTTP_CHILD, str(home), str(marker), str(result), str(_free_port())],
+        cwd=PLUGIN,
+        env={**os.environ, "PYTHONPATH": str(PLUGIN / "src")},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + 15
+    while not marker.exists():
+        if proc.poll() is not None or time.monotonic() > deadline:
+            out, err = proc.communicate()
+            raise AssertionError(f"child exited {proc.returncode} before ready\\n{out!r}\\n{err!r}")
+        time.sleep(0.05)
+    stop = signal.SIGTERM if mode == "sigterm" else signal.SIGINT
+    proc.send_signal(stop)
+    try:
+        _out, err = proc.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _out, err = proc.communicate()
+        raise AssertionError(f"child timed out after {mode}\\n{err!r}")
+    assert proc.returncode == -stop, err.decode()
+    body = json.loads(result.read_text())
+    assert body["holders"] == []
+    assert body["backend"] == "closed"
+    assert body["writable"] is True
+    assert body["unresolved"] == ["op-1"]
 
-    def test_main_function_exists(self):
-        """Test that main function exists and is callable"""
-        from chronomcp.server import main
 
-        assert callable(main)
+def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", agent="a", create=True))
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        refused = _loads(await app.context_close(first["session_handle"]))
+        second = _loads(await app.context_open(name="notes", agent="b", create=True, access="read_only"))
+        releases_before = cluster.releases
+        retried = _loads(await app.context_close(first["session_handle"]))
+        releases_after = cluster.releases
+        second_status = _loads(await app.context_status(session_handle=second["session_handle"]))
+        held_after_retry = dict(backend.held())
+        visor_after_retry = set(_holders(cluster, "chronolog", "notes"))
+        closed_second = _loads(await app.context_close(second["session_handle"]))
+        return (refused, second, releases_before, retried, releases_after,
+                second_status, held_after_retry, visor_after_retry, closed_second)
+
+    (refused, second, releases_before, retried, releases_after,
+     second_status, held_after_retry, visor_after_retry, closed_second) = _run(scenario())
+    assert refused["verdict"] == "unavailable"
+    assert second["verdict"] == "open"
+    assert retried["verdict"] == "closed"
+    assert releases_after == releases_before
+    assert second_status["sessions"][0]["state"] == "open"
+    assert held_after_retry == {("chronolog", "notes"): 1}
+    assert visor_after_retry == {backend.client_id}
+    assert closed_second["verdict"] == "closed"
+    assert backend.held() == {}
+    assert _holders(cluster, "chronolog", "notes") == set()
+
+
+def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", agent="a", create=True))
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        assert _loads(await app.context_close(first["session_handle"]))["verdict"] == "unavailable"
+        second = _loads(await app.context_open(name="notes", agent="b", create=True, access="read_only"))
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        assert _loads(await app.context_close(second["session_handle"]))["verdict"] == "unavailable"
+        releases_before = cluster.releases
+        retried_first = _loads(await app.context_close(first["session_handle"]))
+        releases_after = cluster.releases
+        story_state_after = backend.story_state("chronolog", "notes")
+        retried_second = _loads(await app.context_close(second["session_handle"]))
+        return retried_first, releases_before, releases_after, story_state_after, retried_second
+
+    retried_first, releases_before, releases_after, story_state_after, retried_second = _run(scenario())
+    assert retried_first["verdict"] == "closed"
+    assert releases_after == releases_before
+    assert story_state_after == "uncertain"
+    assert retried_second["verdict"] == "closed"
+    assert _holders(cluster, "chronolog", "notes") == set()
+
+
+def test_reopening_same_context_after_refused_close_does_not_reuse_unsettled_session(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", agent="self", create=True))
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        assert _loads(await app.context_close(first["session_handle"]))["verdict"] == "unavailable"
+        reopened = _loads(await app.context_open(name="notes", agent="self", create=True))
+        retried_old = _loads(await app.context_close(first["session_handle"]))
+        writable_check = await app.require_writable(reopened["session_handle"])
+        return first, reopened, retried_old, writable_check
+
+    first, reopened, retried_old, writable_check = _run(scenario())
+    assert reopened["verdict"] == "open"
+    assert reopened["already_open"] is False
+    assert reopened["session_handle"] != first["session_handle"]
+    assert retried_old["verdict"] == "closed"
+    assert writable_check is None
+    assert backend.held() == {("chronolog", "notes"): 1}
+    assert _holders(cluster, "chronolog", "notes") == {backend.client_id}
+
+
+def test_writable_close_fsyncs_existing_state_and_read_only_does_not(tmp_path, monkeypatch):
+    _cluster, _backend, app = _make(tmp_path)
+    app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
+    before = app.state.path.read_bytes()
+
+    async def scenario():
+        writable = _loads(await app.context_open(name="notes", agent="w", create=True, access="read_write"))
+        readonly = _loads(await app.context_open(name="notes", agent="r", create=True, access="read_only"))
+        real_fsync = os.fsync
+        calls: list[int] = []
+
+        def spy_fsync(fd: int) -> None:
+            calls.append(fd)
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", spy_fsync)
+        ro_closed = _loads(await app.context_close(readonly["session_handle"]))
+        ro_fsyncs = len(calls)
+        rw_closed = _loads(await app.context_close(writable["session_handle"]))
+        rw_fsyncs = len(calls) - ro_fsyncs
+        return ro_closed, ro_fsyncs, rw_closed, rw_fsyncs
+
+    ro_closed, ro_fsyncs, rw_closed, rw_fsyncs = _run(scenario())
+    assert ro_closed["verdict"] == "closed"
+    assert ro_fsyncs == 0
+    assert rw_closed["verdict"] == "closed"
+    assert rw_fsyncs >= 1
+    assert app.state.path.read_bytes() == before
+
+
+def test_writable_close_fails_if_state_fsync_fails_and_retry_succeeds(tmp_path, monkeypatch):
+    cluster, _backend, app = _make(tmp_path)
+    app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
+
+    async def scenario():
+        writable = _loads(await app.context_open(name="notes", create=True, access="read_write"))
+        real_fsync = os.fsync
+        fail_once = [True]
+
+        def flaky_fsync(fd: int) -> None:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise OSError(errno.EIO, "simulated fsync failure")
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", flaky_fsync)
+        failed = _loads(await app.context_close(writable["session_handle"]))
+        releases_after_fail = cluster.releases
+        mid = _loads(await app.context_status(session_handle=writable["session_handle"]))
+        retried = _loads(await app.context_close(writable["session_handle"]))
+        releases_after_retry = cluster.releases
+        return failed, releases_after_fail, mid, retried, releases_after_retry
+
+    failed, releases_after_fail, mid, retried, releases_after_retry = _run(scenario())
+    assert failed["verdict"] != "closed"
+    assert mid["sessions"][0]["state"] == "open"
+    assert retried["verdict"] == "closed"
+    assert releases_after_retry == releases_after_fail
+
+
+def test_manual_close_joins_idle_close_running_on_another_event_loop(tmp_path):
+    clock = Clock()
+    cluster, _backend, app = _make(tmp_path, idle_close_s=10, clock=clock)
+
+    async def scenario():
+        opened = _loads(await app.context_open(name="notes", create=True))
+        clock.now = 11.0
+        cluster.gate_metadata()
+        idle_errors: list[BaseException] = []
+
+        def run_idle():
+            try:
+                asyncio.run(app.close_idle())
+            except BaseException as exc:
+                idle_errors.append(exc)
+
+        thread = threading.Thread(target=run_idle)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while cluster.metadata_waiting == 0:
+            if time.monotonic() > deadline:
+                cluster.open_metadata()
+                thread.join(timeout=5)
+                raise AssertionError("idle close did not reach the metadata gate")
+            await asyncio.sleep(0.01)
+
+        async def release_gate():
+            await asyncio.sleep(0.05)
+            cluster.open_metadata()
+
+        unblock = asyncio.create_task(release_gate())
+        try:
+            closed = _loads(await app.context_close(opened["session_handle"]))
+        finally:
+            cluster.open_metadata()
+            await unblock
+            thread.join(timeout=5)
+        return closed, idle_errors
+
+    closed, idle_errors = _run(scenario())
+    assert idle_errors == []
+    assert closed["verdict"] == "closed"
+    assert cluster.releases == 1
+    assert _holders(cluster, "chronolog", "notes") == set()
+
+
+def test_idle_close_rechecks_deadline_after_first_release_blocks(tmp_path):
+    clock = Clock()
+    cluster, backend, app = _make(tmp_path, idle_close_s=10, clock=clock)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", create=True))
+        second = _loads(await app.context_open(name="other", create=True))
+        clock.now = 11.0
+        cluster.gate_metadata()
+        idle_task = asyncio.create_task(app.close_idle())
+        deadline = time.monotonic() + 5
+        while cluster.metadata_waiting == 0:
+            if time.monotonic() > deadline:
+                cluster.open_metadata()
+                await idle_task
+                raise AssertionError("idle close did not reach the metadata gate")
+            await asyncio.sleep(0.01)
+        await app.context_status(session_handle=second["session_handle"])
+        cluster.open_metadata()
+        await idle_task
+        first_status = _loads(await app.context_status(session_handle=first["session_handle"]))
+        second_status = _loads(await app.context_status(session_handle=second["session_handle"]))
+        return first_status, second_status
+
+    first_status, second_status = _run(scenario())
+    assert first_status["sessions"][0]["state"] == "closed"
+    assert second_status["sessions"][0]["state"] == "open"
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert _holders(cluster, "chronolog", "other") == {backend.client_id}
+    assert backend.held() == {("chronolog", "other"): 1}
+
+
+def test_shutdown_reports_unresolved_teardown_to_stderr_when_budget_exhausted(tmp_path, capsys):
+    cluster, backend, app = _make(tmp_path)
+    app.shutdown_budget_s = 0.06
+    app.shutdown_retry_pause_s = 0.01
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        await app.context_open(name="other", create=True, access="read_only")
+        cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 50)
+        cluster.disconnect_statuses.extend([CL_ERR_DEADLINE_EXCEEDED] * 50)
+        await app.shutdown()
+
+    _run(scenario())
+    err = capsys.readouterr().err
+    assert backend.teardown_settled is False
+    assert cluster.disconnects >= 2
+    assert "chronolog/notes" in err
+    assert "chronolog/other" in err
+    assert "CL_ERR_DEADLINE_EXCEEDED" in err
+    assert "CL_ERR_RPC_CAPACITY" in err
+    still_locked = State.open("writer-a", home=tmp_path)
+    try:
+        assert still_locked.writable is False
+    finally:
+        still_locked.close()
+
+    cluster.release_statuses.clear()
+    cluster.disconnect_statuses.clear()
+    _run(app.shutdown())
+    assert backend.teardown_settled is True
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert _holders(cluster, "chronolog", "other") == set()
+
+
+_UNRESOLVED_STDIO_CHILD = textwrap.dedent(
+    """
+    import asyncio, json, sys
+
+    from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED, CL_ERR_RPC_CAPACITY
+    from chronomcp.server import ChronologApp, build_mcp, serve_stdio
+    from tests.fake_backend import FakeBackend, FakeCluster
+
+    async def main():
+        home, marker = sys.argv[1:3]
+        cluster = FakeCluster()
+        backend = FakeBackend(cluster)
+        app = ChronologApp(
+            backend, identity="writer-a", home=home, chronicle="chronolog", idle_close_s=0,
+            shutdown_budget_s=0.06, shutdown_retry_pause_s=0.01,
+        )
+        opened = json.loads(await app.context_open(name="notes", create=True))
+        cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 50)
+        cluster.disconnect_statuses.extend([CL_ERR_DEADLINE_EXCEEDED] * 50)
+        mcp = build_mcp(app)
+
+        def ready():
+            open(marker, "w").write(opened["session_handle"])
+
+        await serve_stdio(mcp, app, ready=ready)
+
+    asyncio.run(main())
+    """
+)
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+def test_stdio_stop_reports_unresolved_teardown_on_stderr_before_exit(tmp_path):
+    home = tmp_path / "home"
+    marker = tmp_path / "ready"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _UNRESOLVED_STDIO_CHILD, str(home), str(marker)],
+        cwd=PLUGIN,
+        env={**os.environ, "PYTHONPATH": str(PLUGIN / "src")},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + 15
+    while not marker.exists():
+        if proc.poll() is not None or time.monotonic() > deadline:
+            out, err = proc.communicate()
+            raise AssertionError(f"child exited {proc.returncode} before ready\\n{out!r}\\n{err!r}")
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    try:
+        _out, err = proc.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _out, err = proc.communicate()
+        raise AssertionError(f"child timed out after sigterm\\n{err!r}")
+    assert proc.returncode == 0
+    text = err.decode("utf-8", errors="replace")
+    assert "chronolog/notes" in text
+    assert "CL_ERR_DEADLINE_EXCEEDED" in text
+    assert "CL_ERR_RPC_CAPACITY" in text
+
+
+def test_cancelled_duplicate_open_releases_extra_hold_token(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(executor)
+        try:
+            real_ensure = app._ensure_acquired
+            both_acquired = asyncio.Event()
+            release_second = asyncio.Event()
+            acquired_count = 0
+            second_holder: list[asyncio.Task[str]] = []
+
+            async def gated_ensure(chronicle, story, create):
+                nonlocal acquired_count
+                res = await real_ensure(chronicle, story, create)
+                acquired_count += 1
+                if acquired_count == 2:
+                    both_acquired.set()
+                await both_acquired.wait()
+                if second_holder and asyncio.current_task() is second_holder[0]:
+                    await release_second.wait()
+                return res
+
+            app._ensure_acquired = gated_ensure
+            first = asyncio.create_task(app.context_open(name="notes", agent="self", create=True))
+            second = asyncio.create_task(app.context_open(name="notes", agent="self", create=True))
+            second_holder.append(second)
+            opened = _loads(await first)
+            assert backend.held() == {("chronolog", "notes"): 2}
+
+            cluster.gate_metadata()
+            blocker = asyncio.create_task(app.context_list())
+            deadline = time.monotonic() + 2.0
+            while cluster.metadata_waiting == 0:
+                if time.monotonic() > deadline:
+                    raise AssertionError("list did not reach metadata gate")
+                await asyncio.sleep(0.01)
+
+            release_second.set()
+            await asyncio.sleep(0.05)
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+
+            cluster.open_metadata()
+            await blocker
+
+            closed = _loads(await app.context_close(opened["session_handle"]))
+            deadline = time.monotonic() + 0.5
+            while backend.held() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            return closed, dict(backend.held()), set(_holders(cluster, "chronolog", "notes"))
+        finally:
+            cluster.open_metadata()
+            executor.shutdown(wait=True)
+
+    closed, held, visor = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert closed["verdict"] == "closed"
+    assert held == {}
+    assert visor == set()
+
+
+def test_shutdown_checks_release_deadline_before_starting_each_retry(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.shutdown_budget_s = 0.16
+    app.shutdown_retry_pause_s = 0.01
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        await app.context_open(name="other", create=True)
+        cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 10)
+        real_release = backend.release_hold_sync
+        calls: list[tuple[str, float]] = []
+        started_at = [0.0]
+
+        def slow_first_retry(chronicle, story, token):
+            elapsed = time.monotonic() - started_at[0]
+            calls.append((story, elapsed))
+            if len(calls) == 3:
+                time.sleep(0.10)
+            return real_release(chronicle, story, token)
+
+        backend.release_hold_sync = slow_first_retry
+        started_at[0] = time.monotonic()
+        await app.shutdown()
+        return calls
+
+    calls = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    stories = [story for story, _elapsed in calls]
+    assert stories == ["notes", "other", "notes"]
+    assert all(elapsed < 0.08 for _story, elapsed in calls[2:])
+
+
+def test_close_worker_start_failure_leaves_close_and_shutdown_retryable(tmp_path, monkeypatch):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", create=True))
+        second = _loads(await app.context_open(name="other", create=True))
+        real_start = threading.Thread.start
+        fail_next = [True]
+
+        def flaky_start(self):
+            if fail_next[0]:
+                fail_next[0] = False
+                raise RuntimeError("can't start new thread")
+            return real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", flaky_start)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await app.context_close(first["session_handle"])
+
+        retried = _loads(await asyncio.wait_for(app.context_close(first["session_handle"]), timeout=0.5))
+
+        fail_next[0] = True
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            await app.context_close(second["session_handle"])
+
+        await asyncio.wait_for(app.shutdown(), timeout=0.5)
+        return retried
+
+    retried = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert retried["verdict"] == "closed"
+    assert backend.teardown_settled is True
+    assert backend.held() == {}
+    assert _holders(cluster, "chronolog", "notes") == set()
+    assert _holders(cluster, "chronolog", "other") == set()
+
+
+def test_orphan_hold_survives_worker_start_failure_and_shutdown_cleans_it(tmp_path, monkeypatch):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        real_ensure = app._ensure_acquired
+        both_acquired = asyncio.Event()
+        release_second = asyncio.Event()
+        acquired_count = 0
+        second_holder: list[asyncio.Task[str]] = []
+
+        async def gated_ensure(chronicle, story, create):
+            nonlocal acquired_count
+            res = await real_ensure(chronicle, story, create)
+            acquired_count += 1
+            if acquired_count == 2:
+                both_acquired.set()
+            await both_acquired.wait()
+            if second_holder and asyncio.current_task() is second_holder[0]:
+                await release_second.wait()
+            return res
+
+        app._ensure_acquired = gated_ensure
+        first = asyncio.create_task(app.context_open(name="notes", agent="self", create=True))
+        second = asyncio.create_task(app.context_open(name="notes", agent="self", create=True))
+        second_holder.append(second)
+        opened = _loads(await first)
+        assert backend.held() == {("chronolog", "notes"): 2}
+
+        real_start = threading.Thread.start
+        fail_next = [True]
+
+        def flaky_start(self):
+            if fail_next[0]:
+                fail_next[0] = False
+                raise RuntimeError("can't start orphan thread")
+            return real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", flaky_start)
+        release_second.set()
+        with pytest.raises(RuntimeError, match="can't start orphan thread"):
+            await second
+
+        closed = _loads(await app.context_close(opened["session_handle"]))
+        assert closed["verdict"] == "closed"
+        assert backend.held() == {("chronolog", "notes"): 1}
+
+        await app.shutdown()
+        return dict(backend.held()), set(_holders(cluster, "chronolog", "notes")), backend.teardown_settled
+
+    held, visor, settled = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert settled is True
+    assert held == {}
+    assert visor == set()
+
+
+def test_shutdown_retry_cutoff_is_atomic_with_inflight_close_completion(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.shutdown_budget_s = 0.16
+    app.shutdown_retry_pause_s = 0.01
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", create=True))
+        second = _loads(await app.context_open(name="other", create=True))
+        second_session = app._sessions[second["session_handle"]]
+        cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 10)
+        real_release = backend.release_hold_sync
+        real_close = app._close_session
+        calls: list[tuple[str, float]] = []
+        started_at = [0.0]
+        injected_fut: list[concurrent.futures.Future] = []
+
+        def slow_first_retry(chronicle, story, token):
+            elapsed = time.monotonic() - started_at[0]
+            calls.append((story, elapsed))
+            if len(calls) == 3:
+                time.sleep(0.10)
+                # Simulate a concurrent close finishing right after shutdown's pre-check.
+                dummy = concurrent.futures.Future()
+                with app._lock:
+                    second_session.close_future = dummy
+                injected_fut.append(dummy)
+            return real_release(chronicle, story, token)
+
+        async def racing_close(session, *args, **kwargs):
+            if session is second_session and injected_fut:
+                with app._lock:
+                    if session.close_future is injected_fut[0]:
+                        session.close_future = None
+                injected_fut.clear()
+            return await real_close(session, *args, **kwargs)
+
+        backend.release_hold_sync = slow_first_retry
+        app._close_session = racing_close
+        started_at[0] = time.monotonic()
+        await app.shutdown()
+        assert first["session_handle"] in app._sessions
+        return calls
+
+    calls = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    stories = [story for story, _elapsed in calls]
+    assert stories == ["notes", "other", "notes"]
+
+
+def test_idle_thread_survives_worker_start_failure_and_retries_next_scan(tmp_path, monkeypatch, capsys):
+    clock = Clock()
+    cluster, backend, app = _make(tmp_path, idle_close_s=0.05, clock=clock)
+
+    async def scenario():
+        await app.context_open(name="notes", create=True)
+        clock.now = 1.0
+        real_start = threading.Thread.start
+        failed_once = [False]
+
+        def flaky_close_start(self):
+            if self.name.startswith("chronolog-mcp-close-") and not failed_once[0]:
+                failed_once[0] = True
+                raise RuntimeError("can't start idle close worker")
+            return real_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", flaky_close_start)
+        app.start_background()
+        try:
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if not app.idle_thread.is_alive():
+                    raise AssertionError("idle thread died after worker start failure")
+                if not backend.held():
+                    break
+                await asyncio.sleep(0.02)
+            alive_after = app.idle_thread.is_alive()
+            held_after = dict(backend.held())
+            visor_after = set(_holders(cluster, "chronolog", "notes"))
+            return failed_once[0], alive_after, held_after, visor_after
+        finally:
+            await app.shutdown()
+
+    failed_once, alive_after, held_after, visor_after = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert failed_once is True
+    assert alive_after is True
+    assert held_after == {}
+    assert visor_after == set()
+    assert "can't start idle close worker" in capsys.readouterr().err
+
+
+def test_cancelled_acquire_with_failed_undo_thread_stays_tracked_as_orphan(tmp_path, monkeypatch):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        real_acquire_sync = backend._acquire_sync
+        real_start = threading.Thread.start
+        fail_undo = [False]
+        first_task: list[asyncio.Task[str]] = []
+        cancel_done = threading.Event()
+
+        def flaky_start(self):
+            if fail_undo[0]:
+                fail_undo[0] = False
+                raise RuntimeError("can't start undo thread")
+            return real_start(self)
+
+        def hook_acquire_sync(chronicle, story, attempt=None):
+            status = real_acquire_sync(chronicle, story, attempt)
+            if first_task and not cancel_done.is_set():
+                fail_undo[0] = True
+                loop.call_soon_threadsafe(first_task[0].cancel)
+                cancel_done.wait(timeout=2.0)
+            return status
+
+        monkeypatch.setattr(threading.Thread, "start", flaky_start)
+        backend._acquire_sync = hook_acquire_sync
+
+        task = asyncio.create_task(app.context_open(name="notes", agent="a", create=True))
+        first_task.append(task)
+        try:
+            await task
+            raise AssertionError("expected cancelled open")
+        except asyncio.CancelledError:
+            cancel_done.set()
+        except BaseException:
+            cancel_done.set()
+            raise
+
+        second = _loads(await app.context_open(name="notes", agent="b", create=True, access="read_only"))
+        closed = _loads(await app.context_close(second["session_handle"]))
+        assert closed["verdict"] == "closed"
+        assert len(app._orphan_holds) == 1
+
+        await app.close_idle()
+        return dict(backend.held()), set(_holders(cluster, "chronolog", "notes")), dict(app._orphan_holds)
+
+    held, visor, orphans = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert held == {}
+    assert visor == set()
+    assert orphans == {}
+
+
+def test_shutdown_orphan_retry_cutoff_is_atomic_with_inflight_completion(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.shutdown_budget_s = 0.16
+    app.shutdown_retry_pause_s = 0.01
+
+    async def scenario():
+        assert await backend.ensure_story("chronolog", "notes") == 0
+        assert await backend.ensure_story("chronolog", "other") == 0
+        first_acq = await backend.acquire_hold("chronolog", "notes")
+        second_acq = await backend.acquire_hold("chronolog", "other")
+        app._register_orphan("chronolog", "notes", first_acq.token)
+        app._register_orphan("chronolog", "other", second_acq.token)
+        second_orphan = app._orphan_holds[second_acq.token]
+        cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 10)
+        real_release = backend.release_hold_sync
+        real_release_orphan = app._release_orphan
+        calls: list[str] = []
+        injected_fut: list[concurrent.futures.Future] = []
+
+        def slow_first_retry(chronicle, story, token):
+            calls.append(story)
+            if len(calls) == 3:
+                time.sleep(0.10)
+                dummy = concurrent.futures.Future()
+                with app._lock:
+                    second_orphan.close_future = dummy
+                injected_fut.append(dummy)
+            return real_release(chronicle, story, token)
+
+        async def racing_release_orphan(orphan, *args, **kwargs):
+            if orphan is second_orphan and injected_fut:
+                with app._lock:
+                    if orphan.close_future is injected_fut[0]:
+                        orphan.close_future = None
+                injected_fut.clear()
+            return await real_release_orphan(orphan, *args, **kwargs)
+
+        backend.release_hold_sync = slow_first_retry
+        app._release_orphan = racing_release_orphan
+        await app.shutdown()
+        return calls
+
+    calls = _run(asyncio.wait_for(scenario(), timeout=5.0))
+    assert calls == ["notes", "other", "notes"]

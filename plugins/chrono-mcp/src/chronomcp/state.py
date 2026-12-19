@@ -503,6 +503,7 @@ class State:
         self._key = key
         self._mutex = threading.Lock()
         self._closed = False
+        self._dirty = False
         self._cache_key = None
         self._cache_doc = None
         _LIVE.add(self)
@@ -623,6 +624,46 @@ class State:
         finally:
             if committed:
                 self._doc = document
+                self._dirty = False
+
+    def fsync(self) -> None:
+        """Fsync the existing recovery state on disk without adding a close record.
+
+        Any in-memory frontier ``seen_at`` update is persisted atomically. Otherwise the existing
+        ``state.json`` (if present) and its directory are fsynced in place without modifying the
+        file.
+        """
+        with self._mutex:
+            self._require_writable()
+            self._require_lock_inode()
+            if self._dirty:
+                self._persist(self._doc)
+                return
+            try:
+                fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                fd = None
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise StateError("state file is a symlink") from error
+                raise StateError(f"state file I/O error: {error.strerror or error}") from error
+            if fd is not None:
+                try:
+                    os.fsync(fd)
+                except OSError as error:
+                    raise StateError(f"state file I/O error: {error.strerror or error}") from error
+                finally:
+                    _quiet_close(fd)
+            try:
+                directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+            except OSError as error:
+                raise StateError(f"state directory I/O error: {error.strerror or error}") from error
+            try:
+                os.fsync(directory_fd)
+            except OSError as error:
+                raise StateError(f"state directory I/O error: {error.strerror or error}") from error
+            finally:
+                _quiet_close(directory_fd)
 
     def _operations(self, agent: str, story: str) -> list:
         context = _lookup(self._view(), agent, story)
@@ -748,6 +789,7 @@ class State:
         updated = dict(self._doc)
         updated["frontiers"] = frontiers
         self._doc = updated
+        self._dirty = True
 
     def processed(self, agent: str, story: str):
         """The last processed position for this context, or None."""

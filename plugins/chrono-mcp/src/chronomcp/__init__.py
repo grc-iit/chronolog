@@ -1,7 +1,9 @@
-"""
-Chronolog MCP Server
+"""ChronoLog MCP server.
 
-ChronoLog MCP server implementation using Model Context Protocol
+The process entry point is ``chronomcp.server:main`` (``chronolog-mcp``). This package does not
+import the MCP SDK: ``chronomcp.server`` does that when the process starts. The server starts
+without a running ChronoLog stack. Its tools are ``context_open``, ``context_close``,
+``context_list``, and ``context_status``.
 
 Version: 1.0.0
 Author: IoWarp Team - Gnosis Research Center
