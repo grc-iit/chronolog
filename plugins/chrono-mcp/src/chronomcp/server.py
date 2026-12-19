@@ -27,7 +27,9 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Callable, Iterable, TextIO
+from typing import Annotated, Any, Callable, Iterable, TextIO
+
+from pydantic import BeforeValidator, WithJsonSchema
 
 from chronomcp.backend import (
     Backend,
@@ -73,6 +75,34 @@ from chronomcp.state import State, StateError, processed_key
 from chronomcp.tokens import context_id, decode_follow, decode_ref, encode_checkpoint, encode_ref
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _keep_time_arg(value: Any) -> Any:
+    """Keep a JSON integer as an int. Coercing it to a string would hide double rounding."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise ValueError("pass the time as a decimal string")
+
+
+# Published schema is string only. Runtime still accepts an integer so time_bound can refuse one
+# above 2^53. Pydantic 2.14 does not coerce an int to str here; a plain str annotation would reject it.
+_TIME_BOUND_DESCRIPTION = "pass as a string: a decimal string of int64 nanoseconds, or RFC 3339"
+_TimeArg = Annotated[
+    str | int | None,
+    BeforeValidator(_keep_time_arg),
+    WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}], "description": _TIME_BOUND_DESCRIPTION}),
+]
+# "now" is accepted only as until, in recall (_recall_start) and latest (_latest_upper).
+_UntilArg = Annotated[
+    str | int | None,
+    BeforeValidator(_keep_time_arg),
+    WithJsonSchema({
+        "anyOf": [{"type": "string"}, {"type": "null"}],
+        "description": _TIME_BOUND_DESCRIPTION + ', or "now"',
+    }),
+]
 DEFAULT_IDLE_S = 1800.0
 DEFAULT_IDLE_JOIN_S = 5.0
 DEFAULT_TIMEOUT_S = 10.0
@@ -1115,11 +1145,15 @@ class ChronologApp:
 
     @_context_tool
     async def context_recall(self, session_handle: str, cursor: str | None = None, start: str | None = None,
-                             end: str | None = None, since: int | str | None = None,
-                             until: int | str | None = None, max_events: int = DEFAULT_MAX_EVENTS,
+                             end: str | None = None, since: _TimeArg = None,
+                             until: _UntilArg = None, max_events: int = DEFAULT_MAX_EVENTS,
                              max_json_bytes: int | None = None, max_read_calls: int = 32,
                              view: str = "compact") -> str:
-        """One forward page of a story. An omitted end stays at the first page's frontier."""
+        """One forward page of a story. An omitted end stays at the first page's frontier.
+
+        since: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339.
+        until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
+        """
         borrowed = self._borrow_story(session_handle)
         if isinstance(borrowed, str):
             return borrowed
@@ -1143,9 +1177,12 @@ class ChronologApp:
 
     @_context_tool
     async def context_latest(self, session_handle: str, n: int = 10, before: str | None = None,
-                             until: int | str | None = None, max_json_bytes: int | None = None,
+                             until: _UntilArg = None, max_json_bytes: int | None = None,
                              max_read_calls: int = 32, view: str = "compact") -> str:
-        """The last n events before a bound. read_only uses playback the same way read_write does."""
+        """The last n events before a bound. read_only uses playback the same way read_write does.
+
+        until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
+        """
         borrowed = self._borrow_story(session_handle)
         if isinstance(borrowed, str):
             return borrowed
@@ -2034,8 +2071,37 @@ def _argument_error(exc: BaseException) -> str:
         for err in errors():
             loc = err.get("loc") or ()
             field = ".".join(str(part) for part in loc) if loc else "arguments"
-            parts.append(f"{field}: {err.get('msg') or 'invalid'}")
+            msg = err.get("msg") or "invalid"
+            # Pydantic prefixes a validator ValueError with "Value error, ".
+            if msg.startswith("Value error, "):
+                msg = msg[len("Value error, "):]
+            parts.append(f"{field}: {msg}")
     return "; ".join(parts) if parts else "invalid arguments"
+
+
+def _runtime_parameters(schema: dict) -> dict:
+    """Published since/until are strings; runtime still lets an integer through to time_bound."""
+    runtime = {
+        **schema,
+        "properties": dict(schema.get("properties") or {}),
+    }
+    for name in ("since", "until"):
+        prop = runtime["properties"].get(name)
+        if not isinstance(prop, dict):
+            continue
+        branches = prop.get("anyOf")
+        if not isinstance(branches, list):
+            continue
+        if any(isinstance(item, dict) and item.get("type") == "integer" for item in branches):
+            continue
+        widened = list(branches)
+        insert_at = next(
+            (index for index, item in enumerate(widened) if isinstance(item, dict) and item.get("type") == "null"),
+            len(widened),
+        )
+        widened.insert(insert_at, {"type": "integer"})
+        runtime["properties"][name] = {**prop, "anyOf": widened}
+    return runtime
 
 
 def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
@@ -2044,7 +2110,7 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
     from pydantic import ValidationError
 
     metadata = tool.fn_metadata
-    validator = Draft202012Validator(tool.parameters)
+    validator = Draft202012Validator(_runtime_parameters(tool.parameters))
 
     async def call(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
         errors = []
@@ -2107,11 +2173,15 @@ def build_mcp(app: ChronologApp):
 
     @mcp.tool()
     async def context_recall(session_handle: str, cursor: str | None = None, start: str | None = None,
-                             end: str | None = None, since: int | str | None = None,
-                             until: int | str | None = None, max_events: int = DEFAULT_MAX_EVENTS,
+                             end: str | None = None, since: _TimeArg = None,
+                             until: _UntilArg = None, max_events: int = DEFAULT_MAX_EVENTS,
                              max_json_bytes: int | None = None, max_read_calls: int = 32,
                              view: str = "compact") -> str:
-        """Read events forward. An omitted end stops at the frontier seen on the first page."""
+        """Read events forward. An omitted end stops at the frontier seen on the first page.
+
+        since: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339.
+        until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
+        """
         return await app.context_recall(
             session_handle, cursor=cursor, start=start, end=end, since=since, until=until,
             max_events=max_events, max_json_bytes=max_json_bytes, max_read_calls=max_read_calls, view=view,
@@ -2119,9 +2189,12 @@ def build_mcp(app: ChronologApp):
 
     @mcp.tool()
     async def context_latest(session_handle: str, n: int = 10, before: str | None = None,
-                             until: int | str | None = None, max_json_bytes: int | None = None,
+                             until: _UntilArg = None, max_json_bytes: int | None = None,
                              max_read_calls: int = 32, view: str = "compact") -> str:
-        """The last n events before a bound, oldest first. read_only uses playback too."""
+        """The last n events before a bound, oldest first. read_only uses playback too.
+
+        until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
+        """
         return await app.context_latest(
             session_handle, n=n, before=before, until=until, max_json_bytes=max_json_bytes,
             max_read_calls=max_read_calls, view=view,

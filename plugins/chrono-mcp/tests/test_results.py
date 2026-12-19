@@ -71,12 +71,14 @@ def test_bound_accepts_integers_and_rejects_bools_and_out_of_range():
 
 def test_time_bound_accepts_int64_and_rfc3339_and_clamps_pre_epoch():
     assert time_bound(0, "since") == 0
-    assert time_bound(BIG_TIME, "since") == BIG_TIME
-    assert time_bound((1 << 63) - 1, "until") == (1 << 63) - 1
+    assert time_bound(2**53, "since") == 2**53
+    assert time_bound(-(2**53), "since") == 0
+    assert time_bound(str(BIG_TIME), "since") == BIG_TIME
+    assert time_bound(str((1 << 63) - 1), "until") == (1 << 63) - 1
 
     # Pre-epoch signed int64 and RFC 3339 clamp to 0 (eventTime is uint64).
     assert time_bound(-1, "since") == 0
-    assert time_bound(-(1 << 63), "since") == 0
+    assert time_bound(str(-(1 << 63)), "since") == 0
     assert time_bound("1969-12-31T23:59:59Z", "since") == 0
     assert time_bound("1969-12-31T23:59:59.5Z", "since") == 0
     assert time_bound("1900-01-01T00:00:00Z", "since") == 0
@@ -110,6 +112,75 @@ def test_time_bound_accepts_int64_and_rfc3339_and_clamps_pre_epoch():
 def test_time_bound_rejects_invalid_values(bad):
     with pytest.raises(ValueError):
         time_bound(bad, "since")
+
+
+_TIME_FORMS = "a decimal string of int64 nanoseconds or RFC 3339"
+
+
+def test_time_bound_accepts_decimal_strings_with_the_int64_mapping():
+    """A receipt's time is a decimal string and must parse as the same nanoseconds as the int."""
+    assert time_bound("0", "since") == 0
+    assert time_bound(str(BIG_TIME), "since") == BIG_TIME
+    assert time_bound("-1", "since") == time_bound(-1, "since") == 0
+    assert time_bound(str(-(1 << 63)), "since") == 0
+    assert time_bound(str((1 << 63) - 1), "until") == (1 << 63) - 1
+
+
+def test_time_bound_rejects_out_of_range_decimal_strings():
+    for bad in (1 << 63, -(1 << 63) - 1):
+        with pytest.raises(ValueError, match="must be an integer between"):
+            time_bound(str(bad), "until")
+
+
+def test_time_bound_refuses_an_integer_a_json_double_cannot_hold():
+    """A JSON client may have rounded an integer above 2^53, so the bound must be a decimal string."""
+    assert time_bound(2**53, "until") == 2**53
+    assert time_bound(-(2**53), "since") == 0
+    nineteen = 1_797_653_203_030_199_400
+    for name, value in (("until", 2**53 + 1), ("since", -(2**53) - 1), ("until", nineteen),
+                        ("since", BIG_TIME), ("until", (1 << 63) - 1)):
+        with pytest.raises(ValueError) as caught:
+            time_bound(value, name)
+        message = str(caught.value)
+        assert message.startswith(name + " "), message
+        assert "decimal string" in message, message
+        assert "rounded" in message, message
+    assert time_bound(str(nineteen), "until") == nineteen
+    assert time_bound(str(2**53 + 1), "since") == 2**53 + 1
+
+
+def test_time_bound_names_the_field_for_a_digit_string_past_the_int_limit():
+    """A digit string Python will not convert still raises the field's int64 range message."""
+    huge = "9" * 4301
+    for name, text in (("until", huge), ("since", "-" + huge)):
+        with pytest.raises(ValueError, match="must be an integer between") as caught:
+            time_bound(text, name)
+        assert str(caught.value).startswith(name + " ")
+        assert "integer string conversion" not in str(caught.value)
+
+
+@pytest.mark.parametrize("bad", ["now", "abc"])
+def test_time_bound_names_the_plain_forms_for_now_and_abc(bad):
+    """A bad since string names the forms without the published 'pass as a string' prefix."""
+    expected = (
+        "since must be a decimal string of int64 nanoseconds or RFC 3339 "
+        "with a timezone and at most 9 fractional digits"
+    )
+    with pytest.raises(ValueError) as caught:
+        time_bound(bad, "since")
+    assert str(caught.value) == expected
+
+
+@pytest.mark.parametrize("bad", ["1e9", " 5", "+5", "5_0", "٥", "", " ", "-", "5.0"])
+def test_time_bound_rejects_non_decimal_strings(bad):
+    with pytest.raises(ValueError, match=_TIME_FORMS):
+        time_bound(bad, "since")
+
+
+@pytest.mark.parametrize("bad", [True, False, 1.5, None])
+def test_time_bound_rejects_non_strings_naming_all_three_forms(bad):
+    with pytest.raises(ValueError, match=_TIME_FORMS):
+        time_bound(bad, "until")
 
 
 def test_format_event_compact_and_full_views():

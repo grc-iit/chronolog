@@ -183,6 +183,22 @@ def test_oversize_event_is_delivered_whole(tmp_path):
     assert _texts(rest) == ["after"]
 
 
+def test_receipt_time_round_trips_as_since_and_until(tmp_path):
+    """A remember receipt's time is the decimal string since and until must accept as written."""
+    cluster, _backend, app = _make(tmp_path)
+    handle = _run(_open(app))
+    stored = _loads(_run(app.context_remember(handle, "op-receipt", "alpha")))
+    assert stored["stored"] == "durable"
+    stamp = stored["receipt"]["time"]
+    assert isinstance(stamp, str) and stamp.isdigit()
+    _seal(cluster)
+    page = _loads(_run(app.context_recall(handle, since=stamp, until=str(int(stamp) + 1))))
+    assert _texts(page) == ["alpha"]
+    assert page["answer_complete"] is True
+    latest = _loads(_run(app.context_latest(handle, n=1, until=str(int(stamp) + 1))))
+    assert _texts(latest) == ["alpha"]
+
+
 def test_until_accepts_rfc3339_offsets_and_nanoseconds(tmp_path):
     cluster, backend, app = _make(tmp_path)
     handle = _run(_open(app))
@@ -211,7 +227,7 @@ def test_stalled_tail_and_partial_replay_name_the_keeper(tmp_path):
     _seal(cluster)
     end = cluster.clock.now_ns() + 60 * NS
     cluster.set_keeper("keeper-2", "no_answer")
-    stalled = _loads(_run(app.context_recall(handle, until=end)))
+    stalled = _loads(_run(app.context_recall(handle, until=str(end))))
     assert stalled["answer_complete"] is False
     assert {"keeper": "keeper-2", "reason": "no_answer"} in stalled["holding_back"]
     assert "keeper-2" in stalled["verdict"]
@@ -514,7 +530,7 @@ def test_omitted_end_sample_keeps_a_hot_event_when_the_archive_is_unreadable(tmp
     assert _write(backend, _record("hot-2")).status == 0
     _seal(cluster)
     cluster.archive_unreadable = True
-    page = _loads(_run(app.context_recall(handle, since=hot, max_events=1)))
+    page = _loads(_run(app.context_recall(handle, since=str(hot), max_events=1)))
     assert _texts(page) == ["hot-1"]
     cursor = decode_cursor(page["next_cursor"], expected_story="chronolog/notes")
     assert cursor.end is not None and cursor.end > hot
@@ -607,7 +623,7 @@ def test_recall_is_not_complete_while_replay_rows_remain(tmp_path):
         return result
 
     cluster.tail = advance_after
-    page = _loads(_run(app.context_recall(handle, until=until, max_events=2)))
+    page = _loads(_run(app.context_recall(handle, until=str(until), max_events=2)))
     assert page["answer_complete"] is False
     assert page["has_more"] is True
     assert page["next_cursor"] is not None
@@ -1081,7 +1097,7 @@ def test_mode_off_found_after_a_first_tail_keeps_its_events(tmp_path):
         return reply
 
     cluster.tail = then_off
-    body = _loads(_run(app.context_recall(handle, until=cluster.clock.now_ns())))
+    body = _loads(_run(app.context_recall(handle, until=str(cluster.clock.now_ns()))))
     assert _texts(body) == ["archived", "hot-1", "hot-2"]
     assert body["answer_complete"] is False
 
@@ -1144,7 +1160,7 @@ def test_latest_is_not_complete_when_its_replay_adds_a_newer_event(tmp_path):
         return reply
 
     cluster.playback = then_a_write
-    body = _loads(_run(app.context_latest(handle, n=1, until=first + NS)))
+    body = _loads(_run(app.context_latest(handle, n=1, until=str(first + NS))))
     assert _texts(body) == ["newer"]
     assert body["selection_complete"] is False
 
@@ -1157,11 +1173,13 @@ def test_latest_is_complete_only_once_a_replay_covers_sealed_events(tmp_path):
     assert _texts(body) == ["only"]
     assert body["selection_complete"] is False
     # Unsealed events above complete_through are never selection_complete, even with a replay.
-    unsealed = _loads(_run(app.context_latest(reader, n=1, until=cluster.clock.now_ns() + NS, max_read_calls=2)))
+    unsealed = _loads(_run(app.context_latest(
+        reader, n=1, until=str(cluster.clock.now_ns() + NS), max_read_calls=2,
+    )))
     assert _texts(unsealed) == ["only"]
     assert unsealed["selection_complete"] is False
     _seal(cluster)
-    sealed = _loads(_run(app.context_latest(reader, n=1, until=cluster.clock.now_ns(), max_read_calls=2)))
+    sealed = _loads(_run(app.context_latest(reader, n=1, until=str(cluster.clock.now_ns()), max_read_calls=2)))
     assert _texts(sealed) == ["only"]
     assert sealed["selection_complete"] is True
     cluster.mode_off = True
@@ -1175,7 +1193,7 @@ def test_bounded_end_above_the_frontier_does_not_skip_a_late_event(tmp_path):
     first = _write(backend, _record("high-1")).event_time
     cluster.clock.advance(10)
     last = _write(backend, _record("high-2")).event_time
-    page = _loads(_run(app.context_recall(handle, until=last + 1)))
+    page = _loads(_run(app.context_recall(handle, until=str(last + 1))))
     assert _texts(page) == ["high-1", "high-2"]
     assert page["answer_complete"] is False
     _insert(cluster, Event(first + 5, backend.client_id, 50, _record("between").encode("utf-8")))
@@ -1193,7 +1211,7 @@ def test_json_trim_above_the_frontier_keeps_the_cursor_below_it(tmp_path):
     last = 0
     for name in ("x", "y"):
         last = _write(backend, _record(name * 2000)).event_time
-    page = _loads(_run(app.context_recall(handle, until=last + 1, max_json_bytes=3500)))
+    page = _loads(_run(app.context_recall(handle, until=str(last + 1), max_json_bytes=3500)))
     assert [text[:6] for text in _texts(page)] == ["sealed", "xxxxxx"]
     again = _loads(_run(app.context_recall(handle, cursor=page["next_cursor"])))
     assert [text[0] for text in _texts(again)] == ["x", "y"]
@@ -1204,7 +1222,7 @@ def test_bounded_end_is_reached_while_newer_events_truncate_the_tail(tmp_path):
     handle = _run(_open(app))
     times = [_write(backend, _record(name)).event_time for name in ("a", "b", "c", "d", "e")]
     _seal(cluster)
-    pages = _walk(app, cluster, handle, max_read_calls=32, max_events=2, until=times[2])
+    pages = _walk(app, cluster, handle, max_read_calls=32, max_events=2, until=str(times[2]))
     assert _all_texts(pages) == ["a", "b"]
     assert pages[-1]["answer_complete"] is True
     assert pages[-1]["holding_back"] == []
@@ -1236,7 +1254,7 @@ def _mode_off_first_page(tmp_path, names=("a", "b", "c")):
         times.append(_write(backend, _record(name)).event_time)
         cluster.clock.advance(2)
     cluster.mode_off = True
-    page = _loads(_run(app.context_recall(handle, until=times[-1] + 1, max_events=1)))
+    page = _loads(_run(app.context_recall(handle, until=str(times[-1] + 1), max_events=1)))
     assert _texts(page) == ["a"] and page["answer_complete"] is False
     return cluster, backend, app, handle, times, page["next_cursor"]
 
@@ -1272,7 +1290,7 @@ def test_mode_off_between_pages_goes_on_with_replays(tmp_path, budget):
     for name in ("a", "b", "c"):
         last = _write(backend, _record(name)).event_time
     _seal(cluster)
-    page = _loads(_run(app.context_recall(handle, until=last + 1, max_events=1, max_read_calls=budget)))
+    page = _loads(_run(app.context_recall(handle, until=str(last + 1), max_events=1, max_read_calls=budget)))
     assert _texts(page) == ["a"]
     cluster.mode_off = True
     rest = _walk(app, cluster, handle, max_read_calls=budget, max_events=1, cursor=page["next_cursor"])
@@ -1301,7 +1319,7 @@ def test_single_read_budget_reads_the_open_events_in_the_next_page(tmp_path, mod
     third = _loads(_run(app.context_recall(handle, cursor=second["next_cursor"], max_read_calls=1)))
     fourth = _loads(_run(app.context_recall(handle, cursor=third["next_cursor"], max_read_calls=1)))
     assert _texts(third) + _texts(fourth) == ["open"]
-    bounded = _loads(_run(app.context_recall(handle, until=last + 1, max_read_calls=1)))
+    bounded = _loads(_run(app.context_recall(handle, until=str(last + 1), max_read_calls=1)))
     _seal(cluster)
     rest = _walk(app, cluster, handle, max_read_calls=1, max_events=5, cursor=bounded["next_cursor"])
     assert _all_texts(rest) == ["open"] and rest[-1]["answer_complete"] is True
@@ -1358,7 +1376,7 @@ def test_capped_mode_off_replay_does_not_advance_past_omitted_event(tmp_path, mo
         _insert(cluster, Event(stamp, 20, 0, _record("k2-same").encode("utf-8")), keeper="keeper-2")
     cluster.mode_off = True
 
-    first = _loads(_run(app.context_recall(handle, until=stamp + 100, max_events=2)))
+    first = _loads(_run(app.context_recall(handle, until=str(stamp + 100), max_events=2)))
     assert _texts(first) == ["k1-0", "k1-1"]
     assert first["has_more"] is True and first["answer_complete"] is False
 
@@ -1394,7 +1412,7 @@ def test_capped_mode_off_replay_advances_across_timestamps_without_skipping(tmp_
     _insert(cluster, Event(stamp + 20, 20, 0, _record("z").encode("utf-8")), keeper="keeper-2")
     cluster.mode_off = True
 
-    first = _loads(_run(app.context_recall(handle, until=stamp + 100, max_events=10)))
+    first = _loads(_run(app.context_recall(handle, until=str(stamp + 100), max_events=10)))
     assert _texts(first) == ["a0", "a1", "b0"]
     assert first["has_more"] is True and first["answer_complete"] is False
     assert decode_cursor(first["next_cursor"], expected_story="chronolog/notes").time == stamp + 10
@@ -1432,7 +1450,7 @@ def test_partial_mode_off_replay_below_cap_reports_cursor_cannot_advance(tmp_pat
     cluster.mode_off = True
     cluster.truncate_next_replay(1)
 
-    page = _loads(_run(app.context_recall(handle, since=stamp, until=stamp + 100, max_events=10)))
+    page = _loads(_run(app.context_recall(handle, since=str(stamp), until=str(stamp + 100), max_events=10)))
     assert _texts(page) == []
     assert page["has_more"] is False and page["next_cursor"] is None
     assert page["answer_complete"] is False
@@ -1510,26 +1528,26 @@ def test_latest_widens_past_playback_event_after_partial_playback(tmp_path):
 
     cluster.playback = drop_keeper_1_during_playback
     # First replay stays narrow (1 minute), so max_read_calls=2 stops short of T and stays incomplete.
-    narrow = _loads(_run(app.context_latest(handle, n=1, until=end, max_read_calls=2)))
+    narrow = _loads(_run(app.context_latest(handle, n=1, until=str(end), max_read_calls=2)))
     assert _texts(narrow) == ["older"]
     assert narrow["selection_complete"] is False and narrow["answer_complete"] is False
     assert narrow["has_more"] is True
 
     # With 3 reads, the second replay jumps to T, finds T+5s, and completes cleanly.
-    body = _loads(_run(app.context_latest(handle, n=1, until=end, max_read_calls=3)))
+    body = _loads(_run(app.context_latest(handle, n=1, until=str(end), max_read_calls=3)))
     assert _texts(body) == ["newer"]
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["holding_back"] == []
     assert body["has_more"] is False
 
     # With n=2, partial playback has only 1 event (< n), so the 1-minute window stops short of T.
-    short = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=2)))
+    short = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=2)))
     assert _texts(short) == ["older"]
     assert short["selection_complete"] is False and short["answer_complete"] is False
     assert short["has_more"] is True
 
     # With budget to widen past the 1-minute window, latest finds both events and completes cleanly.
-    both = _loads(_run(app.context_latest(handle, n=2, until=end)))
+    both = _loads(_run(app.context_latest(handle, n=2, until=str(end))))
     assert _texts(both) == ["older", "newer"]
     assert both["selection_complete"] is True and both["answer_complete"] is True
     assert both["verdict"] == "ok" and both["holding_back"] == []
@@ -1555,13 +1573,13 @@ def test_latest_finds_newer_archived_event_and_never_completes_from_playback_alo
     cluster.clock.advance(120)
     end = cluster.clock.now_ns()
 
-    one_read = _loads(_run(app.context_latest(handle, n=1, until=end, max_read_calls=1)))
+    one_read = _loads(_run(app.context_latest(handle, n=1, until=str(end), max_read_calls=1)))
     assert _texts(one_read) == ["older"]
     assert one_read["selection_complete"] is False and one_read["answer_complete"] is False
     assert one_read["has_more"] is True
     assert one_read["complete_through"] is None
 
-    full = _loads(_run(app.context_latest(handle, n=1, until=end, max_read_calls=32)))
+    full = _loads(_run(app.context_latest(handle, n=1, until=str(end), max_read_calls=32)))
     assert _texts(full) == ["newer"]
     assert full["selection_complete"] is True and full["answer_complete"] is True
     assert full["verdict"] == "ok" and full["has_more"] is False
@@ -1580,12 +1598,12 @@ def test_latest_with_live_tail_read_off_does_not_claim_as_of_now_complete(tmp_pa
     played = _run(backend.playback("chronolog", "notes", 1))
     assert [reads.decode(e.record).data for e in played.events] == ["sealed"]
 
-    one_read = _loads(_run(app.context_latest(handle, n=1, until=now, max_read_calls=1)))
+    one_read = _loads(_run(app.context_latest(handle, n=1, until=str(now), max_read_calls=1)))
     assert _texts(one_read) == ["sealed"]
     assert one_read["selection_complete"] is False and one_read["answer_complete"] is False
     assert one_read["complete_through"] is None
 
-    two_reads = _loads(_run(app.context_latest(handle, n=1, until=now, max_read_calls=2)))
+    two_reads = _loads(_run(app.context_latest(handle, n=1, until=str(now), max_read_calls=2)))
     assert _texts(two_reads) == ["sealed"]
     assert two_reads["selection_complete"] is True and two_reads["answer_complete"] is True
     assert two_reads["complete_through"] == str(frontier)
@@ -1605,7 +1623,7 @@ def test_omitted_end_with_start_or_since_above_frontier_reports_pinned_end(tmp_p
     at_token = open_view["events"][0]["at"]
 
     if kind == "since":
-        kwargs = {"since": written.event_time}
+        kwargs = {"since": str(written.event_time)}
     elif kind == "start":
         kwargs = {"start": at_token}
     else:
@@ -1678,7 +1696,7 @@ def test_latest_jumps_to_oldest_chosen_event_avoiding_truncation(tmp_path, budge
     cluster.clock.set_ns(stamp + 430 * NS)
     end = cluster.clock.now_ns()
 
-    body = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=budget)))
+    body = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=budget)))
     assert _texts(body) == ["e8", "e9"]
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["holding_back"] == []
@@ -1693,7 +1711,7 @@ def test_latest_jumps_to_old_playback_event_in_at_most_two_replays(tmp_path):
     end = cluster.clock.now_ns()
     replays_before = cluster.read_calls["replay"]
 
-    body = _loads(_run(app.context_latest(handle, n=1, until=end)))
+    body = _loads(_run(app.context_latest(handle, n=1, until=str(end))))
     assert _texts(body) == ["old"]
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["has_more"] is False
@@ -1724,7 +1742,7 @@ def test_latest_first_replay_stays_narrow_after_partial_playback(tmp_path, budge
 
     cluster.playback = drop_keeper_1_during_playback
     replays_before = cluster.read_calls["replay"]
-    body = _loads(_run(app.context_latest(handle, n=1, until=end, max_read_calls=budget)))
+    body = _loads(_run(app.context_latest(handle, n=1, until=str(end), max_read_calls=budget)))
     assert _texts(body) == ["e9"]
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["holding_back"] == []
@@ -1746,7 +1764,7 @@ def test_latest_second_replay_jumps_to_oldest_chosen_without_overshooting(tmp_pa
     from chronomcp.backend import CL_SUCCESS, PlaybackResult
 
     cluster.playback = lambda *_args: PlaybackResult(CL_SUCCESS, [e8])
-    body = _loads(_run(app.context_latest(handle, n=2, until=end)))
+    body = _loads(_run(app.context_latest(handle, n=2, until=str(end))))
     assert _texts(body) == ["e8", "e9"]
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["holding_back"] == []
@@ -1777,7 +1795,7 @@ def test_latest_dense_prefix_does_not_hide_recent_events_after_partial_playback(
             cluster.set_keeper("keeper-1", "claim")
 
     cluster.playback = drop_keeper_1_during_playback
-    body = _loads(_run(app.context_latest(handle, n=n, until=end, max_read_calls=32)))
+    body = _loads(_run(app.context_latest(handle, n=n, until=str(end), max_read_calls=32)))
     assert _texts(body) == expected
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["holding_back"] == []
@@ -1795,7 +1813,7 @@ def test_latest_truncated_widened_replay_keeps_narrower_newer_events(tmp_path):
     cluster.playback_window_s = 1
     end = cluster.clock.now_ns()
 
-    body = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=32)))
+    body = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=32)))
     assert _texts(body) == ["d4", "newest"]
     assert body["selection_complete"] is False and body["answer_complete"] is False
     assert body["has_more"] is False
@@ -1825,7 +1843,7 @@ def test_latest_clears_earlier_no_answer_hold_after_covering_replay(tmp_path):
         return original_replay(*args)
 
     cluster.replay = miss_keeper_1_on_first_replay
-    body = _loads(_run(app.context_latest(handle, n=2, until=end)))
+    body = _loads(_run(app.context_latest(handle, n=2, until=str(end))))
     assert _texts(body) == ["old", "open"]
     assert body["selection_complete"] is False and body["answer_complete"] is False
     assert body["holding_back"] == []
@@ -1867,19 +1885,19 @@ def test_latest_narrowing_truncated_window_reports_has_more_when_budget_runs_out
     cluster.clock.set_ns(stamp + 60 * NS)
     end = stamp + 20 * NS
 
-    short = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=2)))
+    short = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=2)))
     assert _texts(short) == ["e3", "e4"]
     assert short["selection_complete"] is False and short["answer_complete"] is False
     assert short["has_more"] is True
     assert {"keeper": "keeper-1", "reason": "truncated"} in short["holding_back"]
 
-    mid = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=4)))
+    mid = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=4)))
     assert _texts(mid) == ["e9", "e10"]
     assert mid["selection_complete"] is False and mid["answer_complete"] is False
     assert mid["has_more"] is True
     assert {"keeper": "keeper-1", "reason": "truncated"} in mid["holding_back"]
 
-    full = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=32)))
+    full = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=32)))
     assert _texts(full) == ["e13", "e14"]
     assert full["selection_complete"] is True and full["answer_complete"] is True
     assert full["verdict"] == "ok" and full["holding_back"] == []
@@ -1923,7 +1941,7 @@ def test_latest_chain_of_truncated_narrowings_keeps_accepted_bounded(tmp_path):
         return ReplayResult(reply.status, wrapped, reply.complete_through, reply.holding_back)
 
     cluster.replay = tracking_replay
-    body = _loads(_run(app.context_latest(handle, n=2, until=end, max_read_calls=32)))
+    body = _loads(_run(app.context_latest(handle, n=2, until=str(end), max_read_calls=32)))
     assert _texts(body) == ["e28", "e29"]
     assert body["selection_complete"] is True and body["answer_complete"] is True
     assert body["verdict"] == "ok" and body["holding_back"] == []

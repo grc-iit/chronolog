@@ -1,0 +1,277 @@
+---
+sidebar_position: 6
+title: "ChronoLog MCP server"
+---
+
+# ChronoLog MCP server
+
+The ChronoLog MCP server (`chronolog-mcp`) lets an MCP client write and read agent memory in a ChronoLog 3.x
+deployment. A memory is one durable event in a story. A context is an open session on one story: a writer
+label, a read-write or read-only access mode, and the cursors and follow positions of that session. The server
+runs as a stdio process (or over streamable HTTP) and holds one connection to the deployment for its whole life.
+
+Every tool returns compact JSON that starts with `verdict`, `answer_complete`, `has_more` and `next_cursor`.
+Numbers that can exceed 2^53 are decimal strings. Cursors, `at` bounds, follow tokens, ref tokens and
+checkpoint ids are opaque strings.
+
+## Install
+
+The MCP server needs the native client (`py_chronolog_client`) from the same build, and the MCP Python
+packages. Install both with the deploy script:
+
+```bash
+. ~/pkg_src/spack-v1.2.2-env.sh
+tools/deploy/local_single_user_deploy.sh -b
+tools/deploy/local_single_user_deploy.sh -i --with-mcp
+```
+
+`--with-mcp` installs `chronolog-mcp` and its dependencies into the install tree (Python 3.10 or later, `mcp` 1.x)
+and needs network access. `CHRONOLOG_MCP=1` does the same. The launcher is
+`${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. If the dependencies are missing,
+the launcher prints `chronolog-mcp: MCP dependencies are not installed. Reinstall with local_single_user_deploy.sh --install --with-mcp` and exits with status 1.
+
+## Run
+
+The server starts with or without a running stack. A server that is not connected answers context tools with
+the verdict `unbound`, which names `instance_control action=up` and the `deploy_local.sh` command.
+
+Start a deployment from the install tree:
+
+```bash
+cd ~/chronolog-install/chronolog
+tools/deploy/deploy_local.sh -d --wal --live-tail
+```
+
+Or let an agent start it with `instance_control(action="up")`, which runs `chronolog-instance up` with one keeper,
+one recording group, `--wal` and `--live-tail` (the defaults). `chronolog-instance` also takes `-k N` and `-r N`
+for more keepers and recording groups. `--live-tail` needs a build whose `deploy_local.sh` accepts that option.
+Without `--wal`, a durable write (the default `durability="durable"`) is refused.
+
+Server options. Five flags take their default from an environment variable, named in the table. The others have fixed defaults.
+
+| Flag | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `--client-conf` | `CHRONOLOG_CLIENT_CONF` | none in the server; the installed launcher sets `conf/default-chrono-client-conf.json` in the install tree | Client configuration file. `chronolog-instance up` generates `conf/chrono-client-conf.json` in the work directory. |
+| `--work-dir` | `CHRONOLOG_WORK_DIR` | install tree | Deployment work directory (one per install tree). |
+| `--chronicle` | `CHRONOLOG_CHRONICLE` | `chronolog` | Chronicle that story names resolve in. |
+| `--identity` | `CHRONOLOG_MCP_IDENTITY` | none | Stable writer identity for recovery state, writable memory contexts and checkpoint resume. |
+| `--timeout` | none | 10 s | Deadline of each tool's data calls (write, replay, tail, playback). |
+| `--max-json-bytes` | none | 24 KiB | Soft budget of JSON per result. 14336 suits clients with a 16 KiB visible result. |
+| `--reconcile-margin-s` | none | 46 | Safety margin for reconciling ops that have no event time (`context_reconcile`). |
+| `--idle-close-s` | none | 1800 | Close idle sessions after this many seconds. 0 disables it. |
+| `--transport` | `MCP_TRANSPORT` | `stdio` | `stdio` or `http`. |
+| `--host`, `--port`, `--allowed-host` | none | `127.0.0.1`, `8000` | HTTP transport only. `--allowed-host` may repeat. |
+
+The recovery state file is `$CHRONOLOG_HOME/mcp/<sha256 of the identity>/state.json`. `CHRONOLOG_HOME` defaults to
+`${XDG_STATE_HOME:-~/.local/state}/chronolog`.
+
+## Client configuration (Claude Code, Codex, Antigravity)
+
+The installed launcher lives at `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. Set `CHRONOLOG_MCP_IDENTITY` for writable memory contexts and checkpoint resume; omitting it blocks writable memory contexts and checkpoint resume only (it is not an access boundary: an agent without an identity can still call `instance_control` or create a story with `context_open(access="read_only", create=true)`).
+
+### Claude Code
+
+Register the launcher directly:
+
+```bash
+claude mcp add chronolog -e CHRONOLOG_MCP_IDENTITY=team/main -- \
+  "$HOME/chronolog-install/chronolog/bin/chronolog-mcp"
+```
+
+Or load `plugins/chrono-mcp/` as a plugin (`.claude-plugin/plugin.json` and `.mcp.json` launch `bin/chronolog-mcp` from `CHRONOLOG_WORK_DIR` or `$HOME/chronolog-install/chronolog` and pass `CHRONOLOG_MCP_IDENTITY` through).
+
+### Codex
+
+Add to `~/.codex/config.toml` (or `.codex/config.toml`):
+
+```toml
+[mcp_servers.chronolog]
+command = "sh"
+args = ["-c", "if [ -n \"$CHRONOLOG_WORK_DIR\" ]; then exec \"$CHRONOLOG_WORK_DIR/bin/chronolog-mcp\"; else exec \"$HOME/chronolog-install/chronolog/bin/chronolog-mcp\"; fi"]
+env_vars = ["CHRONOLOG_WORK_DIR"]
+
+[mcp_servers.chronolog.env]
+CHRONOLOG_MCP_IDENTITY = "team/main"
+```
+
+### Antigravity
+
+Add to your Antigravity MCP configuration (`~/.gemini/antigravity/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "chronolog": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "if [ -n \"$CHRONOLOG_WORK_DIR\" ]; then exec \"$CHRONOLOG_WORK_DIR/bin/chronolog-mcp\"; else exec \"$HOME/chronolog-install/chronolog/bin/chronolog-mcp\"; fi"
+      ],
+      "env": {
+        "CHRONOLOG_MCP_IDENTITY": "team/main"
+      }
+    }
+  }
+}
+```
+
+## Tools
+
+The server registers twelve tools. Ten are context tools and two are instance tools. Every name and argument
+below is taken from `src/chronomcp/server.py`.
+
+| Tool | Arguments | What it does |
+| --- | --- | --- |
+| `context_open` | `name` or `ref_token`, `agent="self"`, `create=false`, `access="read_write"`, `resume=false`, `checkpoint_id` | Opens a context on a story. `create=true` creates the chronicle and story. Both access modes acquire the story; `read_only` refuses writes. Returns `session_handle` and the operation ids this agent and story left unresolved. |
+| `context_remember` | `session_handle`, `operation_id`, `content`, `content_type`, `attributes`, `kind`, `links`, `durability="durable"`, `trace_id`, `span_id`, `resend_after_absent=false` | Stores one memory. Returns `operation_id`, `stored` (`durable`, `ram_only_may_vanish`, `rejected` or `unknown`), `outcome` and `receipt` (`{story, time, client_id, index}`, null when nothing was acknowledged). `time` is a decimal string. `client_id` and `index` are null on a live write. Reuse the `operation_id` when retrying; reusing it with other content is rejected before the write is sent. |
+| `context_recall` | `session_handle`, `cursor`, `start`, `end`, `since`, `until` (also `"now"`), `max_events=50`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Returns events in writer-time order, a page at a time, over `[start, end)` or `[since, until)`. `start` and `end` take the event token returned as `at`; an int64 or RFC 3339 string is refused. `since` and `until` take writer time. With neither `end` nor `until`, a frontier past 0 pins the first page to that frontier. Frontier 0 returns no events. With the ingest window off, an omitted end means now. `until="now"` reads past the frontier. |
+| `context_latest` | `session_handle`, `n=10`, `before`, `until`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | The last `n` events before a bound, oldest first, with `as_of` and `selection_complete`. `before` takes the event token returned as `at`; an int64 or RFC 3339 string is refused. `until` takes the same writer-time forms as in `context_recall`. Omitting `until` and passing `"now"` both read up to now when `before` is absent. Passing `until`, including `"now"`, together with `before` is refused. |
+| `context_follow` | `subscriptions=[{session_handle, from}]`, `timeout_s=10` (at most 60), `max_events=50`, `max_json_bytes`, `view="compact"` | Waits on several contexts under one deadline and returns the events past each position, with a `next_follow_token` per context. It never claims completeness. A tail call in flight at the deadline finishes first (up to 5 s on a stalled keeper), so a call can run up to about 5 s past `timeout_s`. |
+| `context_reconcile` | `session_handle`, `operation_ids`, `max_read_calls=32` | Gives LANDED, ABSENT or UNKNOWN for each operation id. Pass every id whose outcome you have not seen. |
+| `context_checkpoint` | `session_handle` (optional), `processed` | Saves processed follow tokens in the state file and returns a `checkpoint_id` for `context_open(resume=true)` or `context_open(checkpoint_id=...)`. |
+| `context_close` | `session_handle` | Releases the story and writes the state already recorded. A `read_only` context writes nothing. |
+| `context_list` | `chronicle` (default `--chronicle`) | Lists the stories of a chronicle with a `ref_token` per story. Metadata only. |
+| `context_status` | `session_handle` or `agent` | Sessions, unresolved and permanently unknown operation ids, `ingest_window_mode` (`not yet known`, `available` or `off`), endpoints, the state file path, the work directory and the identity. |
+| `instance_list` | `probe=false` | Verdict `ok` and one record in `instances`: this server's deployment. `instances[0].state` is `ready`, `starting`, `partial`, `stopping`, `stopped` or `unknown`. The record also has daemons, endpoints, WAL and live-tail settings, attached MCP servers, and `bound` and `connected`. `lease_error` is set when the server is not connected. `probe=true` also checks the visor's portal port. |
+| `instance_control` | `action` (`up`, `down`, `restart_keeper`, `attach` or `detach`), `name="default"`, `create`, `keepers=1`, `groups=1`, `wal=true`, `live_tail=true`, `keeper`, `force=false`, `on_last_detach`, `idle_grace_s` | Starts, stops and attaches the deployment of the work directory. Only `name="default"` exists, and `create` is accepted and ignored. `on_last_detach` and `idle_grace_s` return `unsupported`. On success `down` waits until the session is released and chronolog-instance has answered, then returns verdict `stopping`. Its reason points to `instance_list` for `stopped`. A failed stop returns its own verdict. |
+
+`recall`, `latest` and `follow` results carry `holding_back` when a keeper or the archive holds the answer back.
+Each entry is `{keeper, reason}`. The reasons are `no_answer`, `mode_off`, `restart_gate`, `no_roster`,
+`archive_unreadable`, `claim` and `truncated`. The keeper whose bound sets the frontier is always listed with
+reason `claim`; results leave `claim` entries out, so an entry that remains holds the read back. An entry names
+its keeper, except `no_roster` and `archive_unreadable`, which have `keeper` null because no keeper is named.
+
+Default result size is 50 events and 24 KiB of JSON. A single event larger than the budget is delivered whole and
+flagged `json_overrun`. The `compact` view returns `id`, `at`, `content_type`, `content`, `kind`, `actor` and
+`links`. The `full` view adds `attributes`, `trace_id`, `span_id`, `operation_id` and a per-event `follow_token`.
+Arguments that are lists (`subscriptions`, `operation_ids`, `processed`) must be JSON arrays. A string that
+contains a JSON array is refused.
+
+`start`, `end` and `before` take the event token a result returns as `at`. The server decodes that
+token and refuses an int64 or an RFC 3339 string. `since` and `until` are writer time, the `eventTime` that 3.x
+stores, not acceptance time. Pass them as strings: a decimal string of int64 nanoseconds (an
+optional `-` and digits, the form a receipt's `time` has), or an RFC 3339 string with a timezone and at most nine
+fractional digits. `until` also takes `"now"`. The server still accepts a JSON integer whose magnitude is at most
+2^53, and refuses a larger integer with `invalid_argument` naming the field. A JSON client may round an integer
+above 2^53, and every current nanosecond time is above that. A time before 1970 is clamped to 0 only when
+the value is inside int64; `1600-01-01T00:00:00Z` is rejected. `since` and `until` cannot be
+combined with `start`, `end` or `cursor`.
+
+## Old tools and new tools
+
+Version 3.x has no aliases for the old tool names. A client that calls an old name gets an unknown-tool error.
+
+| Old tool | New tool | Change |
+| --- | --- | --- |
+| `start_chronolog` (`chronicle_name`, `story_name`) | `context_open` (`name`, `create=true`) | The chronicle is the server's `--chronicle`. `name` is the story. The result is a `session_handle`. `context_close`, `context_remember`, `context_recall`, `context_latest`, `context_reconcile`, and each `context_follow` subscription take it. `context_list` takes none. `context_status` and `context_checkpoint` may omit it. |
+| `record_interaction` (`user_message`, `assistant_message`) | `context_remember` (`session_handle`, `operation_id`, `content`, ...) | One call stores one event. Each write needs its own `operation_id`. `stored` and `outcome` say whether the write is safe to rely on. |
+| `retrieve_interaction` (`chronicle_name`, `story_name`, `start_time`, `end_time`) | `context_recall` (`session_handle`, `since`, `until`, ...) or `context_latest` (`n`) | Times are writer time, passed as strings: a decimal string of nanoseconds or RFC 3339. Results are paged JSON with `answer_complete`, not a text file. |
+| `stop_chronolog` | `context_close` (`session_handle`) | Releases the story. The server keeps running; `instance_control` manages the deployment. |
+
+`context_remember` takes `kind` and `links` in place of the old free-text fields. A `kind` that starts with
+`chronolog.` is refused, because that prefix is reserved. `links` records provenance as `[{type, event_id}]`, at most 16 entries, and each link has exactly those two keys. `event_id` is `{story, time, client_id, index}`, where `time`, `client_id` and `index` are decimal strings (`index` at most 4294967295, the others at most 2^64-1). A live receipt has `client_id` and `index` null, so it cannot supply an `event_id`. The old text output file of `retrieve_interaction` has no 3.x counterpart; write the paged
+results to a file in the client if one is needed.
+
+## Guarantees and their limits
+
+These are the guarantees a client can rely on, and the cases where they do not hold.
+
+**Completeness.** A recall result is complete (`answer_complete: true`) only when the keepers' frontier has passed
+the end of the range. A latest result is complete when `selection_complete` is true, and its `answer_complete` has the
+same value. The frontier trails the keepers' clocks by 5 to 16 s with the template (10 s chunks, 5 s late bound).
+Until then, the result says `answer_complete: false`, and an event can appear in a later page. A page with neither
+`end` nor `until` pins its range to the first page's frontier when that frontier is past 0, and the events it
+delivers below that bound are final. The pin does not apply at frontier 0: the page returns
+no events. It does not apply when `ingest_window_mode` is `off`: an omitted end is the current time, and those
+events are not final. With `until="now"` the range runs past the frontier, so an event above the frontier can be
+repeated in a later read.
+
+**Writes.**
+- With the keeper WAL on (`--wal`), `durable` means the event is on the keeper's disk. Without the WAL, a durable
+  write returns `rejected` with "the keeper WAL is off". `durability="accepted"` returns `ram_only_may_vanish`, and a
+  keeper crash can lose such an event.
+- A write stamped outside the keeper's ingest window returns `rejected` (`CL_ERR_EVENT_TOO_LATE` or
+  `CL_ERR_EVENT_TOO_EARLY`) and nothing is stored. The host clock must agree with the keeper clock within the window.
+- A write whose outcome is unknown (a timeout, a crash, or an unanswered send) returns `unknown`. It becomes
+  `absent` when the story's frontier passes the latest time the attempt could have stamped, and the write is not
+  in the reply. `context_reconcile` gives that answer. Ops with no event time start their search at the frontier the
+  server last saw, not at the host clock, so ABSENT can take 46 to 60 s after the reconcile starts.
+- `resend_after_absent=true` resends an `absent` write under the same `operation_id`. Send it only after ABSENT.
+- An op stays `unknown` for good only when no frontier can be read: `ingest_window_mode` is `off`, or the story has
+  no roster. `context_status` lists those ids.
+
+**Read-your-writes with the live tail.** The default (`live_tail_read` off, no `--live-tail`) returns an event
+through recall or replay only after its chunk seals, which takes 5 to 16 s with the template. With `--live-tail`,
+events in open chunks reach replays and `context_latest`, marked `answer_complete: false`. A replay can still miss
+an acknowledged write for up to about 1 s, because the keeper's collection loop sleeps between passes. A write is
+complete once the frontier passes it.
+
+**Mode `off`.** When the keepers run with `ingest_window_mode` `off`, no frontier exists. Follow returns the verdict
+`frontier_unavailable` and no events. Recall and latest still return events, with `answer_complete: false`.
+Reconcile can give LANDED, never ABSENT. `context_status` reports mode `off` once a read has returned
+`CL_ERR_FRONTIER_UNAVAILABLE`. Before any read it says `not yet known`.
+
+**Restarts.**
+- After a player restart, a story that nobody holds has no roster. Its frontier is 0 and follow stalls with the
+  reason `no_roster` until someone acquires the story. Every context open acquires its story, so the gap lasts until
+  the first `context_open` after the restart. A reader that is not an MCP server stays incomplete until it acquires
+  the story.
+- When a keeper and its grapher restart together, a completeness claim made just after the restart can omit events.
+  The demo's full-restart step prints `FAIL known limit (keeper and grapher restarted together)`. It is a known limit of the deployment, not
+  an MCP bug.
+- A keeper that stops answering, or leaves its recording group, stalls follow and holds recall back. The result
+  names it in `holding_back`.
+
+**One connection per process.** The server connects once. After `instance_control down` or `detach`, the
+server answers `unbound` and must be restarted before it connects again.
+
+**Deployment limits.** One deployment per install tree and per work directory, with no named instances and no
+attaching to another deployment. Nothing restarts a dead daemon unless an agent asks. Install trees on one host share
+the template's ports, so `up` in a second work directory fails while the first one runs.
+
+## Demos
+
+`demo/agent_memory.py` runs on Linux against a local ChronoLog installation built with `--with-mcp`.
+It uses the installed Python environment and runs without a model.
+
+```bash
+install="$HOME/chronolog-install/chronolog"
+PATH="$install/bin:$PATH" "$install/venv/bin/python" -B \
+  plugins/chrono-mcp/demo/agent_memory.py
+```
+
+The host must have no running ChronoLog daemons. The demo starts one keeper and one recording group
+with WAL and live tail, then stops the deployment on exit. `--client-conf` defaults to the client
+configuration generated by `chronolog-instance up` in the work directory.
+
+With no `--work-dir`, the demo creates a fresh temporary directory, copies only `bin`, `lib`, `tools`,
+and the two default configuration templates from the install, and prints the directory at start. It
+does not copy generated configs, lifecycle records, pid files, WAL, archives, logs, or monitor state;
+the install is left untouched. The scratch directory is removed after a successful cleanup and kept
+if cleanup cannot acquire the deployment's `instance.lock`. An explicit `--work-dir` uses the given
+directory and its contents.
+
+Unless the caller indicates it already holds the daemon lock, the demo waits up to 7200 seconds for
+`/tmp/chronolog-daemons.lock` and holds it while daemons run. Set `DAEMONS_LOCK=` when the caller
+already holds that lock; alternatively, `DAEMONS_LOCK=/path/to/lock` or `--daemon-lock /path/to/lock`
+selects another lock path. To hold the default lock externally:
+
+```bash
+PATH="$install/bin:$PATH" flock -w 7200 /tmp/chronolog-daemons.lock \
+  env DAEMONS_LOCK= "$install/venv/bin/python" -B \
+  plugins/chrono-mcp/demo/agent_memory.py
+```
+
+`--daemon-lock ""` also skips the demo's lock acquisition for callers that already hold a daemon lock.
+
+The planner stores five decisions and the observer checks a complete recall and a time window.
+Live receipts have null `client_id` and `index`, so the demo matches story and time from each receipt
+and checks the text. It uses the full event IDs from the first complete recall to check the window,
+the full deployment restart, and recovery after killing and restarting the keeper.
+
+`since` and `until` are strings: a decimal string of int64 nanoseconds (the form a
+receipt's `time` uses), or RFC 3339. `until` also takes `"now"`. A JSON integer above 2^53 is refused.
+
+The last line is `PASS agent-memory` or `FAIL <reason>`. `FAIL known limit (keeper and grapher restarted together)` means the recall
+after a full restart claimed completeness but omitted events. This can happen when the keeper and
+grapher restart together and the grapher loses its in-memory frontier.

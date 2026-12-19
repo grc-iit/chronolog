@@ -17,6 +17,10 @@ COMPACT_OMITTED = ("attributes", "trace_id", "span_id", "operation_id", "follow_
 _RFC3339 = re.compile(
     r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?([Zz]|[+-]\d{2}:\d{2})"
 )
+_DECIMAL_NS = re.compile(r"-?[0-9]+")
+TIME_BOUND_FORMS = "a decimal string of int64 nanoseconds or RFC 3339"
+# Largest integer a JSON double holds exactly. A larger JSON integer may already have been rounded.
+_JSON_INT_MAX = 2**53
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _I64_MIN = -(1 << 63)
 _I64_MAX = (1 << 63) - 1
@@ -41,17 +45,28 @@ def bound(value: Any, low: int, high: int, name: str) -> int:
 
 
 def time_bound(value: Any, name: str) -> int:
-    """Parse a writer-time bound from signed int64 nanoseconds or RFC 3339 into uint64 nanoseconds.
+    """Parse a writer-time bound into uint64 nanoseconds.
 
-    Valid pre-epoch timestamps clamp to 0 because ChronoLog 3.x eventTime is unsigned.
+    Accepts a decimal string of int64 nanoseconds (an optional ASCII '-' and digits, the form
+    receipts return as ``time``), RFC 3339, or a JSON integer whose magnitude is at most 2^53.
+    A larger integer is refused: a JSON client may have rounded it. Valid pre-epoch timestamps
+    clamp to 0 because ChronoLog 3.x eventTime is unsigned.
     """
     if isinstance(value, int) and not isinstance(value, bool):
+        if abs(value) > _JSON_INT_MAX:
+            raise ValueError(
+                f"{name} is an integer a JSON client may have rounded; pass the time as a decimal string"
+            )
         ns = value
+    elif isinstance(value, str) and _DECIMAL_NS.fullmatch(value):
+        digits = value[1:] if value.startswith("-") else value
+        # int() refuses a string past its digit limit without naming the field.
+        ns = int(value) if len(digits) <= 20 else _I64_MAX + 1
     elif isinstance(value, str):
         match = _RFC3339.fullmatch(value)
         if match is None:
             raise ValueError(
-                f"{name} must be int64 nanoseconds or RFC 3339 with a timezone and at most 9 fractional digits"
+                f"{name} must be {TIME_BOUND_FORMS} with a timezone and at most 9 fractional digits"
             )
         date, clock, fraction, offset = match.groups()
         if offset.lower() != "z" and (int(offset[1:3]) > 23 or int(offset[4:]) > 59):
@@ -60,10 +75,10 @@ def time_bound(value: Any, name: str) -> int:
             instant = datetime.fromisoformat(f"{date}T{clock}{'+00:00' if offset.lower() == 'z' else offset}")
             delta = instant.astimezone(timezone.utc) - _EPOCH
         except (ValueError, OverflowError) as error:
-            raise ValueError(f"{name} must be int64 nanoseconds or RFC 3339 within int64 range") from error
+            raise ValueError(f"{name} must be {TIME_BOUND_FORMS} within int64 range") from error
         ns = (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
     else:
-        raise ValueError(f"{name} must be int64 nanoseconds or RFC 3339")
+        raise ValueError(f"{name} must be {TIME_BOUND_FORMS}")
     bound(ns, _I64_MIN, _I64_MAX, name)
     return max(0, ns)
 

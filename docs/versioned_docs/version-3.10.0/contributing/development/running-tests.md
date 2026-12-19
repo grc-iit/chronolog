@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 2123 CTest entries: 1820 unit tests, 8 functional tests (5 disabled), 190 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 2125 CTest entries: 1822 unit tests, 8 functional tests (5 disabled), 190 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -218,6 +218,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronoSQL_ChronoSQLParser`, `..._RowCodec`, `..._Metadata` | 28 | `tests/unit/chronosql/chronosql_*_test.cpp` | ChronoSQL's parser, row encoding and table metadata |
+| `Unit_ChronoMCP_FakeBackend` | 1 | `plugins/chrono-mcp/ctest_entry.py` | Runs the MCP tool suite with a fake backend. Requires the Python binding build target for registration, and skips if the build interpreter lacks MCP or pytest. |
 | `Unit_ChronoKVS_ChronoKVSLogger_` | 25 | `tests/unit/chronokvs/chronokvs_logger_test.cpp` | ChronoKVS logging levels and macros (Debug build; Release registers fewer) |
 | `Unit_ChronoPubSub_ChronoPubSubLogger_` | 25 | `tests/unit/chronopubsub/chronopubsub_logger_test.cpp` | The same for ChronoPubSub |
 | `Unit_ChronoKVS_ChronoKVSConfig`, `Unit_ChronoPubSub_ChronoPubSubConfig`, `Unit_ChronoSQL_ChronoSQLConfig` | 6 | `tests/unit/chrono{kvs,pubsub,sql}/*_config_test.cpp` | Loading each plugin's configuration file |
@@ -233,6 +234,7 @@ Shell tests that check scripts without deploying anything. Each is one CTest ent
 | `Unit_Deploy_ClusterWal` | `deploy_cluster_wal_test.sh` | The keeper WAL handling of `deploy_cluster.sh --stop`, `--clean` and `--restart-keeper` against made-up keeper hosts, and the visor catalog path: `--catalog-dir`, a path already in the conf, the NFS warning, and a `--clean` that fails to remove the catalog and keeps the archive |
 | `Unit_Deploy_WalDirProbe` | `wal_dir_probe_test.sh` | `wal_dir_probe.sh` choosing a WAL directory on made-up hosts, and `deploy_cluster.sh` writing the choice into a keeper's conf |
 | `Unit_Deploy_ClockCheck` | `deploy_clock_check_test.sh` | The clock synchronization and offset warnings of `deploy_cluster.sh` against stub `timedatectl`, `chronyc` and `ssh` |
+| `Unit_Deploy_ChronoMcpOffline` | `deploy_chrono_mcp_offline_test.sh` | Checks the default launcher, opt-in installation and incomplete-install handling with a stub package manager. |
 | `Unit_Performance_ArchiveCleanup` | `performance_archive_cleanup_test.sh` | The same cleanup as the performance scripts run it |
 | `Unit_NFS_ComposeOverride` | `nfs_compose_override_test.sh` | The compose override that mounts each NFS profile |
 | `Unit_NFS_ServerDryRun` | `nfs_server_dry_run_test.sh` | What `nfs_server.sh` would run, without sudo |

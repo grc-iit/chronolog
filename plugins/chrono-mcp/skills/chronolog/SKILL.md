@@ -15,7 +15,8 @@ Install the MCP dependencies explicitly when building or installing from the Chr
 
 ```bash
 . ~/pkg_src/spack-v1.2.2-env.sh
-tools/deploy/local_single_user_deploy.sh -b -i --with-mcp
+tools/deploy/local_single_user_deploy.sh -b
+tools/deploy/local_single_user_deploy.sh -i --with-mcp
 ```
 
 `CHRONOLOG_MCP=1` enables the same opt-in install.
@@ -56,8 +57,8 @@ Twelve tools are registered in `chronomcp.server`, including `context_follow` an
 | --- | --- | --- |
 | `context_open` | `name`, `ref_token`, `agent="self"`, `create=false`, `access="read_write"`, `resume=false`, `checkpoint_id` | Creates the chronicle and story when `create=true`. Acquires the story for both `read_write` and `read_only` (`read_only` refuses writes). Labels match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Returns `session_handle`, `ref_token`, `unresolved_operation_ids`, `permanently_unknown_operation_ids`, and `processed`. |
 | `context_remember` | `session_handle`, `operation_id`, `content`, `content_type`, `attributes`, `kind`, `links`, `durability="durable"`, `trace_id`, `span_id`, `resend_after_absent=false` | Stores one memory with two-point state fsync. Returns `operation_id`, `stored` (`durable`, `ram_only_may_vanish`, `rejected`, or `unknown`), `outcome`, and `receipt` (`{story, time, client_id, index}` with `client_id` and `index` null on live writes, or null if not acknowledged). |
-| `context_recall` | `session_handle`, `cursor`, `start`, `end`, `since`, `until`, `max_events=50`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Forward pages over `[start, end)` or `[since, until)`. Omitted `end`/`until` stops at the first page's frontier. `until="now"` reads past the frontier. `since`/`until` accept int64 nanoseconds or RFC 3339 writer time. |
-| `context_latest` | `session_handle`, `n=10`, `before`, `until`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Last `n` events before a bound, oldest first, with `as_of` and `selection_complete`. Uses `playback(n)` and backward replays for both `read_write` and `read_only`. |
+| `context_recall` | `session_handle`, `cursor`, `start`, `end`, `since`, `until`, `max_events=50`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Forward pages over `[start, end)` or `[since, until)`. `start` and `end` take the event token returned as `at`; an int64 or RFC 3339 string is refused. Pass `since` and `until` as strings: a decimal string of int64 nanoseconds, or RFC 3339 writer time. A JSON integer above 2^53 is refused. Omitted `end`/`until` pins the first page to the frontier when that frontier is past 0 and the ingest window is on. Frontier 0 returns no events. Mode `off` reads through now and the events are not final. `until="now"` reads past the frontier. |
+| `context_latest` | `session_handle`, `n=10`, `before`, `until`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Last `n` events before a bound, oldest first, with `as_of` and `selection_complete`. Uses `playback(n)` and backward replays for both `read_write` and `read_only`. `before` takes the event token returned as `at`; an int64 or RFC 3339 string is refused. Pass `until` as a string: a decimal string of int64 nanoseconds, RFC 3339, or `"now"`. A JSON integer above 2^53 is refused. Omitting `until` and passing `"now"` both read up to now when `before` is absent. Passing `until`, including `"now"`, together with `before` is refused. |
 | `context_reconcile` | `session_handle`, `operation_ids`, `max_read_calls=32` | Resolves `unknown` operations (given `operation_ids`, or all `unknown` ones if omitted) to `LANDED`, `ABSENT`, or `UNKNOWN`. |
 | `context_close` | `session_handle` | Releases the story hold and (for `read_write`) fsyncs recovery state. |
 | `context_list` | `chronicle` | Lists stories in a chronicle with a `ref_token` per story. Metadata only, no acquisition. |

@@ -224,14 +224,31 @@ def test_list_tools_returns_the_twelve_schemas(tmp_path):
     assert "string" in _types(tools["instance_control"].inputSchema["properties"]["action"])
     assert "integer" in _types(tools["context_recall"].inputSchema["properties"]["max_events"])
     assert "number" in _types(tools["context_follow"].inputSchema["properties"]["timeout_s"])
+    for name, field in (("context_recall", "since"), ("context_recall", "until"), ("context_latest", "until")):
+        types = _types(tools[name].inputSchema["properties"][field])
+        assert "string" in types, (name, field, types)
+        assert "integer" not in types, (name, field, types)
     # The validation envelope does not change the published schemas.
     blob = [{
         "name": tool.name,
         "input": tool.inputSchema,
         "output": tool.outputSchema,
     } for tool in sorted(listed.tools, key=lambda item: item.name)]
+    forms = "pass as a string: a decimal string of int64 nanoseconds, or RFC 3339"
+    # recall and latest accept the string "now" only on until (reads._recall_start, _latest_upper).
+    until_forms = forms + ', or "now"'
+    for name in ("context_recall", "context_latest"):
+        tool = tools[name]
+        assert until_forms in tool.description, tool.description
+        until_prop = tool.inputSchema["properties"]["until"]
+        assert until_prop.get("description") == until_forms, (name, until_prop)
+        since_prop = tool.inputSchema["properties"].get("since")
+        if name == "context_recall":
+            assert since_prop.get("description") == forms, since_prop
+        else:
+            assert since_prop is None
     digest = hashlib.sha256(json.dumps(blob, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert digest == "5fcb55e9d03a6c14a8b20d84eb1e51483becef1d7aa766c4e6dd51a1636c0d73", digest
+    assert digest == "612e34364dda8316a614eb182505a12d12acf572d612f5321ebfb4bbc41d843d", digest
 
 
 def test_argument_checks_return_structured_errors(tmp_path):
@@ -305,6 +322,67 @@ def test_argument_checks_return_structured_errors(tmp_path):
             assert {tool.name for tool in listed.tools} == set(_REQUIRED)
             status = _body(await session.call("context_status", {}))
             assert status["verdict"]
+
+    _run(scenario())
+
+
+def test_time_bounds_refuse_integers_above_2_53_through_the_protocol(tmp_path):
+    """A JSON integer a double cannot hold is invalid_argument; the decimal string of it is accepted."""
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            nineteen = 1_797_653_203_030_199_400
+            for tool, field, value in (
+                ("context_recall", "until", 2**53),
+                ("context_recall", "since", -(2**53)),
+                ("context_latest", "until", 2**53),
+            ):
+                body = _body(await session.call(tool, {"session_handle": handle, field: value}))
+                assert body["verdict"] == "ok", (tool, field, value, body)
+            for tool, field, value in (
+                ("context_recall", "until", 2**53 + 1),
+                ("context_recall", "since", 2**53 + 1),
+                ("context_latest", "until", nineteen),
+                ("context_recall", "until", nineteen),
+            ):
+                body = _body(await session.call(tool, {"session_handle": handle, field: value}))
+                assert body["verdict"] == "invalid_argument", (tool, field, value, body)
+                assert field in body["message"], (tool, field, body["message"])
+                assert "decimal string" in body["message"], body["message"]
+            for tool, field in (("context_recall", "until"), ("context_latest", "until")):
+                body = _body(await session.call(tool, {"session_handle": handle, field: str(nineteen)}))
+                assert body["verdict"] != "invalid_argument", (tool, field, body)
+
+    _run(scenario())
+
+
+def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path):
+    """A float, a bool, or a non-integer number is invalid_argument with the field named."""
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            rounded = 1.7976532030301993e18
+            for tool, field, value, message in (
+                ("context_recall", "since", 5.0, "since: pass the time as a decimal string"),
+                ("context_recall", "until", 5.0, "until: pass the time as a decimal string"),
+                ("context_latest", "until", 5.0, "until: pass the time as a decimal string"),
+                ("context_recall", "since", rounded, "since: pass the time as a decimal string"),
+                ("context_recall", "until", rounded, "until: pass the time as a decimal string"),
+                ("context_latest", "until", rounded, "until: pass the time as a decimal string"),
+                ("context_recall", "since", True, "since: does not match the tool schema"),
+                ("context_recall", "until", True, "until: does not match the tool schema"),
+                ("context_latest", "until", True, "until: does not match the tool schema"),
+                ("context_recall", "since", 1.5, "since: does not match the tool schema"),
+                ("context_recall", "until", 1.5, "until: does not match the tool schema"),
+                ("context_latest", "until", 1.5, "until: does not match the tool schema"),
+            ):
+                body = _body(await session.call(tool, {"session_handle": handle, field: value}))
+                assert body["verdict"] == "invalid_argument", (tool, field, value, body)
+                assert body["message"] == message, (tool, field, value, body)
 
     _run(scenario())
 
