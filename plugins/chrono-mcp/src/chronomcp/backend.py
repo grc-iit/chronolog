@@ -980,16 +980,20 @@ class Backend:
         await self.connect()
         return await asyncio.to_thread(self._metadata_call, self._release_sync, chronicle, story, token)
 
-    def release_hold_sync(self, chronicle: str, story: str, token: int) -> int:
-        """Synchronous counterpart of ``release_hold`` for worker-thread callers."""
+    def release_hold_sync(self, chronicle: str, story: str, token: int, *,
+                          start_deadline: float | None = None) -> int | None:
+        """Synchronous release. Return None if the start deadline passes before taking metadata."""
         _require_names(chronicle, story)
         _require_positive_token(token)
-        return self._metadata_call(self._release_sync, chronicle, story, token)
+        return self._metadata_call(self._release_sync, chronicle, story, token, start_deadline)
 
-    def _release_sync(self, chronicle: str, story: str, token: int | None = None) -> int:
+    def _release_sync(self, chronicle: str, story: str, token: int | None = None,
+                      start_deadline: float | None = None) -> int | None:
         key = (chronicle, story)
         with self._state_lock:
             self._require_connected_locked()
+            if start_deadline is not None and time.monotonic() >= start_deadline:
+                return None
             entry = self._stories.get(key)
             if token is None:
                 if entry is None or entry.state is not StoryState.HELD or not entry.confirmed_tokens:

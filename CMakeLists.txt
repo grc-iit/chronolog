@@ -398,11 +398,24 @@ install(
 install(
     PROGRAMS
         tools/deploy/archive_cleanup.sh
+        tools/deploy/chronolog_instance.py
         tools/deploy/deploy_local.sh
         tools/deploy/deploy_cluster.sh
         tools/deploy/deployment_lifecycle.py
         tools/deploy/wal_dir_probe.sh
     DESTINATION ${CHRONOLOG_INSTALL_DEPLOY_DIR}
+)
+
+# bin/chronolog-instance is a relative link, so it still resolves when the
+# install tree is moved or packaged.
+file(CREATE_LINK
+    ../tools/deploy/chronolog_instance.py
+    "${CMAKE_CURRENT_BINARY_DIR}/chronolog-instance"
+    SYMBOLIC
+)
+install(
+    FILES "${CMAKE_CURRENT_BINARY_DIR}/chronolog-instance"
+    DESTINATION ${CHRONOLOG_INSTALL_BIN_DIR}
 )
 
 #------------------------------------------------------------------------------

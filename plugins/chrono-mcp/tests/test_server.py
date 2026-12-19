@@ -730,6 +730,8 @@ def test_fastmcp_registers_chronolog_tools(tmp_path):
         "context_latest",
         "context_remember",
         "context_reconcile",
+        "instance_list",
+        "instance_control",
     }
 
 
@@ -1296,12 +1298,13 @@ def test_shutdown_checks_release_deadline_before_starting_each_retry(tmp_path):
         calls: list[tuple[str, float]] = []
         started_at = [0.0]
 
-        def slow_first_retry(chronicle, story, token):
+        def slow_first_retry(chronicle, story, token, **kwargs):
             elapsed = time.monotonic() - started_at[0]
             calls.append((story, elapsed))
+            result = real_release(chronicle, story, token, **kwargs)
             if len(calls) == 3:
                 time.sleep(0.10)
-            return real_release(chronicle, story, token)
+            return result
 
         backend.release_hold_sync = slow_first_retry
         started_at[0] = time.monotonic()
@@ -1421,9 +1424,10 @@ def test_shutdown_retry_cutoff_is_atomic_with_inflight_close_completion(tmp_path
         started_at = [0.0]
         injected_fut: list[concurrent.futures.Future] = []
 
-        def slow_first_retry(chronicle, story, token):
+        def slow_first_retry(chronicle, story, token, **kwargs):
             elapsed = time.monotonic() - started_at[0]
             calls.append((story, elapsed))
+            result = real_release(chronicle, story, token, **kwargs)
             if len(calls) == 3:
                 time.sleep(0.10)
                 # Simulate a concurrent close finishing right after shutdown's pre-check.
@@ -1431,7 +1435,7 @@ def test_shutdown_retry_cutoff_is_atomic_with_inflight_close_completion(tmp_path
                 with app._lock:
                     second_session.close_future = dummy
                 injected_fut.append(dummy)
-            return real_release(chronicle, story, token)
+            return result
 
         async def racing_close(session, *args, **kwargs):
             if session is second_session and injected_fut:
@@ -1566,15 +1570,16 @@ def test_shutdown_orphan_retry_cutoff_is_atomic_with_inflight_completion(tmp_pat
         calls: list[str] = []
         injected_fut: list[concurrent.futures.Future] = []
 
-        def slow_first_retry(chronicle, story, token):
+        def slow_first_retry(chronicle, story, token, **kwargs):
             calls.append(story)
+            result = real_release(chronicle, story, token, **kwargs)
             if len(calls) == 3:
                 time.sleep(0.10)
                 dummy = concurrent.futures.Future()
                 with app._lock:
                     second_orphan.close_future = dummy
                 injected_fut.append(dummy)
-            return real_release(chronicle, story, token)
+            return result
 
         async def racing_release_orphan(orphan, *args, **kwargs):
             if orphan is second_orphan and injected_fut:

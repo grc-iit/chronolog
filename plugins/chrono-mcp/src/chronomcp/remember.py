@@ -357,8 +357,6 @@ class RememberService:
         self._scans: dict[tuple[str, str, str, str], _NoTimeScan] = {}
         self._modes_lock = threading.Lock()
         self._frontier_modes: dict[tuple[str, str], str] = {}
-        # Stories whose last reply carried a mode_off hold. Status does not show these.
-        self._mode_off_holds: set[tuple[str, str]] = set()
         self._inflight_lock = threading.Lock()
         self._inflight_writes: set[concurrent.futures.Future[None]] = set()
 
@@ -387,12 +385,6 @@ class RememberService:
         if mode == "available":
             return "available"
         return "not yet known"
-
-    def frontier_known(self, chronicle: str, story: str) -> bool:
-        """Whether the story's last reply that says anything about its mode came with a frontier."""
-        key = (chronicle, story)
-        with self._modes_lock:
-            return self._frontier_modes.get(key) == "available" and key not in self._mode_off_holds
 
     def overall_frontier_mode(self, stories: Iterable[tuple[str, str]] | None = None) -> str:
         """Observed ingest-window mode across selected stories (or all observed stories)."""
@@ -429,13 +421,10 @@ class RememberService:
             return
         pairs = list(holding_back)
         if any(reason == "mode_off" for _, reason in pairs):
-            with self._modes_lock:
-                self._mode_off_holds.add((chronicle, story))
             return
         if status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT) and frontier > 0:
             with self._modes_lock:
                 self._frontier_modes[(chronicle, story)] = "available"
-                self._mode_off_holds.discard((chronicle, story))
             state = self._app.state
             if state is not None and state.writable:
                 seen = max(0, self._wall_ns() if seen_at_ns is None else seen_at_ns)
@@ -701,7 +690,7 @@ class RememberService:
         """
         op_str = operation_id if isinstance(operation_id, str) else ""
         try:
-            await self._app.backend.connect()
+            await self._app._connect()
         except BackendUnbound as exc:
             return self._remember_json("unbound", True, op_str, "rejected", "REJECTED", None, message=str(exc))
 
@@ -1170,7 +1159,7 @@ class RememberService:
             explicit_ids = deduped if deduped else None
 
         try:
-            await self._app.backend.connect()
+            await self._app._connect()
         except BackendUnbound as exc:
             return self._reconcile_json("unbound", True, False, [], [], [], [], 0, message=str(exc))
 

@@ -48,6 +48,7 @@ from chronomcp.backend import (
     describe,
     verdict_of,
 )
+from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S
 from chronomcp.reads import latest as read_latest, recall as read_recall
 from chronomcp.remember import (
     DEFAULT_MAX_READ_CALLS,
@@ -63,6 +64,7 @@ from chronomcp.results import (
     MIN_JSON_BYTES,
     bound,
     finalize_result,
+    json_size,
     result,
 )
 from chronomcp.state import State, StateError
@@ -70,10 +72,13 @@ from chronomcp.tokens import context_id, decode_ref, encode_ref
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DEFAULT_IDLE_S = 1800.0
+DEFAULT_IDLE_JOIN_S = 5.0
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_SHUTDOWN_BUDGET_S = 5.0
 DEFAULT_SHUTDOWN_RETRY_PAUSE_S = 0.05
+STOPPED_LOOP_GRACE_S = 0.5
 HTTP_TRANSPORT = "streamable-http"
+INSTANCE_ACTIONS = ("up", "down", "restart_keeper", "attach", "detach")
 _INSTALL_TREE = pathlib.Path.home() / "chronolog-install" / "chronolog"
 _RECOVERABLE_TEARDOWN_STATUSES = frozenset({
     CL_ERR_RPC_CAPACITY,
@@ -182,6 +187,44 @@ async def _await_cfuture(fut: concurrent.futures.Future[Any]) -> Any:
     return await waiter
 
 
+async def _in_daemon_thread(name: str, call: Callable[[], Any]) -> Any:
+    """Run ``call`` in a daemon thread, which a stopping server does not wait for, unlike to_thread."""
+    fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            value = call()
+        except BaseException as exc:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(value)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return await _await_cfuture(fut)
+
+
+def _context_tool(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Count a context tool while it runs: ``instance_control`` refuses ``down`` and ``detach`` then.
+    Every public ``context_*`` coroutine of ``ChronologApp`` needs it."""
+
+    @functools.wraps(method)
+    async def counted(self: "ChronologApp", *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            self._active_tools += 1
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            with self._lock:
+                self._active_tools -= 1
+
+    counted.counts_as_context_tool = True
+    return counted
+
+
+class _OtherDeployment(BackendUnbound):
+    """The client configuration does not name the deployment of the work directory."""
+
+
 class _OrphanHold:
     """An acquired hold token not owned by any session (e.g. a redundant concurrent open)."""
 
@@ -260,6 +303,21 @@ class ChronologApp:
         self._orphan_holds: dict[int, _OrphanHold] = {}
         self._stop = threading.Event()
         self._shut = False
+        self._instance = Instance(work_dir, identity)
+        self._active_tools = 0
+        # The instance_control call that owns the flag, or None. Only that id's completion clears it.
+        self._control_op: int | None = None
+        self._control_seq = 0
+        self._connecting = threading.Lock()
+        self._teardown_task: asyncio.Task[None] | None = None
+        # Guarded by _lock. Disconnect can outlive the asyncio task waiting for it.
+        self._disconnect_future: concurrent.futures.Future[int] | None = None
+        self._interrupted_teardown: asyncio.Task[None] | None = None
+        # Runs chronolog-instance down. Not an asyncio task: closing the loop does not cancel it.
+        # _stop_thread, _stop_op, and _stop_issued are all guarded by self._lock.
+        self._stop_thread: threading.Thread | None = None
+        self._stop_op: int | None = None
+        self._stop_issued: threading.Event | None = None
         self.idle_thread: threading.Thread | None = None
         self.state: State | None = None
         self.state_error: str | None = None
@@ -294,32 +352,60 @@ class ChronologApp:
             except Exception as exc:
                 self._write_stderr(f"chronolog-mcp: idle close scan failed: {exc}\n")
 
+    def _ensure_teardown_task(self, *, budget_s: float | None = None) -> asyncio.Task[None]:
+        """Start or return the single in-flight teardown task on the running event loop."""
+        loop = asyncio.get_running_loop()
+        task = self._teardown_task
+        if task is None or task.done() or task.get_loop() is not loop:
+            task = loop.create_task(self._shutdown_once(budget_s=budget_s))
+            self._teardown_task = task
+        return task
+
+    async def _wait_stop_issued(self) -> None:
+        """Wait for an admitted down to launch chronolog-instance down or fail to start."""
+        with self._lock:
+            issued = self._stop_issued
+        if issued is not None and not issued.is_set():
+            await _in_daemon_thread("chronolog-mcp-wait-stop", issued.wait)
+
     async def shutdown(self, *, budget_s: float | None = None) -> None:
-        """Release every open session, disconnect, and drop the identity lock.
+        """Release every open session, flush state, disconnect, and drop the identity lock.
 
         Recoverable release and Disconnect failures are retried within a bounded budget. If
         teardown is still unsettled when the budget expires, unresolved stories and errors are
         reported on stderr, the identity lock stays held, and a later shutdown() can still retry.
+        Concurrent callers on the same event loop join the active teardown instead of racing it,
+        and shutdown waits for any admitted down to launch its stop subprocess.
         """
+        try:
+            with self._lock:
+                stopping = self._stop_issued is not None
+            if not self._shut and not stopping:
+                task = self._ensure_teardown_task(budget_s=budget_s)
+                await asyncio.shield(task)
+        finally:
+            await self._wait_stop_issued()
+
+    async def _shutdown_once(self, *, budget_s: float | None = None) -> None:
         if self._shut:
             return
         self._stop.set()
         thread = self.idle_thread
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
-            await asyncio.to_thread(thread.join, 5)
+            await asyncio.to_thread(thread.join, DEFAULT_IDLE_JOIN_S)
 
         budget = max(0.0, float(self.shutdown_budget_s if budget_s is None else budget_s))
         pause = max(0.0, float(self.shutdown_retry_pause_s))
         start = time.monotonic()
         deadline = start + budget
         release_deadline = start + budget * 0.5
+        wait_cutoff = deadline if budget > 0 else start + max(0.0, float(self.timeout_s))
         await self._remember.drain(start + budget * 0.25)
 
         release_errors: dict[str, str] = {}
         state_error: str | None = None
-        pass_num = 0
         while True:
-            if pass_num > 0 and time.monotonic() >= release_deadline:
+            if time.monotonic() >= release_deadline:
                 break
             with self._lock:
                 pending_sessions = [session for session in self._sessions.values() if not session.closed]
@@ -329,12 +415,12 @@ class ChronologApp:
             retryable_left = False
             unbound = False
             deadline_hit = False
-            retry_cutoff = release_deadline if pass_num > 0 else None
             for session in pending_sessions:
                 story_key = f"{session.chronicle}/{session.story}"
                 try:
                     outcome = await self._close_session(
-                        session, require_idle=False, join_inflight=True, start_deadline=retry_cutoff,
+                        session, require_idle=False, join_inflight=True,
+                        start_deadline=release_deadline, wait_deadline=wait_cutoff,
                     )
                 except Exception as exc:
                     release_errors[story_key] = str(exc)
@@ -357,7 +443,8 @@ class ChronologApp:
                     story_key = f"{orphan.chronicle}/{orphan.story}"
                     try:
                         outcome = await self._release_orphan(
-                            orphan, join_inflight=True, start_deadline=retry_cutoff,
+                            orphan, join_inflight=True,
+                            start_deadline=release_deadline, wait_deadline=wait_cutoff,
                         )
                     except Exception as exc:
                         release_errors[story_key] = str(exc)
@@ -381,16 +468,25 @@ class ChronologApp:
             if remaining <= 0:
                 break
             await asyncio.sleep(min(pause, remaining))
-            pass_num += 1
 
         with self._lock:
             inflight = [s.close_future for s in self._sessions.values() if s.close_future is not None]
             inflight.extend(o.close_future for o in self._orphan_holds.values() if o.close_future is not None)
         for fut in inflight:
+            remaining = wait_cutoff - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                await _await_cfuture(fut)
+                await asyncio.wait_for(_await_cfuture(fut), timeout=remaining)
             except Exception:
                 pass
+
+        # Flush recovery state before Disconnect.
+        if self.state is not None and self.state.writable:
+            try:
+                await asyncio.to_thread(self.state.fsync)
+            except (StateError, OSError) as exc:
+                state_error = exc.verdict if isinstance(exc, StateError) else (exc.strerror or str(exc))
 
         disconnect_status = CL_SUCCESS
         backend_clock = getattr(self.backend, "_monotonic", time.monotonic)
@@ -400,7 +496,10 @@ class ChronologApp:
                 break
             remaining = max(0.0, deadline - time.monotonic())
             drain_deadline = backend_clock() + remaining
-            disconnect_status = await self.backend.close(deadline=drain_deadline)
+            disconnect = self._start_disconnect(drain_deadline)
+            if disconnect is None:
+                return  # The stop thread took over from this teardown task.
+            disconnect_status = await _await_cfuture(disconnect)
             if self.backend.teardown_settled:
                 break
             if disconnect_status not in _RECOVERABLE_TEARDOWN_STATUSES:
@@ -413,16 +512,12 @@ class ChronologApp:
 
         await self._remember.drain(deadline)
 
-        if self.state is not None and self.state.writable:
-            try:
-                await asyncio.to_thread(self.state.fsync)
-            except (StateError, OSError) as exc:
-                state_error = exc.verdict if isinstance(exc, StateError) else (exc.strerror or str(exc))
-
         if not self.backend.teardown_settled:
             self._report_unresolved_teardown(release_errors, disconnect_status, state_error)
             return
 
+        # Last: while the lease is held, a `down` elsewhere still counts this connection.
+        await _in_daemon_thread("chronolog-mcp-detach", self._instance.detach)
         self._shut = True
         with self._lock:
             for session in self._sessions.values():
@@ -436,6 +531,23 @@ class ChronologApp:
             self.state = None
         if state_error is not None:
             self._write_stderr(f"chronolog-mcp: recovery state fsync failed during shutdown: {state_error}\n")
+
+    def _start_disconnect(self, deadline: float) -> concurrent.futures.Future[int] | None:
+        """Submit Disconnect and keep its result accessible if the teardown loop stops."""
+        done: concurrent.futures.Future[int] = concurrent.futures.Future()
+
+        def disconnect() -> None:
+            try:
+                done.set_result(self.backend._close_sync(deadline))
+            except BaseException as exc:
+                done.set_exception(exc)
+
+        with self._lock:
+            if self._interrupted_teardown is asyncio.current_task():
+                return None
+            asyncio.get_running_loop().run_in_executor(None, disconnect)
+            self._disconnect_future = done
+        return done
 
     def _write_stderr(self, text: str) -> None:
         stream = sys.stderr if self._stderr is None else self._stderr
@@ -506,10 +618,16 @@ class ChronologApp:
                 )
                 continue
 
+    @_context_tool
     async def context_open(self, name: str | None = None, ref_token: str | None = None, agent: str = "self",
                            create: bool = False, access: str = "read_write", resume: bool = False,
                            checkpoint_id: str | None = None) -> str:
         """Acquire a story and return a session_handle. ``read_only`` acquires too and refuses writes."""
+        with self._lock:
+            if self._shut or self._stop.is_set():
+                # Admission is already closed. Answer before any state lookup: a missing checkpoint
+                # would otherwise be not_found while detach or down is tearing the server down.
+                return self._fail("unbound", self._closed_reason() or "the server is shutting down")
         error = _label_error(agent, "agent")
         if error:
             return self._fail("invalid_argument", error)
@@ -611,6 +729,14 @@ class ChronologApp:
             return self._fail("unbound", refused)
         return self._reuse(agent, chronicle, story, access, recovery)
 
+    def _closed_reason(self) -> str | None:
+        """Why this server can no longer connect or admit operations. None while admission is open."""
+        if self.backend.state == "closed":
+            return self.backend.unbound_reason or "the backend was closed; restart the MCP server to connect again"
+        if self._shut or self._stop.is_set():
+            return "the server is shutting down; restart the MCP server to connect again"
+        return None
+
     def _refusal(self) -> str | None:
         """Why no handle may be returned now: the backend holds nothing any more, or this server is
         stopping. None when neither is so. Caller holds ``_lock``."""
@@ -636,6 +762,7 @@ class ChronologApp:
             existing = self._touch_existing(agent, chronicle, story, access)
             return None if existing is None else self._opened(existing, recovery, already_open=True)
 
+    @_context_tool
     async def context_close(self, session_handle: str) -> str:
         """Release one session's hold token and (if writable) fsync recovery state before closing.
 
@@ -703,7 +830,8 @@ class ChronologApp:
                 orphan.released = True
 
     async def _release_orphan(self, orphan: _OrphanHold, *, join_inflight: bool,
-                              start_deadline: float | None = None) -> _CloseOutcome | None:
+                              start_deadline: float | None = None,
+                              wait_deadline: float | None = None) -> _CloseOutcome | None:
         start_worker = False
         with self._lock:
             if orphan.released:
@@ -722,7 +850,7 @@ class ChronologApp:
             try:
                 threading.Thread(
                     target=self._run_orphan_worker,
-                    args=(orphan, fut),
+                    args=(orphan, fut, start_deadline),
                     name=f"chronolog-mcp-orphan-{orphan.hold_token}",
                     daemon=True,
                 ).start()
@@ -733,11 +861,20 @@ class ChronologApp:
                 if not fut.done():
                     fut.set_exception(exc)
                 raise
-        return await _await_cfuture(fut)
-
-    def _run_orphan_worker(self, orphan: _OrphanHold, fut: concurrent.futures.Future[_CloseOutcome]) -> None:
+        if wait_deadline is None:
+            return await _await_cfuture(fut)
+        remaining = wait_deadline - time.monotonic()
+        if remaining <= 0:
+            return _CloseOutcome("", settled=False, deadline_exceeded=True)
         try:
-            outcome = self._finish_orphan_sync(orphan)
+            return await asyncio.wait_for(_await_cfuture(fut), timeout=remaining)
+        except asyncio.TimeoutError:
+            return _CloseOutcome("", settled=False, deadline_exceeded=True)
+
+    def _run_orphan_worker(self, orphan: _OrphanHold, fut: concurrent.futures.Future[_CloseOutcome],
+                           start_deadline: float | None = None) -> None:
+        try:
+            outcome = self._finish_orphan_sync(orphan, start_deadline)
         except BaseException as exc:
             with self._lock:
                 if orphan.close_future is fut:
@@ -748,9 +885,10 @@ class ChronologApp:
         if not fut.done():
             fut.set_result(outcome)
 
-    def _finish_orphan_sync(self, orphan: _OrphanHold) -> _CloseOutcome:
+    def _finish_orphan_sync(self, orphan: _OrphanHold, start_deadline: float | None) -> _CloseOutcome:
         try:
-            status = self.backend.release_hold_sync(orphan.chronicle, orphan.story, orphan.hold_token)
+            status = self.backend.release_hold_sync(
+                orphan.chronicle, orphan.story, orphan.hold_token, start_deadline=start_deadline)
         except BackendUnbound as exc:
             with self._lock:
                 orphan.close_future = None
@@ -763,6 +901,8 @@ class ChronologApp:
         if status not in RELEASE_SETTLED_STATUSES:
             with self._lock:
                 orphan.close_future = None
+            if status is None:
+                return _CloseOutcome("", settled=False, deadline_exceeded=True)
             return _CloseOutcome(
                 self._from_status(status, f"release {orphan.chronicle}/{orphan.story} refused"),
                 settled=False,
@@ -776,7 +916,8 @@ class ChronologApp:
         return _CloseOutcome("", settled=True, status=CL_SUCCESS)
 
     async def _close_session(self, session: _Session, *, require_idle: bool, join_inflight: bool,
-                             start_deadline: float | None = None) -> _CloseOutcome | None:
+                             start_deadline: float | None = None,
+                             wait_deadline: float | None = None) -> _CloseOutcome | None:
         start_worker = False
         prev_attempted = False
         with self._lock:
@@ -803,7 +944,7 @@ class ChronologApp:
             try:
                 threading.Thread(
                     target=self._run_close_worker,
-                    args=(session, fut),
+                    args=(session, fut, start_deadline, prev_attempted),
                     name=f"chronolog-mcp-close-{session.handle}",
                     daemon=True,
                 ).start()
@@ -815,11 +956,20 @@ class ChronologApp:
                 if not fut.done():
                     fut.set_exception(exc)
                 raise
-        return await _await_cfuture(fut)
-
-    def _run_close_worker(self, session: _Session, fut: concurrent.futures.Future[_CloseOutcome]) -> None:
+        if wait_deadline is None:
+            return await _await_cfuture(fut)
+        remaining = wait_deadline - time.monotonic()
+        if remaining <= 0:
+            return _CloseOutcome("", settled=False, deadline_exceeded=True)
         try:
-            outcome = self._finish_close_sync(session)
+            return await asyncio.wait_for(_await_cfuture(fut), timeout=remaining)
+        except asyncio.TimeoutError:
+            return _CloseOutcome("", settled=False, deadline_exceeded=True)
+
+    def _run_close_worker(self, session: _Session, fut: concurrent.futures.Future[_CloseOutcome],
+                          start_deadline: float | None, prev_attempted: bool) -> None:
+        try:
+            outcome = self._finish_close_sync(session, start_deadline)
         except BaseException as exc:
             with self._lock:
                 if session.close_future is fut:
@@ -827,15 +977,21 @@ class ChronologApp:
             if not fut.done():
                 fut.set_exception(exc)
             return
+        if outcome.deadline_exceeded:
+            with self._lock:
+                if session.close_future is fut:
+                    session.close_future = None
+                    session.release_attempted = prev_attempted
         if not fut.done():
             fut.set_result(outcome)
 
-    def _finish_close_sync(self, session: _Session) -> _CloseOutcome:
+    def _finish_close_sync(self, session: _Session, start_deadline: float | None) -> _CloseOutcome:
         with self._lock:
             already_released = session.release_settled
         if not already_released:
             try:
-                status = self.backend.release_hold_sync(session.chronicle, session.story, session.hold_token)
+                status = self.backend.release_hold_sync(
+                    session.chronicle, session.story, session.hold_token, start_deadline=start_deadline)
             except BackendUnbound as exc:
                 with self._lock:
                     session.close_future = None
@@ -845,6 +1001,8 @@ class ChronologApp:
                     error=str(exc),
                     unbound=True,
                 )
+            if status is None:
+                return _CloseOutcome("", settled=False, deadline_exceeded=True)
             if status not in RELEASE_SETTLED_STATUSES:
                 with self._lock:
                     session.close_future = None
@@ -877,6 +1035,7 @@ class ChronologApp:
             session.close_future = None
         return _CloseOutcome(self._ok("closed", session_handle=session.handle), settled=True, status=CL_SUCCESS)
 
+    @_context_tool
     async def context_list(self, chronicle: str | None = None) -> str:
         """ShowStories for one chronicle. Metadata only: a name and a ref_token, no acquisition."""
         chronicle = self.chronicle if chronicle is None else chronicle
@@ -884,6 +1043,7 @@ class ChronologApp:
         if error:
             return self._fail("invalid_argument", error)
         try:
+            await self._connect()
             listed = await self.backend.list_stories(chronicle)
         except BackendUnbound as exc:
             return self._fail("unbound", str(exc))
@@ -892,6 +1052,7 @@ class ChronologApp:
         stories = [{"name": story, "ref_token": encode_ref(chronicle, story)} for story in listed.stories]
         return self._ok("ok", chronicle=chronicle, stories=stories)
 
+    @_context_tool
     async def context_status(self, session_handle: str | None = None, agent: str | None = None) -> str:
         """Sessions, unresolved ids, endpoints, and the state file path."""
         if agent is not None:
@@ -941,6 +1102,7 @@ class ChronologApp:
             identity=self.identity,
         )
 
+    @_context_tool
     async def context_recall(self, session_handle: str, cursor: str | None = None, start: str | None = None,
                              end: str | None = None, since: int | str | None = None,
                              until: int | str | None = None, max_events: int = DEFAULT_MAX_EVENTS,
@@ -950,6 +1112,9 @@ class ChronologApp:
         borrowed = self._borrow_story(session_handle)
         if isinstance(borrowed, str):
             return borrowed
+        refused = await self._require_connected()
+        if refused is not None:
+            return refused
         chronicle, story, hold_token = borrowed
         budget = self.max_json_bytes if max_json_bytes is None else max_json_bytes
         try:
@@ -965,6 +1130,7 @@ class ChronologApp:
             return self._fail("unbound", str(exc))
         return self._deliver(session_handle, hold_token, text)
 
+    @_context_tool
     async def context_latest(self, session_handle: str, n: int = 10, before: str | None = None,
                              until: int | str | None = None, max_json_bytes: int | None = None,
                              max_read_calls: int = 32, view: str = "compact") -> str:
@@ -972,6 +1138,9 @@ class ChronologApp:
         borrowed = self._borrow_story(session_handle)
         if isinstance(borrowed, str):
             return borrowed
+        refused = await self._require_connected()
+        if refused is not None:
+            return refused
         chronicle, story, hold_token = borrowed
         budget = self.max_json_bytes if max_json_bytes is None else max_json_bytes
         try:
@@ -980,7 +1149,6 @@ class ChronologApp:
                 max_read_calls=max_read_calls, view=view, deadline=self._data_deadline(),
                 tool_deadline=self._tool_deadline(), hold_token=hold_token, now_ns=time.time_ns,
                 observe=self._observe_read(chronicle, story),
-                frontier_known=lambda: self._remember.frontier_known(chronicle, story),
             )
         except ValueError as exc:
             return self._fail("invalid_argument", str(exc))
@@ -1011,6 +1179,9 @@ class ChronologApp:
     def _borrow_story(self, session_handle: str) -> tuple[str, str, int] | str:
         """Copy the session's story and hold token, or a JSON error. The lock is not held after return."""
         with self._lock:
+            closed = self._closed_reason()
+            if closed is not None:
+                return self._fail("unbound", closed)
             session = self._sessions.get(session_handle)
             if session is None or session.closed or session.release_attempted:
                 return self._fail("invalid_argument", f"unknown session_handle {session_handle!r}")
@@ -1048,6 +1219,7 @@ class ChronologApp:
             chronicle, story, frontier, status=status, holding_back=holding_back, seen_at_ns=seen_at_ns,
         )
 
+    @_context_tool
     async def context_remember(self, session_handle: str, operation_id: str, content: str | dict[str, Any],
                                content_type: str | None = None, attributes: dict[str, Any] | None = None,
                                kind: str | None = None, links: list[dict[str, Any]] | None = None,
@@ -1063,10 +1235,334 @@ class ChronologApp:
             durability, trace_id, span_id, resend_after_absent,
         )
 
+    @_context_tool
     async def context_reconcile(self, session_handle: str, operation_ids: list[str] | None = None,
                                 max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
         """Resolve unknown operations to LANDED, ABSENT, or UNKNOWN."""
         return await self._remember.context_reconcile(session_handle, operation_ids, max_read_calls)
+
+    # Instance tools
+
+    async def instance_list(self, probe: bool = False) -> str:
+        """The deployment of this server's work directory, as one record."""
+        try:
+            status = await self._run_instance("status", *(["--probe"] if probe else []))
+        except InstanceError as exc:
+            return self._instance_reply("error", str(exc), instances=[])
+        if not status["ok"]:
+            return self._instance_reply(status["verdict"], status["message"], instances=[])
+        return self._instance_reply("ok", None, instances=[self._instance_record(status)])
+
+    async def instance_control(self, action: str, name: str = "default", create: bool = False,
+                               keepers: int = 1, groups: int = 1, wal: bool = True, live_tail: bool = True,
+                               keeper: int | None = None, force: bool = False,
+                               on_last_detach: str | None = None, idle_grace_s: float | None = None) -> str:
+        """Start, stop or repair the deployment, or connect to or leave it. ``create`` changes nothing."""
+        if action not in INSTANCE_ACTIONS:
+            return self._instance_reply("invalid_argument", f"action must be one of {', '.join(INSTANCE_ACTIONS)}")
+        if on_last_detach is not None or idle_grace_s is not None:
+            return self._instance_reply("unsupported", "on_last_detach and idle_grace_s are not supported: "
+                                        "a deployment runs until instance_control action=down")
+        if name != "default":
+            return self._instance_reply("unsupported", "there are no named instances; a server controls only the "
+                                        "deployment of its work directory, name=default")
+        for value, what in ((keepers, "keepers"), (groups, "groups"), (keeper, "keeper")):
+            if value is None and what == "keeper" and action != "restart_keeper":
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                return self._instance_reply("invalid_argument", f"{what} must be an integer of at least 1")
+        with self._lock:
+            if self._control_op is not None:
+                return self._instance_reply("busy", "another instance_control call is running")
+            if action in ("down", "detach") and self._active_tools:
+                return self._instance_reply("busy", "context tools are running; retry after they finish")
+            if action == "detach":
+                # Set with the check, so a tool that starts now is refused by _connect().
+                self._stop.set()
+            self._control_seq += 1
+            op = self._control_seq
+            self._control_op = op
+        try:
+            if action == "up":
+                arguments = ["up", "--keepers", str(keepers), "--record-groups", str(groups)]
+                arguments += ["--wal"] if wal else []
+                arguments += ["--live-tail"] if live_tail else []
+                return await self._instance_up(arguments)
+            if action == "attach":
+                return await self._instance_attach()
+            if action == "restart_keeper":
+                reply = await self._run_instance("restart-keeper", str(keeper), timeout=START_TIMEOUT_S)
+                return self._instance_answer(reply)
+            if action == "detach":
+                return await self._instance_detach()
+            return await self._instance_down(force, op)
+        except InstanceError as exc:
+            return self._instance_reply("error", str(exc))
+        finally:
+            with self._lock:
+                # A newer operation may already own the flag. Once a down has started its stop
+                # operation, that operation clears _control_op after both teardown and down finish.
+                if self._control_op == op and self._stop_op != op:
+                    self._control_op = None
+
+    async def _instance_up(self, arguments: list[str]) -> str:
+        closed = self._closed_reason()
+        if closed is not None:
+            return self._instance_reply("unbound", f"{closed}; nothing was started", changed=False)
+        if self._elsewhere():
+            return self._instance_reply("refused", f"{self._instance.lease_error}; nothing was started",
+                                        changed=False)
+        # Portal comparison runs inside chronolog-instance up under instance.lock so it uses the
+        # exact locked state that decides whether to start (generated config if not stopped, else template).
+        portal = self.backend.describe_endpoints()
+        if portal:
+            arguments = [*arguments, "--expect-portal", portal]
+        reply = await self._run_instance(*arguments, timeout=START_TIMEOUT_S)
+        if not reply["ok"]:
+            if "difference" in reply:
+                reply["message"] += ", or connect to it as it is with action=attach"
+            return self._instance_answer(reply)
+        return await self._instance_connect(reply, changed=reply["changed"])
+
+    async def _instance_attach(self) -> str:
+        closed = self._closed_reason()
+        if closed is not None:
+            return self._instance_reply("unbound", closed, changed=False)
+        status = await self._run_instance("status")
+        closed = self._closed_reason()
+        if closed is not None:
+            return self._instance_reply("unbound", closed, changed=False)
+        if not status["ok"] or self.backend.state == "connected":
+            if status["ok"] and self._elsewhere():
+                return self._instance_reply("refused", self._instance.lease_error, changed=False,
+                                            instance=self._instance_record(status))
+            return self._instance_answer(status, changed=False)
+        if status["state"] != "ready":
+            return self._instance_reply("refused", f"the deployment is {status['state']}; only a ready one can be "
+                                        "attached, see action=up", changed=False,
+                                        instance=self._instance_record(status))
+        return await self._instance_connect(status, changed=True)
+
+    async def _instance_connect(self, reply: dict[str, Any], *, changed: bool) -> str:
+        """Connect to the deployment ``reply`` found ready, and answer with its state after that."""
+        changed = changed or self.backend.state != "connected"
+        try:
+            await self._connect(own=True)
+        except _OtherDeployment as exc:
+            return self._instance_reply("refused", str(exc), changed=reply.get("changed", False),
+                                        instance=self._instance_record(reply))
+        except BackendUnbound as exc:
+            return self._instance_reply("unbound", str(exc), changed=reply.get("changed", False),
+                                        instance=self._instance_record(reply))
+        status = await self._run_instance("status")
+        return self._instance_answer(status if status["ok"] else reply, changed=changed)
+
+    async def _instance_detach(self) -> str:
+        connected = self.backend.state == "connected"
+        await self._teardown()
+        if not self._shut:
+            return self._instance_reply("error", "a story or the connection could not be released; "
+                                        "call detach again", changed=False)
+        return self._instance_reply("detached", self.backend.unbound_reason, changed=connected)
+
+    async def _instance_down(self, force: bool, op: int) -> str:
+        # Everything that can refuse is checked first: this server cannot connect again afterwards.
+        status = await self._run_instance("status")
+        if not status["ok"] or status["state"] == "stopped":
+            return self._instance_answer(status, changed=False)
+        record = self._instance_record(status)
+        if status["operation"] is not None:
+            command = status["operation"].get("command") or "another command"
+            return self._instance_reply("busy", f"{command} is running", changed=False, instance=record)
+        foreign = [holder for holder in status["attached"] if holder["lease"] != self._instance.lease]
+        if foreign and not force:
+            return self._instance_reply("refused", "other MCP servers are attached; detach them or use force=true",
+                                        changed=False, attached=foreign, instance=record)
+        with self._lock:
+            if self._active_tools:
+                return self._instance_reply("busy", "context tools are running; retry after they finish",
+                                            changed=False)
+            # Set with the check, so a tool that starts now is refused by _connect().
+            self._stop.set()
+        return await self._stop_deployment(force, op)
+
+    async def _stop_deployment(self, force: bool, op: int) -> str:
+        """Close sessions, flush state, disconnect, drop the lease, and only then run down.
+
+        The stop thread is not an asyncio task and is started before teardown is awaited, so
+        cancelling this caller or closing the event loop cannot skip ``down``. The thread waits
+        for teardown while its loop runs. If teardown is interrupted it waits for any submitted
+        Disconnect itself, or makes the call if teardown never reached it. ``_stop_issued`` lets
+        shutdown wait for ``Popen``. ``_control_op`` stays owned until teardown and down have ended."""
+        box: dict[str, Any] = {}
+        teardown_done = threading.Event()
+        stop_issued = threading.Event()
+        pending = {"teardown": True, "stop": True}
+        loop = asyncio.get_running_loop()
+        task: asyncio.Task[None] | None = None if self._shut else self._ensure_teardown_task()
+        teardown_ok = task is None
+        thread: threading.Thread
+
+        def finish(part: str) -> None:
+            with self._lock:
+                pending[part] = False
+                if part == "stop":
+                    if self._stop_thread is thread:
+                        self._stop_thread = None
+                    if self._stop_issued is stop_issued:
+                        self._stop_issued = None
+                if not pending["teardown"] and not pending["stop"]:
+                    if self._control_op == op:
+                        self._control_op = None
+                    if self._stop_op == op:
+                        self._stop_op = None
+
+        def wait_for_teardown() -> None:
+            stopped_at = None
+            while not teardown_done.wait(0.05):
+                if loop.is_closed():
+                    break
+                if loop.is_running():
+                    stopped_at = None
+                elif stopped_at is None:
+                    stopped_at = time.monotonic()
+                elif time.monotonic() - stopped_at >= STOPPED_LOOP_GRACE_S:
+                    break
+
+        def finish_interrupted_teardown(interrupted: asyncio.Task[None]) -> None:
+            with self._lock:
+                self._interrupted_teardown = interrupted
+                disconnect = self._disconnect_future
+            if not teardown_done.is_set():
+                # If the loop resumes it must not start another teardown Disconnect.
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(interrupted.cancel)
+            try:
+                if disconnect is None:
+                    # The data-call drain has no time left. The native call still takes
+                    # the metadata lock and uses its own RPC deadline.
+                    self.backend._close_sync(self.backend._monotonic())
+                else:
+                    disconnect.result()
+            except Exception as exc:
+                self._write_stderr(f"chronolog-mcp: Disconnect failed during interrupted teardown: {exc}\n")
+            finally:
+                finish("teardown")
+
+        def issue() -> None:
+            try:
+                wait_for_teardown()
+                if task is not None and not teardown_ok:
+                    finish_interrupted_teardown(task)
+                # Idempotent when teardown has already dropped the lease after Disconnect.
+                self._instance.detach()
+                args = ("down", *(["--force"] if force else []))
+                box["reply"] = self._instance.run(*args, on_start=stop_issued.set)
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                stop_issued.set()
+                finish("stop")
+
+        thread = threading.Thread(target=issue, name="chronolog-mcp-stop")
+        with self._lock:
+            self._stop_thread = thread
+            self._stop_op = op
+            self._stop_issued = stop_issued
+
+        def on_teardown_done(done_task: asyncio.Task[None]) -> None:
+            nonlocal teardown_ok
+            teardown_ok = not done_task.cancelled() and done_task.exception() is None
+            teardown_done.set()
+            finish("teardown")
+
+        if task is None:
+            teardown_done.set()
+            finish("teardown")
+        else:
+            task.add_done_callback(on_teardown_done)
+
+        try:
+            thread.start()
+        except BaseException:
+            stop_issued.set()
+            finish("stop")
+            raise
+        if task is not None:
+            await asyncio.shield(task)
+        await asyncio.to_thread(thread.join)
+        error = box.get("error")
+        reply = box.get("reply")
+        if error is not None and reply is None:
+            raise error
+        if not isinstance(reply, dict):
+            raise InstanceError("the deployment stop did not answer")
+        # Also when a release was not confirmed: the stop ends what it refers to.
+        if not reply["ok"]:
+            reply["message"] += "; this server has disconnected, restart it to connect again"
+        elif reply["state"] == "stopping":
+            reply["reason"] = "instance_list reports stopped, or why the stop failed"
+        if not self._shut:
+            reply["unreleased"] = sorted("/".join(key) for key in self.backend.held())
+        return self._instance_answer(reply)
+
+    async def _teardown(self) -> None:
+        """shutdown() for ``detach`` and ``down``. A cancelled caller does not stop it half way."""
+        await self.shutdown()
+
+    def _elsewhere(self) -> bool:
+        """Connected, but not to the deployment of the work directory."""
+        return self.backend.state == "connected" and self._instance.lease is None
+
+    async def _run_instance(self, *arguments: str, **options: Any) -> dict[str, Any]:
+        return await _in_daemon_thread("chronolog-mcp-instance", lambda: self._instance.run(*arguments, **options))
+
+    def _instance_record(self, status: dict[str, Any]) -> dict[str, Any]:
+        """One deployment as the instance tools show it. It is this server's own, so always ``bound``;
+        ``connected`` says whether the server has a connection to it and its lease."""
+        record = {key: value for key, value in status.items()
+                  if key not in ("ok", "command", "changed", "verdict", "message")}
+        own = self._instance.lease
+        for holder in record.get("attached", []):
+            holder["self"] = holder["lease"] == own
+        connected = self.backend.state == "connected" and own is not None
+        if not connected:
+            record["lease_error"] = (
+                self._instance.lease_error
+                or self._closed_reason()
+                or self.backend.unbound_reason
+                or "no attach lease"
+            )
+        elif self._instance.lease_error is not None:
+            record["lease_error"] = self._instance.lease_error
+        return {"id": str(self._instance.work_dir), "name": "default", "bound": True,
+                "connected": connected, **record}
+
+    def _instance_answer(self, reply: dict[str, Any], *, changed: bool | None = None) -> str:
+        """The tool result for a chronolog-instance reply; a success has the state as its verdict."""
+        if not reply["ok"]:
+            fields = {"changed": False}
+            if "state" in reply:
+                fields["instance"] = self._instance_record(reply)
+            return self._instance_reply(reply["verdict"], reply["message"], **fields)
+        return self._instance_reply(reply["state"], reply.get("reason"),
+                                    changed=reply.get("changed", False) if changed is None else changed,
+                                    instance=self._instance_record(reply))
+
+    def _instance_reply(self, verdict: str, message: str | None, **fields: Any) -> str:
+        work_dir = self._instance.work_dir
+        payload = result(verdict, True, message=message,
+                         bound_instance_id=None if work_dir is None else str(work_dir), **fields)
+        instance = payload.get("instance") or {}
+        logs = [(instance.get("launch_logs") or {}, name) for name in instance.get("launch_logs") or {}]
+        logs += [(holder, key) for holder, key in ((instance, "deploy_output"),
+                                                   (instance.get("last_stop") or {}, "output")) if holder.get(key)]
+        # Keep the end of every log: that is where a failed start says why. 64 bytes are for json_bytes.
+        while json_size(payload) + 64 > self.max_json_bytes and any(holder[key] for holder, key in logs):
+            payload["logs_trimmed"] = True
+            for holder, key in logs:
+                holder[key] = holder[key][(len(holder[key]) + 1) // 2:]
+        return finalize_result(payload, self.max_json_bytes)
 
     async def require_writable(self, session_handle: str) -> str | None:
         """None when ``session_handle`` may write. Otherwise a JSON verdict a write tool can return."""
@@ -1080,14 +1576,55 @@ class ChronologApp:
             session.last_used = self._monotonic()
         return None
 
+    async def _connect(self, *, own: bool = False) -> None:
+        """Take the attach lease, then connect. Every connection of this server is made here.
+
+        Raises BackendUnbound when there is no connection, and once ``detach``, ``down`` or a shutdown has
+        begun. With ``own`` the connection must be to the work directory's deployment.
+        """
+        closed = self._closed_reason()
+        if closed is not None:
+            raise BackendUnbound(closed, permanent=True)
+        if self.backend.state == "connected" and not (own and self._elsewhere()):
+            return
+        # One step in one thread: a cancelled caller cannot leave a connection without its lease.
+        await _in_daemon_thread("chronolog-mcp-connect", lambda: self._connect_leased(own))
+
+    def _connect_leased(self, own: bool) -> None:
+        with self._connecting:
+            closed = self._closed_reason()
+            if closed is not None:
+                raise BackendUnbound(closed, permanent=True)
+            if self.backend.state != "connected":
+                try:
+                    leased = self._instance.claim(self.backend.describe_endpoints())
+                except (InstanceError, LeaseError, OSError) as exc:
+                    raise BackendUnbound(f"no attach lease: {exc}") from exc
+                closed = self._closed_reason()
+                if closed is not None:
+                    if leased:
+                        self._instance.release()
+                    raise BackendUnbound(closed, permanent=True)
+                if own and not leased:
+                    raise _OtherDeployment(self._instance.lease_error)
+                try:
+                    asyncio.run(self.backend.connect())
+                finally:
+                    # An unconfirmed Connect keeps the lease until its Disconnect is settled.
+                    if self.backend.teardown_settled:
+                        self._instance.release()
+            elif own and self._elsewhere():
+                raise _OtherDeployment(self._instance.lease_error)
+
     async def _require_connected(self) -> str | None:
         try:
-            await self.backend.connect()
+            await self._connect()
         except BackendUnbound as exc:
             return self._fail("unbound", str(exc))
         return None
 
     async def _ensure_acquired(self, chronicle: str, story: str, create: bool) -> tuple[str | None, int]:
+        await self._connect()
         if create:
             status = await self.backend.ensure_story(chronicle, story)
             if status != CL_SUCCESS:
@@ -1232,7 +1769,8 @@ def build_mcp(app: ChronologApp):
     mcp = FastMCP(
         "chronolog",
         instructions="ChronoLog context tools. The server starts without a running stack; "
-                     "tools return verdict unbound until it is connected.",
+                     "tools return verdict unbound until it is connected. instance_control action=up "
+                     "starts the local deployment.",
     )
 
     @mcp.tool()
@@ -1302,6 +1840,32 @@ def build_mcp(app: ChronologApp):
                                 max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
         """Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN."""
         return await app.context_reconcile(session_handle, operation_ids, max_read_calls)
+
+    # Instance tools
+
+    @mcp.tool()
+    async def instance_list(probe: bool = False) -> str:
+        """This server's ChronoLog deployment: state (ready, starting, partial, stopping, stopped, unknown),
+        daemons, endpoints, WAL and live tail, and attached MCP servers. probe also tries the visor's port."""
+        return await app.instance_list(probe)
+
+    @mcp.tool()
+    async def instance_control(action: str, name: str = "default", create: bool = False, keepers: int = 1,
+                               groups: int = 1, wal: bool = True, live_tail: bool = True,
+                               keeper: int | None = None, force: bool = False,
+                               on_last_detach: str | None = None, idle_grace_s: float | None = None) -> str:
+        """up starts the deployment and connects; it changes nothing when it already runs as asked.
+        attach connects to a ready one. Both are refused when the client config names another deployment.
+        restart_keeper relaunches dead keeper number keeper.
+        detach closes this server's sessions and disconnects. down does that and starts an ordered stop, then
+        returns stopping: poll instance_list. Other attached servers block down unless force=true, which kills
+        nothing. When the managed stop is refused, as after a daemon died, still_running lists the daemons left
+        (pid, config); if a killed keeper can be relaunched with restart_keeper, do that and retry, otherwise
+        they need a manual stop.
+        After detach or down, restart the MCP server to connect again. Only name=default exists; create is
+        ignored; on_last_detach and idle_grace_s are unsupported."""
+        return await app.instance_control(action, name, create, keepers, groups, wal, live_tail, keeper, force,
+                                          on_last_detach, idle_grace_s)
 
     return mcp
 
@@ -1533,9 +2097,12 @@ async def serve_http(mcp, app: ChronologApp, host: str, port: int, *,
 
         async def serve(self, sockets=None):
             with self.capture_signals():
-                if ready is not None:
-                    ready()
-                await self._serve(sockets)
+                try:
+                    if ready is not None:
+                        ready()
+                    await self._serve(sockets)
+                finally:
+                    await app.shutdown()
 
     configure_http(mcp, host, port, allowed_hosts=allowed_hosts)
     app.start_background()
@@ -1548,11 +2115,8 @@ async def serve_http(mcp, app: ChronologApp, host: str, port: int, *,
     try:
         await server.serve()
     finally:
-        try:
-            await app.shutdown()
-        finally:
-            for captured in reversed(server._captured_signals):
-                signal.raise_signal(captured)
+        for captured in reversed(server._captured_signals):
+            signal.raise_signal(captured)
 
 
 def main(argv: list[str] | None = None) -> None:

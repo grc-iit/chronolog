@@ -595,8 +595,7 @@ def _recall_start(context: str, *, cursor: Any, start: Any, end: Any, since: Any
 async def latest(backend: Any, chronicle: str, story: str, *, n: Any = 10, before: Any = None,
                  until: Any = None, max_json_bytes: Any = None, max_read_calls: Any = 32, view: Any = "compact",
                  deadline: float | None = None, tool_deadline: float, hold_token: int,
-                 now_ns: Callable[[], int], observe: Observe,
-                 frontier_known: Callable[[], bool] | None = None) -> str:
+                 now_ns: Callable[[], int], observe: Observe) -> str:
     """The last n events before a bound, oldest first, as JSON text. read_only uses playback too.
 
     A playback alone never completes the selection. ``selection_complete`` is true only after a
