@@ -13,9 +13,12 @@ NC='\033[0m' # No Color
 BUILD_TYPE="Release"
 BUILD_BASE_DIR="$HOME/chronolog-build"
 INSTALL_DIR="$HOME/chronolog-install"
+WITH_MCP=false
 
 # Directories
-REPO_ROOT="$(realpath "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../")"
+# cd prints a CDPATH match on stdout, which would corrupt command substitutions.
+CDPATH=
+REPO_ROOT="$(realpath "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)/../../")"
 LIB_DIR=""
 BIN_DIR=""
 
@@ -30,6 +33,7 @@ parse_arguments() {
         echo "  -t|--build-type <Debug|Release|RelWithDebInfo>  Define type of build (default: Release)"
         echo "  -B|--build-dir <path>            Set the build directory (default: $HOME/chronolog-build/)"
         echo "  -I|--install-dir <path>          Set the installation directory (default: $HOME/chronolog-install/)"
+        echo "  --with-mcp                       Install MCP dependencies into chronolog/venv (needs network). CHRONOLOG_MCP=1 does the same."
         echo ""
         echo "Examples:"
         echo ""
@@ -68,6 +72,9 @@ parse_arguments() {
             -I|--install-dir)
                 INSTALL_DIR=$(realpath -m "$2")
                 shift 2 ;;
+            --with-mcp)
+                WITH_MCP=true
+                shift ;;
             *) 
                 echo -e "${ERR}Unknown option: $1${NC}"
                 usage ;;
@@ -312,6 +319,15 @@ main() {
     make install
     copy_shared_libs
     update_rpath
+    # py_chronolog_client is already in ${INSTALL_DIR}/chronolog/lib. The
+    # launcher is always installed. MCP dependencies are opt-in.
+    mcp_cmd=("${REPO_ROOT}/tools/deploy/install_chrono_mcp.sh"
+        --prefix "${INSTALL_DIR}/chronolog"
+        --source "${REPO_ROOT}/plugins/chrono-mcp")
+    if [[ "$WITH_MCP" == true || "${CHRONOLOG_MCP:-}" == "1" ]]; then
+        mcp_cmd+=("--with-mcp")
+    fi
+    "${mcp_cmd[@]}"
     echo -e "${INFO}ChronoLog Installed.${NC}"
 }
 main "$@"
