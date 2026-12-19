@@ -26,7 +26,8 @@ Version 1::
     }
 
 ``outcome`` is ``durable``, ``ram_only_may_vanish``, ``rejected``, ``unknown``,
-``landed`` or ``absent``. ``unknown`` is unresolved. ``floor``, ``time``,
+``permanently_unknown``, ``landed`` or ``absent``. ``unknown`` and
+``permanently_unknown`` are unresolved. ``floor``, ``time``,
 ``client_id`` and frontier fields are uint64 values (or null for ``time`` and
 ``client_id``). The frontier cache stores the newest value seen. A lower
 value, including 0 once a positive value is stored, does not move it.
@@ -41,6 +42,11 @@ only an operation that is still ``unknown``. ``landed`` and ``absent`` are
 final, as are the other resolved outcomes. A checkpoint id is supplied by
 the caller.
 
+An outcome loaded from an existing file is not final until this process has
+written the document back and synced the file and its directory. Until then
+the public reads show it as ``unknown`` with an extra ``unconfirmed: True``,
+and the operation cap counts it as unresolved. ``_Sync`` names the states.
+
 An exclusive ``flock`` on ``<dir>/lock`` is held for the life of the writable
 object. A second process gets a read-only object whose ``verdict`` names the
 holder's pid. ``close`` waits for an in-flight mutation, then drops the lock.
@@ -50,6 +56,7 @@ the object closed.
 
 from __future__ import annotations
 
+import enum
 import errno
 import fcntl
 import hashlib
@@ -60,6 +67,7 @@ import stat
 import tempfile
 import threading
 import time
+from typing import Any, Callable
 import weakref
 
 STATE_VERSION = 1
@@ -71,9 +79,28 @@ OUTCOMES = frozenset({
     "ram_only_may_vanish",
     "rejected",
     "unknown",
+    "permanently_unknown",
     "landed",
     "absent",
 })
+_UNRESOLVED_OUTCOMES = frozenset({"unknown", "permanently_unknown"})
+
+
+class _Sync(enum.Enum):
+    """How the in-memory document relates to the synced file. Guarded by ``State._mutex``.
+
+    ``UNCONFIRMED`` is left only by a write of the whole document that syncs the file and the
+    directory, and is never entered again. Failures after that lead to ``STALE`` at most.
+    """
+
+    # The file holds the document and is synced, or there is no file yet and the document is empty.
+    SYNCED = "synced"
+    # Every outcome in the document is confirmed, but the file may hold something else: a renamed
+    # write whose directory sync failed, or a seen_at kept in memory.
+    STALE = "stale"
+    # The document was loaded from a file that this process has not synced. Its final outcomes are masked.
+    UNCONFIRMED = "unconfirmed"
+
 
 _OPEN_GUARD = threading.Lock()
 _HELD: weakref.WeakValueDictionary[str, "State"] = weakref.WeakValueDictionary()
@@ -258,10 +285,16 @@ def _read_fd(fd: int) -> bytes:
 
 
 def _load(path: pathlib.Path) -> dict:
+    document = _load_existing(path)
+    return _empty() if document is None else document
+
+
+def _load_existing(path: pathlib.Path) -> dict | None:
+    """The validated document, or None when there is no file."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
-        return _empty()
+        return None
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise StateError("state file is a symlink") from error
@@ -412,7 +445,12 @@ def _try_lock(path: pathlib.Path):
     raise StateError("lock file changed while locking")
 
 
-def _atomic_write(directory: pathlib.Path, path: pathlib.Path, payload: bytes, committed: list) -> None:
+def _atomic_write(directory: pathlib.Path, path: pathlib.Path, payload: bytes, reached: list[str]) -> None:
+    """Write ``payload`` to a sibling temp file, fsync it, rename over ``path``, and fsync the directory.
+
+    ``reached`` gains ``"renamed"`` after the rename and ``"synced"`` after the directory fsync, so the
+    caller knows how far a write that raised got.
+    """
     fd, name = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=directory)
     try:
         view = memoryview(payload)
@@ -433,20 +471,30 @@ def _atomic_write(directory: pathlib.Path, path: pathlib.Path, payload: bytes, c
     except Exception:
         _quiet_unlink(name)
         raise
-    committed.append(True)
+    reached.append("renamed")
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory_fd)
     except Exception:
         _quiet_close(directory_fd)
         raise
+    reached.append("synced")
     os.close(directory_fd)
 
 
-def _make_room(operations: list) -> None:
-    """Drop the oldest resolved operation until one slot is free. Never drop ``unknown``."""
+def _make_room(operations: list, *, outcomes_confirmed: bool) -> None:
+    """Drop the oldest resolved operation until one slot is free. Never drop unresolved ops.
+
+    An unconfirmed outcome is shown as unknown, so it counts as unresolved here too.
+    """
     while len(operations) >= MAX_OPERATIONS:
-        index = next((i for i, item in enumerate(operations) if item["outcome"] != "unknown"), None)
+        index = next(
+            (
+                i for i, item in enumerate(operations)
+                if outcomes_confirmed and item["outcome"] not in _UNRESOLVED_OUTCOMES
+            ),
+            None,
+        )
         if index is None:
             raise StateError("resource_exhausted")
         del operations[index]
@@ -491,7 +539,8 @@ def _sweep_temps(directory: pathlib.Path) -> None:
 class State:
     """One identity's state file. Keep the writable object for the process lifetime."""
 
-    def __init__(self, directory, path, document, writable, verdict, holder_pid, lock_handle, lock_dev, key):
+    def __init__(self, directory, path, document, writable, verdict, holder_pid, lock_handle, lock_dev, key,
+                 loaded=False):
         self.directory = directory
         self.path = path
         self.writable = writable
@@ -503,7 +552,10 @@ class State:
         self._key = key
         self._mutex = threading.Lock()
         self._closed = False
-        self._dirty = False
+        # Whether _doc belongs on disk: a file was loaded, or this object has renamed one into place.
+        self._has_file = loaded
+        # Read-only opens do not hold the lock, so they neither confirm nor mask.
+        self._sync = _Sync.UNCONFIRMED if writable and loaded else _Sync.SYNCED
         self._cache_key = None
         self._cache_doc = None
         _LIVE.add(self)
@@ -526,13 +578,19 @@ class State:
                 return cls(directory, path, document, False, _lock_verdict(pid), pid, None, None, key)
             try:
                 _sweep_temps(directory)
-                document = _load(path)
+                document = _load_existing(path)
             except Exception:
                 handle.close()
                 raise
-            state = cls(directory, path, document, True, None, None, handle, lock_dev, key)
+            loaded = document is not None
+            state = cls(directory, path, document if loaded else _empty(), True, None, None, handle, lock_dev, key,
+                        loaded=loaded)
             _HELD[key] = state
-            return state
+        # close() takes _mutex and then _OPEN_GUARD. Confirm outside the guard so an fsync
+        # cannot stall another identity's open or close, and so the lock order is not reversed.
+        with state._mutex:
+            state._confirm_locked()
+        return state
 
     def close(self) -> None:
         """Release the identity lock after any in-flight mutation finishes."""
@@ -610,7 +668,14 @@ class State:
         self._cache_doc = document
         return document
 
-    def _persist(self, document: dict) -> None:
+    def _persist(self, document: dict, *, require_dir_sync: bool = True) -> None:
+        """Write ``document`` and make it the in-memory one once it is synced. Caller holds ``_mutex``.
+
+        When the rename happened but the directory sync failed, the in-memory document stays as it
+        was, so an unsynced outcome is never shown. ``record_unknown`` passes
+        ``require_dir_sync=False``: an ``unknown`` record claims nothing, and it must not be dropped
+        from memory once the file has it.
+        """
         self._require_lock_inode()
         try:
             payload = json.dumps(
@@ -618,58 +683,98 @@ class State:
             ).encode("utf-8")
         except (TypeError, ValueError) as error:
             raise StateError("state value is not JSON") from error
-        committed: list[bool] = []
+        reached: list[str] = []
         try:
-            _atomic_write(self.directory, self.path, payload, committed)
+            _atomic_write(self.directory, self.path, payload, reached)
         finally:
-            if committed:
-                self._doc = document
-                self._dirty = False
+            if "renamed" in reached:
+                self._has_file = True
+                if "synced" in reached:
+                    self._doc = document
+                    self._sync = _Sync.SYNCED
+                else:
+                    if not require_dir_sync:
+                        self._doc = document
+                    self._mark_stale()
+
+    def _mark_stale(self) -> None:
+        """The file may differ from the document. Outcomes that were never confirmed stay so."""
+        if self._sync is _Sync.SYNCED:
+            self._sync = _Sync.STALE
 
     def fsync(self) -> None:
-        """Fsync the existing recovery state on disk without adding a close record.
+        """Make the file hold the in-memory document, synced, without adding a close record.
 
-        Any in-memory frontier ``seen_at`` update is persisted atomically. Otherwise the existing
-        ``state.json`` (if present) and its directory are fsynced in place without modifying the
-        file.
+        A synced file is fsynced in place. Anything else is written again: a ``seen_at`` kept in
+        memory, a write or fsync that failed earlier, an unconfirmed load, or a file that is gone.
         """
         with self._mutex:
             self._require_writable()
             self._require_lock_inode()
-            if self._dirty:
-                self._persist(self._doc)
-                return
-            try:
-                fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                fd = None
-            except OSError as error:
-                if error.errno == errno.ELOOP:
-                    raise StateError("state file is a symlink") from error
-                raise StateError(f"state file I/O error: {error.strerror or error}") from error
-            if fd is not None:
-                try:
-                    os.fsync(fd)
-                except OSError as error:
-                    raise StateError(f"state file I/O error: {error.strerror or error}") from error
-                finally:
-                    _quiet_close(fd)
-            try:
-                directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
-            except OSError as error:
-                raise StateError(f"state directory I/O error: {error.strerror or error}") from error
-            try:
-                os.fsync(directory_fd)
-            except OSError as error:
-                raise StateError(f"state directory I/O error: {error.strerror or error}") from error
-            finally:
-                _quiet_close(directory_fd)
+            if self._sync is _Sync.SYNCED:
+                # Stale until the sync in place succeeds. After a failed fsync, the next one of the
+                # same file may succeed without the data on disk.
+                self._sync = _Sync.STALE
+                if self._sync_in_place():
+                    self._sync = _Sync.SYNCED
+                    return
+            self._persist(self._doc)
 
-    def _operations(self, agent: str, story: str) -> list:
-        context = _lookup(self._view(), agent, story)
-        if context is None:
-            return []
-        return context["operations"]
+    def _sync_in_place(self) -> bool:
+        """Fsync ``state.json`` and its directory. False: the file should exist and is gone.
+
+        Only the directory is synced when no file was ever written. Caller holds ``_mutex``.
+        """
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            if self._has_file:
+                return False
+            fd = None
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise StateError("state file is a symlink") from error
+            raise StateError(f"state file I/O error: {error.strerror or error}") from error
+        if fd is not None:
+            try:
+                os.fsync(fd)
+            except OSError as error:
+                raise StateError(f"state file I/O error: {error.strerror or error}") from error
+            finally:
+                _quiet_close(fd)
+        try:
+            directory_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as error:
+            raise StateError(f"state directory I/O error: {error.strerror or error}") from error
+        try:
+            os.fsync(directory_fd)
+        except OSError as error:
+            raise StateError(f"state directory I/O error: {error.strerror or error}") from error
+        finally:
+            _quiet_close(directory_fd)
+        return True
+
+    def _confirm_locked(self) -> None:
+        """Try to leave ``UNCONFIRMED``. Caller holds ``_mutex``.
+
+        The loaded document is authoritative, so it is written back instead of looking at the file
+        again: the file may be missing or may hold a later write that failed, and a second fsync
+        after a failed one can succeed without the data on disk. A failure leaves the outcomes
+        masked, and the next read tries again.
+        """
+        if self._closed or not self.writable or self._sync is not _Sync.UNCONFIRMED:
+            return
+        try:
+            self._persist(self._doc)
+        except (OSError, StateError):
+            return
+
+    def _visible_op(self, item: dict) -> dict:
+        public = _public_op(item)
+        if self._sync is _Sync.UNCONFIRMED and public["outcome"] not in _UNRESOLVED_OUTCOMES:
+            public["outcome"] = "unknown"
+            public["unconfirmed"] = True
+        return public
 
     def record_unknown(self, agent: str, story: str, op: str, digest: str, floor: int,
                        resend_after_absent: bool = False) -> dict:
@@ -705,13 +810,22 @@ class State:
                 del context["operations"][match]
             elif resend_after_absent:
                 raise StateError("resend_after_absent needs an absent operation")
-            _make_room(context["operations"])
+            _make_room(context["operations"], outcomes_confirmed=self._sync is not _Sync.UNCONFIRMED)
             context["operations"].append(record)
-            self._persist(_put_context(self._doc, agent, story, context))
+            self._persist(_put_context(self._doc, agent, story, context), require_dir_sync=False)
         return dict(record)
 
-    def record_outcome(self, agent: str, story: str, op: str, outcome: str, time: int | None = None,
-                       client_id: int | None = None) -> dict:
+    def record_outcome(
+        self,
+        agent: str,
+        story: str,
+        op: str,
+        outcome: str,
+        time: int | None = None,
+        client_id: int | None = None,
+        *,
+        after_commit: Callable[[], None] | None = None,
+    ) -> dict:
         """Set the outcome of an ``unknown`` op, then fsync. Resolved outcomes stay put."""
         agent = _require_name(agent, "agent")
         story = _require_name(story, "story")
@@ -726,9 +840,9 @@ class State:
             for index, item in enumerate(context["operations"]):
                 if item["op"] != op:
                     continue
-                if item["outcome"] != "unknown":
+                if item["outcome"] not in _UNRESOLVED_OUTCOMES:
                     raise StateError("only an unknown operation can record an outcome")
-                if outcome == "unknown":
+                if outcome in _UNRESOLVED_OUTCOMES:
                     if item["time"] is not None and time != item["time"]:
                         raise StateError("recorded time cannot change while the outcome is unknown")
                     if item["client_id"] is not None and client_id != item["client_id"]:
@@ -739,22 +853,61 @@ class State:
                 updated["client_id"] = client_id
                 context["operations"][index] = updated
                 self._persist(_put_context(self._doc, agent, story, context))
+                if after_commit is not None:
+                    after_commit()
                 return dict(updated)
         raise StateError("operation not recorded")
 
+    def _masked_ops(
+        self,
+        agent: str,
+        story: str,
+        after_read: Callable[[], None] | None = None,
+    ) -> list[dict]:
+        """Confirm a loaded document if needed, then copy its records, all under one lock hold.
+
+        ``close`` and a confirmation both change what may be shown, so neither can run between the
+        decision to mask and the copy. An optional ``after_read`` runs under the same ``_mutex``
+        hold right after copying the records so callers can pair the snapshot with in-memory state.
+        """
+        with self._mutex:
+            if self._closed:
+                raise StateError("state is closed")
+            self._confirm_locked()
+            document = self._doc if self.writable else self._cached_document()
+            context = _lookup(document, agent, story)
+            ops = [] if context is None else [self._visible_op(item) for item in context["operations"]]
+            if after_read is not None:
+                after_read()
+            return ops
+
+    def operations_with(self, agent: str, story: str, observe: Callable[[], Any]) -> tuple[list[dict], Any]:
+        """Return ``(operations, observe())`` from one ``_mutex`` hold after confirmation."""
+        seen: list[Any] = []
+        ops = self._masked_ops(agent, story, lambda: seen.append(observe()))
+        return ops, seen[0]
+
     def operation(self, agent: str, story: str, op: str) -> dict | None:
-        for item in self._operations(agent, story):
+        for item in self._masked_ops(agent, story):
             if item["op"] == op:
-                return _public_op(item)
+                return item
         return None
 
     def operations(self, agent: str, story: str) -> list[dict]:
-        """Operation records for this context, oldest first."""
-        return [_public_op(item) for item in self._operations(agent, story)]
+        """Operation records for this context, oldest first.
+
+        A record whose final outcome is not confirmed yet reads ``unknown`` and carries
+        ``unconfirmed: True``. It needs a sync, not a reconcile read.
+        """
+        return self._masked_ops(agent, story)
 
     def unresolved(self, agent: str, story: str) -> list[str]:
         """Ids whose outcome is still ``unknown``."""
-        return [item["op"] for item in self._operations(agent, story) if item["outcome"] == "unknown"]
+        return [item["op"] for item in self._masked_ops(agent, story) if item["outcome"] == "unknown"]
+
+    def permanently_unknown(self, agent: str, story: str) -> list[str]:
+        """Ids persisted as ``permanently_unknown`` (no frontier obtainable)."""
+        return [item["op"] for item in self._masked_ops(agent, story) if item["outcome"] == "permanently_unknown"]
 
     def frontier(self, story: str) -> dict | None:
         """``{"value", "seen_at"}`` for this story, or None when the cache is empty."""
@@ -789,7 +942,7 @@ class State:
         updated = dict(self._doc)
         updated["frontiers"] = frontiers
         self._doc = updated
-        self._dirty = True
+        self._mark_stale()
 
     def processed(self, agent: str, story: str):
         """The last processed position for this context, or None."""

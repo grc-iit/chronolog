@@ -721,7 +721,14 @@ def test_fastmcp_registers_chronolog_tools(tmp_path):
     assert mcp.name == "chronolog"
     listed = asyncio.run(mcp.list_tools())
     names = {tool.name for tool in listed}
-    assert names == {"context_open", "context_close", "context_list", "context_status"}
+    assert names == {
+        "context_open",
+        "context_close",
+        "context_list",
+        "context_status",
+        "context_remember",
+        "context_reconcile",
+    }
 
 
 _CHILD = textwrap.dedent(
@@ -978,11 +985,11 @@ def test_reopening_same_context_after_refused_close_does_not_reuse_unsettled_ses
 def test_writable_close_fsyncs_existing_state_and_read_only_does_not(tmp_path, monkeypatch):
     _cluster, _backend, app = _make(tmp_path)
     app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
-    before = app.state.path.read_bytes()
 
     async def scenario():
         writable = _loads(await app.context_open(name="notes", agent="w", create=True, access="read_write"))
         readonly = _loads(await app.context_open(name="notes", agent="r", create=True, access="read_only"))
+        before = app.state.path.read_bytes()
         real_fsync = os.fsync
         calls: list[int] = []
 
@@ -995,9 +1002,9 @@ def test_writable_close_fsyncs_existing_state_and_read_only_does_not(tmp_path, m
         ro_fsyncs = len(calls)
         rw_closed = _loads(await app.context_close(writable["session_handle"]))
         rw_fsyncs = len(calls) - ro_fsyncs
-        return ro_closed, ro_fsyncs, rw_closed, rw_fsyncs
+        return before, ro_closed, ro_fsyncs, rw_closed, rw_fsyncs
 
-    ro_closed, ro_fsyncs, rw_closed, rw_fsyncs = _run(scenario())
+    before, ro_closed, ro_fsyncs, rw_closed, rw_fsyncs = _run(scenario())
     assert ro_closed["verdict"] == "closed"
     assert ro_fsyncs == 0
     assert rw_closed["verdict"] == "closed"

@@ -632,21 +632,31 @@ class Backend:
                 self._reason = f"Connect returned {describe(status)}; {_START_HINT}"
                 raise BackendUnbound(self._reason, permanent=False)
 
-    def _confirmed_acquisition_token(self, chronicle: str, story: str) -> int | None:
+    def _confirmed_acquisition_token(self, chronicle: str, story: str, *,
+                                     hold_token: int | None = None) -> int | None:
         with self._state_lock:
             self._require_connected_locked()
             entry = self._stories.get((chronicle, story))
-            if entry is None or entry.state is not StoryState.HELD or entry.confirmed_count == 0:
+            if (entry is None or entry.state is not StoryState.HELD or entry.confirmed_count == 0
+                    or (hold_token is not None and hold_token not in entry.confirmed_tokens)):
                 return None
             return entry.token
 
-    def _dispatch(self, call: Callable[[], Any], deadline: float | None) -> Any:
-        """Worker-thread entry of a data call: start it only while connected and before `deadline`.
+    def _dispatch(self, call: Callable[[], Any], deadline: float | None, *,
+                  hold_key: tuple[str, str] | None = None, hold_token: int | None = None,
+                  not_acquired: Any = None) -> Any:
+        """Worker-thread entry of a data call: start it only while connected, before `deadline`,
+        and (when `hold_token` is supplied) while that hold token is still confirmed in `HELD`.
         Returns _NOT_STARTED when the deadline has passed; a started call keeps its outcome."""
         with self._state_lock:
             self._require_connected_locked()
             if deadline is not None and self._monotonic() >= deadline:
                 return _NOT_STARTED
+            if hold_token is not None:
+                assert hold_key is not None
+                entry = self._stories.get(hold_key)
+                if entry is None or entry.state is not StoryState.HELD or hold_token not in entry.confirmed_tokens:
+                    return not_acquired
             self._inflight += 1
         try:
             return call()
@@ -656,9 +666,9 @@ class Backend:
                 self._state_lock.notify_all()
 
     def _dispatch_handle(self, chronicle: str, story: str, acquisition_token: int, call: Callable[[Any], Any],
-                         deadline: float | None, not_acquired: Any) -> Any:
+                         deadline: float | None, not_acquired: Any, *, hold_token: int | None = None) -> Any:
         """Worker-thread entry of a handle-based data call (write, playback): checks connection,
-        deadline, confirmed HELD ownership and that the story is still on `acquisition_token`
+        deadline, confirmed HELD ownership, `acquisition_token`, and (when supplied) `hold_token`
         atomically under `_state_lock`."""
         key = (chronicle, story)
         with self._state_lock:
@@ -667,7 +677,8 @@ class Backend:
                 return _NOT_STARTED
             entry = self._stories.get(key)
             if (entry is None or entry.state is not StoryState.HELD
-                    or entry.confirmed_count == 0 or entry.token != acquisition_token):
+                    or entry.confirmed_count == 0 or entry.token != acquisition_token
+                    or (hold_token is not None and hold_token not in entry.confirmed_tokens)):
                 return not_acquired
             handle = entry.handle
             self._inflight += 1
@@ -1015,7 +1026,8 @@ class Backend:
 
     async def _attempts(self, call: Callable[..., Any], retry: frozenset[int], deadline: float | None,
                         refused: Any, *, handle_key: tuple[str, str] | None = None,
-                        acquisition_token: int | None = None, not_acquired: Any = None) -> Any:
+                        acquisition_token: int | None = None, hold_key: tuple[str, str] | None = None,
+                        hold_token: int | None = None, not_acquired: Any = None) -> Any:
         """Run `call` in a worker thread; while it returns a status in `retry`, pause 20-100 ms and run it
         again. `deadline` is time.monotonic seconds (None: one attempt). No attempt starts at or after the
         deadline, checked when the worker starts: then the last attempt's outcome is returned, or `refused`
@@ -1023,12 +1035,14 @@ class Backend:
         last = refused
         while True:
             if handle_key is None:
-                outcome = await asyncio.to_thread(self._dispatch, call, deadline)
+                outcome = await asyncio.to_thread(
+                    self._dispatch, call, deadline,
+                    hold_key=hold_key, hold_token=hold_token, not_acquired=not_acquired)
             else:
                 assert acquisition_token is not None
                 outcome = await asyncio.to_thread(
                     self._dispatch_handle, handle_key[0], handle_key[1], acquisition_token, call, deadline,
-                    not_acquired)
+                    not_acquired, hold_token=hold_token)
             if outcome is _NOT_STARTED:
                 return last
             if outcome[0] not in retry or deadline is None:
@@ -1038,57 +1052,72 @@ class Backend:
             if self._monotonic() + pause >= deadline:
                 return outcome
             await self._sleep(pause)
+            if self._monotonic() >= deadline:
+                return outcome
 
     async def write(self, chronicle: str, story: str, record: str | bytes, *, durability: str = "durable",
                     timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS, attempts: int = DEFAULT_WRITE_ATTEMPTS,
-                    deadline: float | None = None) -> WriteResult:
+                    deadline: float | None = None, hold_token: int | None = None) -> WriteResult:
         """`log_event(record, options, event_time)`: (status, event_time). event_time is set with CL_SUCCESS
         and CL_ERR_DURABILITY_UNKNOWN only. `timeout_ms` and `attempts` apply to durable writes."""
         if durability not in DURABILITIES:
             raise ValueError(f"durability must be one of {sorted(DURABILITIES)}")
         _require_uint(timeout_ms, _U32_MAX, "timeout_ms")
         _require_uint(attempts, _U32_MAX, "attempts")
+        if hold_token is not None:
+            _require_positive_token(hold_token)
         await self.connect()
-        acquisition_token = self._confirmed_acquisition_token(chronicle, story)
+        acquisition_token = self._confirmed_acquisition_token(chronicle, story, hold_token=hold_token)
         if acquisition_token is None:
             return WriteResult(CL_ERR_NOT_ACQUIRED, 0)
         return await self._attempts(
             lambda handle: self._native_write(handle, record, durability, timeout_ms, attempts),
             WRITE_RETRY_STATUSES, deadline, WriteResult(CL_ERR_DEADLINE_EXCEEDED, 0),
             handle_key=(chronicle, story), acquisition_token=acquisition_token,
-            not_acquired=WriteResult(CL_ERR_NOT_ACQUIRED, 0))
+            hold_token=hold_token, not_acquired=WriteResult(CL_ERR_NOT_ACQUIRED, 0))
 
     async def replay(self, chronicle: str, story: str, start: int, end: int, *,
-                     deadline: float | None = None) -> ReplayResult:
+                     deadline: float | None = None, hold_token: int | None = None) -> ReplayResult:
         """`ReplayStoryInfo` over [start, end): (status, events, complete_through, holding_back)."""
         _require_uint(start, _U64_MAX, "start")
         _require_uint(end, _U64_MAX, "end")
+        if hold_token is not None:
+            _require_positive_token(hold_token)
         await self.connect()
         return await self._attempts(lambda: self._native_replay(chronicle, story, start, end), READ_RETRY_STATUSES,
-                                    deadline, ReplayResult(CL_ERR_DEADLINE_EXCEEDED, [], 0, []))
+                                    deadline, ReplayResult(CL_ERR_DEADLINE_EXCEEDED, [], 0, []),
+                                    hold_key=(chronicle, story), hold_token=hold_token,
+                                    not_acquired=ReplayResult(CL_ERR_NOT_ACQUIRED, [], 0, []))
 
     async def tail(self, chronicle: str, story: str, position: Position, max_events: int, *,
-                   deadline: float | None = None) -> TailResult:
+                   deadline: float | None = None, hold_token: int | None = None) -> TailResult:
         """`TailStory` after `position`: (status, events, next, frontier, holding_back)."""
         position = Position(*position).checked()
         _require_uint(max_events, _U64_MAX, "max_events")
+        if hold_token is not None:
+            _require_positive_token(hold_token)
         await self.connect()
         return await self._attempts(lambda: self._native_tail(chronicle, story, position, max_events),
                                     READ_RETRY_STATUSES, deadline,
-                                    TailResult(CL_ERR_DEADLINE_EXCEEDED, [], position, 0, []))
+                                    TailResult(CL_ERR_DEADLINE_EXCEEDED, [], position, 0, []),
+                                    hold_key=(chronicle, story), hold_token=hold_token,
+                                    not_acquired=TailResult(CL_ERR_NOT_ACQUIRED, [], position, 0, []))
 
-    async def playback(self, chronicle: str, story: str, n: int, *, deadline: float | None = None) -> PlaybackResult:
+    async def playback(self, chronicle: str, story: str, n: int, *, deadline: float | None = None,
+                       hold_token: int | None = None) -> PlaybackResult:
         """`StoryHandle.playback(n)`: the newest n events from the keepers' memory, oldest first."""
         _require_uint(n, _U64_MAX, "n")
+        if hold_token is not None:
+            _require_positive_token(hold_token)
         await self.connect()
-        acquisition_token = self._confirmed_acquisition_token(chronicle, story)
+        acquisition_token = self._confirmed_acquisition_token(chronicle, story, hold_token=hold_token)
         if acquisition_token is None:
             return PlaybackResult(CL_ERR_NOT_ACQUIRED, [])
         return await self._attempts(
             lambda handle: self._native_playback(handle, n), READ_RETRY_STATUSES, deadline,
             PlaybackResult(CL_ERR_DEADLINE_EXCEEDED, []),
             handle_key=(chronicle, story), acquisition_token=acquisition_token,
-            not_acquired=PlaybackResult(CL_ERR_NOT_ACQUIRED, []))
+            hold_token=hold_token, not_acquired=PlaybackResult(CL_ERR_NOT_ACQUIRED, []))
 
     # native calls, run in worker threads
 

@@ -935,3 +935,426 @@ def test_fsync_persists_in_memory_frontier_seen_at_and_refuses_read_only(tmp_pat
     finally:
         reader.close()
         holder.close()
+
+
+def test_permanently_unknown_persists_stays_uncapped_and_can_still_resolve(tmp_path):
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=10)
+        state.record_outcome("self", "notes", "op-1", "unknown", time=42, client_id=7)
+        perm = state.record_outcome("self", "notes", "op-1", "permanently_unknown", time=42, client_id=7)
+        assert perm["outcome"] == "permanently_unknown"
+        assert state.unresolved("self", "notes") == []
+        assert state.permanently_unknown("self", "notes") == ["op-1"]
+        with pytest.raises(StateError):
+            state.record_outcome("self", "notes", "op-1", "permanently_unknown", time=99, client_id=7)
+        with pytest.raises(StateError):
+            state.record_outcome("self", "notes", "op-1", "permanently_unknown", time=None, client_id=7)
+    finally:
+        state.close()
+
+    reopened = State.open("agent", home=tmp_path)
+    try:
+        assert reopened.operation("self", "notes", "op-1")["outcome"] == "permanently_unknown"
+        assert reopened.unresolved("self", "notes") == []
+        assert reopened.permanently_unknown("self", "notes") == ["op-1"]
+        resolved = reopened.record_outcome("self", "notes", "op-1", "landed", time=42, client_id=7)
+        assert resolved["outcome"] == "landed"
+        assert reopened.permanently_unknown("self", "notes") == []
+        with pytest.raises(StateError):
+            reopened.record_outcome("self", "notes", "op-1", "permanently_unknown", time=42, client_id=7)
+    finally:
+        reopened.close()
+
+
+def test_cap_never_drops_permanently_unknown_operations(tmp_path):
+    ops = [_op(f"p{index}", "permanently_unknown") for index in range(MAX_OPERATIONS)]
+    _seed(tmp_path, "agent", {("self", "notes"): ops})
+    state = State.open("agent", home=tmp_path)
+    try:
+        assert len(state.permanently_unknown("self", "notes")) == MAX_OPERATIONS
+        with pytest.raises(StateError) as caught:
+            state.record_unknown("self", "notes", "overflow", "digest", floor=1)
+        assert caught.value.verdict == "resource_exhausted"
+        assert state.operation("self", "notes", "overflow") is None
+    finally:
+        state.close()
+
+
+def test_record_outcome_directory_fsync_failure_leaves_outcome_unconfirmed(tmp_path, monkeypatch):
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=5)
+        real_fsync = os.fsync
+        replaced = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            replaced.append((src, dst))
+            return real_replace(src, dst)
+
+        def fail_dir_fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "directory fsync failed")
+            return real_fsync(fd)
+
+        monkeypatch.setattr(os, "replace", spy_replace)
+        monkeypatch.setattr(os, "fsync", fail_dir_fsync)
+        with pytest.raises(OSError) as caught:
+            state.record_outcome("self", "notes", "op-1", "durable", time=100, client_id=1)
+        assert caught.value.errno == errno.EIO
+        assert len(replaced) == 1
+        # Directory fsync failed after os.replace: outcome must remain unconfirmed in memory.
+        assert state.operation("self", "notes", "op-1")["outcome"] == "unknown"
+        assert state.unresolved("self", "notes") == ["op-1"]
+
+        # Once directory fsync succeeds, recording the outcome publishes it cleanly.
+        monkeypatch.setattr(os, "fsync", real_fsync)
+        confirmed = state.record_outcome("self", "notes", "op-1", "durable", time=100, client_id=1)
+        assert confirmed["outcome"] == "durable"
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+        assert state.unresolved("self", "notes") == []
+    finally:
+        state.close()
+
+
+def test_reopen_after_directory_fsync_failure_confirms_before_publishing(tmp_path, monkeypatch):
+    """A renamed outcome stays unconfirmed until the reopened file and directory are synced."""
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=5)
+        real_fsync = os.fsync
+
+        def fail_dir_fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "directory fsync failed")
+            return real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_dir_fsync)
+        with pytest.raises(OSError):
+            state.record_outcome("self", "notes", "op-1", "durable", time=100, client_id=1)
+        assert state.operation("self", "notes", "op-1")["outcome"] == "unknown"
+    finally:
+        state.close()
+
+    reopened = State.open("agent", home=tmp_path)
+    try:
+        # Directory fsync is still failing: the visible file must not publish durable.
+        assert reopened.operation("self", "notes", "op-1")["outcome"] == "unknown"
+        assert reopened.unresolved("self", "notes") == ["op-1"]
+        monkeypatch.setattr(os, "fsync", real_fsync)
+        assert reopened.operation("self", "notes", "op-1")["outcome"] == "durable"
+        assert reopened.unresolved("self", "notes") == []
+    finally:
+        reopened.close()
+
+
+def test_close_during_read_does_not_publish_unconfirmed_durable(tmp_path, monkeypatch):
+    """close() overlapping a public read must not reveal an unsynced durable outcome."""
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=5)
+        real_fsync = os.fsync
+
+        def fail_dir_fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "directory fsync failed")
+            return real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_dir_fsync)
+        with pytest.raises(OSError):
+            state.record_outcome("self", "notes", "op-1", "durable", time=100, client_id=1)
+    finally:
+        state.close()
+
+    reopened = State.open("agent", home=tmp_path)
+    closers: list[threading.Thread] = []
+    real_public = state_module._public_op
+
+    def public_then_close(item):
+        thread = threading.Thread(target=reopened.close)
+        closers.append(thread)
+        thread.start()
+        thread.join(timeout=0.2)
+        return real_public(item)
+
+    monkeypatch.setattr(state_module, "_public_op", public_then_close)
+    try:
+        seen = reopened.operation("self", "notes", "op-1")
+        assert seen is not None and seen["outcome"] == "unknown"
+    finally:
+        for thread in closers:
+            thread.join(timeout=2)
+        if not reopened._closed:
+            reopened.close()
+
+
+def test_open_confirmation_does_not_hold_the_process_guard(tmp_path, monkeypatch):
+    """Confirming one identity must not stall another identity's open on the process guard."""
+    holder = State.open("agent-a", home=tmp_path)
+    try:
+        holder.record_unknown("self", "notes", "op-1", "digest-1", floor=1)
+    finally:
+        holder.close()
+
+    real_fsync = os.fsync
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_dir_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            entered.set()
+            assert release.wait(timeout=2)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", slow_dir_fsync)
+    opened: list[State] = []
+
+    def open_a():
+        opened.append(State.open("agent-a", home=tmp_path))
+
+    thread_a = threading.Thread(target=open_a)
+    thread_a.start()
+    assert entered.wait(timeout=2)
+    other: list[State] = []
+    done = threading.Event()
+
+    def open_b():
+        other.append(State.open("agent-b", home=tmp_path))
+        done.set()
+
+    thread_b = threading.Thread(target=open_b)
+    thread_b.start()
+    try:
+        assert done.wait(timeout=0.3)
+    finally:
+        release.set()
+        thread_a.join(timeout=2)
+        thread_b.join(timeout=2)
+        for item in opened + other:
+            item.close()
+
+
+def _fail_dir_fsync(monkeypatch):
+    """Every directory fsync fails until the returned function restores it."""
+    real_fsync = os.fsync
+
+    def fail(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "directory fsync failed")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail)
+    return lambda: monkeypatch.setattr(os, "fsync", real_fsync)
+
+
+def _reopened_unconfirmed(tmp_path, monkeypatch, outcome="durable"):
+    """A writable state holding one final outcome that this process has not synced."""
+    _seed(tmp_path, "agent", {("self", "notes"): [_op("op-1", outcome, time=100, client_id=1)]})
+    restore = _fail_dir_fsync(monkeypatch)
+    state = State.open("agent", home=tmp_path)
+    assert state.operation("self", "notes", "op-1")["outcome"] == "unknown"
+    return state, restore
+
+
+def _stored(state):
+    return json.loads(state.path.read_text(encoding="utf-8"))
+
+
+def _raise_oserror(call, *args, **kwargs):
+    with pytest.raises(OSError):
+        call(*args, **kwargs)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda s: _raise_oserror(s.set_frontier, "notes", 5000, 9),
+    lambda s: _raise_oserror(s.record_unknown, "self", "notes", "op-2", "digest-2", 3),
+    lambda s: _raise_oserror(s.set_processed, "self", "notes", [1]),
+    lambda s: _raise_oserror(s.save_checkpoint, [], "k1.x"),
+    lambda s: _raise_oserror(s.fsync),
+], ids=["frontier", "record_unknown", "processed", "checkpoint", "fsync"])
+def test_unconfirmed_outcome_is_confirmed_after_any_failed_mutation(tmp_path, monkeypatch, mutate):
+    """A mutation whose directory sync failed must not stop later reads from confirming the outcome."""
+    state, restore = _reopened_unconfirmed(tmp_path, monkeypatch)
+    try:
+        mutate(state)
+        assert state.operation("self", "notes", "op-1")["outcome"] == "unknown"
+        restore()
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+        assert "op-1" not in state.unresolved("self", "notes")
+        by_op = {item["op"]: item for item in _stored(state)["contexts"]["self"]["notes"]["operations"]}
+        assert by_op["op-1"]["outcome"] == "durable"
+        assert ("op-2" in by_op) == (state.operation("self", "notes", "op-2") is not None)
+    finally:
+        state.close()
+
+
+def test_failed_outcome_write_while_unconfirmed_stays_unknown_and_confirms_the_rest(tmp_path, monkeypatch):
+    """The failed outcome is not published by the confirmation that follows it."""
+    _seed(tmp_path, "agent", {("self", "notes"): [_op("op-1", "durable", time=1, client_id=1), _op("op-2")]})
+    restore = _fail_dir_fsync(monkeypatch)
+    state = State.open("agent", home=tmp_path)
+    try:
+        with pytest.raises(OSError):
+            state.record_outcome("self", "notes", "op-2", "landed", time=7, client_id=1)
+        restore()
+        assert [item["outcome"] for item in state.operations("self", "notes")] == ["durable", "unknown"]
+        # The renamed file said landed. Confirmation puts the authoritative document back.
+        on_disk = _stored(state)["contexts"]["self"]["notes"]["operations"]
+        assert [item["outcome"] for item in on_disk] == ["durable", "unknown"]
+    finally:
+        state.close()
+
+
+def test_loaded_file_that_disappears_before_confirmation_is_not_an_empty_state(tmp_path, monkeypatch):
+    state, restore = _reopened_unconfirmed(tmp_path, monkeypatch)
+    try:
+        os.unlink(state.path)
+        # The directory still cannot be synced: no outcome may be published.
+        assert state.operation("self", "notes", "op-1")["outcome"] == "unknown"
+        assert state.unresolved("self", "notes") == ["op-1"]
+        if state.path.exists():
+            os.unlink(state.path)
+        restore()
+        synced = []
+        real_fsync = os.fsync
+        monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(stat.S_ISDIR(os.fstat(fd).st_mode)),
+                                                     real_fsync(fd))[1])
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+        assert synced == [False, True]
+        assert _stored(state)["contexts"]["self"]["notes"]["operations"][0]["outcome"] == "durable"
+    finally:
+        state.close()
+
+
+def test_file_that_disappears_between_load_and_the_open_confirmation(tmp_path, monkeypatch):
+    path = _seed(tmp_path, "agent", {("self", "notes"): [_op("op-1", "durable", time=100, client_id=1)]})
+    real_init = State.__init__
+
+    def init_then_unlink(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        os.unlink(path)
+
+    monkeypatch.setattr(State, "__init__", init_then_unlink)
+    state = State.open("agent", home=tmp_path)
+    try:
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+        assert _stored(state)["contexts"]["self"]["notes"]["operations"][0]["outcome"] == "durable"
+    finally:
+        state.close()
+
+
+def test_confirmation_rewrites_the_document_before_it_trusts_the_file(tmp_path, monkeypatch):
+    """A second fsync after a failed one can succeed without the data on disk, so each retry writes again."""
+    state, restore = _reopened_unconfirmed(tmp_path, monkeypatch)
+    try:
+        restore()
+        replaced = []
+        real_replace = os.replace
+        monkeypatch.setattr(os, "replace", lambda src, dst: (replaced.append(dst), real_replace(src, dst))[1])
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+        assert len(replaced) == 1
+        state.operation("self", "notes", "op-1")
+        assert len(replaced) == 1
+    finally:
+        state.close()
+
+
+def test_confirmation_that_fails_before_the_rename_stays_unconfirmed(tmp_path, monkeypatch):
+    path = _seed(tmp_path, "agent", {("self", "notes"): [_op("op-1", "durable", time=100, client_id=1)]})
+    before = path.read_bytes()
+    real_replace = os.replace
+
+    def fail_replace(src, dst):
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    state = State.open("agent", home=tmp_path)
+    try:
+        assert state.operation("self", "notes", "op-1")["outcome"] == "unknown"
+        assert path.read_bytes() == before
+        monkeypatch.setattr(os, "replace", real_replace)
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+    finally:
+        state.close()
+
+
+def test_masked_outcome_is_flagged_and_a_real_unknown_is_not(tmp_path, monkeypatch):
+    _seed(tmp_path, "agent", {("self", "notes"): [_op("op-1", "absent"), _op("op-2")]})
+    restore = _fail_dir_fsync(monkeypatch)
+    state = State.open("agent", home=tmp_path)
+    try:
+        masked, real = state.operations("self", "notes")
+        assert masked["outcome"] == "unknown" and masked["unconfirmed"] is True
+        assert real["outcome"] == "unknown" and "unconfirmed" not in real
+        restore()
+        confirmed = state.operation("self", "notes", "op-1")
+        assert confirmed["outcome"] == "absent" and "unconfirmed" not in confirmed
+    finally:
+        state.close()
+
+
+def test_failed_fsync_is_retried_by_writing_the_document_again(tmp_path, monkeypatch):
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=1)
+        state.record_outcome("self", "notes", "op-1", "durable", time=5, client_id=1)
+        restore = _fail_dir_fsync(monkeypatch)
+        with pytest.raises((OSError, StateError)):
+            state.fsync()
+        # The outcome was synced before this failure, so it stays published.
+        assert state.operation("self", "notes", "op-1")["outcome"] == "durable"
+        restore()
+        replaced = []
+        real_replace = os.replace
+        monkeypatch.setattr(os, "replace", lambda src, dst: (replaced.append(dst), real_replace(src, dst))[1])
+        state.fsync()
+        assert len(replaced) == 1
+        inode = os.lstat(state.path).st_ino
+        state.fsync()
+        assert len(replaced) == 1 and os.lstat(state.path).st_ino == inode
+    finally:
+        state.close()
+
+
+def test_fsync_writes_back_a_synced_file_that_disappeared(tmp_path):
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.fsync()
+        assert not state.path.exists()
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=1)
+        os.unlink(state.path)
+        state.fsync()
+        assert _stored(state)["contexts"]["self"]["notes"]["operations"][0]["op"] == "op-1"
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize("recoverable", [True, False], ids=["rewritten", "rewrite_fails_first"])
+def test_fsync_rewrites_a_file_that_disappears_as_it_is_opened(tmp_path, monkeypatch, recoverable):
+    """The file is there when fsync starts and gone at the open. Syncing only the directory is not enough."""
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "op-1", "digest-1", floor=1)
+        state.record_outcome("self", "notes", "op-1", "durable", time=5, client_id=1)
+        real_open, real_replace = os.open, os.replace
+
+        def open_after_unlink(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(state.path) and state.path.exists():
+                os.unlink(state.path)
+            return real_open(path, flags, *args, **kwargs)
+
+        def fail_replace(src, dst):
+            raise OSError(errno.ENOSPC, "no space")
+
+        monkeypatch.setattr(os, "open", open_after_unlink)
+        if not recoverable:
+            monkeypatch.setattr(os, "replace", fail_replace)
+            with pytest.raises(OSError):
+                state.fsync()
+            monkeypatch.setattr(os, "replace", real_replace)
+        state.fsync()
+        monkeypatch.setattr(os, "open", real_open)
+        assert _stored(state)["contexts"]["self"]["notes"]["operations"][0]["outcome"] == "durable"
+    finally:
+        state.close()

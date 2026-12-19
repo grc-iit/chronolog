@@ -41,9 +41,18 @@ from chronomcp.backend import (
     CL_ERR_RPC_CAPACITY,
     CL_ERR_SHUTDOWN_INCOMPLETE,
     CL_SUCCESS,
+    DEFAULT_WRITE_ATTEMPTS,
+    DEFAULT_WRITE_TIMEOUT_MS,
     RELEASE_SETTLED_STATUSES,
     describe,
     verdict_of,
+)
+from chronomcp.remember import (
+    DEFAULT_MAX_READ_CALLS,
+    DEFAULT_RECONCILE_MARGIN_S,
+    DEFAULT_RECONCILE_PAGE_SIZE,
+    RememberService,
+    split_unresolved,
 )
 from chronomcp.results import (
     DEFAULT_MAX_JSON_BYTES,
@@ -92,6 +101,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--identity", default=os.getenv("CHRONOLOG_MCP_IDENTITY"))
     parser.add_argument("--max-json-bytes", type=int, default=DEFAULT_MAX_JSON_BYTES)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--reconcile-margin-s", type=float, default=DEFAULT_RECONCILE_MARGIN_S,
+                        help="upper-bound safety margin in seconds for reconciling untimed ops")
     parser.add_argument("--idle-close-s", type=float, default=DEFAULT_IDLE_S,
                         help="close idle sessions after this many seconds; 0 disables")
     parser.add_argument("--transport", choices=["stdio", "http"], default=os.getenv("MCP_TRANSPORT", "stdio"))
@@ -104,6 +115,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     bound(args.max_json_bytes, MIN_JSON_BYTES, MAX_JSON_BYTES, "max_json_bytes")
     if isinstance(args.timeout, bool) or not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("timeout must be a positive finite number of seconds")
+    if (isinstance(args.reconcile_margin_s, bool) or not math.isfinite(args.reconcile_margin_s)
+            or args.reconcile_margin_s < 0):
+        raise ValueError("reconcile-margin-s must be a non-negative finite number of seconds")
     if isinstance(args.idle_close_s, bool) or not math.isfinite(args.idle_close_s) or args.idle_close_s < 0:
         raise ValueError("idle-close-s must be a finite number of seconds, or 0 to disable")
     if LABEL.fullmatch(args.chronicle) is None:
@@ -212,7 +226,12 @@ class ChronologApp:
                  max_json_bytes: int = DEFAULT_MAX_JSON_BYTES, timeout_s: float = DEFAULT_TIMEOUT_S,
                  shutdown_budget_s: float = DEFAULT_SHUTDOWN_BUDGET_S,
                  shutdown_retry_pause_s: float = DEFAULT_SHUTDOWN_RETRY_PAUSE_S,
-                 stderr: TextIO | None = None):
+                 stderr: TextIO | None = None,
+                 wall_ns: Callable[[], int] | None = None,
+                 reconcile_margin_s: float = DEFAULT_RECONCILE_MARGIN_S,
+                 write_timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS,
+                 write_attempts: int = DEFAULT_WRITE_ATTEMPTS,
+                 reconcile_page_size: int = DEFAULT_RECONCILE_PAGE_SIZE):
         if LABEL.fullmatch(chronicle) is None:
             raise ValueError(f"chronicle must match {LABEL.pattern}")
         if idle_close_s < 0:
@@ -246,6 +265,14 @@ class ChronologApp:
                 self.state = State.open(identity, home=home)
             except StateError as error:
                 self.state_error = error.verdict
+        self._remember = RememberService(
+            self,
+            wall_ns=wall_ns,
+            reconcile_margin_s=reconcile_margin_s,
+            write_timeout_ms=write_timeout_ms,
+            write_attempts=write_attempts,
+            reconcile_page_size=reconcile_page_size,
+        )
 
     def start_background(self) -> None:
         """Start the idle-close thread. Idle expiry itself is ``close_idle``, which tests call directly."""
@@ -283,6 +310,7 @@ class ChronologApp:
         start = time.monotonic()
         deadline = start + budget
         release_deadline = start + budget * 0.5
+        await self._remember.drain(start + budget * 0.25)
 
         release_errors: dict[str, str] = {}
         state_error: str | None = None
@@ -379,6 +407,8 @@ class ChronologApp:
                 break
             await asyncio.sleep(min(pause, remaining))
             disconnect_attempt += 1
+
+        await self._remember.drain(deadline)
 
         if self.state is not None and self.state.writable:
             try:
@@ -503,66 +533,105 @@ class ChronologApp:
                 f"identity lock held by pid {self.state.holder_pid or os.getpid()}; state is read-only")
             return self._fail(text, text)
         try:
-            processed = self._lookup_processed(agent, chronicle, story, resume, checkpoint_id)
+            # In a thread: the state lock can be held across an fsync.
+            processed = await asyncio.to_thread(self._lookup_processed, agent, chronicle, story, resume, checkpoint_id)
         except LookupError as exc:
             return self._fail("not_found", str(exc))
         except StateError as exc:
             return self._fail(exc.verdict, exc.verdict)
+        while True:
+            response = await self._open_once(agent, chronicle, story, access, create, processed)
+            if response is not None:
+                return response
+
+    async def _open_once(self, agent: str, chronicle: str, story: str, access: str, create: bool,
+                         processed: Any) -> str | None:
+        """Reuse the open session or acquire and publish a new one. None: the session to reuse was
+        closed meanwhile, start over.
+
+        Once acquired, the hold token has one owner at every await: this call, until it is handed to
+        an orphan record or to a session. A session is published only by the step that returns its
+        handle, so a call that is cancelled or fails cannot leave one behind.
+        """
         with self._lock:
-            existing = self._find(agent, chronicle, story, access)
-            if existing is not None:
-                existing.last_used = self._monotonic()
-                return self._opened(existing, already_open=True)
+            reusable = self._touch_existing(agent, chronicle, story, access) is not None
+        if reusable:
+            recovery = await self._recovery_ids(agent, chronicle, story)
+            response = self._reuse(agent, chronicle, story, access, recovery)
+            if response is not None:
+                return response
         try:
             failure, hold_token = await self._ensure_acquired(chronicle, story, create)
         except BackendUnbound as exc:
             return self._fail("unbound", str(exc))
         if failure is not None:
             return failure
-        extra = False
-        shutting_down = False
-        orphan: _OrphanHold | None = None
-        owned = False
+        refused: str | None = None
+        seeded = access == "read_only"
         try:
-            with self._lock:
-                if self._shut or self._stop.is_set():
-                    orphan = _OrphanHold(chronicle, story, hold_token)
-                    self._orphan_holds[hold_token] = orphan
-                    owned = True
-                    shutting_down = True
-                    session = None
-                else:
-                    existing = self._find(agent, chronicle, story, access)
-                    if existing is not None:
-                        existing.last_used = self._monotonic()
-                        orphan = _OrphanHold(chronicle, story, hold_token)
-                        self._orphan_holds[hold_token] = orphan
-                        owned = True
-                        extra = True
-                        session = existing
-                    else:
-                        session = _Session(self._new_handle(), agent, chronicle, story, access, processed,
-                                           self._monotonic(), hold_token)
-                        self._sessions[session.handle] = session
-                        owned = True
-        except BaseException:
-            if not owned:
+            while True:
                 with self._lock:
-                    self._orphan_holds[hold_token] = _OrphanHold(chronicle, story, hold_token)
+                    publishing = self._refusal() is None and self._find(agent, chronicle, story, access) is None
+                if publishing and not seeded:
+                    # Connect and acquire keep the backend's deadlines. The frontier seed is a
+                    # data call, so its --timeout starts only after the story is acquired.
+                    await self._remember.refresh_frontier(
+                        chronicle, story, tool_deadline=time.monotonic() + self.timeout_s, force=True,
+                        hold_token=hold_token,
+                    )
+                    seeded = True
+                recovery = await self._recovery_ids(agent, chronicle, story)
+                # No await from here to the return that carries the handle.
+                with self._lock:
+                    refused = self._refusal()
+                    if refused is not None or self._find(agent, chronicle, story, access) is not None:
+                        break
+                    if not seeded:
+                        # The session that made the seed unnecessary has closed since.
+                        continue
+                    session = _Session(self._new_handle(), agent, chronicle, story, access, processed,
+                                       self._monotonic(), hold_token)
+                    response = self._opened(session, recovery, already_open=False)
+                    self._sessions[session.handle] = session
+                    return response
+            orphan = self._track_orphan(chronicle, story, hold_token)
+        except BackendUnbound as exc:
+            refused = str(exc)
+            orphan = self._track_orphan(chronicle, story, hold_token)
+        except BaseException:
+            self._orphan_and_start_release(chronicle, story, hold_token)
             raise
-        if shutting_down:
-            assert orphan is not None
-            outcome = await self._release_orphan(orphan, join_inflight=True)
-            if outcome is not None and outcome.unbound:
-                return outcome.response
-            return self._fail("unbound", self.backend.unbound_reason or "the server is shutting down")
-        if extra:
-            assert orphan is not None
-            outcome = await self._release_orphan(orphan, join_inflight=True)
-            if outcome is not None and outcome.unbound:
-                return outcome.response
-        assert session is not None
-        return self._opened(session, already_open=extra)
+        outcome = await self._release_orphan(orphan, join_inflight=True)
+        if outcome is not None and outcome.unbound:
+            return outcome.response
+        if refused is not None:
+            return self._fail("unbound", refused)
+        return self._reuse(agent, chronicle, story, access, recovery)
+
+    def _refusal(self) -> str | None:
+        """Why no handle may be returned now: the backend holds nothing any more, or this server is
+        stopping. None when neither is so. Caller holds ``_lock``."""
+        reason = self.backend.unbound_reason
+        if reason is None and (self._shut or self._stop.is_set()):
+            return "the server is shutting down"
+        return reason
+
+    def _touch_existing(self, agent: str, chronicle: str, story: str, access: str) -> _Session | None:
+        """The open session for this context, marked as used now. Caller holds ``_lock``."""
+        existing = self._find(agent, chronicle, story, access)
+        if existing is not None:
+            existing.last_used = self._monotonic()
+        return existing
+
+    def _reuse(self, agent: str, chronicle: str, story: str, access: str,
+               recovery: tuple[list[str], list[str]]) -> str | None:
+        """Answer with the session that is open now, or None when there is none."""
+        with self._lock:
+            refused = self._refusal()
+            if refused is not None:
+                return self._fail("unbound", refused)
+            existing = self._touch_existing(agent, chronicle, story, access)
+            return None if existing is None else self._opened(existing, recovery, already_open=True)
 
     async def context_close(self, session_handle: str) -> str:
         """Release one session's hold token and (if writable) fsync recovery state before closing.
@@ -589,6 +658,40 @@ class ChronologApp:
         with self._lock:
             if hold_token not in self._orphan_holds:
                 self._orphan_holds[hold_token] = _OrphanHold(chronicle, story, hold_token)
+
+    def _track_orphan(self, chronicle: str, story: str, hold_token: int) -> _OrphanHold:
+        with self._lock:
+            orphan = self._orphan_holds.get(hold_token)
+            if orphan is None:
+                orphan = _OrphanHold(chronicle, story, hold_token)
+                self._orphan_holds[hold_token] = orphan
+            return orphan
+
+    def _orphan_and_start_release(self, chronicle: str, story: str, hold_token: int) -> None:
+        """Register ``hold_token`` as an orphan and start detached cleanup without awaiting."""
+        start_worker = False
+        with self._lock:
+            orphan = self._orphan_holds.get(hold_token)
+            if orphan is None:
+                orphan = _OrphanHold(chronicle, story, hold_token)
+                self._orphan_holds[hold_token] = orphan
+            if orphan.released or orphan.close_future is not None:
+                return
+            fut: concurrent.futures.Future[_CloseOutcome] = concurrent.futures.Future()
+            orphan.close_future = fut
+            start_worker = True
+        if start_worker:
+            try:
+                threading.Thread(
+                    target=self._run_orphan_worker,
+                    args=(orphan, fut),
+                    name=f"chronolog-mcp-orphan-{orphan.hold_token}",
+                    daemon=True,
+                ).start()
+            except BaseException:
+                with self._lock:
+                    if orphan.close_future is fut:
+                        orphan.close_future = None
 
     def _clear_orphan(self, hold_token: int) -> None:
         with self._lock:
@@ -810,22 +913,64 @@ class ChronologApp:
                 for session in chosen:
                     session.last_used = now
             snapshot = list(chosen)
-        sessions = [self._session_json(session) for session in snapshot]
+        sessions = []
+        for session in snapshot:
+            sessions.append(await self._session_json(session))
         unresolved: list[str] = []
+        permanently_unknown: list[str] = []
         for item in sessions:
             for op in item["unresolved_operation_ids"]:
                 if op not in unresolved:
                     unresolved.append(op)
+            for op in item["permanently_unknown_operation_ids"]:
+                if op not in permanently_unknown:
+                    permanently_unknown.append(op)
+        stories = [(s.chronicle, s.story) for s in snapshot] if snapshot else None
         return self._ok(
             "ok",
             sessions=sessions,
             unresolved_operation_ids=unresolved,
-            permanently_unknown_operation_ids=[],
+            permanently_unknown_operation_ids=permanently_unknown,
+            ingest_window_mode=self._remember.overall_frontier_mode(stories),
             endpoints=self.backend.describe_endpoints(),
             state_path=None if self.state is None else str(self.state.path),
             work_dir=self.work_dir,
             identity=self.identity,
         )
+
+    # Remember and reconcile
+
+    def frontier_mode(self, chronicle: str, story: str) -> str:
+        """Per-story observed ingest-window mode ('off', 'available', or 'not yet known')."""
+        return self._remember.frontier_mode(chronicle, story)
+
+    async def observe_frontier(self, chronicle: str, story: str, frontier: int, *, status: int = CL_SUCCESS,
+                               holding_back: Iterable[tuple[str, str]] = (),
+                               seen_at_ns: int | None = None) -> None:
+        """Update the story's cached frontier and observed mode-off status from a read reply."""
+        await self._remember.observe_frontier(
+            chronicle, story, frontier, status=status, holding_back=holding_back, seen_at_ns=seen_at_ns,
+        )
+
+    async def context_remember(self, session_handle: str, operation_id: str, content: str | dict[str, Any],
+                               content_type: str | None = None, attributes: dict[str, Any] | None = None,
+                               kind: str | None = None, links: list[dict[str, Any]] | None = None,
+                               durability: str = "durable", trace_id: str | None = None,
+                               span_id: str | None = None, resend_after_absent: bool = False) -> str:
+        """Store one memory with two-point state fsync and per-(agent, story) serialization.
+
+        Live write receipts carry ``story`` and ``time`` with nullable ``client_id`` and ``index``
+        (``None`` on live writes).
+        """
+        return await self._remember.context_remember(
+            session_handle, operation_id, content, content_type, attributes, kind, links,
+            durability, trace_id, span_id, resend_after_absent,
+        )
+
+    async def context_reconcile(self, session_handle: str, operation_ids: list[str] | None = None,
+                                max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
+        """Resolve unknown operations to LANDED, ABSENT, or UNKNOWN."""
+        return await self._remember.context_reconcile(session_handle, operation_ids, max_read_calls)
 
     async def require_writable(self, session_handle: str) -> str | None:
         """None when ``session_handle`` may write. Otherwise a JSON verdict a write tool can return."""
@@ -883,18 +1028,19 @@ class ChronologApp:
                           checkpoint_id: str | None) -> Any:
         if not resume and checkpoint_id is None:
             return None
-        if self.state is None:
+        state = self.state
+        if state is None:
             raise LookupError("resume needs a stable --identity (CHRONOLOG_MCP_IDENTITY)")
         key = _recovery_story(chronicle, story)
         if checkpoint_id is not None:
-            found = self.state.checkpoint(checkpoint_id)
+            found = state.checkpoint(checkpoint_id)
             if found is None:
                 raise LookupError(f"no checkpoint {checkpoint_id!r}")
             for item in found["contexts"]:
                 if item["agent"] == agent and item["story"] == key:
                     return item["position"]
             raise LookupError(f"checkpoint {checkpoint_id!r} has no position for this context")
-        return self.state.processed(agent, key)
+        return state.processed(agent, key)
 
     def _find(self, agent: str, chronicle: str, story: str, access: str) -> _Session | None:
         for session in self._sessions.values():
@@ -909,15 +1055,27 @@ class ChronologApp:
             if handle not in self._sessions:
                 return handle
 
-    def _op_ids(self, agent: str, chronicle: str, story: str) -> list[str]:
-        if self.state is None:
-            return []
-        try:
-            return self.state.unresolved(agent, _recovery_story(chronicle, story))
-        except StateError:
-            return []
+    async def _recovery_ids(self, agent: str, chronicle: str, story: str) -> tuple[list[str], list[str]]:
+        """``(unresolved, permanently unknown)`` ids from one view of the state, read off the event loop.
 
-    def _session_json(self, session: _Session) -> dict[str, Any]:
+        The read may first have to sync a loaded state file, which would stall every other task.
+        """
+        state = self.state
+        if state is None:
+            return [], []
+        story_key = _recovery_story(chronicle, story)
+
+        def read() -> tuple[list[str], list[str]]:
+            try:
+                operations = state.operations(agent, story_key)
+            except StateError:
+                return [], []
+            return split_unresolved(operations)
+
+        return await asyncio.to_thread(read)
+
+    async def _session_json(self, session: _Session) -> dict[str, Any]:
+        unresolved, perm_unknown = await self._recovery_ids(session.agent, session.chronicle, session.story)
         return {
             "session_handle": session.handle,
             "agent": session.agent,
@@ -926,12 +1084,13 @@ class ChronologApp:
             "access": session.access,
             "ref_token": encode_ref(session.chronicle, session.story),
             "state": "closed" if session.closed else "open",
-            "unresolved_operation_ids": self._op_ids(session.agent, session.chronicle, session.story),
-            "permanently_unknown_operation_ids": [],
+            "unresolved_operation_ids": unresolved,
+            "permanently_unknown_operation_ids": perm_unknown,
+            "ingest_window_mode": self._remember.frontier_mode(session.chronicle, session.story),
         }
 
-    def _opened(self, session: _Session, *, already_open: bool) -> str:
-        unresolved = self._op_ids(session.agent, session.chronicle, session.story)
+    def _opened(self, session: _Session, recovery: tuple[list[str], list[str]], *, already_open: bool) -> str:
+        unresolved, perm_unknown = recovery
         return self._ok(
             "open",
             session_handle=session.handle,
@@ -941,7 +1100,7 @@ class ChronologApp:
             story=session.story,
             access=session.access,
             unresolved_operation_ids=unresolved,
-            permanently_unknown_operation_ids=[],
+            permanently_unknown_operation_ids=perm_unknown,
             processed=session.processed,
             already_open=already_open,
         )
@@ -1004,6 +1163,30 @@ def build_mcp(app: ChronologApp):
     async def context_status(session_handle: str | None = None, agent: str | None = None) -> str:
         """Sessions, unresolved ids, endpoints, and the state file path."""
         return await app.context_status(session_handle, agent)
+
+    # Remember and reconcile tools
+
+    @mcp.tool()
+    async def context_remember(session_handle: str, operation_id: str, content: str | dict[str, Any],
+                               content_type: str | None = None, attributes: dict[str, Any] | None = None,
+                               kind: str | None = None, links: list[dict[str, Any]] | None = None,
+                               durability: str = "durable", trace_id: str | None = None,
+                               span_id: str | None = None, resend_after_absent: bool = False) -> str:
+        """Store one memory. Reuse operation_id when retrying after an error or timeout.
+
+        Live receipts include story and time; client_id and index are nullable (null on live
+        writes) and are populated when read back or reported LANDED by context_reconcile.
+        """
+        return await app.context_remember(
+            session_handle, operation_id, content, content_type, attributes, kind, links,
+            durability, trace_id, span_id, resend_after_absent,
+        )
+
+    @mcp.tool()
+    async def context_reconcile(session_handle: str, operation_ids: list[str] | None = None,
+                                max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
+        """Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN."""
+        return await app.context_reconcile(session_handle, operation_ids, max_read_calls)
 
     return mcp
 
@@ -1272,6 +1455,7 @@ def main(argv: list[str] | None = None) -> None:
         work_dir=args.work_dir,
         max_json_bytes=args.max_json_bytes,
         timeout_s=args.timeout,
+        reconcile_margin_s=args.reconcile_margin_s,
     )
     mcp = build_mcp(app)
     if args.transport == "http":

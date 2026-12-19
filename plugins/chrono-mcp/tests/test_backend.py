@@ -1622,3 +1622,32 @@ def test_release_hold_rejects_invalid_tokens():
             run(backend.release_hold("c", "s", bad))
         with pytest.raises(ValueError):
             backend.release_hold_sync("c", "s", bad)
+
+
+def test_data_calls_stay_tied_to_explicit_hold_token():
+    cluster = FakeCluster()
+    backend = FakeBackend(cluster)
+
+    async def scenario():
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        first = await backend.acquire_hold("c", "s")
+        second = await backend.acquire_hold("c", "s")
+        assert first.status == CL_SUCCESS and second.status == CL_SUCCESS
+        assert (await backend.write("c", "s", "ok", hold_token=first.token)).status == CL_SUCCESS
+        assert (await backend.replay("c", "s", 0, 1 << 63, hold_token=first.token)).status == CL_SUCCESS
+        assert (await backend.tail("c", "s", Position.from_start(), 10, hold_token=first.token)).status == CL_SUCCESS
+        assert (await backend.playback("c", "s", 1, hold_token=first.token)).status == CL_SUCCESS
+
+        # Dropping first's hold while second still holds the story refuses first's token on all 4 calls.
+        assert await backend.release_hold("c", "s", first.token) == CL_SUCCESS
+        assert (await backend.write("c", "s", "stale", hold_token=first.token)).status == CL_ERR_NOT_ACQUIRED
+        assert (await backend.replay("c", "s", 0, 1 << 63, hold_token=first.token)).status == CL_ERR_NOT_ACQUIRED
+        tail_stale = await backend.tail("c", "s", Position.from_start(), 10, hold_token=first.token)
+        assert tail_stale.status == CL_ERR_NOT_ACQUIRED
+        assert (await backend.playback("c", "s", 1, hold_token=first.token)).status == CL_ERR_NOT_ACQUIRED
+
+        # Second's hold token still works cleanly.
+        assert (await backend.write("c", "s", "second", hold_token=second.token)).status == CL_SUCCESS
+        assert await backend.release_hold("c", "s", second.token) == CL_SUCCESS
+
+    run(scenario())
