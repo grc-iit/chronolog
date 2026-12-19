@@ -186,6 +186,47 @@ def test_replay_returns_events_above_the_frontier_only_with_live_tail_read():
         assert [e.record for e in replay.events] == ([b"new"] if live else [])
 
 
+def test_playback_returns_events_above_the_frontier_only_with_live_tail_read():
+    for live in (True, False):
+        cluster, backend = opened(live_tail_read=live)
+        write(backend, "sealed")
+        cluster.clock.advance(cluster.lag_s + 1)
+        write(backend, "open")
+        played = run(backend.playback("c", "s", 1))
+        assert [e.record for e in played.events] == ([b"open"] if live else [b"sealed"])
+
+
+def test_mode_off_playback_with_live_tail_read_off_returns_sealed_events():
+    cluster, backend = opened(live_tail_read=False)
+    write(backend, "sealed")
+    cluster.clock.advance(cluster.lag_s + 1)
+    write(backend, "open")
+    cluster.mode_off = True
+    played = run(backend.playback("c", "s", 2))
+    assert [e.record for e in played.events] == [b"sealed"]
+    replayed = run(backend.replay("c", "s", 0, END))
+    assert [e.record for e in replayed.events] == [b"sealed"]
+    assert replayed.holding_back == [("keeper-1", "mode_off")]
+    # Decayed chunks continue to seal in mode off (KeeperDataStore.cpp:296).
+    cluster.clock.advance(cluster.lag_s + 1)
+    later = run(backend.playback("c", "s", 2))
+    assert [e.record for e in later.events] == [b"sealed", b"open"]
+
+
+def test_restart_gate_with_live_tail_read_off_returns_sealed_events():
+    cluster, backend = opened(live_tail_read=False)
+    write(backend, "sealed")
+    cluster.clock.advance(cluster.lag_s + 1)
+    write(backend, "open")
+    cluster.set_keeper("keeper-1", "restart_gate")
+    played = run(backend.playback("c", "s", 2))
+    assert [e.record for e in played.events] == [b"sealed"]
+    replayed = run(backend.replay("c", "s", 0, END))
+    assert [e.record for e in replayed.events] == [b"sealed"]
+    assert replayed.complete_through == 0
+    assert replayed.holding_back == [("keeper-1", "restart_gate")]
+
+
 def test_stalled_keeper_holds_the_frontier_and_is_named():
     cluster, backend = opened(keepers=["keeper-1", "keeper-2"])
     cluster.freeze_keeper("keeper-2")

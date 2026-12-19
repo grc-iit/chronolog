@@ -115,6 +115,8 @@ def format_event(
     index: int,
     decoded: Any,
     view: str = "compact",
+    *,
+    token_story: str | None = None,
 ) -> dict[str, Any]:
     """Format a decoded envelope record as compact or full event JSON.
 
@@ -124,9 +126,10 @@ def format_event(
     """
     if view not in ("compact", "full"):
         raise ValueError("view must be compact or full")
+    bound = story if token_story is None else token_story
     out: dict[str, Any] = {
         "id": event_id_json(story, time, client_id, index),
-        "at": encode_at(story, time, client_id, index),
+        "at": encode_at(bound, time, client_id, index),
         "content_type": decoded.content_type,
         "content": {"encoding": decoded.encoding, "data": decoded.data},
         "kind": decoded.kind,
@@ -139,7 +142,7 @@ def format_event(
             "trace_id": decoded.trace_id,
             "span_id": decoded.span_id,
             "operation_id": decoded.op,
-            "follow_token": encode_follow(story, time, has_id=True, client_id=client_id, index=index),
+            "follow_token": encode_follow(bound, time, has_id=True, client_id=client_id, index=index),
         })
     return out
 

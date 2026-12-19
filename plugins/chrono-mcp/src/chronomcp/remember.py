@@ -30,7 +30,7 @@ from chronomcp.backend import (
 from chronomcp.envelope import Decoded, EnvelopeError, Memory, decode, digest, encode
 from chronomcp.results import bound, event_id_json, finalize_result, format_holding_back, result
 from chronomcp.state import StateError
-from chronomcp.tokens import compact, encode_at, encode_follow
+from chronomcp.tokens import compact, context_id, encode_at, encode_follow
 
 NS = 1_000_000_000
 _U64_MAX = (1 << 64) - 1
@@ -203,14 +203,16 @@ def _op_report(
     *,
     absence_provable: bool,
     permanently_unknown: bool = False,
+    chronicle: str | None = None,
     story: str | None = None,
     event: Event | None = None,
     reason: str | None = None,
 ) -> dict[str, Any]:
-    if event is not None and story is not None:
+    if event is not None and chronicle is not None and story is not None:
+        context = context_id(chronicle, story)
         eid: dict[str, str] | None = event_id_json(story, event.time, event.client_id, event.index)
-        at_tok: str | None = encode_at(story, event.time, event.client_id, event.index)
-        landed_tok: str | None = encode_follow(story, event.time, has_id=True,
+        at_tok: str | None = encode_at(context, event.time, event.client_id, event.index)
+        landed_tok: str | None = encode_follow(context, event.time, has_id=True,
                                                client_id=event.client_id, index=event.index)
     else:
         eid = None
@@ -355,6 +357,8 @@ class RememberService:
         self._scans: dict[tuple[str, str, str, str], _NoTimeScan] = {}
         self._modes_lock = threading.Lock()
         self._frontier_modes: dict[tuple[str, str], str] = {}
+        # Stories whose last reply carried a mode_off hold. Status does not show these.
+        self._mode_off_holds: set[tuple[str, str]] = set()
         self._inflight_lock = threading.Lock()
         self._inflight_writes: set[concurrent.futures.Future[None]] = set()
 
@@ -370,7 +374,7 @@ class RememberService:
         return getattr(self._app.backend, "_monotonic", time.monotonic)
 
     def _recovery_story(self, chronicle: str, story: str) -> str:
-        return f"{chronicle}/{story}"
+        return context_id(chronicle, story)
 
     # Frontier cache and mode observation
 
@@ -383,6 +387,12 @@ class RememberService:
         if mode == "available":
             return "available"
         return "not yet known"
+
+    def frontier_known(self, chronicle: str, story: str) -> bool:
+        """Whether the story's last reply that says anything about its mode came with a frontier."""
+        key = (chronicle, story)
+        with self._modes_lock:
+            return self._frontier_modes.get(key) == "available" and key not in self._mode_off_holds
 
     def overall_frontier_mode(self, stories: Iterable[tuple[str, str]] | None = None) -> str:
         """Observed ingest-window mode across selected stories (or all observed stories)."""
@@ -419,17 +429,24 @@ class RememberService:
             return
         pairs = list(holding_back)
         if any(reason == "mode_off" for _, reason in pairs):
+            with self._modes_lock:
+                self._mode_off_holds.add((chronicle, story))
             return
         if status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT) and frontier > 0:
             with self._modes_lock:
                 self._frontier_modes[(chronicle, story)] = "available"
+                self._mode_off_holds.discard((chronicle, story))
             state = self._app.state
             if state is not None and state.writable:
                 seen = max(0, self._wall_ns() if seen_at_ns is None else seen_at_ns)
                 try:
                     await asyncio.to_thread(state.set_frontier, self._recovery_story(chronicle, story), frontier, seen)
-                except (StateError, OSError):
-                    pass
+                except (StateError, OSError) as exc:
+                    if isinstance(exc, StateError):
+                        detail = exc.verdict
+                    else:
+                        detail = getattr(exc, "strerror", None) or str(exc)
+                    self._app._write_stderr(f"chronolog-mcp: frontier cache update failed: {detail}\n")
 
     async def refresh_frontier(
         self,
@@ -446,16 +463,21 @@ class RememberService:
 
         The wait is bounded by ``tool_deadline`` (or ``tool_timeout_s`` / ``app.timeout_s``) while
         the backend keeps ownership of any started native tail call. On timeout, returns the
-        cached floor (or 0) so open/remember never hang behind a slow frontier probe.
+        cached floor (or 0) so open/remember never hang behind a slow frontier probe. The state reads
+        and the cache write are bounded the same way. A write that takes longer goes on in its thread,
+        and the frontier the tail reported is returned.
         """
+        if tool_deadline is None:
+            timeout_s = self._app.timeout_s if tool_timeout_s is None else tool_timeout_s
+            tool_deadline = time.monotonic() + max(0.0, timeout_s)
         state = self._app.state
         story_key = self._recovery_story(chronicle, story)
         now_ns = max(0, self._wall_ns())
         cached: dict[str, int] | None = None
         if state is not None:
             try:
-                cached = await asyncio.to_thread(state.frontier, story_key)
-            except StateError:
+                cached = await _run_bounded_read(asyncio.to_thread(state.frontier, story_key), tool_deadline)
+            except (StateError, asyncio.TimeoutError):
                 cached = None
         should_refresh = force or cached is None or now_ns < cached["seen_at"] or (
             now_ns - cached["seen_at"] >= FRONTIER_REFRESH_NS
@@ -463,9 +485,6 @@ class RememberService:
         if not should_refresh:
             assert cached is not None
             return cached["value"]
-        if tool_deadline is None:
-            timeout_s = self._app.timeout_s if tool_timeout_s is None else tool_timeout_s
-            tool_deadline = time.monotonic() + max(0.0, timeout_s)
         if deadline is None:
             remaining = max(0.0, tool_deadline - time.monotonic())
             deadline = self._backend_clock()() + remaining
@@ -482,17 +501,20 @@ class RememberService:
             if exc.permanent:
                 raise
             return 0 if cached is None else cached["value"]
-        await self.observe_frontier(
-            chronicle, story, tail.frontier,
-            status=tail.status, holding_back=tail.holding_back, seen_at_ns=now_ns,
-        )
-        if state is not None:
-            try:
-                updated = await asyncio.to_thread(state.frontier, story_key)
+        try:
+            await _run_bounded_read(
+                self.observe_frontier(
+                    chronicle, story, tail.frontier,
+                    status=tail.status, holding_back=tail.holding_back, seen_at_ns=now_ns,
+                ),
+                tool_deadline,
+            )
+            if state is not None:
+                updated = await _run_bounded_read(asyncio.to_thread(state.frontier, story_key), tool_deadline)
                 if updated is not None:
                     return updated["value"]
-            except StateError:
-                pass
+        except (StateError, asyncio.TimeoutError):
+            pass
         if tail.status == CL_SUCCESS and tail.frontier > 0:
             return max(tail.frontier, 0 if cached is None else cached["value"])
         return 0 if cached is None else cached["value"]
@@ -1458,7 +1480,8 @@ class RememberService:
             )
         rec["outcome"] = "landed"
         self._clear_scan(agent, chronicle, story, op_id)
-        return _op_report(op_id, "LANDED", absence_provable=True, story=story, event=ev)
+        return _op_report(op_id, "LANDED", absence_provable=True, chronicle=chronicle, story=story,
+                          event=ev)
 
     async def _persist_absent(
         self,

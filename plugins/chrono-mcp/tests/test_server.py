@@ -726,6 +726,8 @@ def test_fastmcp_registers_chronolog_tools(tmp_path):
         "context_close",
         "context_list",
         "context_status",
+        "context_recall",
+        "context_latest",
         "context_remember",
         "context_reconcile",
     }

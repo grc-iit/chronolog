@@ -547,8 +547,8 @@ def test_durability_unknown_reconciles_to_landed_and_retry_does_not_resend(tmp_p
     op_entry = landed["operations"][0]
     assert op_entry["outcome"] == "LANDED"
     assert op_entry["event_id"]["story"] == "notes"
-    assert decode_at(op_entry["at"], expected_story="notes")
-    assert decode_follow(op_entry["landed"], expected_story="notes")
+    assert decode_at(op_entry["at"], expected_story="chronolog/notes")
+    assert decode_follow(op_entry["landed"], expected_story="chronolog/notes")
 
     assert after["stored"] == "ram_only_may_vanish"
     assert after["outcome"] == "LANDED"
@@ -2430,6 +2430,50 @@ def test_open_whose_lookup_raises_releases_the_hold(tmp_path):
         await _assert_no_hold(cluster, backend, app)
 
     _run(scenario())
+
+
+@pytest.mark.parametrize("tool", ["open", "remember"])
+def test_frontier_cache_write_does_not_outlast_the_refresh_deadline(tmp_path, tool):
+    """The refresh has its tail reply. A slow cache write costs its deadline, not more, and not the floor."""
+    now = [time.time_ns()]
+    cluster, _backend, app = _make(tmp_path, timeout_s=0.4, wall_ns=lambda: now[0])
+    entered, release = threading.Event(), threading.Event()
+
+    async def scenario():
+        handle = None
+        if tool == "remember":
+            handle = _loads(await app.context_open(name="notes", create=True))["session_handle"]
+            now[0] += 61 * NS
+            cluster.clock.advance(61)
+        original = app.state.set_frontier
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return original(*args, **kwargs)
+
+        app.state.set_frontier = blocked
+        started = time.monotonic()
+        try:
+            if tool == "open":
+                call = app.context_open(name="notes", create=True)
+            else:
+                call = app.context_remember(handle, "op-1", "x")
+            body = _loads(await asyncio.wait_for(call, 5))
+            return body, time.monotonic() - started
+        finally:
+            release.set()
+
+    body, elapsed = _run(scenario())
+    assert entered.is_set()
+    assert elapsed < 3
+    if tool == "open":
+        assert body["verdict"] == "open"
+        return
+    assert body["stored"] == "durable"
+    # The floor is the frontier the tail reported, although the cache does not have it yet.
+    floor = app.state.operation("self", "chronolog/notes", "op-1")["floor"]
+    assert floor == cluster.frontier("chronolog", "notes")
 
 
 def test_open_whose_connection_is_lost_during_the_seed_releases_the_hold(tmp_path):

@@ -126,7 +126,7 @@ def test_follow_token_round_trip_with_and_without_id():
 
 
 def test_cursor_token_round_trip_with_and_without_end():
-    assert RECALL_MODES == frozenset({"frontier", "now", "bounded"})
+    assert RECALL_MODES == frozenset({"frontier", "now", "bounded", "replay"})
     tok_frontier = encode_cursor(
         "notes", BIG_TIME, has_id=True, client_id=BIG_U64, index=3, end=BIG_TIME + 1000, mode="frontier"
     )

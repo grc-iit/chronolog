@@ -1,4 +1,4 @@
-"""ChronoLog MCP server skeleton: open, close, list, and status.
+"""ChronoLog MCP server: open, close, list, status, recall, latest, remember, and reconcile.
 
 ``FastMCP("chronolog")`` serves stdio and streamable HTTP. The process starts without a ChronoLog
 stack; a tool whose backend is not connected returns verdict ``unbound``. Writable opens need
@@ -36,6 +36,7 @@ from chronomcp.backend import (
     CL_ERR_DESTROY_PENDING,
     CL_ERR_NO_KEEPERS,
     CL_ERR_NO_PLAYERS,
+    CL_ERR_NOT_ACQUIRED,
     CL_ERR_OUTCOME_UNCONFIRMED,
     CL_ERR_QUERY_TIMED_OUT,
     CL_ERR_RPC_CAPACITY,
@@ -47,6 +48,7 @@ from chronomcp.backend import (
     describe,
     verdict_of,
 )
+from chronomcp.reads import latest as read_latest, recall as read_recall
 from chronomcp.remember import (
     DEFAULT_MAX_READ_CALLS,
     DEFAULT_RECONCILE_MARGIN_S,
@@ -55,6 +57,7 @@ from chronomcp.remember import (
     split_unresolved,
 )
 from chronomcp.results import (
+    DEFAULT_MAX_EVENTS,
     DEFAULT_MAX_JSON_BYTES,
     MAX_JSON_BYTES,
     MIN_JSON_BYTES,
@@ -63,7 +66,7 @@ from chronomcp.results import (
     result,
 )
 from chronomcp.state import State, StateError
-from chronomcp.tokens import decode_ref, encode_ref
+from chronomcp.tokens import context_id, decode_ref, encode_ref
 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DEFAULT_IDLE_S = 1800.0
@@ -938,6 +941,99 @@ class ChronologApp:
             identity=self.identity,
         )
 
+    async def context_recall(self, session_handle: str, cursor: str | None = None, start: str | None = None,
+                             end: str | None = None, since: int | str | None = None,
+                             until: int | str | None = None, max_events: int = DEFAULT_MAX_EVENTS,
+                             max_json_bytes: int | None = None, max_read_calls: int = 32,
+                             view: str = "compact") -> str:
+        """One forward page of a story. An omitted end stays at the first page's frontier."""
+        borrowed = self._borrow_story(session_handle)
+        if isinstance(borrowed, str):
+            return borrowed
+        chronicle, story, hold_token = borrowed
+        budget = self.max_json_bytes if max_json_bytes is None else max_json_bytes
+        try:
+            text = await read_recall(
+                self.backend, chronicle, story, cursor=cursor, start=start, end=end, since=since, until=until,
+                max_events=max_events, max_json_bytes=budget, max_read_calls=max_read_calls, view=view,
+                deadline=self._data_deadline(), tool_deadline=self._tool_deadline(), hold_token=hold_token,
+                now_ns=time.time_ns, observe=self._observe_read(chronicle, story),
+            )
+        except ValueError as exc:
+            return self._fail("invalid_argument", str(exc))
+        except BackendUnbound as exc:
+            return self._fail("unbound", str(exc))
+        return self._deliver(session_handle, hold_token, text)
+
+    async def context_latest(self, session_handle: str, n: int = 10, before: str | None = None,
+                             until: int | str | None = None, max_json_bytes: int | None = None,
+                             max_read_calls: int = 32, view: str = "compact") -> str:
+        """The last n events before a bound. read_only uses playback the same way read_write does."""
+        borrowed = self._borrow_story(session_handle)
+        if isinstance(borrowed, str):
+            return borrowed
+        chronicle, story, hold_token = borrowed
+        budget = self.max_json_bytes if max_json_bytes is None else max_json_bytes
+        try:
+            text = await read_latest(
+                self.backend, chronicle, story, n=n, before=before, until=until, max_json_bytes=budget,
+                max_read_calls=max_read_calls, view=view, deadline=self._data_deadline(),
+                tool_deadline=self._tool_deadline(), hold_token=hold_token, now_ns=time.time_ns,
+                observe=self._observe_read(chronicle, story),
+                frontier_known=lambda: self._remember.frontier_known(chronicle, story),
+            )
+        except ValueError as exc:
+            return self._fail("invalid_argument", str(exc))
+        except BackendUnbound as exc:
+            return self._fail("unbound", str(exc))
+        return self._deliver(session_handle, hold_token, text)
+
+    def _deliver(self, session_handle: str, hold_token: int, text: str) -> str:
+        """``text`` if the session that asked still holds its story, else a reply without events.
+
+        The caller returns this without another await, so a close that started before it wins.
+        """
+        with self._lock:
+            refused = self._refusal()
+            session = self._sessions.get(session_handle)
+            held = (session is not None and not session.closed and not session.release_attempted
+                    and session.hold_token == hold_token)
+        if refused is not None:
+            return self._fail("unbound", refused)
+        if held:
+            return text
+        return finalize_result(
+            result(verdict_of(CL_ERR_NOT_ACQUIRED), False, message="session closed; open it again",
+                   session_handle=None, holding_back=[], events=[]),
+            self.max_json_bytes,
+        )
+
+    def _borrow_story(self, session_handle: str) -> tuple[str, str, int] | str:
+        """Copy the session's story and hold token, or a JSON error. The lock is not held after return."""
+        with self._lock:
+            session = self._sessions.get(session_handle)
+            if session is None or session.closed or session.release_attempted:
+                return self._fail("invalid_argument", f"unknown session_handle {session_handle!r}")
+            session.last_used = self._monotonic()
+            return session.chronicle, session.story, session.hold_token
+
+    def _data_deadline(self) -> float:
+        """Backend clock for starting a data call. Acquire and connect keep their own deadlines."""
+        clock = getattr(self.backend, "_monotonic", time.monotonic)
+        return clock() + self.timeout_s
+
+    def _tool_deadline(self) -> float:
+        """Wall clock for how long recall and latest wait. A started call is not cancelled."""
+        return time.monotonic() + self.timeout_s
+
+    def _observe_read(self, chronicle: str, story: str):
+        """Feed one reply to the shared frontier observer. A mode_off hold does not mark the story off."""
+
+        async def observe(status: int, frontier: int, holding: list[tuple[str, str]]) -> None:
+            await self.observe_frontier(chronicle, story, frontier, status=status, holding_back=holding)
+
+        return observe
+
     # Remember and reconcile
 
     def frontier_mode(self, chronicle: str, story: str) -> str:
@@ -1119,11 +1215,8 @@ class ChronologApp:
 
 
 def _recovery_story(chronicle: str, story: str) -> str:
-    """State contexts are keyed by agent and story. The story slot carries the chronicle too.
-
-    A ``/`` cannot appear in a label, so ``chronicle/story`` does not collide with a story name.
-    """
-    return f"{chronicle}/{story}"
+    """State contexts are keyed by agent and story. The story slot carries the chronicle too."""
+    return context_id(chronicle, story)
 
 
 def _label_error(value: object, what: str) -> str | None:
@@ -1163,6 +1256,28 @@ def build_mcp(app: ChronologApp):
     async def context_status(session_handle: str | None = None, agent: str | None = None) -> str:
         """Sessions, unresolved ids, endpoints, and the state file path."""
         return await app.context_status(session_handle, agent)
+
+    @mcp.tool()
+    async def context_recall(session_handle: str, cursor: str | None = None, start: str | None = None,
+                             end: str | None = None, since: int | str | None = None,
+                             until: int | str | None = None, max_events: int = DEFAULT_MAX_EVENTS,
+                             max_json_bytes: int | None = None, max_read_calls: int = 32,
+                             view: str = "compact") -> str:
+        """Read events forward. An omitted end stops at the frontier seen on the first page."""
+        return await app.context_recall(
+            session_handle, cursor=cursor, start=start, end=end, since=since, until=until,
+            max_events=max_events, max_json_bytes=max_json_bytes, max_read_calls=max_read_calls, view=view,
+        )
+
+    @mcp.tool()
+    async def context_latest(session_handle: str, n: int = 10, before: str | None = None,
+                             until: int | str | None = None, max_json_bytes: int | None = None,
+                             max_read_calls: int = 32, view: str = "compact") -> str:
+        """The last n events before a bound, oldest first. read_only uses playback too."""
+        return await app.context_latest(
+            session_handle, n=n, before=before, until=until, max_json_bytes=max_json_bytes,
+            max_read_calls=max_read_calls, view=view,
+        )
 
     # Remember and reconcile tools
 

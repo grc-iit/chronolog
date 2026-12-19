@@ -8,7 +8,8 @@ import re
 from typing import Any
 
 TOKEN_KINDS = frozenset({"r1", "a1", "c1", "f1", "k1"})
-RECALL_MODES = frozenset({"frontier", "now", "bounded"})
+# "replay": the next page starts with ReplayStoryInfo instead of a tail.
+RECALL_MODES = frozenset({"frontier", "now", "bounded", "replay"})
 _B64_BODY = re.compile(r"^[A-Za-z0-9_-]+$")
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
@@ -46,12 +47,20 @@ class RecallCursor:
     index: int = 0
     end: int | None = None
     mode: str = "frontier"
+    end_client_id: int | None = None
+    end_index: int | None = None
 
 
 @dataclass(frozen=True)
 class CheckpointToken:
     story: str
     key: str
+
+
+def context_id(chronicle: str, story: str) -> str:
+    """The story a token, cursor or state record belongs to. A ``/`` cannot appear in a label, so two
+    contexts never share one."""
+    return f"{chronicle}/{story}"
 
 
 def compact(value: Any) -> str:
@@ -231,13 +240,31 @@ def encode_cursor(
     index: int = 0,
     end: int | None = None,
     mode: str = "frontier",
+    *,
+    end_client_id: int | None = None,
+    end_index: int | None = None,
 ) -> str:
-    """Encode a c1 recall cursor token with its recall mode."""
+    """Encode a c1 recall cursor. ``story`` is the chronicle/story identity.
+
+    A time-only end stays a decimal string, which older cursors already use. An exclusive event
+    bound is ``[time, client_id, index]`` so a later page can keep earlier events at that time.
+    """
     if not isinstance(has_id, bool):
         raise ValueError("has_id must be a bool")
     if not isinstance(mode, str) or mode not in RECALL_MODES:
         raise ValueError(f"unknown recall mode {mode!r}")
-    end_str = None if end is None else str(_require_u64(end, "end"))
+    if (end_client_id is None) != (end_index is None):
+        raise ValueError("an exclusive end identity needs both client_id and index")
+    if end_client_id is None:
+        end_field = None if end is None else str(_require_u64(end, "end"))
+    else:
+        if end is None:
+            raise ValueError("an exclusive end identity needs a time")
+        end_field = [
+            str(_require_u64(end, "end")),
+            str(_require_u64(end_client_id, "end_client_id")),
+            str(_require_u32(end_index, "end_index")),
+        ]
     return token(
         "c1",
         [
@@ -246,7 +273,7 @@ def encode_cursor(
             has_id,
             str(_require_u64(client_id, "client_id")),
             str(_require_u32(index, "index")),
-            end_str,
+            end_field,
             mode,
         ],
     )
@@ -260,7 +287,7 @@ def decode_cursor(text: Any, *, expected_story: str | None = None) -> RecallCurs
     mode = values[6]
     if not isinstance(mode, str) or mode not in RECALL_MODES:
         raise ValueError("malformed c1 token: invalid mode")
-    end = None if values[5] is None else _parse_u64_str(values[5], "c1", "end")
+    end, end_client_id, end_index = _parse_cursor_end(values[5])
     cursor = RecallCursor(
         story=values[0],
         time=_parse_u64_str(values[1], "c1", "time"),
@@ -269,9 +296,26 @@ def decode_cursor(text: Any, *, expected_story: str | None = None) -> RecallCurs
         index=_parse_u32_str(values[4], "c1", "index"),
         end=end,
         mode=mode,
+        end_client_id=end_client_id,
+        end_index=end_index,
     )
     _check_story(cursor.story, expected_story, "c1")
     return cursor
+
+
+def _parse_cursor_end(raw: Any) -> tuple[int | None, int | None, int | None]:
+    """A missing or decimal end is time-only. A 3-list is an exclusive event identity."""
+    if raw is None:
+        return None, None, None
+    if isinstance(raw, str):
+        return _parse_u64_str(raw, "c1", "end"), None, None
+    if isinstance(raw, list) and len(raw) == 3:
+        return (
+            _parse_u64_str(raw[0], "c1", "end"),
+            _parse_u64_str(raw[1], "c1", "end_client_id"),
+            _parse_u32_str(raw[2], "c1", "end_index"),
+        )
+    raise ValueError("malformed c1 token: invalid end")
 
 
 def encode_checkpoint(story: str, key: str) -> str:

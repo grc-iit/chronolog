@@ -44,7 +44,8 @@ What it models, and where the rule comes from (paths in the ChronoLog tree):
   being the start of the first file not read, or the read's end when all were read (TailCut.h:51-75
   planTailArchiveRead; HDF5ArchiveReadingAgent.h:86-96 readArchivedStoryBounded);
   `archive_unreadable` fails that read (X = after.time). The cut ports cutTail (TailCut.h:128-193).
-- playback(n): the newest n events in the memory of the keepers that answer, within `playback_window_s`
+- playback(n): the newest n events in the memory of the keepers that answer (open chunks above a keeper's
+  frontier only with `live_tail_read`, KeeperChunkRetentionStore.h:621-628), within `playback_window_s`
   of the clock when set. No keeper answering gives CL_ERR_QUERY_TIMED_OUT and no events; some not
   answering gives CL_ERR_PARTIAL_RESULT (client/cpp/src/KeeperTailReader.cpp:256-259).
 - replay, tail and playback need the calling process's own acquisition (CL_ERR_NOT_ACQUIRED).
@@ -82,8 +83,9 @@ from chronomcp.backend import (
 )
 
 NS = 1_000_000_000
-# TailCut.h:29 kTailMaxEvents
+# TailCut.h:29 kTailMaxEvents and PlaybackService.cpp:367 replay fetchHotRanges cap per keeper
 TAIL_MAX_EVENTS = 262144
+REPLAY_MAX_EVENTS = 262144
 KEEPER_STATES = frozenset({"claim", "no_answer", "restart_gate", "mode_off"})
 # write statuses after which the event may still be stored (chronolog_client.h, log_event)
 UNCERTAIN_WRITES = frozenset({CL_ERR_DURABILITY_UNKNOWN, CL_ERR_OUTCOME_UNCONFIRMED})
@@ -153,7 +155,8 @@ class FakeCluster:
 
     def __init__(self, clock: FakeClock | None = None, *, lag_s: float = 16, early_bound_s: float = 30,
                  keepers: list[str] | None = None, live_tail_read: bool = True, wal: bool = True,
-                 portal_up: bool = True, archive_file_s: float = 10):
+                 portal_up: bool = True, archive_file_s: float = 10,
+                 replay_max_events: int = REPLAY_MAX_EVENTS):
         self.clock = clock or FakeClock()
         self.lag_s = lag_s
         self.early_bound_s = early_bound_s
@@ -162,6 +165,7 @@ class FakeCluster:
         self.wal = wal
         self.portal_up = portal_up
         self.archive_file_s = archive_file_s
+        self.replay_max_events = replay_max_events
         self.archive_unreadable = False
         self.playback_window_s: float | None = None
         self.metadata_delay_s = 0.0
@@ -317,6 +321,16 @@ class FakeCluster:
             for pending in story.pending:
                 target = min(target, pending.event.time)
             story.natural = max(story.natural, target)
+
+    def _sealed_below(self, story: _Story, keeper: str) -> int:
+        """The time below which ``keeper``'s chunks are sealed, independent of ingest-window mode.
+
+        Native keepers still seal decayed chunks in mode off (KeeperDataStore.cpp:296), and the
+        restart gate zeroes only the frontier claim (KeeperDataStore.cpp:59), so playback and
+        replay read sealed chunks in both states.
+        """
+        frozen = self._keeper_frozen.get(keeper)
+        return story.natural if frozen is None else frozen.setdefault(id(story), story.natural)
 
     def _claim(self, story: _Story, keeper: str) -> int | None:
         """The keeper's frontier (final_below), or None when it makes no claim."""
@@ -509,15 +523,23 @@ class FakeCluster:
             keeper_missed = not found.no_roster and len(answering) < len(self.keepers)
             archive_needed = read_start < end and (found.boundary > read_start or keeper_missed)
             archive_failed = archive_needed and self.archive_unreadable
-            events = [] if archive_failed else [found.events[k] for k in found.archived]
-            for keeper in answering:
-                claim = self._claim(found, keeper)
-                for event in found.in_memory(keeper):
-                    if self.live_tail_read or (claim is not None and event.time < claim):
-                        events.append(event)
-            events = sorted((e for e in events if start <= e.time < end), key=Event.key)
             complete = found.no_roster or len(answering) == len(self.keepers)
             truncations = {}
+            events = [] if archive_failed else [
+                found.events[k] for k in found.archived if start <= k[0] < end
+            ]
+            for keeper in answering:
+                sealed_below = self._sealed_below(found, keeper)
+                mine = [
+                    event for event in found.in_memory(keeper)
+                    if start <= event.time < end and (self.live_tail_read or event.time < sealed_below)
+                ]
+                if len(mine) > self.replay_max_events:
+                    mine = mine[:self.replay_max_events]
+                    complete = False
+                    truncations[keeper] = mine[-1].key() if mine else (start, 0, 0, 0)
+                events.extend(mine)
+            events = sorted(events, key=Event.key)
             if self._replay_keep:
                 keep = self._replay_keep.popleft()
                 events = events[:keep]
@@ -603,7 +625,13 @@ class FakeCluster:
             answering = self._answering()
             if not answering:
                 return PlaybackResult(CL_ERR_QUERY_TIMED_OUT, [])
-            events = sorted((e for keeper in answering for e in found.in_memory(keeper)), key=Event.key)
+            events = []
+            for keeper in answering:
+                sealed_below = self._sealed_below(found, keeper)
+                for event in found.in_memory(keeper):
+                    if self.live_tail_read or event.time < sealed_below:
+                        events.append(event)
+            events.sort(key=Event.key)
             if self.playback_window_s is not None:
                 oldest = self.clock.now_ns() - int(self.playback_window_s * NS)
                 events = [e for e in events if e.time >= oldest]

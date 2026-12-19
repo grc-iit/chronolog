@@ -3,7 +3,8 @@
 The process entry point is ``chronomcp.server:main`` (``chronolog-mcp``). This package does not
 import the MCP SDK: ``chronomcp.server`` does that when the process starts. The server starts
 without a running ChronoLog stack. Its tools are ``context_open``, ``context_close``,
-``context_list``, and ``context_status``.
+``context_list``, ``context_status``, ``context_recall``, ``context_latest``,
+``context_remember``, and ``context_reconcile``.
 
 Version: 1.0.0
 Author: IoWarp Team - Gnosis Research Center
