@@ -10,8 +10,70 @@ ChronoLog MCP is a comprehensive Model Context Protocol (MCP) server that integr
 
 ## Quick Start
 
+Install ChronoLog with opt-in MCP dependencies (`--with-mcp` or `CHRONOLOG_MCP=1`):
+
 ```bash
-uvx clio-kit mcp-server chronolog
+. ~/pkg_src/spack-v1.2.2-env.sh
+tools/deploy/local_single_user_deploy.sh -b -i --with-mcp
+```
+
+Start a local 3.x stack (or call `instance_control(action="up")` from an agent):
+
+```bash
+cd ~/chronolog-install/chronolog
+tools/deploy/deploy_local.sh -d --wal --live-tail
+```
+
+`--live-tail` requires a build with PR B's live-tail support. Without `--wal`, the default `durability="durable"` write is refused.
+
+## Client configuration (Claude Code, Codex, Antigravity)
+
+The installed launcher lives at `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. Set `CHRONOLOG_MCP_IDENTITY` for writable memory contexts and checkpoint resume; omitting it blocks writable memory contexts and checkpoint resume only (it is not an access boundary: an agent without an identity can still call `instance_control` or create a story with `context_open(access="read_only", create=true)`).
+
+### Claude Code
+
+Register the launcher directly:
+
+```bash
+claude mcp add chronolog -e CHRONOLOG_MCP_IDENTITY=team/main -- \
+  "$HOME/chronolog-install/chronolog/bin/chronolog-mcp"
+```
+
+Or load `plugins/chrono-mcp/` as a plugin (`.claude-plugin/plugin.json` and `.mcp.json` launch `bin/chronolog-mcp` from `CHRONOLOG_WORK_DIR` or `$HOME/chronolog-install/chronolog` and pass `CHRONOLOG_MCP_IDENTITY` through).
+
+### Codex
+
+Add to `~/.codex/config.toml` (or `.codex/config.toml`):
+
+```toml
+[mcp_servers.chronolog]
+command = "sh"
+args = ["-c", "if [ -n \"$CHRONOLOG_WORK_DIR\" ]; then exec \"$CHRONOLOG_WORK_DIR/bin/chronolog-mcp\"; else exec \"$HOME/chronolog-install/chronolog/bin/chronolog-mcp\"; fi"]
+env_vars = ["CHRONOLOG_WORK_DIR"]
+
+[mcp_servers.chronolog.env]
+CHRONOLOG_MCP_IDENTITY = "team/main"
+```
+
+### Antigravity
+
+Add to your Antigravity MCP configuration (`~/.gemini/antigravity/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "chronolog": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "if [ -n \"$CHRONOLOG_WORK_DIR\" ]; then exec \"$CHRONOLOG_WORK_DIR/bin/chronolog-mcp\"; else exec \"$HOME/chronolog-install/chronolog/bin/chronolog-mcp\"; fi"
+      ],
+      "env": {
+        "CHRONOLOG_MCP_IDENTITY": "team/main"
+      }
+    }
+  }
+}
 ```
 
 ## Documentation
@@ -79,17 +141,6 @@ Add this to your VS Code MCP config file. See [VS Code MCP docs](https://code.vi
     }
   }
 }
-```
-
-</details>
-
-<details>
-<summary><b>Install in Claude Code</b></summary>
-
-Run this command. See [Claude Code MCP docs](https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/tutorials#set-up-model-context-protocol-mcp) for more info.
-
-```sh
-claude mcp add chronolog-mcp -- uvx clio-kit mcp-server chronolog
 ```
 
 </details>

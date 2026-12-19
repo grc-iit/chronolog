@@ -1,5 +1,25 @@
 {
-  "name": "clio-chronolog",
-  "description": "ChronoLog MCP server implementation using Model Context Protocol",
-  "version": "1.0.0"
+  "name": "chronolog",
+  "description": "ChronoLog 3.x MCP server and skill for durable agent memory with explicit completeness and recovery.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Gnosis Research Center, Illinois Tech"
+  },
+  "repository": "https://github.com/grc-iit/ChronoLog",
+  "license": "BSD-2-Clause",
+  "skills": [
+    "./skills/chronolog"
+  ],
+  "mcpServers": {
+    "chronolog": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "if [ -n \"$CHRONOLOG_WORK_DIR\" ]; then exec \"$CHRONOLOG_WORK_DIR/bin/chronolog-mcp\"; else exec \"$HOME/chronolog-install/chronolog/bin/chronolog-mcp\"; fi"
+      ],
+      "env": {
+        "CHRONOLOG_MCP_IDENTITY": "${CHRONOLOG_MCP_IDENTITY:-}"
+      }
+    }
+  }
 }

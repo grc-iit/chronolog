@@ -1,54 +1,114 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.iowarp/chronolog-mcp",
-  "title": "CLIO Chronolog",
-  "description": "ChronoLog MCP server implementation using Model Context Protocol",
-  "version": "2.0.1",
-  "repository": {"url": "https://github.com/iowarp/clio-kit", "source": "github"},
+  "name": "io.github.grc-iit/chronolog-mcp",
+  "title": "ChronoLog MCP",
+  "description": "ChronoLog 3.x MCP server for durable agent memory, completeness, recovery, and local instances.",
+  "version": "1.0.0",
+  "repository": {
+    "url": "https://github.com/grc-iit/ChronoLog",
+    "source": "github"
+  },
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "clio-kit",
-      "version": "2.0.1",
-      "transport": {"type": "stdio"},
-      "arguments": ["clio-kit", "chronolog"]
+      "identifier": "chronolog-mcp",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CHRONOLOG_MCP_IDENTITY",
+          "description": "Stable writer identity for recovery state, writable memory contexts, and checkpoint resume."
+        },
+        {
+          "name": "CHRONOLOG_WORK_DIR",
+          "description": "ChronoLog 3.x install tree (defaults to ~/chronolog-install/chronolog). Requires a native ChronoLog install providing py_chronolog_client (local_single_user_deploy.sh -i --with-mcp and bin/chronolog-mcp); the PyPI wheel alone cannot run context tools."
+        },
+        {
+          "name": "CHRONOLOG_CLIENT_CONF",
+          "description": "Path to the ChronoLog client configuration JSON. The bin/chronolog-mcp launcher defaults it to conf/default-chrono-client-conf.json inside the install tree."
+        },
+        {
+          "name": "CHRONOLOG_PORTAL",
+          "description": "Override VisorClientPortalService endpoint ([protocol://]host[:port][/provider_id])."
+        },
+        {
+          "name": "CHRONOLOG_QUERY",
+          "description": "Override ClientQueryService endpoint; port defaults to 0 (ephemeral)."
+        },
+        {
+          "name": "CHRONOLOG_CHRONICLE",
+          "description": "Default chronicle for context names.",
+          "default": "chronolog"
+        },
+        {
+          "name": "CHRONOLOG_HOME",
+          "description": "Local state root holding mcp/<sha256(identity)>/state.json (defaults to XDG_STATE_HOME/chronolog or ~/.local/state/chronolog)."
+        },
+        {
+          "name": "MCP_TRANSPORT",
+          "description": "Server transport: stdio or http.",
+          "default": "stdio"
+        }
+      ]
     }
   ],
   "tools": [
     {
-      "name": "start_chronolog",
-      "description": "Connect to ChronoLog, create a chronicle, and acquire a story handle."
+      "name": "context_open",
+      "description": "Acquire a story for an agent label and return a session_handle."
     },
     {
-      "name": "record_interaction",
-      "description": "Log a user message and LLM response to the active ChronoLog story."
+      "name": "context_remember",
+      "description": "Store one memory with two-point state fsync and operation_id idempotency."
     },
     {
-      "name": "stop_chronolog",
-      "description": "Release the story handle and disconnect from ChronoLog."
+      "name": "context_recall",
+      "description": "Read events forward with explicit completeness and holding_back reporting."
     },
     {
-      "name": "retrieve_interaction",
-      "description": "Retrieve logged records from a chronicle and story, with optional time filtering."
-    }
-  ],
-  "resources": [
+      "name": "context_latest",
+      "description": "Return the last n events before a bound, oldest first, with selection_complete."
+    },
     {
-      "uri": "chronolog://status",
-      "name": "chronolog_status",
-      "description": "Current ChronoLog system status."
-    }
-  ],
-  "prompts": [
+      "name": "context_follow",
+      "description": "Tail one or more contexts for new events below the frontier."
+    },
     {
-      "name": "logging_workflow",
-      "description": "Guided workflow for querying and analyzing ChronoLog entries."
+      "name": "context_reconcile",
+      "description": "Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN."
+    },
+    {
+      "name": "context_checkpoint",
+      "description": "Save processed follow tokens in the state file and return a checkpoint_id."
+    },
+    {
+      "name": "context_close",
+      "description": "Release the story held by session_handle and flush recovery state."
+    },
+    {
+      "name": "context_list",
+      "description": "List stories in a chronicle with ref_tokens (metadata only)."
+    },
+    {
+      "name": "context_status",
+      "description": "Report open sessions, unresolved ids, ingest window mode, endpoints, and state path."
+    },
+    {
+      "name": "instance_list",
+      "description": "Report the local ChronoLog deployment state, daemons, endpoints, and attached servers."
+    },
+    {
+      "name": "instance_control",
+      "description": "Start, stop, attach, detach, or restart a keeper for the local ChronoLog deployment."
     }
   ],
   "tags": [
     "logging",
     "distributed-systems",
     "hpc",
-    "time-series"
+    "agent-memory",
+    "mcp"
   ]
 }
