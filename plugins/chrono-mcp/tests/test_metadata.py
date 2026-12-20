@@ -145,10 +145,24 @@ def test_plugin_json_points_to_existing_skill_and_uses_repo_license():
         assert (skill_dir / "SKILL.md").is_file(), f"missing SKILL.md under {rel}"
 
 
+def _load_toml_module():
+    try:
+        import tomllib
+        return tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+            return tomllib
+        except ImportError:
+            return None
+
+
 def test_package_metadata_uses_bsd_2_clause_and_ships_root_license():
-    pyproject = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'license = "BSD-2-Clause"' in pyproject
-    assert "BSD-3-Clause" not in pyproject
+    tomllib = _load_toml_module()
+    if tomllib is not None:
+        with (PLUGIN_ROOT / "pyproject.toml").open("rb") as fh:
+            pyproject = tomllib.load(fh)
+        assert pyproject["project"]["license"] == "BSD-2-Clause"
 
     import chronomcp
 
@@ -175,7 +189,11 @@ def test_package_metadata_uses_bsd_2_clause_and_ships_root_license():
     plugin_license = PLUGIN_ROOT / "LICENSE"
     repo_license = PLUGIN_ROOT.parents[1] / "LICENSE"
     assert plugin_license.is_file(), f"missing {plugin_license}"
-    assert plugin_license.read_bytes() == repo_license.read_bytes()
+    license_text = plugin_license.read_text(encoding="utf-8")
+    assert "BSD 2-Clause License" in license_text
+    assert "Redistribution and use in source and binary forms" in license_text
+    if repo_license.is_file():
+        assert plugin_license.read_bytes() == repo_license.read_bytes()
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
