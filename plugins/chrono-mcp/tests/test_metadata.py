@@ -145,6 +145,39 @@ def test_plugin_json_points_to_existing_skill_and_uses_repo_license():
         assert (skill_dir / "SKILL.md").is_file(), f"missing SKILL.md under {rel}"
 
 
+def test_package_metadata_uses_bsd_2_clause_and_ships_root_license():
+    pyproject = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'license = "BSD-2-Clause"' in pyproject
+    assert "BSD-3-Clause" not in pyproject
+
+    import chronomcp
+
+    assert chronomcp.__license__ == "BSD-2-Clause"
+    doc = chronomcp.__doc__ or ""
+    assert "License: BSD-2-Clause" in doc
+    assert "License: MIT" not in doc
+    for tool in (
+        "context_open",
+        "context_close",
+        "context_list",
+        "context_status",
+        "context_recall",
+        "context_latest",
+        "context_follow",
+        "context_checkpoint",
+        "context_remember",
+        "context_reconcile",
+        "instance_list",
+        "instance_control",
+    ):
+        assert f"``{tool}``" in doc, f"package docstring omits {tool}"
+
+    plugin_license = PLUGIN_ROOT / "LICENSE"
+    repo_license = PLUGIN_ROOT.parents[1] / "LICENSE"
+    assert plugin_license.is_file(), f"missing {plugin_license}"
+    assert plugin_license.read_bytes() == repo_license.read_bytes()
+
+
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
 def test_skill_tool_names_match_server(tmp_path: pathlib.Path):
     assert SKILL_MD.is_file(), f"missing {SKILL_MD}"
