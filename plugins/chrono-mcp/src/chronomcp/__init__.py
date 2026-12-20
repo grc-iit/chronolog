@@ -7,12 +7,12 @@ without a running ChronoLog stack. Its tools are ``context_open``, ``context_clo
 ``context_follow``, ``context_checkpoint``, ``context_remember``, ``context_reconcile``,
 ``instance_list``, and ``instance_control``.
 
-Version: 1.0.0
+Version: 3.10.0
 Author: IoWarp Team - Gnosis Research Center
 License: BSD-2-Clause
 """
 
-__version__ = "1.0.0"
+__version__ = "3.10.0"
 __author__ = "IoWarp Team - Gnosis Research Center"
 __email__ = "grc@illinoistech.edu"
 __license__ = "BSD-2-Clause"

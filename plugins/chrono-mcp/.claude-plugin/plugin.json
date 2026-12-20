@@ -1,7 +1,7 @@
 {
   "name": "chronolog",
   "description": "ChronoLog 3.x MCP server and skill for durable agent memory with explicit completeness and recovery.",
-  "version": "1.0.0",
+  "version": "3.10.0",
   "author": {
     "name": "Gnosis Research Center, Illinois Tech"
   },
