@@ -102,7 +102,7 @@ public:
     // T so passing a typed std::shared_ptr<T> does not materialize a temporary
     // std::shared_ptr<void> before the cap check).
     template <class T>
-    KeepResult keep(std::shared_ptr<T>&& region, std::size_t bytes = 0) noexcept
+    KeepResult keep(std::shared_ptr<T>&& region, std::size_t bytes) noexcept
     {
         static_assert(std::is_nothrow_constructible_v<std::shared_ptr<void>, std::shared_ptr<T>&&>);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,16 +133,6 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return totalBytes_;
-    }
-    std::size_t maxEntries() const
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return maxEntries_;
-    }
-    std::size_t maxBytes() const
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return maxBytes_;
     }
     bool released() const
     {

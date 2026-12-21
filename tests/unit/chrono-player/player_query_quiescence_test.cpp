@@ -6,6 +6,8 @@
 #include <future>
 #include <condition_variable>
 #include <string>
+
+#include "PlaybackQueryTestSupport.h"
 using namespace std::chrono_literals;
 namespace
 {
@@ -144,9 +146,7 @@ std::size_t countOccurrences(std::string const& text, std::string const& needle)
 
 chronolog::ServiceId serviceOf(thallium::engine& engine, std::string const& protocol, uint16_t providerId)
 {
-    std::string const self = engine.self();
-    auto const port = static_cast<uint16_t>(std::stoul(self.substr(self.rfind(':') + 1)));
-    return chronolog::ServiceId(protocol, "127.0.0.1", port, providerId);
+    return chronolog::test::loopbackServiceOf(engine, protocol, providerId);
 }
 
 // On ofi+tcp with NA_OFI_OP_RETRY_TIMEOUT (300 ms here, 10 s in ChronoPlayer)
@@ -353,98 +353,116 @@ TEST_P(PreparedPlaybackShutdown, ReleasesParkedSourceAfterFinalizeBeforeFreeingB
     EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
 }
 
-// Fast throw logs the park warning once with the query id; a 0-byte answer
-// logs no park warning; a send that hits the hold cap logs the quarantine
-// warning once and keeps its permit.
-class ZeroByteTestReceiver: public thallium::provider<ZeroByteTestReceiver>
+// Fast throw logs the park warning once with the query id. A 0-byte answer
+// logs no park warning. Shared setup starts one player and one reader.
+struct ParkWarnSetup
 {
-public:
-    ZeroByteTestReceiver(thallium::engine& engine, uint16_t providerId)
-        : thallium::provider<ZeroByteTestReceiver>(engine, providerId)
+    std::shared_ptr<rpc::NativeProcessGeneration> generation;
+    std::shared_ptr<rpc::RpcRuntime> playerRuntime;
+    std::shared_ptr<chronolog::PlaybackRpcOwner> owner;
+    std::unique_ptr<rpc::NativeMidRuntime> readerMid;
+    std::shared_ptr<thallium::engine> readerEngine;
+
+    void start(char const* protocol)
     {
-        define("receive_query_response", &ZeroByteTestReceiver::receive);
+        chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::warn, "player_park_warn_test");
+        generation = std::make_shared<rpc::NativeProcessGeneration>(2);
+        playerRuntime = std::make_shared<rpc::RpcRuntime>(6);
+        chronolog::RpcTimeoutPolicy policy;
+        policy.attempt_ms = 2000;
+        policy.transfer_ms = 2000;
+        policy.replay_ms = 2000;
+        owner = chronolog::PlaybackRpcOwner::Prepare(playerRuntime,
+                                                     policy,
+                                                     std::make_unique<rpc::NativeMidRuntime>(generation));
+        ASSERT_EQ(owner->initialize({std::string(protocol) + "://127.0.0.1:0", MARGO_SERVER_MODE, 1}),
+                  chronolog::CL_SUCCESS);
+
+        readerMid = std::make_unique<rpc::NativeMidRuntime>(generation);
+        ASSERT_EQ(readerMid->initialize({std::string(protocol) + "://127.0.0.1:0", MARGO_SERVER_MODE, 1}),
+                  chronolog::CL_SUCCESS);
+        readerEngine = readerMid->engine();
     }
-    void receive(thallium::request const& request, thallium::bulk&) { request.respond(uint64_t{0}); }
+
+    void finish()
+    {
+        owner->quiesce();
+        owner->retirementReady = true;
+        EXPECT_EQ(playerRuntime->drain(rpc::RpcDeadline::after(5s)), chronolog::CL_SUCCESS);
+        readerMid->finalize();
+        readerEngine.reset();
+        readerMid->awaitApplicationReferences();
+        readerMid->cleanup();
+        EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
+    }
 };
 
-TEST_P(PreparedPlaybackShutdown, LogsOnceOnFastParkAndNeverOnZeroByte)
+TEST_P(PreparedPlaybackShutdown, LogsOnceOnFastPark)
 {
-    chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::warn, "player_park_warn_test");
-    auto generation = std::make_shared<rpc::NativeProcessGeneration>(2);
-    auto playerRuntime = std::make_shared<rpc::RpcRuntime>(6);
-    chronolog::RpcTimeoutPolicy policy;
-    policy.attempt_ms = 2000;
-    policy.transfer_ms = 2000;
-    policy.replay_ms = 2000;
-    auto owner = chronolog::PlaybackRpcOwner::Prepare(playerRuntime,
-                                                      policy,
-                                                      std::make_unique<rpc::NativeMidRuntime>(generation));
-    ASSERT_EQ(owner->initialize({std::string(GetParam()) + "://127.0.0.1:0", MARGO_SERVER_MODE, 1}),
-              chronolog::CL_SUCCESS);
+    ParkWarnSetup setup;
+    setup.start(GetParam());
+    ASSERT_NE(setup.readerEngine, nullptr);
 
-    rpc::NativeMidRuntime readerMid(generation);
-    ASSERT_EQ(readerMid.initialize({std::string(GetParam()) + "://127.0.0.1:0", MARGO_SERVER_MODE, 1}),
-              chronolog::CL_SUCCESS);
-    auto readerEngine = readerMid.engine();
-
-    // 1. Fast throw (HG_NOENTRY on provider 62): warns once with query id 5001.
-    auto const missingRoute = serviceOf(*readerEngine, GetParam(), 62);
+    auto const missingRoute = serviceOf(*setup.readerEngine, GetParam(), 62);
     std::unique_ptr<chronolog::QueryResponseAgent> missingAgent(
-            chronolog::QueryResponseAgent::CreateQueryResponseAgent(owner, missingRoute));
+            chronolog::QueryResponseAgent::CreateQueryResponseAgent(setup.owner, missingRoute));
     ASSERT_NE(missingAgent, nullptr);
-    {
-        auto response = std::make_shared<chronolog::PlaybackQueryResponse>(chronolog::PlaybackQueryId{5001});
-        auto reservation = playerRuntime->reserve(rpc::RpcDeadline::after(5s));
-        auto permit = owner->responseSources.acquire();
-        ASSERT_TRUE(reservation && permit);
-        testing::internal::CaptureStdout();
-        auto const r = missingAgent->transferOwnedQueryResponse(response,
-                                                                std::move(reservation),
-                                                                std::move(*permit),
-                                                                rpc::RpcDeadline::after(5s));
-        std::string const captured = testing::internal::GetCapturedStdout();
-        EXPECT_EQ(r.status, chronolog::CL_ERR_OUTCOME_UNCONFIRMED);
-        EXPECT_TRUE(r.reply.has_value());
-        EXPECT_EQ(owner->unsettledSources.size(), 1u);
-        EXPECT_EQ(countOccurrences(captured, "query 5001 bulk send ended without a response; retaining"), 1u)
-                << captured;
-    }
-
-    // 2. Zero-byte answer on provider 63: no park warning, nothing parked.
-    std::optional<ZeroByteTestReceiver> zeroReceiver;
-    zeroReceiver.emplace(*readerEngine, 63);
-    auto const zeroRoute = serviceOf(*readerEngine, GetParam(), 63);
-    std::unique_ptr<chronolog::QueryResponseAgent> zeroAgent(
-            chronolog::QueryResponseAgent::CreateQueryResponseAgent(owner, zeroRoute));
-    ASSERT_NE(zeroAgent, nullptr);
-    {
-        auto response = std::make_shared<chronolog::PlaybackQueryResponse>(chronolog::PlaybackQueryId{5002});
-        auto reservation = playerRuntime->reserve(rpc::RpcDeadline::after(5s));
-        auto permit = owner->responseSources.acquire();
-        ASSERT_TRUE(reservation && permit);
-        testing::internal::CaptureStdout();
-        auto const r = zeroAgent->transferOwnedQueryResponse(response,
-                                                             std::move(reservation),
-                                                             std::move(*permit),
-                                                             rpc::RpcDeadline::after(5s));
-        std::string const captured = testing::internal::GetCapturedStdout();
-        EXPECT_EQ(r.status, chronolog::CL_ERR_STORY_CHUNK_EXTRACTION);
-        EXPECT_TRUE(r.reply.has_value());
-        EXPECT_EQ(*r.reply, 0u);
-        EXPECT_EQ(owner->unsettledSources.size(), 1u);
-        EXPECT_EQ(countOccurrences(captured, "query 5002"), 0u) << captured;
-    }
+    auto response = std::make_shared<chronolog::PlaybackQueryResponse>(chronolog::PlaybackQueryId{5001});
+    auto reservation = setup.playerRuntime->reserve(rpc::RpcDeadline::after(5s));
+    auto permit = setup.owner->responseSources.acquire();
+    ASSERT_TRUE(reservation && permit);
+    testing::internal::CaptureStdout();
+    auto const r = missingAgent->transferOwnedQueryResponse(response,
+                                                            std::move(reservation),
+                                                            std::move(*permit),
+                                                            rpc::RpcDeadline::after(5s));
+    std::string const captured = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(r.status, chronolog::CL_ERR_OUTCOME_UNCONFIRMED);
+    EXPECT_TRUE(r.reply.has_value());
+    EXPECT_EQ(setup.owner->unsettledSources.size(), 1u);
+    EXPECT_EQ(countOccurrences(captured, "query 5001 bulk send ended without a response; retaining"), 1u) << captured;
 
     missingAgent.reset();
+    setup.finish();
+}
+
+TEST_P(PreparedPlaybackShutdown, NeverLogsOnZeroByte)
+{
+    ParkWarnSetup setup;
+    setup.start(GetParam());
+    ASSERT_NE(setup.readerEngine, nullptr);
+
+    std::optional<chronolog::test::ZeroByteQueryReceiver> zeroReceiver;
+    zeroReceiver.emplace(*setup.readerEngine, 63);
+    auto const zeroRoute = serviceOf(*setup.readerEngine, GetParam(), 63);
+    std::unique_ptr<chronolog::QueryResponseAgent> zeroAgent(
+            chronolog::QueryResponseAgent::CreateQueryResponseAgent(setup.owner, zeroRoute));
+    ASSERT_NE(zeroAgent, nullptr);
+    auto response = std::make_shared<chronolog::PlaybackQueryResponse>(chronolog::PlaybackQueryId{5002});
+    auto reservation = setup.playerRuntime->reserve(rpc::RpcDeadline::after(5s));
+    auto permit = setup.owner->responseSources.acquire();
+    ASSERT_TRUE(reservation && permit);
+    testing::internal::CaptureStdout();
+    auto const r = zeroAgent->transferOwnedQueryResponse(response,
+                                                         std::move(reservation),
+                                                         std::move(*permit),
+                                                         rpc::RpcDeadline::after(5s));
+    std::string const captured = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(r.status, chronolog::CL_ERR_STORY_CHUNK_EXTRACTION);
+    EXPECT_TRUE(r.reply.has_value());
+    EXPECT_EQ(*r.reply, 0u);
+    EXPECT_EQ(setup.owner->unsettledSources.size(), 0u);
+    EXPECT_EQ(countOccurrences(captured, "query 5002"), 0u) << captured;
+
     zeroAgent.reset();
-    owner->quiesce();
-    owner->retirementReady = true;
-    EXPECT_EQ(playerRuntime->drain(rpc::RpcDeadline::after(5s)), chronolog::CL_SUCCESS);
-    readerMid.finalize();
+    setup.owner->quiesce();
+    setup.owner->retirementReady = true;
+    EXPECT_EQ(setup.playerRuntime->drain(rpc::RpcDeadline::after(5s)), chronolog::CL_SUCCESS);
+    setup.readerMid->finalize();
     zeroReceiver.reset();
-    readerEngine.reset();
-    readerMid.awaitApplicationReferences();
-    readerMid.cleanup();
+    setup.readerEngine.reset();
+    setup.readerMid->awaitApplicationReferences();
+    setup.readerMid->cleanup();
     EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
 }
 INSTANTIATE_TEST_SUITE_P(Transports, PreparedPlaybackShutdown, testing::Values("ofi+sockets", "ofi+tcp"));

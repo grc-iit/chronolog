@@ -37,6 +37,8 @@
 #include <PlaybackService.h>
 #include <QueryResponseTransferAgent.h>
 
+#include "PlaybackQueryTestSupport.h"
+
 namespace chl = chronolog;
 namespace tl = thallium;
 
@@ -1334,25 +1336,7 @@ TEST_P(KeeperHotFetchShortAttempt, QueryIsRefusedWithinAShortAttemptWhileTheAdmi
     EXPECT_EQ(playerOwner->responseSources.used(), 0u);
 }
 
-// A reader that answers receive_query_response with 0, as ClientQueryService
-// does when the session does not match or the pull fails.
-class ZeroByteReceiver: public tl::provider<ZeroByteReceiver>
-{
-public:
-    ZeroByteReceiver(tl::engine& engine, uint16_t provider_id)
-        : tl::provider<ZeroByteReceiver>(engine, provider_id)
-    {
-        define("receive_query_response", &ZeroByteReceiver::receive);
-    }
-
-    void receive(tl::request const& request, tl::bulk&)
-    {
-        answers.fetch_add(1, std::memory_order_relaxed);
-        request.respond(uint64_t{0});
-    }
-
-    std::atomic<int> answers{0};
-};
+using chl::test::ZeroByteQueryReceiver;
 
 // PlaybackService on a six-slot runtime, the production count. Each accepted
 // replay takes one query permit and one response-source permit, and there are
@@ -1398,9 +1382,7 @@ protected:
 
     chl::ServiceId receiverOf(tl::engine& engine) const
     {
-        std::string const self = engine.self();
-        auto const port = static_cast<uint16_t>(std::stoul(self.substr(self.rfind(':') + 1)));
-        return chl::ServiceId(protocol(), "127.0.0.1", port, kReceiverProvider);
+        return chl::test::loopbackServiceOf(engine, protocol(), kReceiverProvider);
     }
 
     uint32_t ask(tl::engine& reader, chl::ServiceId const& receiver, uint32_t queryId)
@@ -1540,7 +1522,7 @@ TEST_P(PlaybackSlotLeak, ClosedReceiverBulkSendLeavesLaterQueriesAdmittedAndDrai
 TEST_P(PlaybackSlotLeak, ZeroByteAnswerLeavesLaterQueriesAdmittedAndDrainPrompt)
 {
     auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
-    ZeroByteReceiver answers(*reader, kReceiverProvider);
+    ZeroByteQueryReceiver answers(*reader, kReceiverProvider);
     auto const receiver = receiverOf(*reader);
     EXPECT_EQ(ask(*reader, receiver, 1), 1u);
     EXPECT_EQ(ask(*reader, receiver, 2), 2u);
