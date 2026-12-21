@@ -1,7 +1,7 @@
 // A replay whose archive read the reading agent cannot use still gets its
 // reply (#741). PlaybackService stashes a query's response as not ready while
 // an archive read is pending, and only the reading agent marks it ready; the
-// query's owned work then takes it with takeReady and sends it to the client.
+// query's owned work then takes it and sends it to the client.
 // An ArchiveReadingRequest that fails is_valid() (a start time of 0 did) used
 // to be dropped, so the response never became ready and the client waited out
 // its 180 s query timeout.
@@ -62,12 +62,19 @@ struct QueryResponseAgentTestAccess
     {
         return agent.stashOwnedTailResponse(query, response, tail);
     }
+
+    static size_t stashedCount(QueryResponseAgent& agent)
+    {
+        std::lock_guard<std::mutex> lock(agent.mutex_);
+        return agent.queries_.size();
+    }
 };
 } // namespace chronolog
 
 namespace
 {
 constexpr char kProtocol[] = "ofi+sockets";
+using namespace std::chrono_literals;
 
 void ensureLogger()
 {
@@ -130,21 +137,14 @@ protected:
         }
         ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query_id, response, start), chl::CL_SUCCESS);
         requestQueue.pushReadingRequest(
-                new chl::ArchiveReadingRequest(agent.get(), query_id, "chronicle", "story", start, end));
+                new chl::ArchiveReadingRequest(agent.get(), query_id, "chronicle", "story", start, end, response));
     }
 
     // The response once the reading agent has made it ready, or null after
     // timeout.
     std::shared_ptr<chl::PlaybackQueryResponse> waitReady(chl::PlaybackQueryId query_id, std::chrono::seconds timeout)
     {
-        auto const until = std::chrono::steady_clock::now() + timeout;
-        while(std::chrono::steady_clock::now() < until)
-        {
-            if(auto response = agent->takeReady(query_id))
-                return response;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        return {};
+        return agent->waitReadyOrDiscard(query_id, chl::rpc::RpcDeadline::after(timeout));
     }
 
     std::filesystem::path archiveDir;
@@ -339,6 +339,7 @@ protected:
                                                "story",
                                                std::max<uint64_t>(after.time, 1),
                                                end,
+                                               response,
                                                chl::ArchiveReadBound::after(after, max_events)));
     }
 };
@@ -481,6 +482,153 @@ TEST_F(ArchiveRequestReplyTail, ReplayReadsEveryFileWithNoBound)
     EXPECT_TRUE(response->complete);
     EXPECT_EQ(response->next, chl::TailPosition{});
     EXPECT_EQ(response->frontier, 0u);
+}
+
+namespace
+{
+// Lets the wait for a held archive request expire, and checks that the
+// response record is erased and its response freed.
+void expireWait(chl::QueryResponseAgent& agent, chl::ArchiveReadingRequest const& held)
+{
+    EXPECT_EQ(agent.waitReadyOrDiscard(held.queryId, chl::rpc::RpcDeadline::after(5ms)), nullptr);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(agent), 0u);
+    EXPECT_TRUE(held.responseIdentity.expired());
+}
+
+chl::TailQueryState heldTail() { return {chl::TailPosition::FromStart(), 2, chl::EventOrderPoint::atTime(100)}; }
+
+// Stashes a tail response with one hot event and returns its bounded archive
+// request. The test holds the request outside the queue, so it cannot
+// complete during the wait.
+chl::ArchiveReadingRequest holdTail(chl::QueryResponseAgent& agent, chl::PlaybackQueryId const& query)
+{
+    auto const tail = heldTail();
+    auto response = std::make_shared<chl::PlaybackQueryResponse>(query);
+    response->events.emplace_back(75, 1, 1, "old hot");
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashTail(agent, query, response, tail), chl::CL_SUCCESS);
+    return chl::ArchiveReadingRequest(&agent,
+                                      query,
+                                      "chronicle",
+                                      "story",
+                                      1,
+                                      100,
+                                      response,
+                                      chl::ArchiveReadBound::after(tail.after, tail.max_events));
+}
+
+constexpr uint64_t kTailStopPoint = 60;
+} // namespace
+
+TEST_F(ArchiveRequestReply, DeadlineDiscardsResponseBeforeArchiveCompletes)
+{
+    chl::PlaybackQueryId const query{1};
+    auto response = std::make_shared<chl::PlaybackQueryResponse>(query);
+    response->events.emplace_back(75, 1, 1, "hot");
+    ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query, response, 1), chl::CL_SUCCESS);
+    chl::ArchiveReadingRequest held(agent.get(), query, "chronicle", "story", 1, 100, response);
+    response.reset();
+
+    // Hold the request outside the queue so the archive cannot complete during the wait.
+    expireWait(*agent, held);
+
+    chl::StoryChunk archived("chronicle", "story", 1, 1, 100);
+    ASSERT_EQ(archived.insertEvent(chl::LogEvent{1, 50, 1, 1, "late"}), 1);
+    EXPECT_EQ(agent->addArchivedEventsToQueryResponse(held.queryId, held.responseIdentity, {&archived}),
+              chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(*agent), 0u);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent,
+                                                       query,
+                                                       std::make_shared<chl::PlaybackQueryResponse>(query),
+                                                       1),
+              chl::CL_SUCCESS);
+}
+
+TEST_F(ArchiveRequestReply, LateArchiveCompletionLeavesReplacementUntouched)
+{
+    chl::PlaybackQueryId const query{1};
+    auto original = std::make_shared<chl::PlaybackQueryResponse>(query);
+    ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query, original, 1), chl::CL_SUCCESS);
+    chl::ArchiveReadingRequest held(agent.get(), query, "chronicle", "old", 1, 100, original);
+    original.reset();
+    expireWait(*agent, held);
+
+    auto replacement = std::make_shared<chl::PlaybackQueryResponse>(query);
+    replacement->events.emplace_back(75, 1, 1, "hot");
+    ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query, replacement, 1), chl::CL_SUCCESS);
+    chl::ArchiveReadingRequest current(agent.get(), query, "chronicle", "new", 1, 100, replacement);
+    auto const deadline = chl::rpc::RpcDeadline::after(10s);
+
+    chl::StoryChunk late("chronicle", "old", 1, 1, 100);
+    ASSERT_EQ(late.insertEvent(chl::LogEvent{1, 25, 1, 1, "late"}), 1);
+    EXPECT_EQ(
+            agent->addArchivedEventsToQueryResponse(held.queryId, held.responseIdentity, {&late}, chl::CL_ERR_UNKNOWN),
+            chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(agent->takeReady(query), nullptr);
+    EXPECT_TRUE(replacement->complete);
+    ASSERT_EQ(replacement->events.size(), 1u);
+    EXPECT_EQ(replacement->events.front().log_record(), "hot");
+
+    chl::StoryChunk archived("chronicle", "new", 2, 1, 100);
+    ASSERT_EQ(archived.insertEvent(chl::LogEvent{2, 50, 1, 1, "current"}), 1);
+    ASSERT_EQ(agent->addArchivedEventsToQueryResponse(current.queryId, current.responseIdentity, {&archived}),
+              chl::CL_SUCCESS);
+    ASSERT_FALSE(deadline.expired());
+    auto ready = agent->waitReadyOrDiscard(query, deadline);
+    ASSERT_EQ(ready, replacement);
+    EXPECT_TRUE(ready->complete);
+    ASSERT_EQ(ready->events.size(), 2u);
+    EXPECT_EQ(ready->events[0].log_record(), "current");
+    EXPECT_EQ(ready->events[1].log_record(), "hot");
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(*agent), 0u);
+}
+
+TEST_F(ArchiveRequestReplyTail, DeadlineDiscardsResponseBeforeArchiveCompletes)
+{
+    chl::PlaybackQueryId const query{1, {1, 2, 3, 4}};
+    auto const held = holdTail(*agent, query);
+    expireWait(*agent, held);
+
+    chl::StoryChunk late("chronicle", "story", 1, 1, kTailStopPoint);
+    ASSERT_EQ(late.insertEvent(chl::LogEvent{1, 50, 1, 1, "late"}), 1);
+    EXPECT_EQ(agent->addArchivedEventsToQueryResponse(held.queryId,
+                                                      held.responseIdentity,
+                                                      {&late},
+                                                      chl::CL_SUCCESS,
+                                                      kTailStopPoint),
+              chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(*agent), 0u);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashTail(*agent,
+                                                           query,
+                                                           std::make_shared<chl::PlaybackQueryResponse>(query),
+                                                           heldTail()),
+              chl::CL_SUCCESS);
+}
+
+TEST_F(ArchiveRequestReplyTail, LateArchiveCompletionLeavesReplacementUntouched)
+{
+    chl::PlaybackQueryId const query{1, {1, 2, 3, 4}};
+    auto const held = holdTail(*agent, query);
+    expireWait(*agent, held);
+
+    auto const tail = heldTail();
+    auto replacement = std::make_shared<chl::PlaybackQueryResponse>(query);
+    replacement->events.emplace_back(75, 1, 1, "new hot");
+    ASSERT_EQ(chl::QueryResponseAgentTestAccess::stashTail(*agent, query, replacement, tail), chl::CL_SUCCESS);
+
+    chl::StoryChunk late("chronicle", "story", 1, 1, kTailStopPoint);
+    ASSERT_EQ(late.insertEvent(chl::LogEvent{1, 50, 1, 1, "late"}), 1);
+    EXPECT_EQ(agent->addArchivedEventsToQueryResponse(held.queryId,
+                                                      held.responseIdentity,
+                                                      {&late},
+                                                      chl::CL_SUCCESS,
+                                                      kTailStopPoint),
+              chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(agent->takeReady(query), nullptr);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(*agent), 1u);
+    EXPECT_EQ(replacement->next, tail.after);
+    EXPECT_EQ(replacement->frontier, 0u);
+    ASSERT_EQ(replacement->events.size(), 1u);
+    EXPECT_EQ(replacement->events.front().log_record(), "new hot");
 }
 
 // Deleting one QueryResponseAgent leaves the other agents of the same engine

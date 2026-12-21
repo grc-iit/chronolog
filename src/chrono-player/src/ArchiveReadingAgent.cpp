@@ -59,6 +59,7 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
             if(readingRequest->queryResponseAgent != nullptr)
             {
                 readingRequest->queryResponseAgent->addArchivedEventsToQueryResponse(readingRequest->queryId,
+                                                                                     readingRequest->responseIdentity,
                                                                                      std::list<chl::StoryChunk*>(),
                                                                                      chl::CL_ERR_INVALID_ARG);
             }
@@ -118,6 +119,7 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
         // notify the queryResponseAgent that archive read is completed
         // even if no events within the query time range were found
         readingRequest->queryResponseAgent->addArchivedEventsToQueryResponse(readingRequest->queryId,
+                                                                             readingRequest->responseIdentity,
                                                                              listOfChunks,
                                                                              read_status,
                                                                              stop_point);

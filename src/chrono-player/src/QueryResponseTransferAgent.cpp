@@ -3,6 +3,8 @@
 #include <ReplayEventMerge.h>
 #include <TailCut.h>
 #include <private/RpcBulkSerialization.h>
+
+#include <thread>
 namespace chronolog
 {
 int QueryResponseAgent::stashOwnedQueryResponse(PlaybackQueryId const& query,
@@ -31,7 +33,30 @@ std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(PlaybackQue
     queries_.erase(found);
     return response;
 }
+std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::waitReadyOrDiscard(PlaybackQueryId const& query,
+                                                                              rpc::RpcDeadline const& deadline)
+{
+    for(;;)
+    {
+        if(auto response = takeReady(query))
+            return response;
+        if(deadline.expired())
+        {
+            // A response made ready after takeReady is too late to send, so discard it too.
+            discard(query);
+            return {};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+void QueryResponseAgent::discard(PlaybackQueryId const& query)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Only the work that stashed this ID erases it, and the stash rejects duplicates until then.
+    queries_.erase(query);
+}
 int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& query,
+                                                         std::weak_ptr<PlaybackQueryResponse> const& responseIdentity,
                                                          std::list<StoryChunk*> const& chunks,
                                                          int status,
                                                          uint64_t stop_point)
@@ -40,7 +65,11 @@ int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& 
     for(auto* chunk: chunks) chunk->extractEventSeries(archived);
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = queries_.find(query);
-    if(found == queries_.end())
+    // The read belongs to the stored response only if the two pointers share a
+    // control block, which holds when neither orders before the other. A
+    // response stored later under the same key has its own control block.
+    if(found == queries_.end() || responseIdentity.owner_before(found->second.response) ||
+       found->second.response.owner_before(responseIdentity))
         return CL_ERR_UNKNOWN;
     auto& response = *found->second.response;
     if(found->second.tail)

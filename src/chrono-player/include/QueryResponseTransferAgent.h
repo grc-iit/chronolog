@@ -36,6 +36,7 @@ public:
     // uses the owned overload under the whole-query admission below.
     int stashQueryResponseRecord(ClientQueryId const&, PlaybackQueryResponse*, bool) { return CL_ERR_RPC_CAPACITY; }
     int addArchivedEventsToQueryResponse(PlaybackQueryId const&,
+                                         std::weak_ptr<PlaybackQueryResponse> const& responseIdentity,
                                          std::list<StoryChunk*> const&,
                                          int read_status = CL_SUCCESS,
                                          uint64_t stop_point = 0);
@@ -48,6 +49,12 @@ public:
                                                         rpc::BulkPermits::Permit,
                                                         rpc::RpcDeadline const& replay);
     std::shared_ptr<PlaybackQueryResponse> takeReady(PlaybackQueryId const& query);
+    // Waits until the response stashed under `query` is ready and takes it.
+    // At the deadline it erases the record, ready or not, and returns null:
+    // the caller no longer sends it, and a late archive completion finds no
+    // record to change.
+    std::shared_ptr<PlaybackQueryResponse> waitReadyOrDiscard(PlaybackQueryId const& query,
+                                                              rpc::RpcDeadline const& deadline);
 
 private:
     friend class PlaybackService;
@@ -60,6 +67,7 @@ private:
     int stashOwnedTailResponse(PlaybackQueryId const&,
                                std::shared_ptr<PlaybackQueryResponse> const&,
                                TailQueryState const&);
+    void discard(PlaybackQueryId const& query);
     QueryResponseAgent(std::shared_ptr<PlaybackRpcOwner> owner, ServiceId route)
         : owner_(owner)
         , route_(std::move(route))

@@ -275,7 +275,9 @@ int main(int argc, char** argv)
                     if(request)
                     {
                         std::list<chl::StoryChunk*> empty;
-                        request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId, empty);
+                        request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                      request->responseIdentity,
+                                                                                      empty);
                         delete request;
                     }
                     else
