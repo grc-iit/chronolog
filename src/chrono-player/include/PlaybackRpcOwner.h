@@ -53,7 +53,12 @@ public:
                                  // Thallium objects hold references on the MID
                                  // and Margo cleans up only when the last one
                                  // goes: release them after finalization, while
-                                 // Mercury is still there.
+                                 // Mercury is still there. Exposed sources from
+                                 // a bulk send that threw are the same kind of
+                                 // reference: the peer can no longer make
+                                 // progress, and the registration is freed
+                                 // before the engine.
+                                 owner->unsettledSources.release();
                                  owner->provider.reset();
                                  owner->hotFetch = {};
                                  owner->receiveResponse = {};
@@ -247,6 +252,9 @@ public:
     bool entriesIdle() const noexcept { return entries_.load(std::memory_order_acquire) == Closed; }
     std::atomic<bool> retirementReady{false}, cleanupComplete{false};
     std::shared_ptr<thallium::engine> engine;
+    // Destroyed before engine. Prepare() also releases this after
+    // margo_finalize_and_wait and before engine.reset().
+    rpc::ExposedSourceHold unsettledSources;
     thallium::remote_procedure hotFetch, receiveResponse, responseAvailable;
     rpc::BulkPermits hotPermits, queryPermits, responseSources;
     std::timed_mutex admissionMutex;

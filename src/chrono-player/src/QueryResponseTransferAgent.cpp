@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono_monitor.h>
 #include <QueryResponseTransferAgent.h>
 #include <ReplayEventMerge.h>
 #include <TailCut.h>
@@ -120,6 +121,7 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
     reservation.narrowDeadline(attempt);
     try
     {
+        auto const queryId = response ? response->query_id : ClientQueryId{0};
         auto prepare = [response = std::move(response)] { return rpc::serializeBulk(*response); };
         auto route = route_;
         auto work = std::make_shared<rpc::BulkSendWork<uint64_t>>(
@@ -134,6 +136,40 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
                 ServiceId{},
                 std::shared_ptr<rpc::BulkReplyState<uint64_t>>{},
                 std::move(prepare));
+        work->parkOn(
+                [owner, queryId](std::shared_ptr<void> exposed, std::size_t payloadBytes) noexcept -> bool
+                {
+                    auto const kept = owner->unsettledSources.keep(std::move(exposed), payloadBytes);
+                    try
+                    {
+                        if(kept.kept)
+                        {
+                            LOG_WARNING("[PlaybackService] query {} bulk send ended without a response; retaining "
+                                        "exposed source ({} bytes; held {}/{} entries, {}/{} bytes) until shutdown",
+                                        queryId,
+                                        payloadBytes,
+                                        kept.entries,
+                                        kept.maxEntries,
+                                        kept.bytes,
+                                        kept.maxBytes);
+                        }
+                        else
+                        {
+                            LOG_WARNING("[PlaybackService] query {} bulk send ended without a response; "
+                                        "retained-source hold declined {} bytes ({}/{} entries, {}/{} bytes); "
+                                        "quarantining slot and permit",
+                                        queryId,
+                                        payloadBytes,
+                                        kept.entries,
+                                        kept.maxEntries,
+                                        kept.bytes,
+                                        kept.maxBytes);
+                        }
+                    }
+                    catch(...)
+                    {}
+                    return kept.kept;
+                });
         return runtime->invoke<uint64_t>(std::move(reservation), std::move(work));
     }
     catch(...)

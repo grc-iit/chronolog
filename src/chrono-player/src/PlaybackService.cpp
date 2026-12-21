@@ -179,7 +179,18 @@ public:
             sourcePermit_.reset();
             if(result.status == CL_SUCCESS)
                 return {CL_SUCCESS, true, 1};
-            if(!result.reply && result.may_have_dispatched)
+            if(result.reply)
+            {
+                // The child finished. Its answer is the byte count, including
+                // 0 when the reader took nothing. A reply releases this slot
+                // and the query permit. The count is only that reply: 0 stays
+                // 0, and any larger count is 1. A thrown forward has parked
+                // the exposed source on the owner until shutdown (logged at
+                // the park site); a short count already dropped its
+                // registration.
+                return {result.status, true, *result.reply == 0 ? 0 : 1};
+            }
+            if(result.may_have_dispatched)
             {
                 // The child owns the immutable encoded response and source
                 // permit. The coordinator needs no new slot to report expiry.
