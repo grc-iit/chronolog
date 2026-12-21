@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <thread>
 #include <thallium.hpp>
@@ -105,6 +106,12 @@ chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(c
 //////////////////
 
 
+#ifndef NDEBUG
+std::atomic<bool> chronolog::playbackQueryFailNextPrepare{false};
+std::atomic<bool> chronolog::playbackQueryFailNextAckRespond{false};
+std::atomic<bool> chronolog::playbackQueryFailNextArchiveSetup{false};
+#endif
+
 namespace chronolog
 {
 class PlaybackQueryWork final: public rpc::OwnedRpcWork<int>
@@ -147,8 +154,24 @@ public:
             return {CL_ERR_DEADLINE_EXCEEDED, false, 0};
         try
         {
+#ifndef NDEBUG
+            if(playbackQueryFailNextAckRespond.exchange(false, std::memory_order_acq_rel))
+            {
+                // A native post failure releases Mercury's response reference.
+                // The seam skips the post, so release that reference here.
+                HG_Destroy(request_->native_handle());
+                throw std::runtime_error("playback ACK respond failed");
+            }
+#endif
             request_->respond(query_.id); // Exact v3 scalar ACK: query accepted.
             request_.reset();             // Only after a known native answer, on worker.
+#ifndef NDEBUG
+            if(playbackQueryFailNextPrepare.exchange(false, std::memory_order_acq_rel))
+            {
+                response_.reset();
+                return {CL_ERR_RPC_CAPACITY, true, 0};
+            }
+#endif
             auto* agent = tail_ ? service_->prepareTail(receiver_,
                                                         query_,
                                                         story_,
@@ -168,10 +191,19 @@ public:
                                                          operation.deadline(),
                                                          response_);
             if(!agent)
-                return {CL_ERR_RPC_CAPACITY, true, {}};
+            {
+                // prepareQuery stores the response before a failed stash.
+                // The bulk send never started, so drop it and return a local
+                // reply. The runtime then releases this slot, both permits
+                // and the unused child reservation. The client already has
+                // the ACK and waits for a bulk reply until the replay
+                // deadline, as it does today when no bulk arrives.
+                response_.reset();
+                return {CL_ERR_RPC_CAPACITY, true, 0};
+            }
             response_ = agent->waitReadyOrDiscard(query_, operation.deadline());
             if(!response_)
-                return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
+                return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
             auto result = agent->transferOwnedQueryResponse(response_,
                                                             std::move(child_),
                                                             std::move(*sourcePermit_),
@@ -197,13 +229,27 @@ public:
                 response_.reset();
                 return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
             }
-            // No confirmed delivery. Keep prepared events pending rather than
-            // deleting them or claiming partial-success delivery.
-            return {result.status, true, {}};
+            // The child did not dispatch. Return a local reply so the runtime
+            // releases the slot, both permits and the child reservation, and
+            // drop the prepared events. The scalar ACK is already sent.
+            response_.reset();
+            return {result.status, true, 0};
         }
         catch(...)
         {
-            return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
+            // request_->respond throws only after Thallium 0.17, Margo 0.24.4
+            // and Mercury 2.4.1 have finished with the handle. Thallium's
+            // respond calls margo_respond, which returns at once when
+            // HG_Respond fails and otherwise waits until Mercury's respond
+            // callback. HG_Respond serializes the uint32 ACK before the send.
+            // A failed HG_Respond marks the Mercury handle completed. The ACK
+            // fits in the eager buffer, so Mercury does not keep the handle
+            // for a later send. Drop the request and any prepared response,
+            // and return a local reply so the runtime frees the slot and
+            // both permits.
+            request_.reset();
+            response_.reset();
+            return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
         }
     }
 
@@ -448,15 +494,29 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
         return nullptr;
     if(plan.archiveNeeded)
     {
-        auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                               query,
-                                                               chronicle,
-                                                               name,
-                                                               start,
-                                                               plan.archiveEnd,
-                                                               response);
-        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-        request.release();
+        try
+        {
+#ifndef NDEBUG
+            if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
+                throw std::runtime_error("playback archive setup failed");
+#endif
+            auto request = std::make_unique<ArchiveReadingRequest>(agent,
+                                                                   query,
+                                                                   chronicle,
+                                                                   name,
+                                                                   start,
+                                                                   plan.archiveEnd,
+                                                                   response);
+            theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+            request.release();
+        }
+        catch(...)
+        {
+            // The stash succeeded. Drop that record so a later query can
+            // reuse the key, and so the payload is not held until teardown.
+            agent->discard(query);
+            throw;
+        }
     }
     return agent;
 }
@@ -664,15 +724,27 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     response->events = std::move(hot);
     if(agent->stashOwnedTailResponse(query, response, TailQueryState{after, max, coverage.bound}) != CL_SUCCESS)
         return nullptr;
-    auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                           query,
-                                                           chronicle,
-                                                           name,
-                                                           plan.start,
-                                                           plan.end,
-                                                           response,
-                                                           ArchiveReadBound::after(after, max));
-    theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-    request.release();
+    try
+    {
+#ifndef NDEBUG
+        if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
+            throw std::runtime_error("playback archive setup failed");
+#endif
+        auto request = std::make_unique<ArchiveReadingRequest>(agent,
+                                                               query,
+                                                               chronicle,
+                                                               name,
+                                                               plan.start,
+                                                               plan.end,
+                                                               response,
+                                                               ArchiveReadBound::after(after, max));
+        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+        request.release();
+    }
+    catch(...)
+    {
+        agent->discard(query);
+        throw;
+    }
     return agent;
 }

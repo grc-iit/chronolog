@@ -1378,7 +1378,7 @@ protected:
         ensureLogger();
         ensureArgobots();
         chl::RpcTimeoutPolicy policy;
-        policy.replay_ms = 3000;
+        policy.replay_ms = replayMs;
         policy.attempt_ms = 3000;
         policy.transfer_ms = 3000;
         auto player =
@@ -1405,6 +1405,12 @@ protected:
 
     uint32_t ask(tl::engine& reader, chl::ServiceId const& receiver, uint32_t queryId)
     {
+        return askRange(reader, receiver, queryId, 100, 100);
+    }
+
+    uint32_t
+    askRange(tl::engine& reader, chl::ServiceId const& receiver, uint32_t queryId, uint64_t start, uint64_t end)
+    {
         auto rpc = reader.define("story_playback_request");
         auto endpoint = reader.lookup(static_cast<std::string>(owner->engine->self()));
         auto peer = tl::provider_handle(endpoint, kPlayerProvider);
@@ -1414,8 +1420,25 @@ protected:
                                   kStory,
                                   std::string("chron"),
                                   std::string("story"),
-                                  uint64_t{100},
-                                  uint64_t{100});
+                                  start,
+                                  end);
+    }
+
+    chl::ArchiveReadingRequest* waitArchiveRequest(std::chrono::milliseconds budget)
+    {
+        auto const until = std::chrono::steady_clock::now() + budget;
+        while(std::chrono::steady_clock::now() < until)
+        {
+            if(auto* request = data->requests.popReadingRequest())
+                return request;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return data->requests.popReadingRequest();
+    }
+
+    void dropArchiveRequests()
+    {
+        while(auto* request = data->requests.popReadingRequest()) delete request;
     }
 
     bool permitsBack(std::chrono::milliseconds budget) const
@@ -1453,6 +1476,22 @@ protected:
     std::shared_ptr<Data> data;
     std::shared_ptr<chl::rpc::RpcRuntime> runtime;
     std::shared_ptr<chl::PlaybackRpcOwner> owner;
+    uint64_t replayMs = 3000;
+};
+
+// Archive waits use a short replay budget so two timed-out queries finish
+// inside the unit-test timeout. No keeper is registered, so a nonempty range
+// needs an archive read that this fixture never completes unless a test does.
+class PlaybackSlotLeakAfterAck: public PlaybackSlotLeak
+{
+protected:
+    void SetUp() override
+    {
+        replayMs = 200;
+        PlaybackSlotLeak::SetUp();
+    }
+
+    void TearDown() override { dropArchiveRequests(); }
 };
 
 // The reader's engine is up and the lookup succeeds, but it has no
@@ -1812,7 +1851,142 @@ TEST(ExposedSourceHold, EnforcesEntryAndByteCapsAndClosesOnRelease)
         EXPECT_EQ(hold.bytes(), 100u);
     }
 }
+// A nonempty replay with no keeper waits on the archive. When that wait
+// expires the coordinator used to return no reply after the ACK, so two
+// timeouts kept both query permits and both source permits.
+TEST_P(PlaybackSlotLeakAfterAck, ArchiveWaitExpiryLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    EXPECT_EQ(askRange(*reader, receiver, 1, 100, 200), 1u);
+    EXPECT_EQ(askRange(*reader, receiver, 2, 100, 200), 2u);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+}
+
+// Completing the archive read after the replay deadline used to leave the
+// coordinator with no reply, whether the wait discarded the record or a
+// ready payload was taken and the child then failed on the expired deadline.
+TEST_P(PlaybackSlotLeakAfterAck, ArchiveReadyAfterDeadlineLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    auto completeLate = [&](uint32_t queryId)
+    {
+        EXPECT_EQ(askRange(*reader, receiver, queryId, 100, 200), queryId);
+        std::unique_ptr<chl::ArchiveReadingRequest> request(waitArchiveRequest(std::chrono::seconds(1)));
+        ASSERT_NE(request, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(replayMs + 20));
+        int const status = request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                         request->responseIdentity,
+                                                                                         {});
+        EXPECT_TRUE(status == chl::CL_SUCCESS || status == chl::CL_ERR_UNKNOWN);
+    };
+    completeLate(1);
+    completeLate(2);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+}
+
+// prepareQuery returning null after the ACK used to leave the coordinator
+// with no reply. The fault seam exists only when NDEBUG is unset.
+TEST_P(PlaybackSlotLeakAfterAck, PrepareFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the prepare fault seam is omitted from Release builds";
+#else
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    chl::playbackQueryFailNextPrepare.store(true, std::memory_order_release);
+    EXPECT_EQ(ask(*reader, receiver, 1), 1u);
+    chl::playbackQueryFailNextPrepare.store(true, std::memory_order_release);
+    EXPECT_EQ(ask(*reader, receiver, 2), 2u);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+#endif
+}
+
+// The seam skips the ACK and releases Mercury's response reference. The
+// catch must still drop the request and return a local reply.
+TEST_P(PlaybackSlotLeakAfterAck, AckRespondFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the ACK fault seam is omitted from Release builds";
+#else
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    chl::playbackQueryFailNextAckRespond.store(true, std::memory_order_release);
+    EXPECT_THROW(ask(*reader, receiver, 1), tl::timeout);
+    chl::playbackQueryFailNextAckRespond.store(true, std::memory_order_release);
+    EXPECT_THROW(ask(*reader, receiver, 2), tl::timeout);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+#endif
+}
+
+namespace
+{
+class CountingQueryReceiver: public tl::provider<CountingQueryReceiver>
+{
+public:
+    CountingQueryReceiver(tl::engine& engine, uint16_t providerId)
+        : tl::provider<CountingQueryReceiver>(engine, providerId)
+        , engine_(engine)
+    {
+        define("receive_query_response", &CountingQueryReceiver::receive);
+    }
+    void receive(tl::request const& request, tl::bulk& source)
+    {
+        std::vector<char> bytes(source.size());
+        auto target = engine_.expose({{bytes.data(), bytes.size()}}, tl::bulk_mode::write_only);
+        auto const pulled = source.on(request.get_endpoint()) >> target;
+        request.respond(static_cast<uint64_t>(pulled));
+        if(pulled == bytes.size() && pulled > 0)
+            received.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::atomic<int> received{0};
+
+private:
+    tl::engine& engine_;
+};
+
+} // namespace
+
+// A throw after the response is stashed used to leave that record in the
+// agent. A later query with the same id then failed the stash and sent no
+// bulk reply. The seam exists only when NDEBUG is unset.
+TEST_P(PlaybackSlotLeakAfterAck, ArchiveSetupThrowDiscardsStashedResponse)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the archive-setup fault seam is omitted from Release builds";
+#else
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    CountingQueryReceiver reader(*readerEngine, kReceiverProvider);
+    auto const receiver = receiverOf(*readerEngine);
+    chl::playbackQueryFailNextArchiveSetup.store(true, std::memory_order_release);
+    EXPECT_EQ(askRange(*readerEngine, receiver, 1, 100, 200), 1u);
+    EXPECT_TRUE(permitsBack(std::chrono::seconds(2)));
+    EXPECT_EQ(reader.received.load(), 0);
+    EXPECT_EQ(askRange(*readerEngine, receiver, 1, 100, 200), 1u);
+    auto* request = waitArchiveRequest(std::chrono::seconds(1));
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                            request->responseIdentity,
+                                                                            {}),
+              chl::CL_SUCCESS);
+    delete request;
+    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while(reader.received.load() == 0 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(reader.received.load(), 1);
+    expectLaterQueriesAndDrain();
+    readerEngine->finalize();
+#endif
+}
+
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeak, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeakAfterAck, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchShortAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchC6, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetch, ::testing::Values("ofi+sockets", "ofi+tcp"));

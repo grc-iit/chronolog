@@ -6,6 +6,7 @@
 #include <StoryChunk.h>
 #include <list>
 #include <map>
+#include <atomic>
 #include <mutex>
 #include <optional>
 namespace chronolog
@@ -50,9 +51,11 @@ public:
                                                         rpc::RpcDeadline const& replay);
     std::shared_ptr<PlaybackQueryResponse> takeReady(PlaybackQueryId const& query);
     // Waits until the response stashed under `query` is ready and takes it.
-    // At the deadline it erases the record, ready or not, and returns null:
-    // the caller no longer sends it, and a late archive completion finds no
-    // record to change.
+    // Expiry and readiness are checked under the response mutex. At the
+    // deadline it erases the record, ready or not, and returns null: the
+    // caller no longer sends it, and a late archive completion finds no
+    // record to change. A completion for a key that has been reused is
+    // rejected by the stored response identity.
     std::shared_ptr<PlaybackQueryResponse> waitReadyOrDiscard(PlaybackQueryId const& query,
                                                               rpc::RpcDeadline const& deadline);
 
@@ -86,6 +89,9 @@ private:
     ServiceId route_;
     std::mutex mutex_;
     std::map<PlaybackQueryId, Record> queries_;
+#ifndef NDEBUG
+    std::atomic<bool> waitContended_{false};
+#endif
 };
 } // namespace chronolog
 #endif

@@ -39,13 +39,32 @@ std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::waitReadyOrDiscard(Pl
 {
     for(;;)
     {
-        if(auto response = takeReady(query))
-            return response;
-        if(deadline.expired())
+        // Expiry and readiness are observed under the same lock. A result
+        // that became ready after expiry is discarded rather than handed to
+        // a send whose deadline has already passed.
         {
-            // A response made ready after takeReady is too late to send, so discard it too.
-            discard(query);
-            return {};
+#ifndef NDEBUG
+            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            if(!lock)
+            {
+                waitContended_.store(true, std::memory_order_release);
+                lock.lock();
+            }
+#else
+            std::lock_guard<std::mutex> lock(mutex_);
+#endif
+            if(deadline.expired())
+            {
+                queries_.erase(query);
+                return {};
+            }
+            auto found = queries_.find(query);
+            if(found != queries_.end() && found->second.ready)
+            {
+                auto response = std::move(found->second.response);
+                queries_.erase(found);
+                return response;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

@@ -7,6 +7,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <atomic>
 #include <thallium.hpp>
 
 #include <chrono_monitor.h>
@@ -179,6 +180,15 @@ private:
     // Private fault observer; empty in production. It replaces no registration.
     RegistrationObserver registrationObserver_;
 };
+
+#ifndef NDEBUG
+// Debug tests set one of these to force a path that a live RPC cannot reach
+// reliably. Release builds omit them, so production behaviour is unchanged.
+extern std::atomic<bool> playbackQueryFailNextPrepare;
+extern std::atomic<bool> playbackQueryFailNextAckRespond;
+// Throws after a successful stash and before the archive request is queued.
+extern std::atomic<bool> playbackQueryFailNextArchiveSetup;
+#endif
 
 } // namespace chronolog
 
