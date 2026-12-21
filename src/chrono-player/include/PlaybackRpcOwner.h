@@ -250,6 +250,32 @@ public:
     void quiesce() noexcept { entries_.fetch_or(Closed, std::memory_order_acq_rel); }
     bool closing() const noexcept { return (entries_.load(std::memory_order_acquire) & Closed) != 0; }
     bool entriesIdle() const noexcept { return entries_.load(std::memory_order_acquire) == Closed; }
+
+    rpc::RpcDeadline replyMarginDeadline(rpc::RpcDeadline::Clock::time_point start) const
+    {
+        // Each policy value is valid on its own. Adding them separately
+        // saturates the time point even when their sum exceeds the clock range.
+        auto pull = rpc::RpcDeadline::fromStart(start, std::chrono::milliseconds(policy.transfer_ms));
+        return rpc::RpcDeadline::fromStart(pull.expiresAt(), std::chrono::milliseconds(policy.attempt_ms));
+    }
+
+    rpc::PostedRpcDeadline postedReplyDeadline(rpc::RpcDeadline const& limit, uint32_t queryId)
+    {
+        // Each posted call cuts its wait to at most 30 s + 5 s with the
+        // defaults, starting when it observes closing. A query still waiting
+        // on the archive can use its remaining replay time before posting.
+        // For replies already posted, that leaves about 295 s of the shared
+        // 330 s before other stop overhead, including the keepers' 150 s wait.
+        return {limit,
+                [owner = shared_from_this()]() -> std::optional<rpc::RpcDeadline>
+                {
+                    if(owner->closing())
+                        return owner->replyMarginDeadline(rpc::RpcDeadline::Clock::now());
+                    return std::nullopt;
+                },
+                queryId};
+    }
+
     std::atomic<bool> retirementReady{false}, cleanupComplete{false};
     std::shared_ptr<thallium::engine> engine;
     // Destroyed before engine. Prepare() also releases this after

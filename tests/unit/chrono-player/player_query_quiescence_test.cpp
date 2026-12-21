@@ -149,12 +149,10 @@ chronolog::ServiceId serviceOf(thallium::engine& engine, std::string const& prot
     return chronolog::test::loopbackServiceOf(engine, protocol, providerId);
 }
 
-// On ofi+tcp with NA_OFI_OP_RETRY_TIMEOUT (300 ms here, 10 s in ChronoPlayer)
-// > attempt_ms (50 ms here, 5 s in shipped conf), a send to a dead peer times
-// out at attempt_ms in transferOwnedQueryResponse before Mercury aborts the
-// forward with NA_TIMEOUT. The child BulkSendWork must still park the source
-// and log the warning with the query id once, then release its permit and
-// allow Prepare()'s shutdown cleanup to finish cleanly.
+// On ofi+tcp the 300 ms Mercury retry limit ends the post to the closed port.
+// The caller returns at the 50 ms attempt deadline before the worker parks.
+// The child BulkSendWork must still park the source and log the warning with
+// the query id once, then release its permit so Prepare() can finish shutdown.
 TEST(PreparedPlaybackPark, WarnsOnceWithQueryIdAfterAttemptDeadlineExpiresOnTcp)
 {
     chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::warn, "player_park_warn_test");
@@ -217,14 +215,16 @@ TEST(PreparedPlaybackPark, WarnsOnceWithQueryIdAfterAttemptDeadlineExpiresOnTcp)
                                                           std::move(reservation),
                                                           std::move(*permit),
                                                           rpc::RpcDeadline::after(5s));
-    // Caller timed out at attempt_ms (50 ms) while Mercury is still retrying (300 ms).
+    // Caller timed out at attempt_ms (50 ms). The forward bound is the
+    // replay time left plus transfer_ms and attempt_ms, so the waiter can
+    // return before the worker parks and replies.
     EXPECT_EQ(result.status, chronolog::CL_ERR_OUTCOME_UNCONFIRMED);
     EXPECT_TRUE(result.may_have_dispatched);
     EXPECT_FALSE(result.reply.has_value());
 
-    // Wait for Mercury's NA_OFI_OP_RETRY_TIMEOUT to abort the forward, park the
-    // exposed source, log the warning, and release the responseSources permit.
-    auto const until = std::chrono::steady_clock::now() + 3s;
+    // Wait for the posted forward to return, park the exposed source, log
+    // the warning, and release the responseSources permit.
+    auto const until = std::chrono::steady_clock::now() + 12s;
     while(owner->responseSources.used() != 0 && std::chrono::steady_clock::now() < until)
         std::this_thread::sleep_for(5ms);
     std::string const captured = testing::internal::GetCapturedStdout();
@@ -239,7 +239,7 @@ TEST(PreparedPlaybackPark, WarnsOnceWithQueryIdAfterAttemptDeadlineExpiresOnTcp)
     agent.reset();
     owner->quiesce();
     owner->retirementReady = true;
-    EXPECT_EQ(playerRuntime->drain(rpc::RpcDeadline::after(5s)), chronolog::CL_SUCCESS);
+    EXPECT_EQ(playerRuntime->drain(rpc::RpcDeadline::after(15s)), chronolog::CL_SUCCESS);
     EXPECT_TRUE(owner->cleanupComplete.load(std::memory_order_acquire));
     EXPECT_TRUE(owner->unsettledSources.released());
     EXPECT_EQ(owner->unsettledSources.size(), 0u);

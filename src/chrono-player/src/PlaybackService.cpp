@@ -154,17 +154,20 @@ public:
             return {CL_ERR_DEADLINE_EXCEEDED, false, 0};
         try
         {
+            // margo_irespond posts with timeout 0, so Margo arms no timer.
+            // The attempt deadline is enforced after the post, and the call
+            // returns only after Mercury has finished with the handle.
+            auto ackBound = owner_->postedReplyDeadline(ackDeadline_, query_.id);
 #ifndef NDEBUG
             if(playbackQueryFailNextAckRespond.exchange(false, std::memory_order_acq_rel))
             {
-                // A native post failure releases Mercury's response reference.
-                // The seam skips the post, so release that reference here.
-                HG_Destroy(request_->native_handle());
-                throw std::runtime_error("playback ACK respond failed");
+                constexpr auto budget = std::chrono::milliseconds(1);
+                ackBound.limit = rpc::RpcDeadline::fromStart(rpc::RpcDeadline::Clock::now() - budget, budget);
             }
 #endif
-            request_->respond(query_.id); // Exact v3 scalar ACK: query accepted.
-            request_.reset();             // Only after a known native answer, on worker.
+            if(rpc::respondPostedWithin(*request_, query_.id, ackBound) != HG_SUCCESS)
+                throw std::runtime_error("playback ACK respond failed");
+            request_.reset(); // Only after a known native answer, on worker.
 #ifndef NDEBUG
             if(playbackQueryFailNextPrepare.exchange(false, std::memory_order_acq_rel))
             {
@@ -216,9 +219,9 @@ public:
                 // The child finished. Its answer is the byte count, including
                 // 0 when the reader took nothing. A reply releases this slot
                 // and the query permit. The count is only that reply: 0 stays
-                // 0, and any larger count is 1. A thrown forward has parked
-                // the exposed source on the owner until shutdown (logged at
-                // the park site); a short count already dropped its
+                // 0, and any larger count is 1. A thrown or timed-out forward
+                // has parked the exposed source on the owner until shutdown
+                // (logged at the park site); a short count already dropped its
                 // registration.
                 return {result.status, true, *result.reply == 0 ? 0 : 1};
             }
@@ -237,16 +240,11 @@ public:
         }
         catch(...)
         {
-            // request_->respond throws only after Thallium 0.17, Margo 0.24.4
-            // and Mercury 2.4.1 have finished with the handle. Thallium's
-            // respond calls margo_respond, which returns at once when
-            // HG_Respond fails and otherwise waits until Mercury's respond
-            // callback. HG_Respond serializes the uint32 ACK before the send.
-            // A failed HG_Respond marks the Mercury handle completed. The ACK
-            // fits in the eager buffer, so Mercury does not keep the handle
-            // for a later send. Drop the request and any prepared response,
-            // and return a local reply so the runtime frees the slot and
-            // both permits.
+            // respondPostedWithin returns only after Mercury has finished
+            // with the handle, including when the attempt deadline cancelled
+            // it. A failed post or a cancelled respond leaves the slot and
+            // both permits to this local reply. Drop the request and any
+            // prepared response.
             request_.reset();
             response_.reset();
             return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};

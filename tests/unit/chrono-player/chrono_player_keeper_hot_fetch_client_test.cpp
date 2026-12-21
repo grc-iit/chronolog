@@ -1497,12 +1497,11 @@ TEST_P(PlaybackSlotLeak, MissingResponseRpcLeavesLaterQueriesAdmittedAndDrainPro
 // na_ofi.c na_ofi_msg_send fi_senddata returns -2, and mercury_core.c
 // hg_core_forward_na reports NA_NOENTRY. That is not HG_NOENTRY. The
 // registration stays on the owner, and the slot and the permit come back.
-// ofi+tcp's forward to a closed port does not return within this budget, so
-// that in-flight call stays quarantined, which is the case this still keeps.
+// ofi+tcp's forward to a closed port returns at the forward bound, the
+// replay time left plus transfer_ms and attempt_ms (about 9 s here), so
+// this case waits for that bound before checking later queries and drain.
 TEST_P(PlaybackSlotLeak, ClosedReceiverBulkSendLeavesLaterQueriesAdmittedAndDrainPrompt)
 {
-    if(std::string(protocol()) == "ofi+tcp")
-        GTEST_SKIP() << "ofi+tcp does not fail this forward within the test budget";
     auto closed = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     auto const receiver = receiverOf(*closed);
     closed->finalize();
@@ -1510,6 +1509,11 @@ TEST_P(PlaybackSlotLeak, ClosedReceiverBulkSendLeavesLaterQueriesAdmittedAndDrai
     auto client = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     EXPECT_EQ(ask(*client, receiver, 1), 1u);
     EXPECT_EQ(ask(*client, receiver, 2), 2u);
+    if(std::string(protocol()) == "ofi+tcp")
+    {
+        EXPECT_TRUE(permitsBack(std::chrono::seconds(12))) << "query_permits=" << owner->queryPermits.used()
+                                                           << " source_permits=" << owner->responseSources.used();
+    }
     expectLaterQueriesAndDrain();
     EXPECT_EQ(owner->unsettledSources.size(), 2u);
     EXPECT_GT(owner->unsettledSources.bytes(), 0u);
@@ -1888,8 +1892,9 @@ TEST_P(PlaybackSlotLeakAfterAck, PrepareFailureLeavesLaterQueriesAdmittedAndDrai
 #endif
 }
 
-// The seam skips the ACK and releases Mercury's response reference. The
-// catch must still drop the request and return a local reply.
+// The seam expires the ACK deadline. respondPostedWithin releases Mercury's
+// response reference before the catch drops the request and returns a local
+// reply.
 TEST_P(PlaybackSlotLeakAfterAck, AckRespondFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
 {
 #ifdef NDEBUG
@@ -1932,6 +1937,37 @@ private:
     tl::engine& engine_;
 };
 
+class DelayedQueryReceiver: public tl::provider<DelayedQueryReceiver>
+{
+public:
+    DelayedQueryReceiver(tl::engine& engine, uint16_t providerId, std::chrono::milliseconds delay)
+        : tl::provider<DelayedQueryReceiver>(engine, providerId)
+        , engine_(engine)
+        , delay_(delay)
+    {
+        define("receive_query_response", &DelayedQueryReceiver::receive);
+    }
+    void receive(tl::request const& request, tl::bulk& source)
+    {
+        auto const entered = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(delay_);
+        std::vector<char> bytes(source.size());
+        auto target = engine_.expose({{bytes.data(), bytes.size()}}, tl::bulk_mode::write_only);
+        auto const pulled = source.on(request.get_endpoint()) >> target;
+        auto const answering = std::chrono::steady_clock::now();
+        request.respond(static_cast<uint64_t>(pulled));
+        if(pulled == bytes.size() && pulled > 0)
+            bytesPulled.store(pulled);
+        answerAfterMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(answering - entered).count());
+    }
+
+    std::atomic<std::size_t> bytesPulled{0};
+    std::atomic<std::chrono::milliseconds::rep> answerAfterMs{-1};
+
+private:
+    tl::engine& engine_;
+    std::chrono::milliseconds delay_;
+};
 } // namespace
 
 // A throw after the response is stashed used to leave that record in the
@@ -1967,8 +2003,77 @@ TEST_P(PlaybackSlotLeakAfterAck, ArchiveSetupThrowDiscardsStashedResponse)
 #endif
 }
 
+// A live reader that answers after attempt_ms must finish the forward: the
+// source is not parked and the permit comes back. attempt_ms is shortened
+// so the answer lands after the invoke waiter and before the forward bound.
+class PlaybackLiveReaderAfterAttempt: public PlaybackSlotLeak
+{
+protected:
+    virtual uint64_t transferBudgetMs() const { return 3000; }
+    void SetUp() override
+    {
+        ensureLogger();
+        ensureArgobots();
+        replayMs = 3000;
+        chl::RpcTimeoutPolicy policy;
+        policy.replay_ms = replayMs;
+        policy.attempt_ms = 200;
+        policy.transfer_ms = transferBudgetMs();
+        ASSERT_EQ(chl::validateRpcTimeoutPolicy(policy), chl::CL_SUCCESS);
+        auto player =
+                std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+        runtime = std::make_shared<chl::rpc::RpcRuntime>(6);
+        owner = std::make_shared<chl::PlaybackRpcOwner>(std::move(player), policy);
+        owner->runtime = runtime;
+        owner->initializeProcedure();
+        data = std::make_shared<Data>();
+        owner->dependencies = data;
+        ASSERT_NE(chl::PlaybackService::CreatePlaybackService(owner, kPlayerProvider, data->store, data->requests),
+                  nullptr);
+    }
+};
+
+class PlaybackMaxTransferBudget: public PlaybackLiveReaderAfterAttempt
+{
+    uint64_t transferBudgetMs() const override
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(chl::rpc::RpcDeadline::Clock::duration::max())
+                .count();
+    }
+};
+
+TEST_P(PlaybackMaxTransferBudget, DeliversBulkReplyAfterAck)
+{
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    CountingQueryReceiver reader(*readerEngine, kReceiverProvider);
+    EXPECT_EQ(ask(*readerEngine, receiverOf(*readerEngine), 1), 1u);
+    EXPECT_TRUE(permitsBack(std::chrono::seconds(4)));
+    readerEngine->finalize();
+    EXPECT_EQ(reader.received.load(), 1);
+}
+
+TEST_P(PlaybackLiveReaderAfterAttempt, AnswerAfterAttemptParksNothingAndReturnsPermit)
+{
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    DelayedQueryReceiver reader(*readerEngine, kReceiverProvider, std::chrono::milliseconds(600));
+    auto const receiver = receiverOf(*readerEngine);
+    EXPECT_EQ(ask(*readerEngine, receiver, 1), 1u);
+    EXPECT_TRUE(permitsBack(std::chrono::seconds(4)))
+            << "query_permits=" << owner->queryPermits.used() << " source_permits=" << owner->responseSources.used();
+    EXPECT_EQ(owner->unsettledSources.size(), 0u);
+    EXPECT_EQ(owner->unsettledSources.bytes(), 0u);
+    readerEngine->finalize();
+    EXPECT_GT(reader.bytesPulled.load(), 0u);
+    // Handler entry is after the player set the attempt deadline.
+    EXPECT_GT(reader.answerAfterMs.load(), static_cast<std::chrono::milliseconds::rep>(owner->policy.attempt_ms));
+}
+
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeak, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeakAfterAck, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackLiveReaderAfterAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackMaxTransferBudget, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchShortAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchC6, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetch, ::testing::Values("ofi+sockets", "ofi+tcp"));

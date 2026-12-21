@@ -493,8 +493,9 @@ The tail has the limits of a range read, as a tail sees them:
   `CL_ERR_FRONTIER_UNAVAILABLE` (-31) when that keeper answers the fetch. When it does not answer
   in time, the player sees `no_answer`, and the call can be a successful stall instead.
 - A client killed while a `TailStory` or `ReplayStory` call is in flight can keep the player from
-  answering other clients' queries until that dead query's deadline passes (`replay_ms`, 180 s with
-  the template). Those calls can return `CL_ERR_QUERY_TIMED_OUT`.
+  answering other clients' queries for up to `replay_ms` + `transfer_ms` + `attempt_ms` (215 s with
+  the template). The cutoff can be shorter once a posted reply observes the player closing. Other
+  calls can return `CL_ERR_QUERY_TIMED_OUT`.
 - A tail behind the keepers' hot range reads the archive at about one call, of up to `max_events`
   events, per second. The player's archive reader checks its queue once a second when it is idle,
   and each tail call that needs the archive waits for it.

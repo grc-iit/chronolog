@@ -1,6 +1,7 @@
 #ifndef CHRONOLOG_RPC_BULK_LIFETIME_H
 #define CHRONOLOG_RPC_BULK_LIFETIME_H
 #include <RpcDeadline.h>
+#include <private/RpcPostedCall.h>
 #include <thallium.hpp>
 #include <algorithm>
 #include <array>
@@ -37,6 +38,31 @@ respondWithin(thallium::request const& request, Reply const& reply, std::chrono:
     thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
     { return thallium::proc_object_encode(proc, args, mid, context); };
     return margo_respond_timed(handle, &encode, timeout.count());
+}
+
+// Posts the response with margo_irespond, which uses timeout 0, so Margo arms
+// no timer. waitPostedRpc applies the deadline after the post and keeps the
+// caller waiting until Mercury has finished with the handle.
+template <class Reply>
+hg_return_t respondPostedWithin(thallium::request const& request, Reply const& reply, PostedRpcDeadline const& bound)
+{
+    hg_handle_t handle = request.native_handle();
+    if(bound.limit.expired())
+    {
+        // There will be no post or completion to release the response reference.
+        HG_Destroy(handle);
+        return HG_TIMEOUT;
+    }
+    margo_instance_id mid = margo_hg_handle_get_instance(handle);
+    auto args = std::make_tuple(std::cref(reply));
+    std::tuple<> context;
+    thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
+    { return thallium::proc_object_encode(proc, args, mid, context); };
+    margo_request posted = nullptr;
+    hg_return_t rc = margo_irespond(handle, &encode, &posted);
+    if(rc != HG_SUCCESS)
+        return rc;
+    return waitPostedRpc(posted, handle, bound);
 }
 
 // As respondWithin, in whole milliseconds; 0 means no limit.
