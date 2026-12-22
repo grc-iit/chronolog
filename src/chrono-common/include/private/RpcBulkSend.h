@@ -7,8 +7,13 @@
 #include <thallium/serialization/stl/string.hpp>
 #include <private/RpcCallState.h>
 #include <private/RpcBulkLifetime.h>
+#include <chrono>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 namespace chronolog::rpc
 {
 // The bytes a bulk send exposes: owned by this send, or shared read-only with
@@ -41,9 +46,23 @@ struct BulkReplyState
     int status = CL_ERR_OUTCOME_UNCONFIRMED;
     Reply reply{};
 };
-// One attempt. Untimed native receipt forwarding is intentional: only its
-// decoded reply can establish that the peer will never access the source again.
-// The runtime's independent waiter expires; this native continuation does not.
+// One attempt. A send with no retain function stays untimed: the runtime's
+// waiter can expire while this continuation is still inside the forward, and
+// that in-flight call keeps its slot. A send that can park (retain is set)
+// posts with margo_provider_iforward and cancels with HG_Cancel after its
+// forward deadline, then waits until Mercury has finished with the handle.
+// A decoded reply means the peer finished with the source before it
+// responded. A forward that returns by throwing or by cancellation has
+// finished this call, but a transport error does not prove a live peer will
+// not read the source: when retain accepts the exposed source, the
+// registration and the bytes move to the owner and the reply only returns
+// the slot and the permit. Without retain, or if retain declines or throws,
+// the work keeps ownership and stays quarantined with the source. The
+// player's hold parks past its 64-source and 64 MiB thresholds and only logs
+// an error there. It declines only when it cannot allocate a record or has
+// been released: then the slot and the permit stay quarantined for the life
+// of the player, because freeing the registration does not wait for a read
+// the provider has already queued.
 template <class Reply>
 class BulkSendWork final: public OwnedRpcWork<Reply>
 {
@@ -73,6 +92,24 @@ public:
         , afterKnown_(std::move(afterKnown))
         , checksum_(checksum)
     {}
+    // Playback only. A thrown or timed-out forward attempts to park the
+    // registration and the bytes here; if retain returns true, the reply
+    // releases the slot and the permit. If retain declines or throws (or
+    // allocation fails), ownership stays on this work and it is quarantined
+    // with its permit. A chunk send leaves this empty and stays quarantined.
+    // Cannot be paired with BulkReplyState, which tracks known remote
+    // outcomes for deduplication. Set the posted forward deadline first.
+    void parkOn(std::function<bool(std::shared_ptr<void>, std::size_t)> retain)
+    {
+        if(retain && state_)
+            throw std::logic_error("BulkSendWork::parkOn cannot be used with BulkReplyState");
+        if(retain && !forwardBound_)
+            throw std::logic_error("BulkSendWork::parkOn requires a forward deadline");
+        retain_ = std::move(retain);
+    }
+    // Playback only. The invoke waiter keeps the reservation deadline. This
+    // bound is the one the posted forward waits for before HG_Cancel.
+    void boundForwardUntil(PostedRpcDeadline deadline) { forwardBound_ = std::move(deadline); }
     ~BulkSendWork() override
     {
         // Reserved submission can expire without run(). Cleanup is worker-
@@ -113,6 +150,8 @@ public:
             Reply reply;
             if constexpr(std::is_same_v<Reply, ChunkReceipt>)
                 reply = call_.callable()(*bulk_, reporter_, checksum_);
+            else if(retain_)
+                reply = call_.forwardBulkUntil(engine_, remote_.id(), *bulk_, *forwardBound_);
             else
                 reply = call_.callable()(*bulk_);
             // Every peer branch replying here must finish all source access
@@ -145,6 +184,84 @@ public:
         {
             if(!dispatched_)
                 return knownFailure(CL_ERR_UNKNOWN);
+            // callable() throws only after the Margo forward has returned.
+            // An untimed send uses margo_provider_forward. A send that can
+            // park posts with margo_provider_iforward and returns only after
+            // HG_Cancel, when needed, and margo_wait have finished with the
+            // handle. Mercury then holds no reference to this handle. That
+            // does not cover the registration: a transport error or a timeout
+            // with no response leaves a live peer free to reconnect and read,
+            // and fi_close of the memory region does not wait for a read the
+            // provider has already queued. A playback send attempts to park the
+            // registration and the bytes on the owner, then replies so this
+            // slot and its permit are released. The owner drops them after
+            // margo_finalize_and_wait, while Mercury is still there,
+            // deregistering the bulk handle before freeing the bytes. If
+            // parking fails, ownership stays on this work and it is
+            // quarantined with its permit.
+            // clearKnown() is not called. A chunk send passes no retain
+            // function: it returns no reply, so this work and the source stay
+            // quarantined and the chunk is not sent again.
+            if(retain_)
+            {
+                struct Exposed
+                {
+                    // Deregister the Mercury bulk handle before freeing the
+                    // backing bytes; both declaration order and the destructor
+                    // enforce this.
+                    BulkPayload bytes;
+                    std::optional<thallium::bulk> registration;
+
+                    ~Exposed() noexcept
+                    {
+                        registration.reset();
+                        bytes.reset();
+                    }
+                };
+                static_assert(std::is_nothrow_move_assignable_v<BulkPayload>);
+                static_assert(std::is_nothrow_move_constructible_v<thallium::bulk>);
+                std::size_t const payloadBytes = payload_.size();
+                std::shared_ptr<Exposed> exposed;
+                try
+                {
+                    exposed = std::make_shared<Exposed>();
+                }
+                catch(...)
+                {
+                    return {CL_ERR_OUTCOME_UNCONFIRMED, true, std::nullopt};
+                }
+                exposed->bytes = std::move(payload_);
+                if(bulk_)
+                {
+                    exposed->registration.emplace(std::move(*bulk_));
+                    bulk_.reset();
+                }
+                bool parked = false;
+                try
+                {
+                    parked = retain_(exposed, payloadBytes);
+                }
+                catch(...)
+                {
+                    parked = false;
+                }
+                if(parked)
+                    return {CL_ERR_OUTCOME_UNCONFIRMED, true, Reply{}};
+                // Parking was declined or threw. Restore
+                // ownership before exposed is destroyed so neither the
+                // registration nor the bytes are freed; RpcRuntime quarantines
+                // this work and its permit.
+                if(exposed.use_count() == 1)
+                {
+                    payload_ = std::move(exposed->bytes);
+                    if(exposed->registration)
+                    {
+                        bulk_.emplace(std::move(*exposed->registration));
+                        exposed->registration.reset();
+                    }
+                }
+                return {CL_ERR_OUTCOME_UNCONFIRMED, true, std::nullopt};
+            }
             return {CL_ERR_OUTCOME_UNCONFIRMED, true, std::nullopt};
         }
     }
@@ -173,6 +290,8 @@ private:
     std::function<void()> afterKnown_;
     // A chunk send carries the CRC-32C of payload_ for the receiver to check.
     uint32_t checksum_ = 0;
+    std::function<bool(std::shared_ptr<void>, std::size_t)> retain_;
+    std::optional<PostedRpcDeadline> forwardBound_;
     bool dispatched_ = false;
     RpcCallState call_;
     std::optional<thallium::bulk> bulk_;

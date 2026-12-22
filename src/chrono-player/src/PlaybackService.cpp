@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <thread>
 #include <thallium.hpp>
@@ -14,6 +15,7 @@
 #include <QueryResponseTransferAgent.h>
 #include <ReplayCoverage.h>
 #include <TailCut.h>
+#include <private/PlaybackSubmitAck.h>
 
 namespace tl = thallium;
 namespace chl = chronolog;
@@ -104,8 +106,43 @@ chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(c
 //////////////////
 
 
+#ifndef NDEBUG
+std::atomic<bool> chronolog::playbackQueryFailNextPrepare{false};
+std::atomic<bool> chronolog::playbackQueryFailNextAckRespond{false};
+std::atomic<bool> chronolog::playbackQueryFailNextArchiveSetup{false};
+#endif
+
 namespace chronolog
 {
+void PlaybackService::queueArchiveRead(QueryResponseAgent& agent,
+                                       PlaybackQueryId const& query,
+                                       ChronicleName const& chronicle,
+                                       StoryName const& name,
+                                       chrono_time start,
+                                       chrono_time end,
+                                       std::shared_ptr<PlaybackQueryResponse> const& response,
+                                       TailQueryState const* tail)
+{
+    try
+    {
+#ifndef NDEBUG
+        if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
+            throw std::runtime_error("playback archive setup failed");
+#endif
+        auto request = std::make_unique<ArchiveReadingRequest>(&agent, query, chronicle, name, start, end, response);
+        if(tail)
+            request->bound.emplace(ArchiveReadBound::after(tail->after, tail->max_events));
+        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+        request.release();
+    }
+    catch(...)
+    {
+        // Remove the stash so a later query can reuse its key.
+        agent.discard(query);
+        throw;
+    }
+}
+
 class PlaybackQueryWork final: public rpc::OwnedRpcWork<int>
 {
 public:
@@ -146,8 +183,27 @@ public:
             return {CL_ERR_DEADLINE_EXCEEDED, false, 0};
         try
         {
-            request_->respond(query_.id); // Exact v3 scalar ACK: query accepted.
-            request_.reset();             // Only after a known native answer, on worker.
+            // margo_irespond posts with timeout 0, so Margo arms no timer.
+            // The attempt deadline is enforced after the post, and the call
+            // returns only after Mercury has finished with the handle.
+            auto ackBound = owner_->postedReplyDeadline(ackDeadline_, query_.id);
+#ifndef NDEBUG
+            if(playbackQueryFailNextAckRespond.exchange(false, std::memory_order_acq_rel))
+            {
+                constexpr auto budget = std::chrono::milliseconds(1);
+                ackBound.limit = rpc::RpcDeadline::fromStart(rpc::RpcDeadline::Clock::now() - budget, budget);
+            }
+#endif
+            if(rpc::respondPostedWithin(*request_, query_.id, ackBound) != HG_SUCCESS)
+                throw std::runtime_error("playback ACK respond failed");
+            request_.reset(); // Only after a known native answer, on worker.
+#ifndef NDEBUG
+            if(playbackQueryFailNextPrepare.exchange(false, std::memory_order_acq_rel))
+            {
+                response_.reset();
+                return {CL_ERR_RPC_CAPACITY, true, 0};
+            }
+#endif
             auto* agent = tail_ ? service_->prepareTail(receiver_,
                                                         query_,
                                                         story_,
@@ -167,13 +223,19 @@ public:
                                                          operation.deadline(),
                                                          response_);
             if(!agent)
-                return {CL_ERR_RPC_CAPACITY, true, {}};
-            while(!agent->takeReady(query_))
             {
-                if(operation.deadline().expired())
-                    return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                // prepareQuery stores the response before a failed stash.
+                // The bulk send never started, so drop it and return a local
+                // reply. The runtime then releases this slot, both permits
+                // and the unused child reservation. The client already has
+                // the ACK and waits for a bulk reply until the replay
+                // deadline, as it does today when no bulk arrives.
+                response_.reset();
+                return {CL_ERR_RPC_CAPACITY, true, 0};
             }
+            response_ = agent->waitReadyOrDiscard(query_, operation.deadline());
+            if(!response_)
+                return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
             auto result = agent->transferOwnedQueryResponse(response_,
                                                             std::move(child_),
                                                             std::move(*sourcePermit_),
@@ -181,20 +243,40 @@ public:
             sourcePermit_.reset();
             if(result.status == CL_SUCCESS)
                 return {CL_SUCCESS, true, 1};
-            if(!result.reply && result.may_have_dispatched)
+            if(result.reply)
+            {
+                // The child finished. Its answer is the byte count, including
+                // 0 when the reader took nothing. A reply releases this slot
+                // and the query permit. The count is only that reply: 0 stays
+                // 0, and any larger count is 1. A thrown or timed-out forward
+                // has parked the exposed source on the owner until shutdown
+                // (logged at the park site); a short count already dropped its
+                // registration.
+                return {result.status, true, *result.reply == 0 ? 0 : 1};
+            }
+            if(result.may_have_dispatched)
             {
                 // The child owns the immutable encoded response and source
                 // permit. The coordinator needs no new slot to report expiry.
                 response_.reset();
                 return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
             }
-            // No confirmed delivery. Keep prepared events pending rather than
-            // deleting them or claiming partial-success delivery.
-            return {result.status, true, {}};
+            // The child did not dispatch. Return a local reply so the runtime
+            // releases the slot, both permits and the child reservation, and
+            // drop the prepared events. The scalar ACK is already sent.
+            response_.reset();
+            return {result.status, true, 0};
         }
         catch(...)
         {
-            return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
+            // respondPostedWithin returns only after Mercury has finished
+            // with the handle, including when the attempt deadline cancelled
+            // it. A failed post or a cancelled respond leaves the slot and
+            // both permits to this local reply. Drop the request and any
+            // prepared response.
+            request_.reset();
+            response_.reset();
+            return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
         }
     }
 
@@ -266,6 +348,28 @@ void chronolog::PlaybackService::playback_service_available(tl::request const& r
     catch(...)
     {}
 }
+namespace
+{
+// Answers a query the player will not run, so that its client does not wait out
+// the replay deadline. The client may be gone, so the answer is given up at
+// attempt, the deadline for admitting and answering the request. Margo may
+// still wait for Mercury to settle a cancelled send after that.
+void refuseQuery(tl::request const& request, uint32_t answer, chronolog::rpc::RpcDeadline const& attempt) noexcept
+{
+    auto left = std::chrono::duration<double, std::milli>(attempt.remaining());
+    // No time left: the attempt is over, so send nothing. The client then
+    // waits out its replay deadline, as for a lost answer.
+    if(left.count() <= 0)
+        return;
+    try
+    {
+        chronolog::rpc::respondWithin(request, answer, left);
+    }
+    catch(...)
+    {}
+}
+} // namespace
+
 void chronolog::PlaybackService::story_playback_request(tl::request const& request,
                                                         ServiceId const& receiver,
                                                         PlaybackQueryId const& query,
@@ -311,16 +415,25 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
     auto started = rpc::RpcDeadline::Clock::now();
     auto owner = owner_.lock();
     auto entry = owner ? owner->enter() : std::optional<PlaybackRpcOwner::Entry>{};
+    auto attempt = rpc::RpcDeadline::fromStart(
+            started,
+            std::chrono::milliseconds(owner ? owner->policy.attempt_ms : RpcTimeoutPolicy{}.attempt_ms));
     if(!entry)
+    {
+        refuseQuery(request, kPlaybackNotServing, attempt);
         return;
+    }
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(owner->policy.replay_ms));
-    auto admission = owner->reserveQuery(deadline);
-    if(!admission)
-        return;
+    auto admission = owner->reserveQuery(deadline, attempt);
     auto runtime = owner->runtime.lock();
-    if(!runtime)
+    if(!admission || !runtime)
+    {
+        // Closing, or else the admission lock, a query permit, a
+        // response-source permit or a runtime slot was not free in time.
+        admission.reset();
+        refuseQuery(request, !runtime || owner->closing() ? kPlaybackNotServing : kPlaybackAtCapacity, attempt);
         return;
-    auto ackDeadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(owner->policy.attempt_ms));
+    }
     try
     {
         auto work = std::make_shared<PlaybackQueryWork>(owner,
@@ -336,12 +449,22 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
                                                         name,
                                                         start,
                                                         end,
-                                                        ackDeadline,
+                                                        attempt,
                                                         std::move(tail));
-        runtime->submit<int>(std::move(admission->coordinator), std::move(work)).releaseToRuntime();
+        auto pending = runtime->submit<int>(std::move(admission->coordinator), std::move(work));
+        if(pending.queued())
+        {
+            pending.releaseToRuntime();
+            return;
+        }
     }
     catch(...)
     {}
+    // No job was queued, so nothing else will answer. Give back what admission
+    // still holds before the send; work already handed to the runtime is
+    // cleaned up by its worker.
+    admission.reset();
+    refuseQuery(request, kPlaybackAtCapacity, attempt);
 }
 chronolog::QueryResponseAgent*
 chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
@@ -397,11 +520,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
         return nullptr;
     if(plan.archiveNeeded)
-    {
-        auto request = std::make_unique<ArchiveReadingRequest>(agent, query, chronicle, name, start, plan.archiveEnd);
-        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-        request.release();
-    }
+        queueArchiveRead(*agent, query, chronicle, name, start, plan.archiveEnd, response);
     return agent;
 }
 
@@ -448,6 +567,9 @@ chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> con
         size_t const want = std::min<size_t>(2, keepers.size() - next);
         std::vector<rpc::RpcReservation> reserved;
         std::vector<rpc::BulkPermits::Permit> hotPermits;
+        // Allocated here, not under the admission lock.
+        reserved.reserve(want);
+        hotPermits.reserve(want);
         while(reserved.size() < want && !hotDeadline.expired())
         {
             {
@@ -603,16 +725,9 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     // The archive part is read asynchronously; the reading agent hands its
     // events and stop point to the agent, which makes the cut (TailCut.h).
     response->events = std::move(hot);
-    if(agent->stashOwnedTailResponse(query, response, TailQueryState{after, max, coverage.bound}) != CL_SUCCESS)
+    TailQueryState const tail{after, max, coverage.bound};
+    if(agent->stashOwnedTailResponse(query, response, tail) != CL_SUCCESS)
         return nullptr;
-    auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                           query,
-                                                           chronicle,
-                                                           name,
-                                                           plan.start,
-                                                           plan.end,
-                                                           ArchiveReadBound::after(after, max));
-    theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-    request.release();
+    queueArchiveRead(*agent, query, chronicle, name, plan.start, plan.end, response, &tail);
     return agent;
 }

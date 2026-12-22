@@ -10,7 +10,9 @@
 #include <mutex>
 #include <RpcPolicy.h>
 #include <thallium.hpp>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 namespace chronolog
@@ -21,16 +23,20 @@ namespace chronolog
 class PlaybackRpcOwner: public std::enable_shared_from_this<PlaybackRpcOwner>
 {
 public:
-    PlaybackRpcOwner(std::unique_ptr<thallium::engine> native, RpcTimeoutPolicy policy)
+    PlaybackRpcOwner(std::unique_ptr<thallium::engine> native,
+                     RpcTimeoutPolicy policy,
+                     rpc::ExposedSourceHold::Thresholds thresholds = {})
         : engine(std::move(native))
+        , unsettledSources(thresholds)
         , policy(policy)
         , registrations_(std::make_unique<rpc::RpcProviderRegistration>(*engine))
     {}
     static std::shared_ptr<PlaybackRpcOwner> Prepare(std::shared_ptr<rpc::RpcRuntime> const& runtime,
                                                      RpcTimeoutPolicy const& policy,
-                                                     std::unique_ptr<rpc::NativeMidRuntime> native)
+                                                     std::unique_ptr<rpc::NativeMidRuntime> native,
+                                                     rpc::ExposedSourceHold::Thresholds thresholds = {})
     {
-        auto owner = std::shared_ptr<PlaybackRpcOwner>(new PlaybackRpcOwner(policy));
+        auto owner = std::shared_ptr<PlaybackRpcOwner>(new PlaybackRpcOwner(policy, thresholds));
         owner->native_ = std::move(native);
         owner->runtime = runtime;
         runtime->retainOwner(owner,
@@ -51,7 +57,12 @@ public:
                                  // Thallium objects hold references on the MID
                                  // and Margo cleans up only when the last one
                                  // goes: release them after finalization, while
-                                 // Mercury is still there.
+                                 // Mercury is still there. Exposed sources from
+                                 // a bulk send that threw are the same kind of
+                                 // reference: the peer can no longer make
+                                 // progress, and the registration is freed
+                                 // before the engine.
+                                 owner->unsettledSources.release();
                                  owner->provider.reset();
                                  owner->hotFetch = {};
                                  owner->receiveResponse = {};
@@ -130,13 +141,34 @@ public:
         rpc::RpcReservation coordinator, response;
         rpc::BulkPermits::Permit queryPermit, sourcePermit;
     };
-    std::optional<QueryAdmission> reserveQuery(rpc::RpcDeadline const& deadline)
+    // The longest admission waits for admissionMutex. Its holders are this
+    // function and the hot fetch waves in PlaybackService::prepareQuery. Under
+    // the lock they take permits (atomic counts) and runtime slots; reserve()
+    // spins for at most a few microseconds on a full runtime and may destroy
+    // finished jobs whose callers are done, which runs no native cleanup. They
+    // also move or drop permits and reservations (dropping a reservation only
+    // queues its cleanup). None of them blocks, sleeps, allocates or yields
+    // under the lock; quiesceQueries takes it and lets it go at once. A longer
+    // wait means the holder is not running, and a refusal the client can retry
+    // serves it better than an answer after its attempt expired.
+    static constexpr std::chrono::milliseconds AdmissionLockWait{10};
+    // Gives up admission at admitBy. It waits for the admission lock at most
+    // AdmissionLockWait or a quarter of the time left before admitBy, so that
+    // most of the attempt is left for the answer; when that quarter is under
+    // 1 ms it only tries the lock once. The reserved work keeps deadline.
+    std::optional<QueryAdmission> reserveQuery(rpc::RpcDeadline const& deadline, rpc::RpcDeadline const& admitBy)
     {
         auto sharedRuntime = runtime.lock();
         if(!sharedRuntime || closing())
             return std::nullopt;
         std::unique_lock<std::timed_mutex> lock(admissionMutex, std::defer_lock);
-        if(!lock.try_lock_until(deadline.expiresAt()) || deadline.expired() || closing())
+        // One absolute cutoff, from the same clock reading as the budget, so
+        // that a pause before the wait does not lengthen it.
+        auto now = rpc::RpcDeadline::Clock::now();
+        auto left = admitBy.expiresAt() > now ? admitBy.expiresAt() - now : rpc::RpcDeadline::Clock::duration::zero();
+        auto wait = std::min<rpc::RpcDeadline::Clock::duration>(AdmissionLockWait, left / 4);
+        bool locked = wait < std::chrono::milliseconds(1) ? lock.try_lock() : lock.try_lock_until(now + wait);
+        if(!locked || admitBy.expired() || deadline.expired() || closing())
             return std::nullopt;
         auto query = queryPermits.acquire();
         if(!query)
@@ -144,10 +176,10 @@ public:
         auto source = responseSources.acquire();
         if(!source)
             return std::nullopt;
-        auto coordinator = sharedRuntime->reserve(deadline);
+        auto coordinator = sharedRuntime->reserve(admitBy, deadline);
         if(!coordinator)
             return std::nullopt;
-        auto response = sharedRuntime->reserve(deadline);
+        auto response = sharedRuntime->reserve(admitBy, deadline);
         if(!response)
             return std::nullopt;
         return QueryAdmission{std::move(coordinator), std::move(response), std::move(*query), std::move(*source)};
@@ -222,8 +254,37 @@ public:
     void quiesce() noexcept { entries_.fetch_or(Closed, std::memory_order_acq_rel); }
     bool closing() const noexcept { return (entries_.load(std::memory_order_acquire) & Closed) != 0; }
     bool entriesIdle() const noexcept { return entries_.load(std::memory_order_acquire) == Closed; }
+
+    rpc::RpcDeadline replyDeadlineAfterTransferAndAttempt(rpc::RpcDeadline::Clock::time_point start) const
+    {
+        // Each policy value is valid on its own. Adding them separately
+        // saturates the time point even when their sum exceeds the clock range.
+        auto pull = rpc::RpcDeadline::fromStart(start, std::chrono::milliseconds(policy.transfer_ms));
+        return rpc::RpcDeadline::fromStart(pull.expiresAt(), std::chrono::milliseconds(policy.attempt_ms));
+    }
+
+    rpc::PostedRpcDeadline postedReplyDeadline(rpc::RpcDeadline const& limit, uint32_t queryId)
+    {
+        // Each posted call cuts its wait to at most 30 s + 5 s with the
+        // defaults, starting when it observes closing. A query still waiting
+        // on the archive can use its remaining replay time before posting.
+        // For replies already posted, that leaves about 295 s of the shared
+        // 330 s before other stop overhead, including the keepers' 150 s wait.
+        return {limit,
+                [owner = shared_from_this()]() -> std::optional<rpc::RpcDeadline>
+                {
+                    if(owner->closing())
+                        return owner->replyDeadlineAfterTransferAndAttempt(rpc::RpcDeadline::Clock::now());
+                    return std::nullopt;
+                },
+                queryId};
+    }
+
     std::atomic<bool> retirementReady{false}, cleanupComplete{false};
     std::shared_ptr<thallium::engine> engine;
+    // Destroyed before engine. Prepare() also releases this after
+    // margo_finalize_and_wait and before engine.reset().
+    rpc::ExposedSourceHold unsettledSources;
     thallium::remote_procedure hotFetch, receiveResponse, responseAvailable;
     rpc::BulkPermits hotPermits, queryPermits, responseSources;
     std::timed_mutex admissionMutex;
@@ -237,8 +298,9 @@ public:
     std::function<void()> afterCleanup;
 
 private:
-    explicit PlaybackRpcOwner(RpcTimeoutPolicy policy)
-        : policy(policy)
+    PlaybackRpcOwner(RpcTimeoutPolicy policy, rpc::ExposedSourceHold::Thresholds thresholds)
+        : unsettledSources(thresholds)
+        , policy(policy)
     {}
     std::unique_ptr<rpc::NativeMidRuntime> native_;
     bool bindingAttempted_ = false;

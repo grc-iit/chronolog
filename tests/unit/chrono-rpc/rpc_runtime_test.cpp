@@ -16,6 +16,19 @@ using namespace std::chrono_literals;
 using namespace chronolog;
 using namespace chronolog::rpc;
 
+namespace chronolog::rpc::detail
+{
+struct RpcDeadlineTestAccess
+{
+    static RpcDeadline withClock(RpcDeadline deadline, RpcDeadline::Clock::time_point (*now)() noexcept)
+    {
+        deadline.now_ = now;
+        return deadline;
+    }
+};
+} // namespace chronolog::rpc::detail
+using chronolog::rpc::detail::RpcDeadlineTestAccess;
+
 namespace
 {
 struct Gate
@@ -69,6 +82,15 @@ std::shared_ptr<OwnedRpcWork<Reply>> work(Fn&& fn)
 }
 
 RpcResult<int> confirmed(int value = 7) { return {CL_SUCCESS, true, value}; }
+
+// A fake clock for one deadline. reserve(admitBy, deadline) reads each
+// deadline twice before it claims a slot (on entry and in its claim loop);
+// from the third read on, this clock is past every deadline.
+std::atomic<int> fakeClockReads{0};
+RpcDeadline::Clock::time_point passedOnThirdRead() noexcept
+{
+    return ++fakeClockReads <= 2 ? RpcDeadline::Clock::time_point{} : RpcDeadline::Clock::time_point::max();
+}
 
 bool eventually(std::function<bool()> const& condition)
 {
@@ -556,6 +578,62 @@ TEST(RpcRuntime, FullRuntimeReportsTheDeadlineWhenItEndsFirst)
     EXPECT_EQ(runtime.reserve(RpcDeadline::after(1s)).status(), CL_ERR_RPC_CAPACITY);
     held = RpcReservation();
     EXPECT_EQ(runtime.drain(RpcDeadline::after(1s)), CL_SUCCESS);
+}
+
+// A reservation given up at an admission deadline: it is refused once that has
+// passed, and the work it admits keeps its own, later deadline.
+TEST(RpcRuntime, AdmissionDeadlineBoundsTheReservationButNotItsWork)
+{
+    RpcRuntime runtime(1);
+    auto passed = RpcDeadline::fromStart(RpcDeadline::Clock::now() - 2ms, 1ms);
+    auto refused = runtime.reserve(passed, RpcDeadline::after(1s));
+    EXPECT_FALSE(refused);
+    EXPECT_EQ(refused.status(), CL_ERR_DEADLINE_EXCEEDED);
+    auto deadline = RpcDeadline::after(2s);
+    auto reservation = runtime.reserve(RpcDeadline::after(20ms), deadline);
+    ASSERT_TRUE(reservation);
+    std::this_thread::sleep_for(50ms);
+    auto result = runtime.invoke<int>(std::move(reservation),
+                                      work(
+                                              [deadline](OperationContext& context)
+                                              {
+                                                  if(context.deadline().expiresAt() != deadline.expiresAt() ||
+                                                     !context.tryBeginDispatch())
+                                                      return RpcResult<int>{CL_ERR_DEADLINE_EXCEEDED, false, {}};
+                                                  return confirmed();
+                                              }));
+    EXPECT_EQ(result.status, CL_SUCCESS);
+    ASSERT_TRUE(result.reply);
+    EXPECT_EQ(*result.reply, 7);
+    EXPECT_EQ(runtime.drain(RpcDeadline::after(1s)), CL_SUCCESS);
+}
+
+// A deadline that passes after reserve's last check but before it holds the
+// slot it claimed: the reservation is refused as the earlier check would have
+// refused it, and the slot can be reserved again.
+void expectRefusedWhenPassingAsTheSlotIsClaimed(bool workDeadline)
+{
+    RpcRuntime runtime(1);
+    fakeClockReads = 0;
+    auto faked = RpcDeadlineTestAccess::withClock(RpcDeadline::fromStart(RpcDeadline::Clock::time_point{}, 1s),
+                                                  passedOnThirdRead);
+    auto real = RpcDeadline::after(1s);
+    auto refused = workDeadline ? runtime.reserve(real, faked) : runtime.reserve(faked, real);
+    EXPECT_FALSE(refused);
+    EXPECT_EQ(refused.status(), CL_ERR_DEADLINE_EXCEEDED);
+    EXPECT_GE(fakeClockReads.load(), 3);
+    auto again = runtime.reserve(RpcDeadline::after(1s));
+    EXPECT_TRUE(again);
+    again = RpcReservation();
+    EXPECT_EQ(runtime.drain(RpcDeadline::after(1s)), CL_SUCCESS);
+}
+TEST(RpcRuntime, WorkDeadlinePassingAsASlotIsClaimedRefusesAndFreesTheSlot)
+{
+    expectRefusedWhenPassingAsTheSlotIsClaimed(true);
+}
+TEST(RpcRuntime, AdmissionDeadlinePassingAsASlotIsClaimedRefusesAndFreesTheSlot)
+{
+    expectRefusedWhenPassingAsTheSlotIsClaimed(false);
 }
 
 // Callers freeing retired slots race the workers freeing the same slots; each

@@ -469,7 +469,32 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(player_rpc_policy_configuration_test DESTINATION tests)
 endif()
 
-add_executable(player_query_quiescence_test player_query_quiescence_test.cpp)
-target_include_directories(player_query_quiescence_test PRIVATE ${CMAKE_SOURCE_DIR}/src/chrono-player/include)
+add_executable(player_query_quiescence_test
+    player_query_quiescence_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/src/QueryResponseTransferAgent.cpp
+)
+target_include_directories(player_query_quiescence_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
 target_link_libraries(player_query_quiescence_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
-gtest_discover_tests(player_query_quiescence_test TEST_PREFIX "Unit_ChronoPlayer_" PROPERTIES TIMEOUT 10)
+gtest_discover_tests(player_query_quiescence_test
+    TEST_PREFIX "Unit_ChronoPlayer_"
+    PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE ENVIRONMENT "FI_TCP_IFACE=lo"
+)
+
+add_executable(player_dead_receiver_forward_test
+    player_dead_receiver_forward_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/src/QueryResponseTransferAgent.cpp
+)
+target_include_directories(player_dead_receiver_forward_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+target_link_libraries(player_dead_receiver_forward_test PRIVATE GTest::gtest_main chrono_common chronolog_client thallium)
+gtest_discover_tests(player_dead_receiver_forward_test
+    TEST_PREFIX "Unit_ChronoPlayer_"
+    PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "FI_TCP_IFACE=lo"
+)

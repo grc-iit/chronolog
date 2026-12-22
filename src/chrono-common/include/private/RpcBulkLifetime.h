@@ -1,6 +1,7 @@
 #ifndef CHRONOLOG_RPC_BULK_LIFETIME_H
 #define CHRONOLOG_RPC_BULK_LIFETIME_H
 #include <RpcDeadline.h>
+#include <private/RpcPostedCall.h>
 #include <thallium.hpp>
 #include <algorithm>
 #include <array>
@@ -8,8 +9,13 @@
 #include <tuple>
 #include <functional>
 #include <atomic>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <optional>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 namespace chronolog::rpc
 {
@@ -18,10 +24,50 @@ namespace chronolog::rpc
 // grapher and the player read their own value from the configuration.
 constexpr std::size_t kBulkPieceBytes = std::size_t{1} << 20;
 
-// request.respond(reply), given up after timeoutMs (0: no limit). thallium
-// 0.17 has no timed respond, so this encodes reply as respond does and calls
-// margo_respond_timed. At the timeout Margo cancels the response and returns
-// HG_TIMEOUT once Mercury is done with it.
+// request.respond(reply), given up after timeout, which must be positive.
+// thallium 0.17 has no timed respond, so this encodes reply as respond does and
+// calls margo_respond_timed, which takes fractional milliseconds. At the
+// timeout Margo cancels the response and returns HG_TIMEOUT once Mercury is
+// done with it.
+template <class Reply>
+hg_return_t
+respondWithin(thallium::request const& request, Reply const& reply, std::chrono::duration<double, std::milli> timeout)
+{
+    hg_handle_t handle = request.native_handle();
+    margo_instance_id mid = margo_hg_handle_get_instance(handle);
+    auto args = std::make_tuple(std::cref(reply));
+    std::tuple<> context;
+    thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
+    { return thallium::proc_object_encode(proc, args, mid, context); };
+    return margo_respond_timed(handle, &encode, timeout.count());
+}
+
+// Posts the response with margo_irespond, which uses timeout 0, so Margo arms
+// no timer. waitPostedRpc applies the deadline after the post and keeps the
+// caller waiting until Mercury has finished with the handle.
+template <class Reply>
+hg_return_t respondPostedWithin(thallium::request const& request, Reply const& reply, PostedRpcDeadline const& bound)
+{
+    hg_handle_t handle = request.native_handle();
+    if(bound.limit.expired())
+    {
+        // There will be no post or completion to release the response reference.
+        HG_Destroy(handle);
+        return HG_TIMEOUT;
+    }
+    margo_instance_id mid = margo_hg_handle_get_instance(handle);
+    auto args = std::make_tuple(std::cref(reply));
+    std::tuple<> context;
+    thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
+    { return thallium::proc_object_encode(proc, args, mid, context); };
+    margo_request posted = nullptr;
+    hg_return_t rc = margo_irespond(handle, &encode, &posted);
+    if(rc != HG_SUCCESS)
+        return rc;
+    return waitPostedRpc(posted, handle, bound);
+}
+
+// As respondWithin, in whole milliseconds; 0 means no limit.
 template <class Reply>
 hg_return_t respondTimed(thallium::request const& request, Reply const& reply, uint64_t timeoutMs)
 {
@@ -30,14 +76,112 @@ hg_return_t respondTimed(thallium::request const& request, Reply const& reply, u
         request.respond(reply);
         return HG_SUCCESS;
     }
-    hg_handle_t handle = request.native_handle();
-    margo_instance_id mid = margo_hg_handle_get_instance(handle);
-    auto args = std::make_tuple(std::cref(reply));
-    std::tuple<> context;
-    thallium::meta_proc_fn encode = [&args, mid, &context](hg_proc_t proc)
-    { return thallium::proc_object_encode(proc, args, mid, context); };
-    return margo_respond_timed(handle, &encode, static_cast<double>(timeoutMs));
+    return respondWithin(request, reply, std::chrono::duration<double, std::milli>(static_cast<double>(timeoutMs)));
 }
+
+// A registration and its bytes that a bulk send still exposes after the
+// forward returned by throwing. The slot and the permit are released; this
+// hold keeps the memory. release() runs after margo_finalize_and_wait and
+// before the engine is dropped, while Mercury is still there. A transport
+// error does not prove a live peer has finished reading, and freeing the
+// registration does not wait for a read that the provider has already queued.
+// Mercury has no target-side completion event for an exposed bulk handle once
+// the forward has returned, so parked sources cannot be freed until progress
+// stops at finalize. The entry and byte thresholds are for logging. At either
+// threshold there is no memory saving from a refusal because quarantine also
+// retains the registration and bytes, along with the slot and permit.
+class ExposedSourceHold
+{
+public:
+    struct Thresholds
+    {
+        std::size_t entries = 64;
+        std::size_t bytes = std::size_t{64} << 20;
+    };
+
+    struct KeepResult
+    {
+        bool kept;
+        std::size_t entries;
+        std::size_t bytes;
+        Thresholds thresholds;
+
+        bool pastThreshold() const noexcept { return entries > thresholds.entries || bytes > thresholds.bytes; }
+    };
+
+    ExposedSourceHold()
+        : ExposedSourceHold(Thresholds{})
+    {}
+    explicit ExposedSourceHold(Thresholds thresholds)
+        : thresholds_(thresholds)
+    {
+        held_.reserve(thresholds_.entries);
+    }
+
+    // Grow the vector before moving region so an allocation failure leaves it
+    // with the caller. T avoids a type-erasing move at the call site.
+    template <class T>
+    KeepResult keep(std::shared_ptr<T>&& region, std::size_t bytes) noexcept
+    {
+        static_assert(std::is_nothrow_assignable_v<std::shared_ptr<void>&, std::shared_ptr<T>&&>);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!region || released_)
+            return {false, held_.size(), totalBytes_, thresholds_};
+        try
+        {
+#ifndef NDEBUG
+            if(held_.size() == held_.capacity() && failNextGrowthForTest.exchange(false))
+                throw std::bad_alloc();
+#endif
+            held_.emplace_back();
+        }
+        catch(std::bad_alloc const&)
+        {
+            return {false, held_.size(), totalBytes_, thresholds_};
+        }
+        held_.back() = std::move(region);
+        totalBytes_ += std::min(bytes, std::numeric_limits<std::size_t>::max() - totalBytes_);
+        return {true, held_.size(), totalBytes_, thresholds_};
+    }
+
+#ifndef NDEBUG
+    std::atomic<bool> failNextGrowthForTest{false};
+#endif
+
+    void release() noexcept
+    {
+        std::vector<std::shared_ptr<void>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+            totalBytes_ = 0;
+            dropped.swap(held_);
+        }
+    }
+
+    std::size_t size() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_.size();
+    }
+    std::size_t bytes() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return totalBytes_;
+    }
+    bool released() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return released_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    Thresholds const thresholds_;
+    std::size_t totalBytes_ = 0;
+    bool released_ = false;
+    std::vector<std::shared_ptr<void>> held_;
+};
 
 // Separate from the control capacity. Payload sizes are not capped.
 class BulkPermits

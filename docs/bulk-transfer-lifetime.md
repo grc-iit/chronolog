@@ -10,7 +10,8 @@ forward and waits independently for at most min(5000 ms, remaining transfer
 budget). Preparation, lookup and native work share that attempt deadline. The
 native receipt forward can continue after the waiter returns. Unknown native
 work keeps its slot and registration; it is never replaced or retried merely
-because the caller timed out.
+because the caller timed out. The player's query replies are the exception,
+described below.
 
 A keeper partial chunk is serialized once, on the extraction thread, together
 with its CRC-32C. Every transfer of it still in progress, to the player and to
@@ -82,6 +83,44 @@ Source and incoming bulk caps stay two. An admitted query can deliver its
 incomplete result while two hot children remain unknown. The original scalar
 ACK is still the exact query id; it acknowledges acceptance, not result delivery.
 The client default runtime remains two.
+
+The player posts its bulk reply and its scalar ACK without a Margo timer
+(RpcPostedCall.h); the runtime waiter still returns by the attempt deadline.
+While Mercury retries a post the provider has not accepted,
+NA_OFI_OP_RETRY_TIMEOUT applies (10 s by default; ChronoPlayer.cpp keeps a
+value already in the environment). The posted forward's own deadline, the replay
+time left plus transfer_ms and attempt_ms (215 s with the template), applies
+even when delivery is unconfirmed, so a live reader can finish its pull and
+answer. The ACK keeps its attempt deadline. Once the player is closing, the
+forward's deadline is the earlier of that existing deadline and the time
+closing was observed plus transfer_ms and attempt_ms (35 s). Closing can
+only shorten the wait: if closing is observed at 200 s and the original
+deadline is 215 s, the 215 s deadline stays. These are deadlines to request
+cancellation: if the forward is still pending at its deadline, the player
+calls HG_Cancel once and waits for the completion callback before it releases the handle (RpcPostedCall.h).
+The tcp and sockets providers cancel receives only, so a send they already
+accepted to a stopped reader with a full socket can stay pending past the
+deadline.
+
+The slot and permit come back only after Mercury completes the operation.
+When the reader's byte count was processed, including zero, the send frees
+the registration and replies (RpcBulkSend.h). A reply forward that ends
+without a confirmed answer (a failed or cancelled completion, or a failure
+reading or freeing the output, all raised as exceptions, RpcCallState.h)
+first tries to park its bulk registration and payload bytes in
+ExposedSourceHold (RpcBulkLifetime.h). A parked reply returns its slot and
+permit at once; the registration and bytes stay until after
+margo_finalize_and_wait, and the registration is freed before the bytes.
+The player logs an error for each park above 64 held sources or 64 MiB.
+If allocating a record for the park fails, the slot and permit stay
+quarantined. A query that ends after its ACK without a reply send returns a
+local reply and frees both permits and any unused child reservation. A replay or tail
+whose archive read outlasts the query deadline has its stashed response
+erased when the worker next sees the deadline under the response mutex. An
+archive completion that takes that mutex first can still update the old
+reply, which is then discarded. After the erase, a completion finds no
+record, and the identity check protects a replacement stored under the
+same key. Keeper chunk sends keep the untimed forward.
 
 There is no new payload-size limit. For a chunk in flight, memory includes the
 original store-owned chunk and one serialized copy S, shared by its player and

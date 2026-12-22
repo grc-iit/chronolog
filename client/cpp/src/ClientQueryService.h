@@ -199,6 +199,11 @@ private:
                        rpc::RpcDeadline const&,
                        uint64_t);
     void registerProcedures(std::function<void(ClientQueryService&, bool)> const& observer);
+    // Set by tests before the replay they observe: around the worker's
+    // publication of a submission (false before, true after), and before the
+    // caller waits out an expired submission.
+    std::function<void(bool)> aroundSubmissionPublish_;
+    std::function<void()> beforeExpiredWait_;
     std::shared_ptr<ClientRpcProcedures> procedures_;
     std::weak_ptr<ClientRpcContext> context_;
     thallium::engine queryServiceEngine;

@@ -1,10 +1,46 @@
 #include <algorithm>
+#include <chrono_monitor.h>
 #include <QueryResponseTransferAgent.h>
 #include <ReplayEventMerge.h>
 #include <TailCut.h>
 #include <private/RpcBulkSerialization.h>
+
+#include <thread>
 namespace chronolog
 {
+namespace
+{
+void logExposedSource(ClientQueryId queryId,
+                      std::size_t payloadBytes,
+                      rpc::ExposedSourceHold::KeepResult const& result) noexcept
+{
+    try
+    {
+        bool const pastThreshold = result.kept && result.pastThreshold();
+        auto message = detail::format("[QueryResponseTransferAgent] query {} bulk send ended without a response; "
+                                      "{} ({} bytes; held {}/{} entries, {}/{} bytes){}",
+                                      queryId,
+                                      result.kept ? "retaining exposed source"
+                                                  : "retained-source hold declined exposed source",
+                                      payloadBytes,
+                                      result.entries,
+                                      result.thresholds.entries,
+                                      result.bytes,
+                                      result.thresholds.bytes,
+                                      result.kept ? " until shutdown" : "; quarantining slot and permit");
+        if(pastThreshold)
+        {
+            message += "; past warning threshold; restart the player to reclaim this memory";
+            chrono_monitor::error(message);
+        }
+        else
+            chrono_monitor::warn(message);
+    }
+    catch(...)
+    {}
+}
+} // namespace
+
 int QueryResponseAgent::stashOwnedQueryResponse(PlaybackQueryId const& query,
                                                 std::shared_ptr<PlaybackQueryResponse> const& response,
                                                 bool ready,
@@ -31,7 +67,49 @@ std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::takeReady(PlaybackQue
     queries_.erase(found);
     return response;
 }
+std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::waitReadyOrDiscard(PlaybackQueryId const& query,
+                                                                              rpc::RpcDeadline const& deadline)
+{
+    for(;;)
+    {
+        // Expiry and readiness are observed under the same lock. A result
+        // that became ready after expiry is discarded rather than handed to
+        // a send whose deadline has already passed.
+        {
+#ifndef NDEBUG
+            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            if(!lock)
+            {
+                waitContended_.store(true, std::memory_order_release);
+                lock.lock();
+            }
+#else
+            std::lock_guard<std::mutex> lock(mutex_);
+#endif
+            if(deadline.expired())
+            {
+                queries_.erase(query);
+                return {};
+            }
+            auto found = queries_.find(query);
+            if(found != queries_.end() && found->second.ready)
+            {
+                auto response = std::move(found->second.response);
+                queries_.erase(found);
+                return response;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+void QueryResponseAgent::discard(PlaybackQueryId const& query)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Only the work that stashed this ID erases it, and the stash rejects duplicates until then.
+    queries_.erase(query);
+}
 int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& query,
+                                                         std::weak_ptr<PlaybackQueryResponse> const& responseIdentity,
                                                          std::list<StoryChunk*> const& chunks,
                                                          int status,
                                                          uint64_t stop_point)
@@ -40,7 +118,11 @@ int QueryResponseAgent::addArchivedEventsToQueryResponse(PlaybackQueryId const& 
     for(auto* chunk: chunks) chunk->extractEventSeries(archived);
     std::lock_guard<std::mutex> lock(mutex_);
     auto found = queries_.find(query);
-    if(found == queries_.end())
+    // The read belongs to the stored response only if the two pointers share a
+    // control block, which holds when neither orders before the other. A
+    // response stored later under the same key has its own control block.
+    if(found == queries_.end() || responseIdentity.owner_before(found->second.response) ||
+       found->second.response.owner_before(responseIdentity))
         return CL_ERR_UNKNOWN;
     auto& response = *found->second.response;
     if(found->second.tail)
@@ -89,8 +171,14 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
     auto attempt = rpc::RpcDeadline::fromStart(phaseStarted, std::chrono::milliseconds(owner->policy.attempt_ms));
     reservation.narrowDeadline(total);
     reservation.narrowDeadline(attempt);
+    // The invoke waiter stays on the narrowed reservation deadline. The
+    // posted forward allows the replay time left plus the player's pull and
+    // answer budgets. Once closing is observed, the shorter close limit
+    // allows only those pull and answer budgets.
+    auto const forwardBound = owner->replyDeadlineAfterTransferAndAttempt(std::max(phaseStarted, replay.expiresAt()));
     try
     {
+        auto const queryId = response ? response->query_id : ClientQueryId{0};
         auto prepare = [response = std::move(response)] { return rpc::serializeBulk(*response); };
         auto route = route_;
         auto work = std::make_shared<rpc::BulkSendWork<uint64_t>>(
@@ -105,6 +193,14 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
                 ServiceId{},
                 std::shared_ptr<rpc::BulkReplyState<uint64_t>>{},
                 std::move(prepare));
+        work->boundForwardUntil(owner->postedReplyDeadline(forwardBound, queryId));
+        work->parkOn(
+                [owner, queryId](std::shared_ptr<void> exposed, std::size_t payloadBytes) noexcept -> bool
+                {
+                    auto const kept = owner->unsettledSources.keep(std::move(exposed), payloadBytes);
+                    logExposedSource(queryId, payloadBytes, kept);
+                    return kept.kept;
+                });
         return runtime->invoke<uint64_t>(std::move(reservation), std::move(work));
     }
     catch(...)
