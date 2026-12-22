@@ -25,6 +25,7 @@
 
 using namespace std::chrono_literals;
 namespace rpc = chronolog::rpc;
+using chronolog::test::countOccurrences;
 
 namespace
 {
@@ -93,13 +94,6 @@ bool readAll(int fd, void* data, std::size_t size)
 }
 
 void fillError(CaseResult& result, char const* text) { std::snprintf(result.error, sizeof(result.error), "%s", text); }
-
-std::size_t countOccurrences(std::string const& text, std::string const& needle)
-{
-    std::size_t count = 0;
-    for(auto pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) ++count;
-    return count;
-}
 
 [[noreturn]] void
 runDeadReceiver(std::string const& protocol, std::string const& killMode, int readyFd, ReceiverShared* shared)

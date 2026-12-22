@@ -29,6 +29,7 @@ namespace chronolog
 class QueryResponseAgent;
 class PlaybackQueryWork;
 struct PlaybackQueryResponse;
+struct TailQueryState;
 
 class PlaybackService: public tl::provider<PlaybackService>
 {
@@ -89,6 +90,14 @@ private:
                                     uint32_t,
                                     rpc::RpcDeadline const&,
                                     std::shared_ptr<PlaybackQueryResponse>&);
+    void queueArchiveRead(QueryResponseAgent&,
+                          PlaybackQueryId const&,
+                          ChronicleName const&,
+                          StoryName const&,
+                          chrono_time start,
+                          chrono_time end,
+                          std::shared_ptr<PlaybackQueryResponse> const&,
+                          TailQueryState const* tail = nullptr);
     // story_tail_request's arguments, carried by the query's work
     struct TailRequest
     {

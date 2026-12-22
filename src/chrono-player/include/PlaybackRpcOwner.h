@@ -255,7 +255,7 @@ public:
     bool closing() const noexcept { return (entries_.load(std::memory_order_acquire) & Closed) != 0; }
     bool entriesIdle() const noexcept { return entries_.load(std::memory_order_acquire) == Closed; }
 
-    rpc::RpcDeadline replyMarginDeadline(rpc::RpcDeadline::Clock::time_point start) const
+    rpc::RpcDeadline replyDeadlineAfterTransferAndAttempt(rpc::RpcDeadline::Clock::time_point start) const
     {
         // Each policy value is valid on its own. Adding them separately
         // saturates the time point even when their sum exceeds the clock range.
@@ -274,7 +274,7 @@ public:
                 [owner = shared_from_this()]() -> std::optional<rpc::RpcDeadline>
                 {
                     if(owner->closing())
-                        return owner->replyMarginDeadline(rpc::RpcDeadline::Clock::now());
+                        return owner->replyDeadlineAfterTransferAndAttempt(rpc::RpcDeadline::Clock::now());
                     return std::nullopt;
                 },
                 queryId};

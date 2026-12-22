@@ -1358,14 +1358,17 @@ protected:
         chl::ArchiveReadingRequestQueue requests;
     };
 
-    void SetUp() override
+    void SetUp() override { startPlayer(3000, 3000); }
+
+    void startPlayer(uint64_t attemptMs, uint64_t transferMs)
     {
         ensureLogger();
         ensureArgobots();
         chl::RpcTimeoutPolicy policy;
         policy.replay_ms = replayMs;
-        policy.attempt_ms = 3000;
-        policy.transfer_ms = 3000;
+        policy.attempt_ms = attemptMs;
+        policy.transfer_ms = transferMs;
+        ASSERT_EQ(chl::validateRpcTimeoutPolicy(policy), chl::CL_SUCCESS);
         auto player =
                 std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
         runtime = std::make_shared<chl::rpc::RpcRuntime>(6);
@@ -1578,10 +1581,11 @@ TEST_P(PlaybackSlotLeak, ParkedExposedSourceDeregistersBulkBeforeFreeingPayload)
             receiver,
             chl::rpc::BulkPayload(std::move(trackedBytes)),
             std::move(*permit));
+    auto ctx = chl::rpc::OperationContext::forOwnerCleanup(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
+    work->boundForwardUntil({ctx.deadline()});
     work->parkOn([&hold](std::shared_ptr<void> exposed, std::size_t bytes)
                  { return hold.keep(std::move(exposed), bytes).kept; });
 
-    auto ctx = chl::rpc::OperationContext::forOwnerCleanup(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
     auto const result = work->run(ctx);
     EXPECT_EQ(result.status, chl::CL_ERR_OUTCOME_UNCONFIRMED);
     EXPECT_TRUE(result.may_have_dispatched);
@@ -1649,10 +1653,12 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
                 std::move(*permit),
                 chl::ServiceId{},
                 replyState);
-        if(parkCallback)
-            work->parkOn(std::move(parkCallback));
-
         auto ctx = chl::rpc::OperationContext::forOwnerCleanup(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
+        if(parkCallback)
+        {
+            work->boundForwardUntil({ctx.deadline()});
+            work->parkOn(std::move(parkCallback));
+        }
         chl::rpc::RpcResult<uint64_t> result{chl::CL_SUCCESS, false, 0};
         EXPECT_NO_THROW(result = work->run(ctx));
         EXPECT_EQ(result.status, chl::CL_ERR_OUTCOME_UNCONFIRMED);
@@ -1661,7 +1667,9 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
         EXPECT_FALSE(bytesDeleted.load(std::memory_order_acquire));
         EXPECT_EQ(permits.used(), 1u);
         if(replyState)
+        {
             EXPECT_FALSE(replyState->known.load(std::memory_order_acquire));
+        }
         unsigned refsWhileQuarantined = 0;
         ASSERT_EQ(margo_instance_ref_count(mid, &refsWhileQuarantined), HG_SUCCESS);
         EXPECT_GT(refsWhileQuarantined, refsBefore);
@@ -1694,6 +1702,7 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
                 std::move(*permit),
                 chl::ServiceId{},
                 state);
+        work->boundForwardUntil({chl::rpc::RpcDeadline::after(std::chrono::seconds(5))});
         EXPECT_THROW(work->parkOn([](std::shared_ptr<void>, std::size_t) { return true; }), std::logic_error);
     }
 
@@ -1947,6 +1956,48 @@ TEST_P(PlaybackSlotLeakAfterAck, ArchiveSetupThrowDiscardsStashedResponse)
 #endif
 }
 
+TEST_P(PlaybackSlotLeakAfterAck, ChildJobAllocationFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    CountingQueryReceiver reader(*readerEngine, kReceiverProvider);
+    auto const receiver = receiverOf(*readerEngine);
+    for(uint32_t id = 1; id <= 2; ++id)
+    {
+        EXPECT_EQ(askRange(*readerEngine, receiver, id, 100, 200), id);
+        std::unique_ptr<chl::ArchiveReadingRequest> request(waitArchiveRequest(std::chrono::seconds(1)));
+        ASSERT_NE(request, nullptr);
+        ASSERT_EQ(request->queryId.id, id);
+        // The coordinator has already started and is waiting for this read.
+        // Fault the next submission before making the child response ready.
+        runtime->failNextJobAllocation();
+        EXPECT_EQ(request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                request->responseIdentity,
+                                                                                {}),
+                  chl::CL_SUCCESS);
+        EXPECT_TRUE(permitsBack(std::chrono::seconds(2)));
+        EXPECT_FALSE(runtime->jobAllocationFailurePending());
+    }
+    EXPECT_EQ(reader.received.load(), 0);
+    expectLaterQueriesAndDrain();
+    readerEngine->finalize();
+}
+
+TEST_P(PlaybackSlotLeak, ParkRequiresExplicitForwardDeadline)
+{
+    auto permit = owner->responseSources.acquire();
+    ASSERT_TRUE(permit);
+    chl::rpc::BulkSendWork<uint64_t> work(
+            owner,
+            *owner->engine,
+            owner->receiveResponse,
+            [](chl::rpc::RpcDeadline const&) { return chl::CL_SUCCESS; },
+            chl::ServiceId{},
+            chl::rpc::BulkPayload(std::string(16, 'q')),
+            std::move(*permit));
+    EXPECT_THROW(work.parkOn([](std::shared_ptr<void>, std::size_t) { return true; }), std::logic_error);
+}
+
 // A live reader that answers after attempt_ms must finish the forward: the
 // source is not parked and the permit comes back. attempt_ms is shortened
 // so the answer lands after the invoke waiter and before the forward bound.
@@ -1954,27 +2005,7 @@ class PlaybackLiveReaderAfterAttempt: public PlaybackSlotLeak
 {
 protected:
     virtual uint64_t transferBudgetMs() const { return 3000; }
-    void SetUp() override
-    {
-        ensureLogger();
-        ensureArgobots();
-        replayMs = 3000;
-        chl::RpcTimeoutPolicy policy;
-        policy.replay_ms = replayMs;
-        policy.attempt_ms = 200;
-        policy.transfer_ms = transferBudgetMs();
-        ASSERT_EQ(chl::validateRpcTimeoutPolicy(policy), chl::CL_SUCCESS);
-        auto player =
-                std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
-        runtime = std::make_shared<chl::rpc::RpcRuntime>(6);
-        owner = std::make_shared<chl::PlaybackRpcOwner>(std::move(player), policy);
-        owner->runtime = runtime;
-        owner->initializeProcedure();
-        data = std::make_shared<Data>();
-        owner->dependencies = data;
-        ASSERT_NE(chl::PlaybackService::CreatePlaybackService(owner, kPlayerProvider, data->store, data->requests),
-                  nullptr);
-    }
+    void SetUp() override { startPlayer(200, transferBudgetMs()); }
 };
 
 class PlaybackMaxTransferBudget: public PlaybackLiveReaderAfterAttempt

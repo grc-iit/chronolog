@@ -114,6 +114,35 @@ std::atomic<bool> chronolog::playbackQueryFailNextArchiveSetup{false};
 
 namespace chronolog
 {
+void PlaybackService::queueArchiveRead(QueryResponseAgent& agent,
+                                       PlaybackQueryId const& query,
+                                       ChronicleName const& chronicle,
+                                       StoryName const& name,
+                                       chrono_time start,
+                                       chrono_time end,
+                                       std::shared_ptr<PlaybackQueryResponse> const& response,
+                                       TailQueryState const* tail)
+{
+    try
+    {
+#ifndef NDEBUG
+        if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
+            throw std::runtime_error("playback archive setup failed");
+#endif
+        auto request = std::make_unique<ArchiveReadingRequest>(&agent, query, chronicle, name, start, end, response);
+        if(tail)
+            request->bound.emplace(ArchiveReadBound::after(tail->after, tail->max_events));
+        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+        request.release();
+    }
+    catch(...)
+    {
+        // Remove the stash so a later query can reuse its key.
+        agent.discard(query);
+        throw;
+    }
+}
+
 class PlaybackQueryWork final: public rpc::OwnedRpcWork<int>
 {
 public:
@@ -491,31 +520,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
         return nullptr;
     if(plan.archiveNeeded)
-    {
-        try
-        {
-#ifndef NDEBUG
-            if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
-                throw std::runtime_error("playback archive setup failed");
-#endif
-            auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                                   query,
-                                                                   chronicle,
-                                                                   name,
-                                                                   start,
-                                                                   plan.archiveEnd,
-                                                                   response);
-            theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-            request.release();
-        }
-        catch(...)
-        {
-            // The stash succeeded. Drop that record so a later query can
-            // reuse the key, and so the payload is not held until teardown.
-            agent->discard(query);
-            throw;
-        }
-    }
+        queueArchiveRead(*agent, query, chronicle, name, start, plan.archiveEnd, response);
     return agent;
 }
 
@@ -720,29 +725,9 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     // The archive part is read asynchronously; the reading agent hands its
     // events and stop point to the agent, which makes the cut (TailCut.h).
     response->events = std::move(hot);
-    if(agent->stashOwnedTailResponse(query, response, TailQueryState{after, max, coverage.bound}) != CL_SUCCESS)
+    TailQueryState const tail{after, max, coverage.bound};
+    if(agent->stashOwnedTailResponse(query, response, tail) != CL_SUCCESS)
         return nullptr;
-    try
-    {
-#ifndef NDEBUG
-        if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
-            throw std::runtime_error("playback archive setup failed");
-#endif
-        auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                               query,
-                                                               chronicle,
-                                                               name,
-                                                               plan.start,
-                                                               plan.end,
-                                                               response,
-                                                               ArchiveReadBound::after(after, max));
-        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-        request.release();
-    }
-    catch(...)
-    {
-        agent->discard(query);
-        throw;
-    }
+    queueArchiveRead(*agent, query, chronicle, name, plan.start, plan.end, response, &tail);
     return agent;
 }

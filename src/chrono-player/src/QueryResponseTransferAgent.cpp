@@ -175,7 +175,7 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
     // posted forward allows the replay time left plus the player's pull and
     // answer budgets. Once closing is observed, the shorter close limit
     // allows only those pull and answer budgets.
-    auto const forwardBound = owner->replyMarginDeadline(std::max(phaseStarted, replay.expiresAt()));
+    auto const forwardBound = owner->replyDeadlineAfterTransferAndAttempt(std::max(phaseStarted, replay.expiresAt()));
     try
     {
         auto const queryId = response ? response->query_id : ClientQueryId{0};

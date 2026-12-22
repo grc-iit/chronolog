@@ -12,6 +12,7 @@ using namespace std::chrono_literals;
 namespace
 {
 namespace rpc = chronolog::rpc;
+using chronolog::test::countOccurrences;
 struct Held
 {
     std::mutex mutex;
@@ -135,13 +136,6 @@ TEST_F(PlayerQueries, HeldOriginalC6CannotProveAndLaterWaitUsesItsCleanup)
     token = {};
     EXPECT_TRUE(owner->quiesceQueries(rpc::RpcDeadline::after(300ms)));
     EXPECT_TRUE(owner->queriesSettled.load());
-}
-
-std::size_t countOccurrences(std::string const& text, std::string const& needle)
-{
-    std::size_t count = 0;
-    for(auto pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) ++count;
-    return count;
 }
 
 chronolog::ServiceId serviceOf(thallium::engine& engine, std::string const& protocol, uint16_t providerId)
@@ -311,6 +305,7 @@ TEST_P(PreparedPlaybackShutdown, ReleasesParkedSourceAfterFinalizeBeforeFreeingB
             route,
             rpc::BulkPayload(std::move(trackedBytes)),
             std::move(*permit));
+    work->boundForwardUntil({rpc::RpcDeadline::after(5s)});
     work->parkOn([owner](std::shared_ptr<void> exposed, std::size_t bytes) noexcept
                  { return owner->unsettledSources.keep(std::move(exposed), bytes).kept; });
     auto const result = playerRuntime->invoke<uint64_t>(std::move(reservation), std::move(work));

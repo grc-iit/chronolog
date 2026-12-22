@@ -1,5 +1,4 @@
-// Shared loopback ServiceId parsing and a zero-byte receive_query_response
-// provider for the player query unit tests.
+// Shared address, receiver and log helpers for the player query unit tests.
 
 #ifndef CHRONOLOG_PLAYBACK_QUERY_TEST_SUPPORT_H
 #define CHRONOLOG_PLAYBACK_QUERY_TEST_SUPPORT_H
@@ -14,6 +13,13 @@
 
 namespace chronolog::test
 {
+
+inline std::size_t countOccurrences(std::string const& text, std::string const& needle)
+{
+    std::size_t count = 0;
+    for(auto pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) ++count;
+    return count;
+}
 
 inline ServiceId loopbackServiceOf(thallium::engine& engine, std::string const& protocol, uint16_t providerId)
 {

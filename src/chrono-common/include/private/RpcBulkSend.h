@@ -98,11 +98,13 @@ public:
     // allocation fails), ownership stays on this work and it is quarantined
     // with its permit. A chunk send leaves this empty and stays quarantined.
     // Cannot be paired with BulkReplyState, which tracks known remote
-    // outcomes for deduplication.
+    // outcomes for deduplication. Set the posted forward deadline first.
     void parkOn(std::function<bool(std::shared_ptr<void>, std::size_t)> retain)
     {
         if(retain && state_)
             throw std::logic_error("BulkSendWork::parkOn cannot be used with BulkReplyState");
+        if(retain && !forwardBound_)
+            throw std::logic_error("BulkSendWork::parkOn requires a forward deadline");
         retain_ = std::move(retain);
     }
     // Playback only. The invoke waiter keeps the reservation deadline. This
@@ -149,11 +151,7 @@ public:
             if constexpr(std::is_same_v<Reply, ChunkReceipt>)
                 reply = call_.callable()(*bulk_, reporter_, checksum_);
             else if(retain_)
-            {
-                PostedRpcDeadline const fallback{operation.deadline()};
-                auto const& bound = forwardBound_ ? *forwardBound_ : fallback;
-                reply = call_.forwardBulkUntil(engine_, remote_.id(), *bulk_, bound);
-            }
+                reply = call_.forwardBulkUntil(engine_, remote_.id(), *bulk_, *forwardBound_);
             else
                 reply = call_.callable()(*bulk_);
             // Every peer branch replying here must finish all source access
