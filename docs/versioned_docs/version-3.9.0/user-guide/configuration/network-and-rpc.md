@@ -121,11 +121,11 @@ until Mercury completes its forward. When the forward completes without an
 answer, the player tries to park the exposed source until shutdown,
 because a live reader may still be pulling it. If parking succeeds, the
 player releases the slot and permit and keeps the registered memory until
-shutdown. If parking fails, the slot and permit stay held for the life of
-the player. Parking fails when 64 sources are already held, when this reply
-would push the held bytes over 64 MiB, or when the player cannot allocate
-the record that holds it. The player refuses every replay and tail while
-both permits are held.
+shutdown. The player logs an error for each park that leaves the held total
+above 64 sources or 64 MiB. Restart the player to reclaim that memory. If
+the player cannot allocate a record to park the reply, the slot and permit
+stay held for the life of the player. The player refuses every replay and
+tail while both permits are held.
 
 The visor records its sending ports in `<catalog_db_path>.sender-ports`. If the
 new sending port matches a retained port, the visor logs the collision and

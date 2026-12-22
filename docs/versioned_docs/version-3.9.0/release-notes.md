@@ -24,7 +24,7 @@ wait ends. A 3.9.0 client with a 3.8.0 player still waits out `replay_ms`.
 See [Event Replay](client/cpp/api.md#event-replay) and
 [Deadline and capacity codes](client/cpp/error-codes.md#deadline-and-capacity-codes).
 
-## ChronoPlayer frees query slots after failed replies and dead readers, within limits
+## ChronoPlayer frees query slots after failed replies and dead readers
 
 A ChronoPlayer runs at most two replay or tail queries at a time. In 3.8.0, it kept one of those
 slots for the rest of its life when a reader was killed during a query, when a reader answered with
@@ -47,16 +47,16 @@ stopping.
 
 When a reply ends without an answer, the player cannot tell whether the reader can still read the
 reply's memory, so it tries to keep that memory until it shuts down. If that succeeds, it frees
-the slot and permit at once and logs one warning with the query id:
+the slot and permit at once and logs one message with the query id:
 
 ```text
-[PlaybackService] query <id> bulk send ended without a response; retaining exposed source ... until shutdown
+[QueryResponseTransferAgent] query <id> bulk send ended without a response; retaining exposed source ... until shutdown
 ```
 
-If it fails, the slot and permit stay taken for the life of the player, as in 3.8.0, and
-`deploy_local.sh --stop` can still exit 27. It fails, for example, when the player already keeps 64
-such replies or when this reply would push their bytes over 64 MiB; the warning then ends with
-`quarantining slot and permit`.
+The player logs a warning for each parked reply and raises it to an error when the hold exceeds 64
+replies or 64 MiB. Restart the player to reclaim that memory. If the player cannot allocate a record
+to park the reply, the slot and permit stay taken for the life of the player, as in 3.8.0, and
+`deploy_local.sh --stop` can still exit 27.
 
 While one dead reader's reply is pending, other queries still run. While two hold both
 response-source permits, the player refuses every replay and tail. A 3.9.0 client that receives the

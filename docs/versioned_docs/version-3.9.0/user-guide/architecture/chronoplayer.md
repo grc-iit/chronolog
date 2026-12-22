@@ -497,11 +497,12 @@ The tail has the limits of a range read, as a tail sees them:
   pending at `replay_ms` + `transfer_ms` + `attempt_ms` from query start (215 s with the
   template), or at the earlier closing limit once the player is stopping, the player requests
   cancellation. When the reply ends without an answer, the player tries to keep its memory
-  until it shuts down, at most 64 replies and 64 MiB. If that succeeds, the player releases
-  the slot and permit at once. If it fails, for example past either limit, the slot and permit
-  stay taken and a managed `--stop` can still exit 27. With
-  the `tcp` and `sockets` providers a send the provider already accepted to a stopped reader
-  can outlast the cancellation request. Other queries still run while one permit is held.
+  until it shuts down. If that succeeds, the player releases the slot and permit at once.
+  It logs an error for each park that leaves more than 64 replies or 64 MiB held. If the player cannot
+  allocate a record to park the reply, the slot and permit stay taken and a managed
+  `--stop` can still exit 27. With the `tcp` and `sockets` providers a send the provider
+  already accepted to a stopped reader can outlast the cancellation request. Other queries
+  still run while one permit is held.
   While both are held, the player refuses new queries: a 3.9.0 client that receives the
   refusal gets `CL_ERR_RPC_CAPACITY`, or `CL_ERR_NO_PLAYERS` if the player is closing, and a
   client that never receives it gets `CL_ERR_QUERY_TIMED_OUT`. See

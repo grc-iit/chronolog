@@ -110,11 +110,11 @@ reading or freeing the output, all raised as exceptions, RpcCallState.h)
 first tries to park its bulk registration and payload bytes in
 ExposedSourceHold (RpcBulkLifetime.h). A parked reply returns its slot and
 permit at once; the registration and bytes stay until after
-margo_finalize_and_wait, and the registration is freed before the bytes. The hold keeps at most 64 sources and 64 MiB. Parking is
-declined when 64 sources are already held, or when this reply would push
-the held bytes over 64 MiB; then the slot and permit stay quarantined. A
-query that ends after its ACK without a reply send returns a local reply
-and frees both permits and any unused child reservation. A replay or tail
+margo_finalize_and_wait, and the registration is freed before the bytes.
+The player logs an error for each park above 64 held sources or 64 MiB.
+If allocating a record for the park fails, the slot and permit stay
+quarantined. A query that ends after its ACK without a reply send returns a
+local reply and frees both permits and any unused child reservation. A replay or tail
 whose archive read outlasts the query deadline has its stashed response
 erased when the worker next sees the deadline under the response mutex. An
 archive completion that takes that mutex first can still update the old
