@@ -492,10 +492,20 @@ The tail has the limits of a range read, as a tail sees them:
 - A keeper of the story in `ingest_window_mode` `off` gives no frontier. A tail call returns
   `CL_ERR_FRONTIER_UNAVAILABLE` (-31) when that keeper answers the fetch. When it does not answer
   in time, the player sees `no_answer`, and the call can be a successful stall instead.
-- A client killed while a `TailStory` or `ReplayStory` call is in flight can keep the player from
-  answering other clients' queries for up to `replay_ms` + `transfer_ms` + `attempt_ms` (215 s with
-  the template). The cutoff can be shorter once a posted reply observes the player closing. Other
-  calls can return `CL_ERR_QUERY_TIMED_OUT`.
+- A client killed while a `TailStory` or `ReplayStory` call is in flight holds one of the
+  player's two response-source permits until the posted reply ends. If the reply is still
+  pending at `replay_ms` + `transfer_ms` + `attempt_ms` from query start (215 s with the
+  template), or at the earlier closing limit once the player is stopping, the player requests
+  cancellation. When the reply ends without an answer, the player tries to keep its memory
+  until it shuts down, at most 64 replies and 64 MiB. If that succeeds, the player releases
+  the slot and permit at once. If it fails, for example past either limit, the slot and permit
+  stay taken and a managed `--stop` can still exit 27. With
+  the `tcp` and `sockets` providers a send the provider already accepted to a stopped reader
+  can outlast the cancellation request. Other queries still run while one permit is held.
+  While both are held, the player refuses new queries: a 3.9.0 client that receives the
+  refusal gets `CL_ERR_RPC_CAPACITY`, or `CL_ERR_NO_PLAYERS` if the player is closing, and a
+  client that never receives it gets `CL_ERR_QUERY_TIMED_OUT`. See
+  [Network and RPC](../configuration/network-and-rpc.md) for the exact limits.
 - A tail behind the keepers' hot range reads the archive at about one call, of up to `max_events`
   events, per second. The player's archive reader checks its queue once a second when it is idle,
   and each tail call that needs the archive waits for it.
