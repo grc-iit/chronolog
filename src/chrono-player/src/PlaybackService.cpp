@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <thread>
 #include <thallium.hpp>
@@ -105,8 +106,43 @@ chronolog::KeeperHotFetchClient* chronolog::PlaybackService::getHotFetchClient(c
 //////////////////
 
 
+#ifndef NDEBUG
+std::atomic<bool> chronolog::playbackQueryFailNextPrepare{false};
+std::atomic<bool> chronolog::playbackQueryFailNextAckRespond{false};
+std::atomic<bool> chronolog::playbackQueryFailNextArchiveSetup{false};
+#endif
+
 namespace chronolog
 {
+void PlaybackService::queueArchiveRead(QueryResponseAgent& agent,
+                                       PlaybackQueryId const& query,
+                                       ChronicleName const& chronicle,
+                                       StoryName const& name,
+                                       chrono_time start,
+                                       chrono_time end,
+                                       std::shared_ptr<PlaybackQueryResponse> const& response,
+                                       TailQueryState const* tail)
+{
+    try
+    {
+#ifndef NDEBUG
+        if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
+            throw std::runtime_error("playback archive setup failed");
+#endif
+        auto request = std::make_unique<ArchiveReadingRequest>(&agent, query, chronicle, name, start, end, response);
+        if(tail)
+            request->bound.emplace(ArchiveReadBound::after(tail->after, tail->max_events));
+        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
+        request.release();
+    }
+    catch(...)
+    {
+        // Remove the stash so a later query can reuse its key.
+        agent.discard(query);
+        throw;
+    }
+}
+
 class PlaybackQueryWork final: public rpc::OwnedRpcWork<int>
 {
 public:
@@ -147,8 +183,27 @@ public:
             return {CL_ERR_DEADLINE_EXCEEDED, false, 0};
         try
         {
-            request_->respond(query_.id); // Exact v3 scalar ACK: query accepted.
-            request_.reset();             // Only after a known native answer, on worker.
+            // margo_irespond posts with timeout 0, so Margo arms no timer.
+            // The attempt deadline is enforced after the post, and the call
+            // returns only after Mercury has finished with the handle.
+            auto ackBound = owner_->postedReplyDeadline(ackDeadline_, query_.id);
+#ifndef NDEBUG
+            if(playbackQueryFailNextAckRespond.exchange(false, std::memory_order_acq_rel))
+            {
+                constexpr auto budget = std::chrono::milliseconds(1);
+                ackBound.limit = rpc::RpcDeadline::fromStart(rpc::RpcDeadline::Clock::now() - budget, budget);
+            }
+#endif
+            if(rpc::respondPostedWithin(*request_, query_.id, ackBound) != HG_SUCCESS)
+                throw std::runtime_error("playback ACK respond failed");
+            request_.reset(); // Only after a known native answer, on worker.
+#ifndef NDEBUG
+            if(playbackQueryFailNextPrepare.exchange(false, std::memory_order_acq_rel))
+            {
+                response_.reset();
+                return {CL_ERR_RPC_CAPACITY, true, 0};
+            }
+#endif
             auto* agent = tail_ ? service_->prepareTail(receiver_,
                                                         query_,
                                                         story_,
@@ -168,10 +223,19 @@ public:
                                                          operation.deadline(),
                                                          response_);
             if(!agent)
-                return {CL_ERR_RPC_CAPACITY, true, {}};
+            {
+                // prepareQuery stores the response before a failed stash.
+                // The bulk send never started, so drop it and return a local
+                // reply. The runtime then releases this slot, both permits
+                // and the unused child reservation. The client already has
+                // the ACK and waits for a bulk reply until the replay
+                // deadline, as it does today when no bulk arrives.
+                response_.reset();
+                return {CL_ERR_RPC_CAPACITY, true, 0};
+            }
             response_ = agent->waitReadyOrDiscard(query_, operation.deadline());
             if(!response_)
-                return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
+                return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
             auto result = agent->transferOwnedQueryResponse(response_,
                                                             std::move(child_),
                                                             std::move(*sourcePermit_),
@@ -184,9 +248,9 @@ public:
                 // The child finished. Its answer is the byte count, including
                 // 0 when the reader took nothing. A reply releases this slot
                 // and the query permit. The count is only that reply: 0 stays
-                // 0, and any larger count is 1. A thrown forward has parked
-                // the exposed source on the owner until shutdown (logged at
-                // the park site); a short count already dropped its
+                // 0, and any larger count is 1. A thrown or timed-out forward
+                // has parked the exposed source on the owner until shutdown
+                // (logged at the park site); a short count already dropped its
                 // registration.
                 return {result.status, true, *result.reply == 0 ? 0 : 1};
             }
@@ -197,13 +261,22 @@ public:
                 response_.reset();
                 return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
             }
-            // No confirmed delivery. Keep prepared events pending rather than
-            // deleting them or claiming partial-success delivery.
-            return {result.status, true, {}};
+            // The child did not dispatch. Return a local reply so the runtime
+            // releases the slot, both permits and the child reservation, and
+            // drop the prepared events. The scalar ACK is already sent.
+            response_.reset();
+            return {result.status, true, 0};
         }
         catch(...)
         {
-            return {CL_ERR_OUTCOME_UNCONFIRMED, true, {}};
+            // respondPostedWithin returns only after Mercury has finished
+            // with the handle, including when the attempt deadline cancelled
+            // it. A failed post or a cancelled respond leaves the slot and
+            // both permits to this local reply. Drop the request and any
+            // prepared response.
+            request_.reset();
+            response_.reset();
+            return {CL_ERR_OUTCOME_UNCONFIRMED, true, 0};
         }
     }
 
@@ -447,17 +520,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
         return nullptr;
     if(plan.archiveNeeded)
-    {
-        auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                               query,
-                                                               chronicle,
-                                                               name,
-                                                               start,
-                                                               plan.archiveEnd,
-                                                               response);
-        theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-        request.release();
-    }
+        queueArchiveRead(*agent, query, chronicle, name, start, plan.archiveEnd, response);
     return agent;
 }
 
@@ -662,17 +725,9 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     // The archive part is read asynchronously; the reading agent hands its
     // events and stop point to the agent, which makes the cut (TailCut.h).
     response->events = std::move(hot);
-    if(agent->stashOwnedTailResponse(query, response, TailQueryState{after, max, coverage.bound}) != CL_SUCCESS)
+    TailQueryState const tail{after, max, coverage.bound};
+    if(agent->stashOwnedTailResponse(query, response, tail) != CL_SUCCESS)
         return nullptr;
-    auto request = std::make_unique<ArchiveReadingRequest>(agent,
-                                                           query,
-                                                           chronicle,
-                                                           name,
-                                                           plan.start,
-                                                           plan.end,
-                                                           response,
-                                                           ArchiveReadBound::after(after, max));
-    theArchiveReadingRequestQueue.pushReadingRequest(request.get());
-    request.release();
+    queueArchiveRead(*agent, query, chronicle, name, plan.start, plan.end, response, &tail);
     return agent;
 }

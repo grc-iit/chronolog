@@ -65,11 +65,67 @@ range between those hosts and keep the range clear of fixed service ports.
 With `ofi+tcp`, the service programs set `NA_OFI_OP_RETRY_TIMEOUT=10000`
 (milliseconds) and `FI_TCP_MAX_SAVED=1024` when the variables are unset.
 Set them in the service environment to override the defaults. Mercury gives up
-on retryable posts after the first limit. This affects untimed transfers to a
-restarting peer, including keeper chunk sends and player query responses. The
-second limit bounds unmatched replies saved per peer. Services log warnings
-as timed-out calls to a peer approach that limit. If late replies fill it,
-restart the process that sent the requests.
+on retryable posts after the first limit. This affects untimed keeper chunk
+sends and player query responses. The retry limit applies only while Mercury
+retries a post the provider has not accepted. A player reply to a closed port
+typically hits it after about 10 s with the default. The second limit bounds
+unmatched messages saved per peer. Services log warnings as timed-out calls
+to a peer approach that limit. If late replies fill it, restart the process
+that sent the requests.
+
+The player posts the bulk reply and the accepted query acknowledgement
+without a Margo timer. The runtime waiter still gives up by the attempt
+deadline. The posted bulk forward's deadline is the replay time left plus
+the player's `transfer_ms` for the reader's pull and the player's
+`attempt_ms` for its timed answer. With the shipped defaults, that is
+up to 180 s + 30 s + 5 s from query start. Raising `replay_ms` lengthens
+this wait. The deadline applies even when delivery is unconfirmed. The
+reader uses its own timeout settings for pulling and answering. A reader
+configured with longer budgets, or running a callback past the replay
+deadline, can finish after the player has requested cancellation. The
+reader still uses its own query deadline to decide whether to publish the
+result.
+
+When a posted call observes that the player is closing, it uses the earlier
+of its existing deadline and the time it observed closing plus the player's
+`transfer_ms` and `attempt_ms` (35 s with the defaults). The accepted
+acknowledgement keeps its earlier attempt deadline. The local and cluster
+stop scripts share one budget of `shutdown_confirm_timeout_secs + 180`
+seconds (330 s by default) across visor and player quiescence and all
+service stops. Player query quiescence comes before the controller signals
+the keepers. For replies already posted, that leaves about 295 s before
+native completion and other stop overhead, including the keepers' 150 s
+confirmation wait. A query still waiting on an archive read when stop starts
+can use its remaining replay time before posting a reply.
+
+Managed stop quiesces queries first. Sending `SIGTERM` directly to the
+player gives each shutdown attempt `shutdown_ms` (30 s by default). If a
+dead reader holds a posted reply until a closing cutoff of 35 s, the first
+attempt ends in `Draining` and the player needs a second TERM.
+
+If a posted call is still pending at its deadline, the player calls
+`HG_Cancel` once, logs a Mercury error if cancellation fails, and waits for
+the completion callback. The deadline is the point where the player requests
+cancellation, not a guarantee that the send ends then. Mercury can cancel
+a forward's pending reply receive. The libfabric 2.6.0 `tcp` and `sockets`
+providers cannot cancel a send they already accepted. A killed reader's
+kernel closes the connection. A send that has not completed can then finish
+when TCP reports the close or a socket error and the provider processes it.
+For a stopped reader with a full socket, the kernel can keep answering TCP
+zero-window probes while the process reads nothing. A provider-accepted send
+can stay pending indefinitely in that case. Neither provider exposes a
+timeout for sends it already accepted.
+
+A posted bulk reply holds one of the player's two response-source permits
+until Mercury completes its forward. When the forward completes without an
+answer, the player tries to park the exposed source until shutdown,
+because a live reader may still be pulling it. If parking succeeds, the
+player releases the slot and permit and keeps the registered memory until
+shutdown. The player logs an error for each park that leaves the held total
+above 64 sources or 64 MiB. Restart the player to reclaim that memory. If
+the player cannot allocate a record to park the reply, the slot and permit
+stay held for the life of the player. The player refuses every replay and
+tail while both permits are held.
 
 The visor records its sending ports in `<catalog_db_path>.sender-ports`. If the
 new sending port matches a retained port, the visor logs the collision and

@@ -8,6 +8,39 @@
 #include <thread>
 namespace chronolog
 {
+namespace
+{
+void logExposedSource(ClientQueryId queryId,
+                      std::size_t payloadBytes,
+                      rpc::ExposedSourceHold::KeepResult const& result) noexcept
+{
+    try
+    {
+        bool const pastThreshold = result.kept && result.pastThreshold();
+        auto message = detail::format("[QueryResponseTransferAgent] query {} bulk send ended without a response; "
+                                      "{} ({} bytes; held {}/{} entries, {}/{} bytes){}",
+                                      queryId,
+                                      result.kept ? "retaining exposed source"
+                                                  : "retained-source hold declined exposed source",
+                                      payloadBytes,
+                                      result.entries,
+                                      result.thresholds.entries,
+                                      result.bytes,
+                                      result.thresholds.bytes,
+                                      result.kept ? " until shutdown" : "; quarantining slot and permit");
+        if(pastThreshold)
+        {
+            message += "; past warning threshold; restart the player to reclaim this memory";
+            chrono_monitor::error(message);
+        }
+        else
+            chrono_monitor::warn(message);
+    }
+    catch(...)
+    {}
+}
+} // namespace
+
 int QueryResponseAgent::stashOwnedQueryResponse(PlaybackQueryId const& query,
                                                 std::shared_ptr<PlaybackQueryResponse> const& response,
                                                 bool ready,
@@ -39,13 +72,32 @@ std::shared_ptr<PlaybackQueryResponse> QueryResponseAgent::waitReadyOrDiscard(Pl
 {
     for(;;)
     {
-        if(auto response = takeReady(query))
-            return response;
-        if(deadline.expired())
+        // Expiry and readiness are observed under the same lock. A result
+        // that became ready after expiry is discarded rather than handed to
+        // a send whose deadline has already passed.
         {
-            // A response made ready after takeReady is too late to send, so discard it too.
-            discard(query);
-            return {};
+#ifndef NDEBUG
+            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            if(!lock)
+            {
+                waitContended_.store(true, std::memory_order_release);
+                lock.lock();
+            }
+#else
+            std::lock_guard<std::mutex> lock(mutex_);
+#endif
+            if(deadline.expired())
+            {
+                queries_.erase(query);
+                return {};
+            }
+            auto found = queries_.find(query);
+            if(found != queries_.end() && found->second.ready)
+            {
+                auto response = std::move(found->second.response);
+                queries_.erase(found);
+                return response;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -119,6 +171,11 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
     auto attempt = rpc::RpcDeadline::fromStart(phaseStarted, std::chrono::milliseconds(owner->policy.attempt_ms));
     reservation.narrowDeadline(total);
     reservation.narrowDeadline(attempt);
+    // The invoke waiter stays on the narrowed reservation deadline. The
+    // posted forward allows the replay time left plus the player's pull and
+    // answer budgets. Once closing is observed, the shorter close limit
+    // allows only those pull and answer budgets.
+    auto const forwardBound = owner->replyDeadlineAfterTransferAndAttempt(std::max(phaseStarted, replay.expiresAt()));
     try
     {
         auto const queryId = response ? response->query_id : ClientQueryId{0};
@@ -136,38 +193,12 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
                 ServiceId{},
                 std::shared_ptr<rpc::BulkReplyState<uint64_t>>{},
                 std::move(prepare));
+        work->boundForwardUntil(owner->postedReplyDeadline(forwardBound, queryId));
         work->parkOn(
                 [owner, queryId](std::shared_ptr<void> exposed, std::size_t payloadBytes) noexcept -> bool
                 {
                     auto const kept = owner->unsettledSources.keep(std::move(exposed), payloadBytes);
-                    try
-                    {
-                        if(kept.kept)
-                        {
-                            LOG_WARNING("[PlaybackService] query {} bulk send ended without a response; retaining "
-                                        "exposed source ({} bytes; held {}/{} entries, {}/{} bytes) until shutdown",
-                                        queryId,
-                                        payloadBytes,
-                                        kept.entries,
-                                        kept.maxEntries,
-                                        kept.bytes,
-                                        kept.maxBytes);
-                        }
-                        else
-                        {
-                            LOG_WARNING("[PlaybackService] query {} bulk send ended without a response; "
-                                        "retained-source hold declined {} bytes ({}/{} entries, {}/{} bytes); "
-                                        "quarantining slot and permit",
-                                        queryId,
-                                        payloadBytes,
-                                        kept.entries,
-                                        kept.maxEntries,
-                                        kept.bytes,
-                                        kept.maxBytes);
-                        }
-                    }
-                    catch(...)
-                    {}
+                    logExposedSource(queryId, payloadBytes, kept);
                     return kept.kept;
                 });
         return runtime->invoke<uint64_t>(std::move(reservation), std::move(work));

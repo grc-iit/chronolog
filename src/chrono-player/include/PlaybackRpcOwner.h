@@ -23,16 +23,20 @@ namespace chronolog
 class PlaybackRpcOwner: public std::enable_shared_from_this<PlaybackRpcOwner>
 {
 public:
-    PlaybackRpcOwner(std::unique_ptr<thallium::engine> native, RpcTimeoutPolicy policy)
+    PlaybackRpcOwner(std::unique_ptr<thallium::engine> native,
+                     RpcTimeoutPolicy policy,
+                     rpc::ExposedSourceHold::Thresholds thresholds = {})
         : engine(std::move(native))
+        , unsettledSources(thresholds)
         , policy(policy)
         , registrations_(std::make_unique<rpc::RpcProviderRegistration>(*engine))
     {}
     static std::shared_ptr<PlaybackRpcOwner> Prepare(std::shared_ptr<rpc::RpcRuntime> const& runtime,
                                                      RpcTimeoutPolicy const& policy,
-                                                     std::unique_ptr<rpc::NativeMidRuntime> native)
+                                                     std::unique_ptr<rpc::NativeMidRuntime> native,
+                                                     rpc::ExposedSourceHold::Thresholds thresholds = {})
     {
-        auto owner = std::shared_ptr<PlaybackRpcOwner>(new PlaybackRpcOwner(policy));
+        auto owner = std::shared_ptr<PlaybackRpcOwner>(new PlaybackRpcOwner(policy, thresholds));
         owner->native_ = std::move(native);
         owner->runtime = runtime;
         runtime->retainOwner(owner,
@@ -250,6 +254,32 @@ public:
     void quiesce() noexcept { entries_.fetch_or(Closed, std::memory_order_acq_rel); }
     bool closing() const noexcept { return (entries_.load(std::memory_order_acquire) & Closed) != 0; }
     bool entriesIdle() const noexcept { return entries_.load(std::memory_order_acquire) == Closed; }
+
+    rpc::RpcDeadline replyDeadlineAfterTransferAndAttempt(rpc::RpcDeadline::Clock::time_point start) const
+    {
+        // Each policy value is valid on its own. Adding them separately
+        // saturates the time point even when their sum exceeds the clock range.
+        auto pull = rpc::RpcDeadline::fromStart(start, std::chrono::milliseconds(policy.transfer_ms));
+        return rpc::RpcDeadline::fromStart(pull.expiresAt(), std::chrono::milliseconds(policy.attempt_ms));
+    }
+
+    rpc::PostedRpcDeadline postedReplyDeadline(rpc::RpcDeadline const& limit, uint32_t queryId)
+    {
+        // Each posted call cuts its wait to at most 30 s + 5 s with the
+        // defaults, starting when it observes closing. A query still waiting
+        // on the archive can use its remaining replay time before posting.
+        // For replies already posted, that leaves about 295 s of the shared
+        // 330 s before other stop overhead, including the keepers' 150 s wait.
+        return {limit,
+                [owner = shared_from_this()]() -> std::optional<rpc::RpcDeadline>
+                {
+                    if(owner->closing())
+                        return owner->replyDeadlineAfterTransferAndAttempt(rpc::RpcDeadline::Clock::now());
+                    return std::nullopt;
+                },
+                queryId};
+    }
+
     std::atomic<bool> retirementReady{false}, cleanupComplete{false};
     std::shared_ptr<thallium::engine> engine;
     // Destroyed before engine. Prepare() also releases this after
@@ -268,8 +298,9 @@ public:
     std::function<void()> afterCleanup;
 
 private:
-    explicit PlaybackRpcOwner(RpcTimeoutPolicy policy)
-        : policy(policy)
+    PlaybackRpcOwner(RpcTimeoutPolicy policy, rpc::ExposedSourceHold::Thresholds thresholds)
+        : unsettledSources(thresholds)
+        , policy(policy)
     {}
     std::unique_ptr<rpc::NativeMidRuntime> native_;
     bool bindingAttempted_ = false;

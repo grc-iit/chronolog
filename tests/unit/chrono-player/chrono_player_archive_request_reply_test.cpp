@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <mutex>
 #include <vector>
 #include <memory>
@@ -53,6 +54,14 @@ struct QueryResponseAgentTestAccess
         return agent.stashOwnedQueryResponse(query, response, false, start);
     }
 
+    static int stashReady(QueryResponseAgent& agent,
+                          PlaybackQueryId query,
+                          std::shared_ptr<PlaybackQueryResponse> response,
+                          chrono_time start)
+    {
+        return agent.stashOwnedQueryResponse(query, response, true, start);
+    }
+
     // The stash PlaybackService makes for a tail whose archive read is
     // pending: the keepers' events in response, the cut's inputs in tail.
     static int stashTail(QueryResponseAgent& agent,
@@ -68,6 +77,23 @@ struct QueryResponseAgentTestAccess
         std::lock_guard<std::mutex> lock(agent.mutex_);
         return agent.queries_.size();
     }
+
+#ifndef NDEBUG
+    static std::unique_lock<std::mutex> lockResponses(QueryResponseAgent& agent)
+    {
+        return std::unique_lock<std::mutex>(agent.mutex_);
+    }
+
+    static bool waitContended(QueryResponseAgent& agent)
+    {
+        return agent.waitContended_.load(std::memory_order_acquire);
+    }
+
+    static void markReadyLocked(QueryResponseAgent& agent, PlaybackQueryId query)
+    {
+        agent.queries_.at(query).ready = true;
+    }
+#endif
 };
 } // namespace chronolog
 
@@ -518,6 +544,52 @@ chl::ArchiveReadingRequest holdTail(chl::QueryResponseAgent& agent, chl::Playbac
 
 constexpr uint64_t kTailStopPoint = 60;
 } // namespace
+
+// The waiter contends for the response mutex while its deadline is live.
+// The archive worker can mark the record ready under that mutex after expiry.
+TEST_F(ArchiveRequestReply, ReadyAfterDeadlineWhileWaitHeldIsDiscarded)
+{
+#ifndef NDEBUG
+    chl::PlaybackQueryId const query{1};
+    auto response = std::make_shared<chl::PlaybackQueryResponse>(query);
+    response->events.emplace_back(75, 1, 1, "hot");
+    ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query, response, 1), chl::CL_SUCCESS);
+    response.reset();
+
+    auto const deadline = chl::rpc::RpcDeadline::after(500ms);
+    // On assertion failure the lock releases before the future joins.
+    std::future<std::shared_ptr<chl::PlaybackQueryResponse>> waiter;
+    auto lock = chl::QueryResponseAgentTestAccess::lockResponses(*agent);
+    waiter = std::async(std::launch::async, [&] { return agent->waitReadyOrDiscard(query, deadline); });
+    while(!chl::QueryResponseAgentTestAccess::waitContended(*agent) && !deadline.expired())
+        std::this_thread::sleep_for(1ms);
+    ASSERT_TRUE(chl::QueryResponseAgentTestAccess::waitContended(*agent));
+    ASSERT_FALSE(deadline.expired());
+    std::this_thread::sleep_until(deadline.expiresAt());
+    ASSERT_TRUE(deadline.expired());
+    chl::QueryResponseAgentTestAccess::markReadyLocked(*agent, query);
+    lock.unlock();
+    EXPECT_EQ(waiter.get(), nullptr);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(*agent), 0u);
+#else
+    GTEST_SKIP() << "the mutex contention observer is omitted from Release builds";
+#endif
+}
+
+TEST_F(ArchiveRequestReply, DeadlineDiscardsReadyResponse)
+{
+    chl::PlaybackQueryId const query{1};
+    auto response = std::make_shared<chl::PlaybackQueryResponse>(query);
+    response->events.emplace_back(75, 1, 1, "hot");
+    ASSERT_EQ(chl::QueryResponseAgentTestAccess::stashReady(*agent, query, response, 1), chl::CL_SUCCESS);
+    response.reset();
+
+    auto const deadline = chl::rpc::RpcDeadline::after(1ms);
+    std::this_thread::sleep_for(2ms);
+    ASSERT_TRUE(deadline.expired());
+    EXPECT_EQ(agent->waitReadyOrDiscard(query, deadline), nullptr);
+    EXPECT_EQ(chl::QueryResponseAgentTestAccess::stashedCount(*agent), 0u);
+}
 
 TEST_F(ArchiveRequestReply, DeadlineDiscardsResponseBeforeArchiveCompletes)
 {

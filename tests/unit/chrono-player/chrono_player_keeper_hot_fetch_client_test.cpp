@@ -37,6 +37,8 @@
 #include <PlaybackService.h>
 #include <QueryResponseTransferAgent.h>
 
+#include "PlaybackQueryTestSupport.h"
+
 namespace chl = chronolog;
 namespace tl = thallium;
 
@@ -1334,25 +1336,7 @@ TEST_P(KeeperHotFetchShortAttempt, QueryIsRefusedWithinAShortAttemptWhileTheAdmi
     EXPECT_EQ(playerOwner->responseSources.used(), 0u);
 }
 
-// A reader that answers receive_query_response with 0, as ClientQueryService
-// does when the session does not match or the pull fails.
-class ZeroByteReceiver: public tl::provider<ZeroByteReceiver>
-{
-public:
-    ZeroByteReceiver(tl::engine& engine, uint16_t provider_id)
-        : tl::provider<ZeroByteReceiver>(engine, provider_id)
-    {
-        define("receive_query_response", &ZeroByteReceiver::receive);
-    }
-
-    void receive(tl::request const& request, tl::bulk&)
-    {
-        answers.fetch_add(1, std::memory_order_relaxed);
-        request.respond(uint64_t{0});
-    }
-
-    std::atomic<int> answers{0};
-};
+using chl::test::ZeroByteQueryReceiver;
 
 // PlaybackService on a six-slot runtime, the production count. Each accepted
 // replay takes one query permit and one response-source permit, and there are
@@ -1365,6 +1349,7 @@ protected:
     static constexpr uint16_t kReceiverProvider = 57;
 
     char const* protocol() const { return GetParam(); }
+    virtual chl::rpc::ExposedSourceHold::Thresholds parkThresholds() const { return {}; }
 
     struct Data
     {
@@ -1373,18 +1358,21 @@ protected:
         chl::ArchiveReadingRequestQueue requests;
     };
 
-    void SetUp() override
+    void SetUp() override { startPlayer(3000, 3000); }
+
+    void startPlayer(uint64_t attemptMs, uint64_t transferMs)
     {
         ensureLogger();
         ensureArgobots();
         chl::RpcTimeoutPolicy policy;
-        policy.replay_ms = 3000;
-        policy.attempt_ms = 3000;
-        policy.transfer_ms = 3000;
+        policy.replay_ms = replayMs;
+        policy.attempt_ms = attemptMs;
+        policy.transfer_ms = transferMs;
+        ASSERT_EQ(chl::validateRpcTimeoutPolicy(policy), chl::CL_SUCCESS);
         auto player =
                 std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
         runtime = std::make_shared<chl::rpc::RpcRuntime>(6);
-        owner = std::make_shared<chl::PlaybackRpcOwner>(std::move(player), policy);
+        owner = std::make_shared<chl::PlaybackRpcOwner>(std::move(player), policy, parkThresholds());
         // attach() installs a cleanup that throws, so drain could not succeed
         // even with every slot free. The weak runtime is what reserveQuery and
         // the reply send use. Production's cleanup waits on these same permits.
@@ -1398,12 +1386,16 @@ protected:
 
     chl::ServiceId receiverOf(tl::engine& engine) const
     {
-        std::string const self = engine.self();
-        auto const port = static_cast<uint16_t>(std::stoul(self.substr(self.rfind(':') + 1)));
-        return chl::ServiceId(protocol(), "127.0.0.1", port, kReceiverProvider);
+        return chl::test::loopbackServiceOf(engine, protocol(), kReceiverProvider);
     }
 
     uint32_t ask(tl::engine& reader, chl::ServiceId const& receiver, uint32_t queryId)
+    {
+        return askRange(reader, receiver, queryId, 100, 100);
+    }
+
+    uint32_t
+    askRange(tl::engine& reader, chl::ServiceId const& receiver, uint32_t queryId, uint64_t start, uint64_t end)
     {
         auto rpc = reader.define("story_playback_request");
         auto endpoint = reader.lookup(static_cast<std::string>(owner->engine->self()));
@@ -1414,8 +1406,25 @@ protected:
                                   kStory,
                                   std::string("chron"),
                                   std::string("story"),
-                                  uint64_t{100},
-                                  uint64_t{100});
+                                  start,
+                                  end);
+    }
+
+    chl::ArchiveReadingRequest* waitArchiveRequest(std::chrono::milliseconds budget)
+    {
+        auto const until = std::chrono::steady_clock::now() + budget;
+        while(std::chrono::steady_clock::now() < until)
+        {
+            if(auto* request = data->requests.popReadingRequest())
+                return request;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return data->requests.popReadingRequest();
+    }
+
+    void dropArchiveRequests()
+    {
+        while(auto* request = data->requests.popReadingRequest()) delete request;
     }
 
     bool permitsBack(std::chrono::milliseconds budget) const
@@ -1453,6 +1462,22 @@ protected:
     std::shared_ptr<Data> data;
     std::shared_ptr<chl::rpc::RpcRuntime> runtime;
     std::shared_ptr<chl::PlaybackRpcOwner> owner;
+    uint64_t replayMs = 3000;
+};
+
+// Archive waits use a short replay budget so two timed-out queries finish
+// inside the unit-test timeout. No keeper is registered, so a nonempty range
+// needs an archive read that this fixture never completes unless a test does.
+class PlaybackSlotLeakAfterAck: public PlaybackSlotLeak
+{
+protected:
+    void SetUp() override
+    {
+        replayMs = 200;
+        PlaybackSlotLeak::SetUp();
+    }
+
+    void TearDown() override { dropArchiveRequests(); }
 };
 
 // The reader's engine is up and the lookup succeeds, but it has no
@@ -1476,12 +1501,11 @@ TEST_P(PlaybackSlotLeak, MissingResponseRpcLeavesLaterQueriesAdmittedAndDrainPro
 // na_ofi.c na_ofi_msg_send fi_senddata returns -2, and mercury_core.c
 // hg_core_forward_na reports NA_NOENTRY. That is not HG_NOENTRY. The
 // registration stays on the owner, and the slot and the permit come back.
-// ofi+tcp's forward to a closed port does not return within this budget, so
-// that in-flight call stays quarantined, which is the case this still keeps.
+// ofi+tcp's forward to a closed port returns at the forward bound, the
+// replay time left plus transfer_ms and attempt_ms (about 9 s here), so
+// this case waits for that bound before checking later queries and drain.
 TEST_P(PlaybackSlotLeak, ClosedReceiverBulkSendLeavesLaterQueriesAdmittedAndDrainPrompt)
 {
-    if(std::string(protocol()) == "ofi+tcp")
-        GTEST_SKIP() << "ofi+tcp does not fail this forward within the test budget";
     auto closed = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     auto const receiver = receiverOf(*closed);
     closed->finalize();
@@ -1489,6 +1513,11 @@ TEST_P(PlaybackSlotLeak, ClosedReceiverBulkSendLeavesLaterQueriesAdmittedAndDrai
     auto client = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     EXPECT_EQ(ask(*client, receiver, 1), 1u);
     EXPECT_EQ(ask(*client, receiver, 2), 2u);
+    if(std::string(protocol()) == "ofi+tcp")
+    {
+        EXPECT_TRUE(permitsBack(std::chrono::seconds(12))) << "query_permits=" << owner->queryPermits.used()
+                                                           << " source_permits=" << owner->responseSources.used();
+    }
     expectLaterQueriesAndDrain();
     EXPECT_EQ(owner->unsettledSources.size(), 2u);
     EXPECT_GT(owner->unsettledSources.bytes(), 0u);
@@ -1501,7 +1530,7 @@ TEST_P(PlaybackSlotLeak, ClosedReceiverBulkSendLeavesLaterQueriesAdmittedAndDrai
 TEST_P(PlaybackSlotLeak, ZeroByteAnswerLeavesLaterQueriesAdmittedAndDrainPrompt)
 {
     auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
-    ZeroByteReceiver answers(*reader, kReceiverProvider);
+    ZeroByteQueryReceiver answers(*reader, kReceiverProvider);
     auto const receiver = receiverOf(*reader);
     EXPECT_EQ(ask(*reader, receiver, 1), 1u);
     EXPECT_EQ(ask(*reader, receiver, 2), 2u);
@@ -1552,10 +1581,11 @@ TEST_P(PlaybackSlotLeak, ParkedExposedSourceDeregistersBulkBeforeFreeingPayload)
             receiver,
             chl::rpc::BulkPayload(std::move(trackedBytes)),
             std::move(*permit));
+    auto ctx = chl::rpc::OperationContext::forOwnerCleanup(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
+    work->boundForwardUntil({ctx.deadline()});
     work->parkOn([&hold](std::shared_ptr<void> exposed, std::size_t bytes)
                  { return hold.keep(std::move(exposed), bytes).kept; });
 
-    auto ctx = chl::rpc::OperationContext::forOwnerCleanup(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
     auto const result = work->run(ctx);
     EXPECT_EQ(result.status, chl::CL_ERR_OUTCOME_UNCONFIRMED);
     EXPECT_TRUE(result.may_have_dispatched);
@@ -1586,7 +1616,7 @@ TEST_P(PlaybackSlotLeak, ParkedExposedSourceDeregistersBulkBeforeFreeingPayload)
     reader->finalize();
 }
 
-// If the park callback throws (e.g. std::bad_alloc) or declines (hold full),
+// If the park callback throws or declines,
 // BulkSendWork must not free the exposed registration or payload bytes; it
 // must retain ownership and return no reply so RpcRuntime quarantines the work
 // and permit. Without parkOn (keeper chunk path), BulkReplyState stays unknown.
@@ -1623,10 +1653,12 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
                 std::move(*permit),
                 chl::ServiceId{},
                 replyState);
-        if(parkCallback)
-            work->parkOn(std::move(parkCallback));
-
         auto ctx = chl::rpc::OperationContext::forOwnerCleanup(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
+        if(parkCallback)
+        {
+            work->boundForwardUntil({ctx.deadline()});
+            work->parkOn(std::move(parkCallback));
+        }
         chl::rpc::RpcResult<uint64_t> result{chl::CL_SUCCESS, false, 0};
         EXPECT_NO_THROW(result = work->run(ctx));
         EXPECT_EQ(result.status, chl::CL_ERR_OUTCOME_UNCONFIRMED);
@@ -1635,7 +1667,9 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
         EXPECT_FALSE(bytesDeleted.load(std::memory_order_acquire));
         EXPECT_EQ(permits.used(), 1u);
         if(replyState)
+        {
             EXPECT_FALSE(replyState->known.load(std::memory_order_acquire));
+        }
         unsigned refsWhileQuarantined = 0;
         ASSERT_EQ(margo_instance_ref_count(mid, &refsWhileQuarantined), HG_SUCCESS);
         EXPECT_GT(refsWhileQuarantined, refsBefore);
@@ -1647,7 +1681,7 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
 
     // Throwing callback (e.g. OOM)
     runCase([](std::shared_ptr<void>, std::size_t) -> bool { throw std::bad_alloc(); }, {});
-    // Declining callback (hold full or closed)
+    // Declining callback (for example, the hold could not allocate a record)
     runCase([](std::shared_ptr<void>, std::size_t) -> bool { return false; }, {});
     // Keeper-style path: no parkOn, BulkReplyState stays unknown
     runCase({}, std::make_shared<chl::rpc::BulkReplyState<uint64_t>>());
@@ -1668,6 +1702,7 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
                 std::move(*permit),
                 chl::ServiceId{},
                 state);
+        work->boundForwardUntil({chl::rpc::RpcDeadline::after(std::chrono::seconds(5))});
         EXPECT_THROW(work->parkOn([](std::shared_ptr<void>, std::size_t) { return true; }), std::logic_error);
     }
 
@@ -1677,142 +1712,345 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
     reader->finalize();
 }
 
-// When ExposedSourceHold reaches its entry cap, earlier thrown sends park and
-// release their permits, while sends beyond the cap fall back to quarantining
-// the child slot and source permit (matching develop).
-TEST_P(PlaybackSlotLeak, EntryCapFallsBackToQuarantine)
+class PlaybackEntryThreshold: public PlaybackSlotLeak
 {
-    owner->unsettledSources.resetLimits(1, chl::rpc::ExposedSourceHold::kDefaultMaxBytes);
+    chl::rpc::ExposedSourceHold::Thresholds parkThresholds() const override { return {1}; }
+};
+
+TEST_P(PlaybackEntryThreshold, ParksPastEntryThresholdAndDrains)
+{
     auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     auto const receiver = receiverOf(*reader);
 
-    // First send parks within the 1-entry cap; permits return.
+    for(uint32_t id = 1; id <= 3; ++id)
+    {
+        EXPECT_EQ(ask(*reader, receiver, id), id);
+        EXPECT_TRUE(permitsBack(std::chrono::seconds(2))) << "query " << id;
+        EXPECT_EQ(owner->unsettledSources.size(), id);
+    }
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+}
+
+class PlaybackByteThreshold: public PlaybackSlotLeak
+{
+    chl::rpc::ExposedSourceHold::Thresholds parkThresholds() const override
+    {
+        chl::rpc::ExposedSourceHold::Thresholds thresholds;
+        thresholds.bytes = 1;
+        return thresholds;
+    }
+};
+
+TEST_P(PlaybackByteThreshold, ParksFirstReplyLargerThanByteThresholdAndDrains)
+{
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+
     EXPECT_EQ(ask(*reader, receiver, 1), 1u);
     EXPECT_TRUE(permitsBack(std::chrono::seconds(2)));
     EXPECT_EQ(owner->unsettledSources.size(), 1u);
-
-    // Second and third sends hit the 1-entry cap and quarantine both source permits.
-    EXPECT_EQ(ask(*reader, receiver, 2), 2u);
-    EXPECT_EQ(ask(*reader, receiver, 3), 3u);
-    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while((owner->queryPermits.used() != 0 || owner->responseSources.used() != 2) &&
-          std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    EXPECT_EQ(owner->unsettledSources.size(), 1u);
-    EXPECT_EQ(owner->queryPermits.used(), 0u);
-    EXPECT_EQ(owner->responseSources.used(), 2u);
-
-    auto budget = chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100));
-    EXPECT_FALSE(owner->reserveQuery(budget, budget));
-    EXPECT_EQ(runtime->drain(chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100))),
-              chl::CL_ERR_SHUTDOWN_INCOMPLETE);
+    EXPECT_GT(owner->unsettledSources.bytes(), 1u);
+    expectLaterQueriesAndDrain();
     reader->finalize();
 }
 
-// When ExposedSourceHold's byte cap is too small to accept a payload, thrown
-// sends decline parking and fall back to quarantining their source permits.
-TEST_P(PlaybackSlotLeak, ByteCapFallsBackToQuarantine)
+TEST(ExposedSourceHold, ParksPastEntryAndByteThresholdsAndClosesOnRelease)
 {
-    owner->unsettledSources.resetLimits(chl::rpc::ExposedSourceHold::kDefaultMaxEntries, 1);
+    chl::rpc::ExposedSourceHold hold({1, 100});
+    auto first = std::make_shared<int>(1);
+    auto second = std::make_shared<int>(2);
+    std::weak_ptr<int> firstWhileHeld = first, secondWhileHeld = second;
+
+    auto const atThreshold = hold.keep(std::move(first), 100);
+    EXPECT_TRUE(atThreshold.kept);
+    EXPECT_EQ(atThreshold.entries, 1u);
+    EXPECT_EQ(atThreshold.bytes, 100u);
+    EXPECT_FALSE(atThreshold.pastThreshold());
+    EXPECT_EQ(first, nullptr);
+
+    auto const pastThreshold = hold.keep(std::move(second), 1);
+    EXPECT_TRUE(pastThreshold.kept);
+    EXPECT_EQ(pastThreshold.entries, 2u);
+    EXPECT_EQ(pastThreshold.bytes, 101u);
+    EXPECT_TRUE(pastThreshold.pastThreshold());
+    EXPECT_EQ(second, nullptr);
+    EXPECT_FALSE(firstWhileHeld.expired());
+    EXPECT_FALSE(secondWhileHeld.expired());
+
+    hold.release();
+    EXPECT_TRUE(hold.released());
+    EXPECT_EQ(hold.size(), 0u);
+    EXPECT_EQ(hold.bytes(), 0u);
+    EXPECT_TRUE(firstWhileHeld.expired());
+    EXPECT_TRUE(secondWhileHeld.expired());
+
+    auto afterRelease = std::make_shared<int>(3);
+    EXPECT_FALSE(hold.keep(std::move(afterRelease), 1).kept);
+    EXPECT_NE(afterRelease, nullptr);
+}
+
+// A nonempty replay with no keeper waits on the archive. When that wait
+// expires the coordinator used to return no reply after the ACK, so two
+// timeouts kept both query permits and both source permits.
+TEST_P(PlaybackSlotLeakAfterAck, ArchiveWaitExpiryLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
     auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     auto const receiver = receiverOf(*reader);
-
-    EXPECT_EQ(ask(*reader, receiver, 1), 1u);
-    EXPECT_EQ(ask(*reader, receiver, 2), 2u);
-    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while((owner->queryPermits.used() != 0 || owner->responseSources.used() != 2) &&
-          std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    EXPECT_EQ(owner->unsettledSources.size(), 0u);
-    EXPECT_EQ(owner->unsettledSources.bytes(), 0u);
-    EXPECT_EQ(owner->queryPermits.used(), 0u);
-    EXPECT_EQ(owner->responseSources.used(), 2u);
-
-    auto budget = chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100));
-    EXPECT_FALSE(owner->reserveQuery(budget, budget));
-    EXPECT_EQ(runtime->drain(chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100))),
-              chl::CL_ERR_SHUTDOWN_INCOMPLETE);
+    EXPECT_EQ(askRange(*reader, receiver, 1, 100, 200), 1u);
+    EXPECT_EQ(askRange(*reader, receiver, 2, 100, 200), 2u);
+    expectLaterQueriesAndDrain();
     reader->finalize();
 }
 
-TEST(ExposedSourceHold, EnforcesEntryAndByteCapsAndClosesOnRelease)
+// Completing the archive read after the replay deadline used to leave the
+// coordinator with no reply, whether the wait discarded the record or a
+// ready payload was taken and the child then failed on the expired deadline.
+TEST_P(PlaybackSlotLeakAfterAck, ArchiveReadyAfterDeadlineLeavesLaterQueriesAdmittedAndDrainPrompt)
 {
-    // Entry cap leaves declined regions untouched.
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    auto completeLate = [&](uint32_t queryId)
     {
-        chl::rpc::ExposedSourceHold hold(2, 1024);
-        int dropped = 0;
-        auto makeItem = [&dropped]
-        {
-            return std::shared_ptr<void>(new int(1),
-                                         [&dropped](int* p)
-                                         {
-                                             ++dropped;
-                                             delete p;
-                                         });
-        };
-        auto a = makeItem(), b = makeItem(), c = makeItem();
-        auto ra = hold.keep(std::move(a), 10);
-        EXPECT_TRUE(ra.kept);
-        EXPECT_EQ(ra.entries, 1u);
-        EXPECT_EQ(ra.bytes, 10u);
-        EXPECT_EQ(a, nullptr);
-
-        auto rb = hold.keep(std::move(b), 20);
-        EXPECT_TRUE(rb.kept);
-        EXPECT_EQ(rb.entries, 2u);
-        EXPECT_EQ(rb.bytes, 30u);
-        EXPECT_EQ(b, nullptr);
-
-        auto rc = hold.keep(std::move(c), 1);
-        EXPECT_FALSE(rc.kept);
-        EXPECT_EQ(rc.entries, 2u);
-        EXPECT_EQ(rc.bytes, 30u);
-        EXPECT_NE(c, nullptr);
-        EXPECT_EQ(dropped, 0);
-
-        EXPECT_THROW(hold.resetLimits(4, 2048), std::logic_error);
-
-        hold.release();
-        EXPECT_TRUE(hold.released());
-        EXPECT_EQ(hold.size(), 0u);
-        EXPECT_EQ(hold.bytes(), 0u);
-        EXPECT_EQ(dropped, 2);
-
-        // Post-release keep declines and does not destroy the caller's region.
-        auto afterRelease = hold.keep(std::move(c), 1);
-        EXPECT_FALSE(afterRelease.kept);
-        EXPECT_NE(c, nullptr);
-        EXPECT_EQ(dropped, 2);
-        EXPECT_THROW(hold.resetLimits(4, 2048), std::logic_error);
-        c.reset();
-        EXPECT_EQ(dropped, 3);
-    }
-
-    // Byte cap and overflow check leave declined regions untouched.
-    {
-        chl::rpc::ExposedSourceHold hold(8, 100);
-        auto a = std::make_shared<int>(1);
-        auto b = std::make_shared<int>(2);
-        auto c = std::make_shared<int>(3);
-        auto d = std::make_shared<int>(4);
-        EXPECT_TRUE(hold.keep(std::move(a), 60).kept);
-        EXPECT_TRUE(hold.keep(std::move(b), 40).kept);
-        EXPECT_EQ(hold.bytes(), 100u);
-
-        auto over = hold.keep(std::move(c), 1);
-        EXPECT_FALSE(over.kept);
-        EXPECT_NE(c, nullptr);
-        EXPECT_EQ(hold.size(), 2u);
-        EXPECT_EQ(hold.bytes(), 100u);
-
-        auto huge = hold.keep(std::move(d), std::numeric_limits<std::size_t>::max());
-        EXPECT_FALSE(huge.kept);
-        EXPECT_NE(d, nullptr);
-        EXPECT_EQ(hold.size(), 2u);
-        EXPECT_EQ(hold.bytes(), 100u);
-    }
+        EXPECT_EQ(askRange(*reader, receiver, queryId, 100, 200), queryId);
+        std::unique_ptr<chl::ArchiveReadingRequest> request(waitArchiveRequest(std::chrono::seconds(1)));
+        ASSERT_NE(request, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(replayMs + 20));
+        int const status = request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                         request->responseIdentity,
+                                                                                         {});
+        EXPECT_TRUE(status == chl::CL_SUCCESS || status == chl::CL_ERR_UNKNOWN);
+    };
+    completeLate(1);
+    completeLate(2);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
 }
+
+// prepareQuery returning null after the ACK used to leave the coordinator
+// with no reply. The fault seam exists only when NDEBUG is unset.
+TEST_P(PlaybackSlotLeakAfterAck, PrepareFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the prepare fault seam is omitted from Release builds";
+#else
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    chl::playbackQueryFailNextPrepare.store(true, std::memory_order_release);
+    EXPECT_EQ(ask(*reader, receiver, 1), 1u);
+    chl::playbackQueryFailNextPrepare.store(true, std::memory_order_release);
+    EXPECT_EQ(ask(*reader, receiver, 2), 2u);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+#endif
+}
+
+// The seam expires the ACK deadline. respondPostedWithin releases Mercury's
+// response reference before the catch drops the request and returns a local
+// reply.
+TEST_P(PlaybackSlotLeakAfterAck, AckRespondFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the ACK fault seam is omitted from Release builds";
+#else
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+    chl::playbackQueryFailNextAckRespond.store(true, std::memory_order_release);
+    EXPECT_THROW(ask(*reader, receiver, 1), tl::timeout);
+    chl::playbackQueryFailNextAckRespond.store(true, std::memory_order_release);
+    EXPECT_THROW(ask(*reader, receiver, 2), tl::timeout);
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+#endif
+}
+
+namespace
+{
+class CountingQueryReceiver: public tl::provider<CountingQueryReceiver>
+{
+public:
+    CountingQueryReceiver(tl::engine& engine, uint16_t providerId)
+        : tl::provider<CountingQueryReceiver>(engine, providerId)
+        , engine_(engine)
+    {
+        define("receive_query_response", &CountingQueryReceiver::receive);
+    }
+    void receive(tl::request const& request, tl::bulk& source)
+    {
+        std::vector<char> bytes(source.size());
+        auto target = engine_.expose({{bytes.data(), bytes.size()}}, tl::bulk_mode::write_only);
+        auto const pulled = source.on(request.get_endpoint()) >> target;
+        request.respond(static_cast<uint64_t>(pulled));
+        if(pulled == bytes.size() && pulled > 0)
+            received.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::atomic<int> received{0};
+
+private:
+    tl::engine& engine_;
+};
+
+class DelayedQueryReceiver: public tl::provider<DelayedQueryReceiver>
+{
+public:
+    DelayedQueryReceiver(tl::engine& engine, uint16_t providerId, std::chrono::milliseconds delay)
+        : tl::provider<DelayedQueryReceiver>(engine, providerId)
+        , engine_(engine)
+        , delay_(delay)
+    {
+        define("receive_query_response", &DelayedQueryReceiver::receive);
+    }
+    void receive(tl::request const& request, tl::bulk& source)
+    {
+        auto const entered = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(delay_);
+        std::vector<char> bytes(source.size());
+        auto target = engine_.expose({{bytes.data(), bytes.size()}}, tl::bulk_mode::write_only);
+        auto const pulled = source.on(request.get_endpoint()) >> target;
+        auto const answering = std::chrono::steady_clock::now();
+        request.respond(static_cast<uint64_t>(pulled));
+        if(pulled == bytes.size() && pulled > 0)
+            bytesPulled.store(pulled);
+        answerAfterMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(answering - entered).count());
+    }
+
+    std::atomic<std::size_t> bytesPulled{0};
+    std::atomic<std::chrono::milliseconds::rep> answerAfterMs{-1};
+
+private:
+    tl::engine& engine_;
+    std::chrono::milliseconds delay_;
+};
+} // namespace
+
+// A throw after the response is stashed used to leave that record in the
+// agent. A later query with the same id then failed the stash and sent no
+// bulk reply. The seam exists only when NDEBUG is unset.
+TEST_P(PlaybackSlotLeakAfterAck, ArchiveSetupThrowDiscardsStashedResponse)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the archive-setup fault seam is omitted from Release builds";
+#else
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    CountingQueryReceiver reader(*readerEngine, kReceiverProvider);
+    auto const receiver = receiverOf(*readerEngine);
+    chl::playbackQueryFailNextArchiveSetup.store(true, std::memory_order_release);
+    EXPECT_EQ(askRange(*readerEngine, receiver, 1, 100, 200), 1u);
+    EXPECT_TRUE(permitsBack(std::chrono::seconds(2)));
+    EXPECT_EQ(reader.received.load(), 0);
+    EXPECT_EQ(askRange(*readerEngine, receiver, 1, 100, 200), 1u);
+    auto* request = waitArchiveRequest(std::chrono::seconds(1));
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                            request->responseIdentity,
+                                                                            {}),
+              chl::CL_SUCCESS);
+    delete request;
+    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while(reader.received.load() == 0 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(reader.received.load(), 1);
+    expectLaterQueriesAndDrain();
+    readerEngine->finalize();
+#endif
+}
+
+TEST_P(PlaybackSlotLeakAfterAck, ChildJobAllocationFailureLeavesLaterQueriesAdmittedAndDrainPrompt)
+{
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    CountingQueryReceiver reader(*readerEngine, kReceiverProvider);
+    auto const receiver = receiverOf(*readerEngine);
+    for(uint32_t id = 1; id <= 2; ++id)
+    {
+        EXPECT_EQ(askRange(*readerEngine, receiver, id, 100, 200), id);
+        std::unique_ptr<chl::ArchiveReadingRequest> request(waitArchiveRequest(std::chrono::seconds(1)));
+        ASSERT_NE(request, nullptr);
+        ASSERT_EQ(request->queryId.id, id);
+        // The coordinator has already started and is waiting for this read.
+        // Fault the next submission before making the child response ready.
+        runtime->failNextJobAllocation();
+        EXPECT_EQ(request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                request->responseIdentity,
+                                                                                {}),
+                  chl::CL_SUCCESS);
+        EXPECT_TRUE(permitsBack(std::chrono::seconds(2)));
+        EXPECT_FALSE(runtime->jobAllocationFailurePending());
+    }
+    EXPECT_EQ(reader.received.load(), 0);
+    expectLaterQueriesAndDrain();
+    readerEngine->finalize();
+}
+
+TEST_P(PlaybackSlotLeak, ParkRequiresExplicitForwardDeadline)
+{
+    auto permit = owner->responseSources.acquire();
+    ASSERT_TRUE(permit);
+    chl::rpc::BulkSendWork<uint64_t> work(
+            owner,
+            *owner->engine,
+            owner->receiveResponse,
+            [](chl::rpc::RpcDeadline const&) { return chl::CL_SUCCESS; },
+            chl::ServiceId{},
+            chl::rpc::BulkPayload(std::string(16, 'q')),
+            std::move(*permit));
+    EXPECT_THROW(work.parkOn([](std::shared_ptr<void>, std::size_t) { return true; }), std::logic_error);
+}
+
+// A live reader that answers after attempt_ms must finish the forward: the
+// source is not parked and the permit comes back. attempt_ms is shortened
+// so the answer lands after the invoke waiter and before the forward bound.
+class PlaybackLiveReaderAfterAttempt: public PlaybackSlotLeak
+{
+protected:
+    virtual uint64_t transferBudgetMs() const { return 3000; }
+    void SetUp() override { startPlayer(200, transferBudgetMs()); }
+};
+
+class PlaybackMaxTransferBudget: public PlaybackLiveReaderAfterAttempt
+{
+    uint64_t transferBudgetMs() const override
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(chl::rpc::RpcDeadline::Clock::duration::max())
+                .count();
+    }
+};
+
+TEST_P(PlaybackMaxTransferBudget, DeliversBulkReplyAfterAck)
+{
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    CountingQueryReceiver reader(*readerEngine, kReceiverProvider);
+    EXPECT_EQ(ask(*readerEngine, receiverOf(*readerEngine), 1), 1u);
+    EXPECT_TRUE(permitsBack(std::chrono::seconds(4)));
+    readerEngine->finalize();
+    EXPECT_EQ(reader.received.load(), 1);
+}
+
+TEST_P(PlaybackLiveReaderAfterAttempt, AnswerAfterAttemptParksNothingAndReturnsPermit)
+{
+    auto readerEngine =
+            std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    DelayedQueryReceiver reader(*readerEngine, kReceiverProvider, std::chrono::milliseconds(600));
+    auto const receiver = receiverOf(*readerEngine);
+    EXPECT_EQ(ask(*readerEngine, receiver, 1), 1u);
+    EXPECT_TRUE(permitsBack(std::chrono::seconds(4)))
+            << "query_permits=" << owner->queryPermits.used() << " source_permits=" << owner->responseSources.used();
+    EXPECT_EQ(owner->unsettledSources.size(), 0u);
+    EXPECT_EQ(owner->unsettledSources.bytes(), 0u);
+    readerEngine->finalize();
+    EXPECT_GT(reader.bytesPulled.load(), 0u);
+    // Handler entry is after the player set the attempt deadline.
+    EXPECT_GT(reader.answerAfterMs.load(), static_cast<std::chrono::milliseconds::rep>(owner->policy.attempt_ms));
+}
+
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeak, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackEntryThreshold, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackByteThreshold, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeakAfterAck, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackLiveReaderAfterAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackMaxTransferBudget, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchShortAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetchC6, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, KeeperHotFetch, ::testing::Values("ofi+sockets", "ofi+tcp"));

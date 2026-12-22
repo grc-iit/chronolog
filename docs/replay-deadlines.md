@@ -31,13 +31,13 @@ the public call waits for that callback and releases its captured callable
 before returning. Its execution time is the stated exception to library wait
 budgets. No new full library budget starts after it finishes.
 
-The unchanged wire uses a uint32 query identifier and has no incarnation field.
+The wire carries a uint32 query identifier and, since protocol 7, a random reader session ID.
 IDs 1 through 2147483647 avoid the negative error-scalar range. Their allocator
 has process lifetime while the library stays loaded, including reconnects and
 native context replacement. IDs are never reused; exhaustion refuses admission.
-A process restart using the same response endpoint cannot distinguish every
-stale response from the prior process with this wire format. Keep the library
-loaded while retained work exists.
+The client checks the session ID of a reply before it looks up the query
+number, so a restart at the same response endpoint rejects the old session's
+reply. Keep the library loaded while retained work exists.
 
 Map cleanup never spends an extra wait budget after expiry. If its try-lock
 fails, at most two consumed records stay charged until the next replay prunes
