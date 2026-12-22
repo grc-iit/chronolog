@@ -23,16 +23,20 @@ namespace chronolog
 class PlaybackRpcOwner: public std::enable_shared_from_this<PlaybackRpcOwner>
 {
 public:
-    PlaybackRpcOwner(std::unique_ptr<thallium::engine> native, RpcTimeoutPolicy policy)
+    PlaybackRpcOwner(std::unique_ptr<thallium::engine> native,
+                     RpcTimeoutPolicy policy,
+                     rpc::ExposedSourceHold::Thresholds thresholds = {})
         : engine(std::move(native))
+        , unsettledSources(thresholds)
         , policy(policy)
         , registrations_(std::make_unique<rpc::RpcProviderRegistration>(*engine))
     {}
     static std::shared_ptr<PlaybackRpcOwner> Prepare(std::shared_ptr<rpc::RpcRuntime> const& runtime,
                                                      RpcTimeoutPolicy const& policy,
-                                                     std::unique_ptr<rpc::NativeMidRuntime> native)
+                                                     std::unique_ptr<rpc::NativeMidRuntime> native,
+                                                     rpc::ExposedSourceHold::Thresholds thresholds = {})
     {
-        auto owner = std::shared_ptr<PlaybackRpcOwner>(new PlaybackRpcOwner(policy));
+        auto owner = std::shared_ptr<PlaybackRpcOwner>(new PlaybackRpcOwner(policy, thresholds));
         owner->native_ = std::move(native);
         owner->runtime = runtime;
         runtime->retainOwner(owner,
@@ -294,8 +298,9 @@ public:
     std::function<void()> afterCleanup;
 
 private:
-    explicit PlaybackRpcOwner(RpcTimeoutPolicy policy)
-        : policy(policy)
+    PlaybackRpcOwner(RpcTimeoutPolicy policy, rpc::ExposedSourceHold::Thresholds thresholds)
+        : unsettledSources(thresholds)
+        , policy(policy)
     {}
     std::unique_ptr<rpc::NativeMidRuntime> native_;
     bool bindingAttempted_ = false;

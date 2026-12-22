@@ -57,11 +57,12 @@ struct BulkReplyState
 // not read the source: when retain accepts the exposed source, the
 // registration and the bytes move to the owner and the reply only returns
 // the slot and the permit. Without retain, or if retain declines or throws,
-// the work keeps ownership and stays quarantined with the source. The hold
-// keeps at most 64 sources and 64 MiB. A reply larger than 64 MiB, or a
-// park after the hold is full or released, is declined: the slot and the
-// permit stay quarantined for the life of the player, because freeing the
-// registration does not wait for a read the provider has already queued.
+// the work keeps ownership and stays quarantined with the source. The
+// player's hold parks past its 64-source and 64 MiB thresholds and only logs
+// an error there. It declines only when it cannot allocate a record or has
+// been released: then the slot and the permit stay quarantined for the life
+// of the player, because freeing the registration does not wait for a read
+// the provider has already queued.
 template <class Reply>
 class BulkSendWork final: public OwnedRpcWork<Reply>
 {
@@ -198,8 +199,8 @@ public:
             // slot and its permit are released. The owner drops them after
             // margo_finalize_and_wait, while Mercury is still there,
             // deregistering the bulk handle before freeing the bytes. If
-            // parking fails (hold full/closed or allocation failure), ownership
-            // stays on this work and it is quarantined with its permit.
+            // parking fails, ownership stays on this work and it is
+            // quarantined with its permit.
             // clearKnown() is not called. A chunk send passes no retain
             // function: it returns no reply, so this work and the source stay
             // quarantined and the chunk is not sent again.
@@ -248,7 +249,7 @@ public:
                 }
                 if(parked)
                     return {CL_ERR_OUTCOME_UNCONFIRMED, true, Reply{}};
-                // Parking was declined (hold full/closed) or threw. Restore
+                // Parking was declined or threw. Restore
                 // ownership before exposed is destroyed so neither the
                 // registration nor the bytes are freed; RpcRuntime quarantines
                 // this work and its permit.

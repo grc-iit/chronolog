@@ -9,8 +9,10 @@
 #include <tuple>
 #include <functional>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -85,59 +87,66 @@ hg_return_t respondTimed(thallium::request const& request, Reply const& reply, u
 // registration does not wait for a read that the provider has already queued.
 // Mercury has no target-side completion event for an exposed bulk handle once
 // the forward has returned, so parked sources cannot be freed until progress
-// stops at finalize. To bound retained RAM and memory registrations on a
-// long-lived player, the hold caps both entry count and total payload bytes
-// and pre-reserves its storage up front so keep() never allocates or throws;
-// once full or released, keep() declines without consuming region and the
-// caller falls back to quarantining its slot and permit.
+// stops at finalize. The entry and byte thresholds are for logging. At either
+// threshold there is no memory saving from a refusal because quarantine also
+// retains the registration and bytes, along with the slot and permit.
 class ExposedSourceHold
 {
 public:
-    static constexpr std::size_t kDefaultMaxEntries = 64;
-    static constexpr std::size_t kDefaultMaxBytes = std::size_t{64} << 20;
+    struct Thresholds
+    {
+        std::size_t entries = 64;
+        std::size_t bytes = std::size_t{64} << 20;
+    };
 
     struct KeepResult
     {
-        bool kept = false;
-        std::size_t entries = 0;
-        std::size_t maxEntries = 0;
-        std::size_t bytes = 0;
-        std::size_t maxBytes = 0;
+        bool kept;
+        std::size_t entries;
+        std::size_t bytes;
+        Thresholds thresholds;
+
+        bool pastThreshold() const noexcept { return entries > thresholds.entries || bytes > thresholds.bytes; }
     };
 
-    explicit ExposedSourceHold(std::size_t maxEntries = kDefaultMaxEntries, std::size_t maxBytes = kDefaultMaxBytes)
-        : maxEntries_(maxEntries)
-        , maxBytes_(maxBytes)
+    ExposedSourceHold()
+        : ExposedSourceHold(Thresholds{})
+    {}
+    explicit ExposedSourceHold(Thresholds thresholds)
+        : thresholds_(thresholds)
     {
-        held_.reserve(maxEntries_);
+        held_.reserve(thresholds_.entries);
     }
 
-    // Call before exposure to override the defaults (for example in tests).
-    void resetLimits(std::size_t maxEntries, std::size_t maxBytes)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if(!held_.empty() || released_)
-            throw std::logic_error("Cannot change ExposedSourceHold limits after use");
-        held_.reserve(maxEntries);
-        maxEntries_ = maxEntries;
-        maxBytes_ = maxBytes;
-    }
-
-    // Parks region until release() if the hold is open and within both caps.
-    // Never allocates; leaves region untouched when kept is false (templated on
-    // T so passing a typed std::shared_ptr<T> does not materialize a temporary
-    // std::shared_ptr<void> before the cap check).
+    // Grow the vector before moving region so an allocation failure leaves it
+    // with the caller. T avoids a type-erasing move at the call site.
     template <class T>
     KeepResult keep(std::shared_ptr<T>&& region, std::size_t bytes) noexcept
     {
-        static_assert(std::is_nothrow_constructible_v<std::shared_ptr<void>, std::shared_ptr<T>&&>);
+        static_assert(std::is_nothrow_assignable_v<std::shared_ptr<void>&, std::shared_ptr<T>&&>);
         std::lock_guard<std::mutex> lock(mutex_);
-        if(!region || released_ || held_.size() >= maxEntries_ || bytes > maxBytes_ - totalBytes_)
-            return {false, held_.size(), maxEntries_, totalBytes_, maxBytes_};
-        held_.push_back(std::shared_ptr<void>(std::move(region)));
-        totalBytes_ += bytes;
-        return {true, held_.size(), maxEntries_, totalBytes_, maxBytes_};
+        if(!region || released_)
+            return {false, held_.size(), totalBytes_, thresholds_};
+        try
+        {
+#ifndef NDEBUG
+            if(held_.size() == held_.capacity() && failNextGrowthForTest.exchange(false))
+                throw std::bad_alloc();
+#endif
+            held_.emplace_back();
+        }
+        catch(std::bad_alloc const&)
+        {
+            return {false, held_.size(), totalBytes_, thresholds_};
+        }
+        held_.back() = std::move(region);
+        totalBytes_ += std::min(bytes, std::numeric_limits<std::size_t>::max() - totalBytes_);
+        return {true, held_.size(), totalBytes_, thresholds_};
     }
+
+#ifndef NDEBUG
+    std::atomic<bool> failNextGrowthForTest{false};
+#endif
 
     void release() noexcept
     {
@@ -168,8 +177,7 @@ public:
 
 private:
     mutable std::mutex mutex_;
-    std::size_t maxEntries_;
-    std::size_t maxBytes_;
+    Thresholds const thresholds_;
     std::size_t totalBytes_ = 0;
     bool released_ = false;
     std::vector<std::shared_ptr<void>> held_;

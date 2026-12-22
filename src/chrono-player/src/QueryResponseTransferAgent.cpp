@@ -8,6 +8,39 @@
 #include <thread>
 namespace chronolog
 {
+namespace
+{
+void logExposedSource(ClientQueryId queryId,
+                      std::size_t payloadBytes,
+                      rpc::ExposedSourceHold::KeepResult const& result) noexcept
+{
+    try
+    {
+        bool const pastThreshold = result.kept && result.pastThreshold();
+        auto message = detail::format("[QueryResponseTransferAgent] query {} bulk send ended without a response; "
+                                      "{} ({} bytes; held {}/{} entries, {}/{} bytes){}",
+                                      queryId,
+                                      result.kept ? "retaining exposed source"
+                                                  : "retained-source hold declined exposed source",
+                                      payloadBytes,
+                                      result.entries,
+                                      result.thresholds.entries,
+                                      result.bytes,
+                                      result.thresholds.bytes,
+                                      result.kept ? " until shutdown" : "; quarantining slot and permit");
+        if(pastThreshold)
+        {
+            message += "; past warning threshold; restart the player to reclaim this memory";
+            chrono_monitor::error(message);
+        }
+        else
+            chrono_monitor::warn(message);
+    }
+    catch(...)
+    {}
+}
+} // namespace
+
 int QueryResponseAgent::stashOwnedQueryResponse(PlaybackQueryId const& query,
                                                 std::shared_ptr<PlaybackQueryResponse> const& response,
                                                 bool ready,
@@ -165,34 +198,7 @@ QueryResponseAgent::transferOwnedQueryResponse(std::shared_ptr<PlaybackQueryResp
                 [owner, queryId](std::shared_ptr<void> exposed, std::size_t payloadBytes) noexcept -> bool
                 {
                     auto const kept = owner->unsettledSources.keep(std::move(exposed), payloadBytes);
-                    try
-                    {
-                        if(kept.kept)
-                        {
-                            LOG_WARNING("[PlaybackService] query {} bulk send ended without a response; retaining "
-                                        "exposed source ({} bytes; held {}/{} entries, {}/{} bytes) until shutdown",
-                                        queryId,
-                                        payloadBytes,
-                                        kept.entries,
-                                        kept.maxEntries,
-                                        kept.bytes,
-                                        kept.maxBytes);
-                        }
-                        else
-                        {
-                            LOG_WARNING("[PlaybackService] query {} bulk send ended without a response; "
-                                        "retained-source hold declined {} bytes ({}/{} entries, {}/{} bytes); "
-                                        "quarantining slot and permit",
-                                        queryId,
-                                        payloadBytes,
-                                        kept.entries,
-                                        kept.maxEntries,
-                                        kept.bytes,
-                                        kept.maxBytes);
-                        }
-                    }
-                    catch(...)
-                    {}
+                    logExposedSource(queryId, payloadBytes, kept);
                     return kept.kept;
                 });
         return runtime->invoke<uint64_t>(std::move(reservation), std::move(work));

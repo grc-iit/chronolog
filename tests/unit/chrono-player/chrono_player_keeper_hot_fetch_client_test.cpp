@@ -1349,6 +1349,7 @@ protected:
     static constexpr uint16_t kReceiverProvider = 57;
 
     char const* protocol() const { return GetParam(); }
+    virtual chl::rpc::ExposedSourceHold::Thresholds parkThresholds() const { return {}; }
 
     struct Data
     {
@@ -1368,7 +1369,7 @@ protected:
         auto player =
                 std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
         runtime = std::make_shared<chl::rpc::RpcRuntime>(6);
-        owner = std::make_shared<chl::PlaybackRpcOwner>(std::move(player), policy);
+        owner = std::make_shared<chl::PlaybackRpcOwner>(std::move(player), policy, parkThresholds());
         // attach() installs a cleanup that throws, so drain could not succeed
         // even with every slot free. The weak runtime is what reserveQuery and
         // the reply send use. Production's cleanup waits on these same permits.
@@ -1611,7 +1612,7 @@ TEST_P(PlaybackSlotLeak, ParkedExposedSourceDeregistersBulkBeforeFreeingPayload)
     reader->finalize();
 }
 
-// If the park callback throws (e.g. std::bad_alloc) or declines (hold full),
+// If the park callback throws or declines,
 // BulkSendWork must not free the exposed registration or payload bytes; it
 // must retain ownership and return no reply so RpcRuntime quarantines the work
 // and permit. Without parkOn (keeper chunk path), BulkReplyState stays unknown.
@@ -1672,7 +1673,7 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
 
     // Throwing callback (e.g. OOM)
     runCase([](std::shared_ptr<void>, std::size_t) -> bool { throw std::bad_alloc(); }, {});
-    // Declining callback (hold full or closed)
+    // Declining callback (for example, the hold could not allocate a record)
     runCase([](std::shared_ptr<void>, std::size_t) -> bool { return false; }, {});
     // Keeper-style path: no parkOn, BulkReplyState stays unknown
     runCase({}, std::make_shared<chl::rpc::BulkReplyState<uint64_t>>());
@@ -1702,141 +1703,84 @@ TEST_P(PlaybackSlotLeak, BulkSendWorkRetainsLiveRegistrationWhenParkThrowsOrDecl
     reader->finalize();
 }
 
-// When ExposedSourceHold reaches its entry cap, earlier thrown sends park and
-// release their permits, while sends beyond the cap fall back to quarantining
-// the child slot and source permit (matching develop).
-TEST_P(PlaybackSlotLeak, EntryCapFallsBackToQuarantine)
+class PlaybackEntryThreshold: public PlaybackSlotLeak
 {
-    owner->unsettledSources.resetLimits(1, chl::rpc::ExposedSourceHold::kDefaultMaxBytes);
+    chl::rpc::ExposedSourceHold::Thresholds parkThresholds() const override { return {1}; }
+};
+
+TEST_P(PlaybackEntryThreshold, ParksPastEntryThresholdAndDrains)
+{
     auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
     auto const receiver = receiverOf(*reader);
 
-    // First send parks within the 1-entry cap; permits return.
+    for(uint32_t id = 1; id <= 3; ++id)
+    {
+        EXPECT_EQ(ask(*reader, receiver, id), id);
+        EXPECT_TRUE(permitsBack(std::chrono::seconds(2))) << "query " << id;
+        EXPECT_EQ(owner->unsettledSources.size(), id);
+    }
+    expectLaterQueriesAndDrain();
+    reader->finalize();
+}
+
+class PlaybackByteThreshold: public PlaybackSlotLeak
+{
+    chl::rpc::ExposedSourceHold::Thresholds parkThresholds() const override
+    {
+        chl::rpc::ExposedSourceHold::Thresholds thresholds;
+        thresholds.bytes = 1;
+        return thresholds;
+    }
+};
+
+TEST_P(PlaybackByteThreshold, ParksFirstReplyLargerThanByteThresholdAndDrains)
+{
+    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    auto const receiver = receiverOf(*reader);
+
     EXPECT_EQ(ask(*reader, receiver, 1), 1u);
     EXPECT_TRUE(permitsBack(std::chrono::seconds(2)));
     EXPECT_EQ(owner->unsettledSources.size(), 1u);
-
-    // Second and third sends hit the 1-entry cap and quarantine both source permits.
-    EXPECT_EQ(ask(*reader, receiver, 2), 2u);
-    EXPECT_EQ(ask(*reader, receiver, 3), 3u);
-    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while((owner->queryPermits.used() != 0 || owner->responseSources.used() != 2) &&
-          std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    EXPECT_EQ(owner->unsettledSources.size(), 1u);
-    EXPECT_EQ(owner->queryPermits.used(), 0u);
-    EXPECT_EQ(owner->responseSources.used(), 2u);
-
-    auto budget = chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100));
-    EXPECT_FALSE(owner->reserveQuery(budget, budget));
-    EXPECT_EQ(runtime->drain(chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100))),
-              chl::CL_ERR_SHUTDOWN_INCOMPLETE);
+    EXPECT_GT(owner->unsettledSources.bytes(), 1u);
+    expectLaterQueriesAndDrain();
     reader->finalize();
 }
 
-// When ExposedSourceHold's byte cap is too small to accept a payload, thrown
-// sends decline parking and fall back to quarantining their source permits.
-TEST_P(PlaybackSlotLeak, ByteCapFallsBackToQuarantine)
+TEST(ExposedSourceHold, ParksPastEntryAndByteThresholdsAndClosesOnRelease)
 {
-    owner->unsettledSources.resetLimits(chl::rpc::ExposedSourceHold::kDefaultMaxEntries, 1);
-    auto reader = std::make_unique<tl::engine>(std::string(protocol()) + "://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
-    auto const receiver = receiverOf(*reader);
+    chl::rpc::ExposedSourceHold hold({1, 100});
+    auto first = std::make_shared<int>(1);
+    auto second = std::make_shared<int>(2);
+    std::weak_ptr<int> firstWhileHeld = first, secondWhileHeld = second;
 
-    EXPECT_EQ(ask(*reader, receiver, 1), 1u);
-    EXPECT_EQ(ask(*reader, receiver, 2), 2u);
-    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while((owner->queryPermits.used() != 0 || owner->responseSources.used() != 2) &&
-          std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    EXPECT_EQ(owner->unsettledSources.size(), 0u);
-    EXPECT_EQ(owner->unsettledSources.bytes(), 0u);
-    EXPECT_EQ(owner->queryPermits.used(), 0u);
-    EXPECT_EQ(owner->responseSources.used(), 2u);
+    auto const atThreshold = hold.keep(std::move(first), 100);
+    EXPECT_TRUE(atThreshold.kept);
+    EXPECT_EQ(atThreshold.entries, 1u);
+    EXPECT_EQ(atThreshold.bytes, 100u);
+    EXPECT_FALSE(atThreshold.pastThreshold());
+    EXPECT_EQ(first, nullptr);
 
-    auto budget = chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100));
-    EXPECT_FALSE(owner->reserveQuery(budget, budget));
-    EXPECT_EQ(runtime->drain(chl::rpc::RpcDeadline::after(std::chrono::milliseconds(100))),
-              chl::CL_ERR_SHUTDOWN_INCOMPLETE);
-    reader->finalize();
+    auto const pastThreshold = hold.keep(std::move(second), 1);
+    EXPECT_TRUE(pastThreshold.kept);
+    EXPECT_EQ(pastThreshold.entries, 2u);
+    EXPECT_EQ(pastThreshold.bytes, 101u);
+    EXPECT_TRUE(pastThreshold.pastThreshold());
+    EXPECT_EQ(second, nullptr);
+    EXPECT_FALSE(firstWhileHeld.expired());
+    EXPECT_FALSE(secondWhileHeld.expired());
+
+    hold.release();
+    EXPECT_TRUE(hold.released());
+    EXPECT_EQ(hold.size(), 0u);
+    EXPECT_EQ(hold.bytes(), 0u);
+    EXPECT_TRUE(firstWhileHeld.expired());
+    EXPECT_TRUE(secondWhileHeld.expired());
+
+    auto afterRelease = std::make_shared<int>(3);
+    EXPECT_FALSE(hold.keep(std::move(afterRelease), 1).kept);
+    EXPECT_NE(afterRelease, nullptr);
 }
 
-TEST(ExposedSourceHold, EnforcesEntryAndByteCapsAndClosesOnRelease)
-{
-    // Entry cap leaves declined regions untouched.
-    {
-        chl::rpc::ExposedSourceHold hold(2, 1024);
-        int dropped = 0;
-        auto makeItem = [&dropped]
-        {
-            return std::shared_ptr<void>(new int(1),
-                                         [&dropped](int* p)
-                                         {
-                                             ++dropped;
-                                             delete p;
-                                         });
-        };
-        auto a = makeItem(), b = makeItem(), c = makeItem();
-        auto ra = hold.keep(std::move(a), 10);
-        EXPECT_TRUE(ra.kept);
-        EXPECT_EQ(ra.entries, 1u);
-        EXPECT_EQ(ra.bytes, 10u);
-        EXPECT_EQ(a, nullptr);
-
-        auto rb = hold.keep(std::move(b), 20);
-        EXPECT_TRUE(rb.kept);
-        EXPECT_EQ(rb.entries, 2u);
-        EXPECT_EQ(rb.bytes, 30u);
-        EXPECT_EQ(b, nullptr);
-
-        auto rc = hold.keep(std::move(c), 1);
-        EXPECT_FALSE(rc.kept);
-        EXPECT_EQ(rc.entries, 2u);
-        EXPECT_EQ(rc.bytes, 30u);
-        EXPECT_NE(c, nullptr);
-        EXPECT_EQ(dropped, 0);
-
-        EXPECT_THROW(hold.resetLimits(4, 2048), std::logic_error);
-
-        hold.release();
-        EXPECT_TRUE(hold.released());
-        EXPECT_EQ(hold.size(), 0u);
-        EXPECT_EQ(hold.bytes(), 0u);
-        EXPECT_EQ(dropped, 2);
-
-        // Post-release keep declines and does not destroy the caller's region.
-        auto afterRelease = hold.keep(std::move(c), 1);
-        EXPECT_FALSE(afterRelease.kept);
-        EXPECT_NE(c, nullptr);
-        EXPECT_EQ(dropped, 2);
-        EXPECT_THROW(hold.resetLimits(4, 2048), std::logic_error);
-        c.reset();
-        EXPECT_EQ(dropped, 3);
-    }
-
-    // Byte cap and overflow check leave declined regions untouched.
-    {
-        chl::rpc::ExposedSourceHold hold(8, 100);
-        auto a = std::make_shared<int>(1);
-        auto b = std::make_shared<int>(2);
-        auto c = std::make_shared<int>(3);
-        auto d = std::make_shared<int>(4);
-        EXPECT_TRUE(hold.keep(std::move(a), 60).kept);
-        EXPECT_TRUE(hold.keep(std::move(b), 40).kept);
-        EXPECT_EQ(hold.bytes(), 100u);
-
-        auto over = hold.keep(std::move(c), 1);
-        EXPECT_FALSE(over.kept);
-        EXPECT_NE(c, nullptr);
-        EXPECT_EQ(hold.size(), 2u);
-        EXPECT_EQ(hold.bytes(), 100u);
-
-        auto huge = hold.keep(std::move(d), std::numeric_limits<std::size_t>::max());
-        EXPECT_FALSE(huge.kept);
-        EXPECT_NE(d, nullptr);
-        EXPECT_EQ(hold.size(), 2u);
-        EXPECT_EQ(hold.bytes(), 100u);
-    }
-}
 // A nonempty replay with no keeper waits on the archive. When that wait
 // expires the coordinator used to return no reply after the ACK, so two
 // timeouts kept both query permits and both source permits.
@@ -2071,6 +2015,8 @@ TEST_P(PlaybackLiveReaderAfterAttempt, AnswerAfterAttemptParksNothingAndReturnsP
 }
 
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeak, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackEntryThreshold, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Transports, PlaybackByteThreshold, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackSlotLeakAfterAck, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackLiveReaderAfterAttempt, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Transports, PlaybackMaxTransferBudget, ::testing::Values("ofi+sockets", "ofi+tcp"));

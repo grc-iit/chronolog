@@ -363,9 +363,11 @@ struct ParkWarnSetup
     std::unique_ptr<rpc::NativeMidRuntime> readerMid;
     std::shared_ptr<thallium::engine> readerEngine;
 
-    void start(char const* protocol)
+    void start(char const* protocol,
+               rpc::ExposedSourceHold::Thresholds thresholds = {},
+               chronolog::LogLevel logLevel = chronolog::LogLevel::warn)
     {
-        chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::warn, "player_park_warn_test");
+        chronolog::chrono_monitor::initialize("console", "", logLevel, "player_park_warn_test");
         generation = std::make_shared<rpc::NativeProcessGeneration>(2);
         playerRuntime = std::make_shared<rpc::RpcRuntime>(6);
         chronolog::RpcTimeoutPolicy policy;
@@ -374,7 +376,8 @@ struct ParkWarnSetup
         policy.replay_ms = 2000;
         owner = chronolog::PlaybackRpcOwner::Prepare(playerRuntime,
                                                      policy,
-                                                     std::make_unique<rpc::NativeMidRuntime>(generation));
+                                                     std::make_unique<rpc::NativeMidRuntime>(generation),
+                                                     thresholds);
         ASSERT_EQ(owner->initialize({std::string(protocol) + "://127.0.0.1:0", MARGO_SERVER_MODE, 1}),
                   chronolog::CL_SUCCESS);
 
@@ -389,11 +392,16 @@ struct ParkWarnSetup
         owner->quiesce();
         owner->retirementReady = true;
         EXPECT_EQ(playerRuntime->drain(rpc::RpcDeadline::after(5s)), chronolog::CL_SUCCESS);
+        finishReader();
+        EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
+    }
+
+    void finishReader()
+    {
         readerMid->finalize();
         readerEngine.reset();
         readerMid->awaitApplicationReferences();
         readerMid->cleanup();
-        EXPECT_EQ(ABT_ERR_UNINITIALIZED, ABT_initialized());
     }
 };
 
@@ -467,35 +475,19 @@ TEST_P(PreparedPlaybackShutdown, NeverLogsOnZeroByte)
 }
 INSTANTIATE_TEST_SUITE_P(Transports, PreparedPlaybackShutdown, testing::Values("ofi+sockets", "ofi+tcp"));
 
-// When the retained-source hold is full, the park callback logs the quarantine
-// warning once with the query id and leaves the child slot and permit held.
-TEST(PreparedPlaybackPark, LogsQuarantineWarningWhenHoldIsFull)
+TEST_P(PreparedPlaybackShutdown, LogsOnceWhenParkExceedsThreshold)
 {
-    chronolog::chrono_monitor::initialize("console", "", chronolog::LogLevel::warn, "player_park_warn_test");
-    auto generation = std::make_shared<rpc::NativeProcessGeneration>(2);
-    auto playerRuntime = std::make_shared<rpc::RpcRuntime>(6);
-    chronolog::RpcTimeoutPolicy policy;
-    policy.attempt_ms = 2000;
-    policy.transfer_ms = 2000;
-    policy.replay_ms = 2000;
-    auto owner = chronolog::PlaybackRpcOwner::Prepare(playerRuntime,
-                                                      policy,
-                                                      std::make_unique<rpc::NativeMidRuntime>(generation));
-    owner->unsettledSources.resetLimits(0, 0);
-    ASSERT_EQ(owner->initialize({"ofi+sockets://127.0.0.1:0", MARGO_SERVER_MODE, 1}), chronolog::CL_SUCCESS);
-
-    rpc::NativeMidRuntime readerMid(generation);
-    ASSERT_EQ(readerMid.initialize({"ofi+sockets://127.0.0.1:0", MARGO_SERVER_MODE, 1}), chronolog::CL_SUCCESS);
-    auto readerEngine = readerMid.engine();
-    auto const route = serviceOf(*readerEngine, "ofi+sockets", 64);
-
+    ParkWarnSetup setup;
+    setup.start(GetParam(), {0, 0}, chronolog::LogLevel::err);
+    ASSERT_NE(setup.readerEngine, nullptr);
+    auto const route = serviceOf(*setup.readerEngine, GetParam(), 64);
     std::unique_ptr<chronolog::QueryResponseAgent> agent(
-            chronolog::QueryResponseAgent::CreateQueryResponseAgent(owner, route));
+            chronolog::QueryResponseAgent::CreateQueryResponseAgent(setup.owner, route));
     ASSERT_NE(agent, nullptr);
 
     auto response = std::make_shared<chronolog::PlaybackQueryResponse>(chronolog::PlaybackQueryId{5003});
-    auto reservation = playerRuntime->reserve(rpc::RpcDeadline::after(5s));
-    auto permit = owner->responseSources.acquire();
+    auto reservation = setup.playerRuntime->reserve(rpc::RpcDeadline::after(5s));
+    auto permit = setup.owner->responseSources.acquire();
     ASSERT_TRUE(reservation && permit);
 
     testing::internal::CaptureStdout();
@@ -506,21 +498,62 @@ TEST(PreparedPlaybackPark, LogsQuarantineWarningWhenHoldIsFull)
     std::string const captured = testing::internal::GetCapturedStdout();
     EXPECT_EQ(r.status, chronolog::CL_ERR_OUTCOME_UNCONFIRMED);
     EXPECT_TRUE(r.may_have_dispatched);
-    EXPECT_FALSE(r.reply.has_value());
-    EXPECT_EQ(owner->unsettledSources.size(), 0u);
-    EXPECT_EQ(owner->responseSources.used(), 1u);
-    EXPECT_EQ(
-            countOccurrences(captured, "query 5003 bulk send ended without a response; retained-source hold declined"),
-            1u)
+    EXPECT_EQ(r.reply, 0u);
+    EXPECT_EQ(setup.owner->unsettledSources.size(), 1u);
+    EXPECT_GT(setup.owner->unsettledSources.bytes(), 0u);
+    auto const prefix = "[QueryResponseTransferAgent] query 5003 bulk send ended without a response; retaining";
+    EXPECT_EQ(countOccurrences(captured, prefix), 1u) << captured;
+    auto const counts = "held 1/0 entries, " + std::to_string(setup.owner->unsettledSources.bytes()) + "/0 bytes";
+    EXPECT_EQ(countOccurrences(captured, counts), 1u) << captured;
+    EXPECT_EQ(countOccurrences(captured, "past warning threshold; restart the player to reclaim this memory"), 1u)
             << captured;
-    EXPECT_EQ(countOccurrences(captured, "retaining exposed source"), 0u) << captured;
 
-    // Quarantined slot intentionally holds the player owner; finalize the reader
-    // MID cleanly (leaving generation with the player MID still retained).
+    EXPECT_TRUE(rpc::allControlIdle(*setup.playerRuntime, 6, rpc::RpcDeadline::after(2s)));
+    EXPECT_EQ(setup.owner->responseSources.used(), 0u);
     agent.reset();
-    readerMid.finalize();
-    readerEngine.reset();
-    readerMid.awaitApplicationReferences();
-    readerMid.cleanup();
+    setup.finish();
+}
+
+TEST_P(PreparedPlaybackShutdown, ParkAllocationFailureQuarantinesSlotAndPermit)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the hold growth fault seam is omitted from Release builds";
+#else
+    ParkWarnSetup setup;
+    setup.start(GetParam(), {0, 0});
+    ASSERT_NE(setup.readerEngine, nullptr);
+    auto const route = serviceOf(*setup.readerEngine, GetParam(), 64);
+    std::unique_ptr<chronolog::QueryResponseAgent> agent(
+            chronolog::QueryResponseAgent::CreateQueryResponseAgent(setup.owner, route));
+    ASSERT_NE(agent, nullptr);
+    auto response = std::make_shared<chronolog::PlaybackQueryResponse>(chronolog::PlaybackQueryId{5004});
+    auto reservation = setup.playerRuntime->reserve(rpc::RpcDeadline::after(5s));
+    auto permit = setup.owner->responseSources.acquire();
+    ASSERT_TRUE(reservation && permit);
+    setup.owner->unsettledSources.failNextGrowthForTest = true;
+
+    testing::internal::CaptureStdout();
+    auto const r = agent->transferOwnedQueryResponse(response,
+                                                     std::move(reservation),
+                                                     std::move(*permit),
+                                                     rpc::RpcDeadline::after(5s));
+    std::string const captured = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(r.status, chronolog::CL_ERR_OUTCOME_UNCONFIRMED);
+    EXPECT_TRUE(r.may_have_dispatched);
+    EXPECT_FALSE(r.reply.has_value());
+    EXPECT_FALSE(setup.owner->unsettledSources.failNextGrowthForTest.load());
+    EXPECT_EQ(setup.owner->unsettledSources.size(), 0u);
+    EXPECT_EQ(setup.owner->unsettledSources.bytes(), 0u);
+    EXPECT_EQ(setup.owner->responseSources.used(), 1u);
+    EXPECT_FALSE(rpc::allControlIdle(*setup.playerRuntime, 6, rpc::RpcDeadline::after(50ms)));
+    EXPECT_EQ(countOccurrences(captured,
+                               "[QueryResponseTransferAgent] query 5004 bulk send ended without a response; "
+                               "retained-source hold declined"),
+              1u)
+            << captured;
+    EXPECT_EQ(countOccurrences(captured, "quarantining slot and permit"), 1u) << captured;
+    agent.reset();
+    setup.finishReader();
+#endif
 }
 } // namespace
