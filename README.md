@@ -1,6 +1,6 @@
 > [!IMPORTANT]
-> **ChronoLog v3.8.0 is now available.**
-> A keeper refuses events stamped more than 5 s behind or 30 s ahead of its clock (`CL_ERR_EVENT_TOO_LATE`, `CL_ERR_EVENT_TOO_EARLY`) and seals chunks sooner, so synchronize the clocks of service and client hosts before upgrading. A replay now reports how far it is complete (`complete_through`) and which keepers hold it back, and `TailStory` and `StoryTail` read a story as it grows from a saved position, every event once, in order. Clients use protocol 7: rebuild C++ applications and install the matching Python client. Mixed versions are not supported: run every component and client at 3.8.0.
+> **ChronoLog v3.9.0 is now available.**
+> ChronoPlayer now refuses a replay or tail it has no room for at once: `ReplayStory` and `TailStory` return `CL_ERR_RPC_CAPACITY` instead of `CL_ERR_QUERY_TIMED_OUT` after `replay_ms`. It frees a query's slot when the reader dies, answers with 0 bytes or the query outlasts its deadline, so a dead reader no longer leaves the player refusing every query until it is restarted, and it drops the reply of a query whose archive read timed out instead of keeping it in memory. Client protocol 7, the public headers and the stored formats do not change. Run every component and client at 3.9.0: a 3.8.0 client reports the refusal as `CL_ERR_NO_PLAYERS`.
 > [Releases on chronolog.dev](https://www.chronolog.dev/releases) · [Release notes](https://github.com/grc-iit/ChronoLog/releases/latest) · [All releases on GitHub](https://github.com/grc-iit/ChronoLog/releases) · [Documentation](https://www.chronolog.dev/docs)
 
 <p align="center">
@@ -87,13 +87,13 @@ Best for trying ChronoLog quickly on a Linux x86_64 host.
 Download the tarball:
 
 ```bash
-wget https://github.com/grc-iit/ChronoLog/releases/download/v3.8.0/chronolog-3.8.0-linux-x86_64.tar.gz
+wget https://github.com/grc-iit/ChronoLog/releases/download/v3.9.0/chronolog-3.9.0-linux-x86_64.tar.gz
 ```
 
 Extract it:
 
 ```bash
-tar -xzf chronolog-3.8.0-linux-x86_64.tar.gz
+tar -xzf chronolog-3.9.0-linux-x86_64.tar.gz
 ```
 
 Full guide → [Quick Start: Release Archive](https://www.chronolog.dev/docs/getting-started/quick-start)
@@ -106,7 +106,7 @@ Full guide → [Quick Start: Release Archive](https://www.chronolog.dev/docs/get
 System-wide install via `apt` for Debian, Ubuntu, and compatible distributions.
 
 ```bash
-sudo apt install ./chronolog-3.8.0-linux-x86_64.deb
+sudo apt install ./chronolog-3.9.0-linux-x86_64.deb
 ```
 
 Full guide → [Quick Start: DEB Package](https://www.chronolog.dev/docs/getting-started/quick-start)
@@ -119,7 +119,7 @@ Full guide → [Quick Start: DEB Package](https://www.chronolog.dev/docs/getting
 System-wide install via `dnf` (or `yum`) for RHEL-family distributions.
 
 ```bash
-sudo dnf install ./chronolog-3.8.0-linux-x86_64.rpm
+sudo dnf install ./chronolog-3.9.0-linux-x86_64.rpm
 ```
 
 Full guide → [Quick Start: RPM Package](https://www.chronolog.dev/docs/getting-started/quick-start)

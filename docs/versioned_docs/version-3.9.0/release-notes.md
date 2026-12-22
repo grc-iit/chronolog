@@ -76,3 +76,12 @@ the deadline passed. An archive read that completes first may still update the o
 then discarded. A read that completes after the drop changes nothing, even when a newer query of
 the same reader has taken the reply's place. The caller still gets `CL_ERR_QUERY_TIMED_OUT`, and
 no events are published and no tail position moves.
+
+## Upgrade
+
+3.9.0 changes ChronoPlayer, the client library and the RPC code they share. `CLIENT_PROTOCOL_VERSION`
+stays 7, and the public C++ headers and the Python API do not change. No stored format changes:
+3.9.0 opens the visor catalog, the keeper WAL and the archive that 3.8.0 wrote as they are. A 3.8.0
+client still connects to 3.9.0 services, but reports a refused query as described in the first
+section. Upgrade the visor, keepers, graphers, players and clients together, and install the Python
+client built with them.
