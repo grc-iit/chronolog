@@ -321,35 +321,20 @@ int main(int argc, char** argv)
     int initialized = client.initialize();
     if(registration)
     {
-        auto* retained = client.context->reader;
         int retry = client.initialize();
-        bool success = initialized == chl::CL_ERR_UNKNOWN && retry == chl::CL_ERR_UNKNOWN && observed && rooted &&
-                       retained && retained == client.context->reader;
+        // Registration threw after the provider was rooted. initialize retires
+        // that engine before it returns, so the reader and engine are gone and
+        // a retry returns the stored -32. That the retry starts no other MID is
+        // checked by RegistrationFailureFinalizesEngineAndRejectsTheNextConnect.
+        bool success = initialized == chl::CL_ERR_QUERY_SERVICE_UNAVAILABLE &&
+                       retry == chl::CL_ERR_QUERY_SERVICE_UNAVAILABLE && observed && rooted &&
+                       client.context->reader == nullptr && client.context->engine == nullptr;
         std::cout << "init=" << initialized << " retry=" << retry << " observed=" << observed << " root=" << rooted
-                  << " reader=" << (retained != nullptr) << std::endl;
+                  << " reader=" << (client.context->reader != nullptr)
+                  << " engine=" << (client.context->engine != nullptr) << std::endl;
         if(!success)
             return 1;
-        if(scenario == "register-after")
-        {
-            auto actual = client.context;
-            auto port = peer->port;
-            auto result = client.runtime->invoke<int>(
-                    chl::rpc::RpcDeadline::after(5s),
-                    std::make_shared<Work>(
-                            [actual, port, protocol](auto&)
-                            {
-                                auto probe = actual->engine->define("probe_reader");
-                                auto destination = tl::provider_handle(
-                                        actual->engine->lookup(protocol + "://127.0.0.1:" + std::to_string(port)),
-                                        25);
-                                uint64_t bytes = probe.on(destination)(actual->reader->get_service_id());
-                                return static_cast<int>(bytes);
-                            }));
-            if(result.reply.value_or(-1) != 0)
-                return 6;
-            std::cout << "partial callback answered existing scalar0" << std::endl;
-        }
-        std::cout << "PASS actual reader rooted through " << scenario << std::endl;
+        std::cout << "PASS reader registration failed and retired through " << scenario << std::endl;
         return 0;
     }
     if(initialized != chl::CL_SUCCESS)

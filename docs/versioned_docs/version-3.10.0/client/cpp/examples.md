@@ -27,7 +27,7 @@ int main(int argc, char** argv)
     // ── 1. Load configuration ────────────────────────────────────────────────
     // parse_conf_path_arg reads the -conf <path> command-line option.
     // If no path is supplied the ClientConfiguration defaults are used:
-    //   portal → 127.0.0.1:5555, query → 127.0.0.1:5557
+    //   portal → 127.0.0.1:5555, query → 127.0.0.1:0 (ephemeral)
     std::string conf_file_path = parse_conf_path_arg(argc, argv);
     chronolog::ClientConfiguration confManager;
     if(!conf_file_path.empty())
@@ -137,7 +137,7 @@ int main(int argc, char** argv)
 
 | Step | What it does |
 |------|-------------|
-| **Load configuration** | `ClientConfiguration::load_from_file` parses a JSON config file and populates the portal and query service structs. If no file is provided the defaults (`127.0.0.1:5555` / `127.0.0.1:5557`) are used. |
+| **Load configuration** | `ClientConfiguration::load_from_file` parses a JSON config file and populates the portal and query service structs. If no file is provided the defaults (`127.0.0.1:5555` / query port `0`, chosen at bind) are used. |
 | **Connect** | Opens a session with ChronoVisor over the configured transport (`ofi+tcp` by default). |
 | **CreateChronicle** | Registers a top-level namespace. Returns `CL_ERR_CHRONICLE_EXISTS` if one already exists with that name, which is safe to ignore if you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story within the chronicle. The returned `StoryHandle*` is used for all subsequent writes. |

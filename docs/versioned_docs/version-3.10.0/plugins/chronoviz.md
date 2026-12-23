@@ -81,7 +81,7 @@ The ChronoLog data source is provisioned automatically — no manual configurati
 | `CHRONOLOG_PORTAL_IP` | `127.0.0.1` | Portal service IP address |
 | `CHRONOLOG_PORTAL_PORT` | `5555` | Portal service port |
 | `CHRONOLOG_QUERY_IP` | `127.0.0.1` | Query service IP address |
-| `CHRONOLOG_QUERY_PORT` | `5557` | Query service port |
+| `CHRONOLOG_QUERY_PORT` | `5557` | Reader query service port. Set to `0` to let the operating system choose an available port; use a fixed port when required by a firewall. |
 | `CHRONOLOG_AUTO_CONNECT` | `false` | Automatically connect to ChronoLog on startup |
 | `CHRONOLOG_BACKEND_SERVICE_PORT` | `8080` | Port the Python backend listens on |
 | `GRAFANA_PORT` | `3000` | Port Grafana is exposed on |

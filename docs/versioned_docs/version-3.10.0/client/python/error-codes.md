@@ -40,6 +40,7 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` | -28 | `Connect`: Argobots or Margo was already initialized in this process. Permanent for the process; nothing was sent |
 | `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 | `CL_ERR_FRONTIER_UNAVAILABLE` | -31 | A tail call: a keeper of the story answered that it runs `ingest_window_mode` `off` and reports no frontier, so the tail cannot say which events are complete. No events are returned and the position does not move. Retrying does not help until every keeper of the story runs `reject` (see [TailStory](./api.md#clienttailstory)) |
+| `CL_ERR_QUERY_SERVICE_UNAVAILABLE` | -32 | `Connect`, `ReplayStory` or `TailStory`: the reader's query service could not bind or start. The log names the requested address and failing Margo call. The failure remains in this client context; correct the configuration and create a new client or process before retrying. Writer mode is unaffected. |
 
 :::note Reserved range
 Codes `-16` and `-17` are reserved and not assigned.
