@@ -69,7 +69,8 @@ aliases, so a client that calls one gets an unknown-tool error. Pass the `sessio
 `context_open` to `context_close`, `context_remember`, `context_recall`, `context_latest`,
 `context_reconcile` and each `context_follow` subscription. `context_list` takes none.
 `context_status` and `context_checkpoint` may omit it. Give each write its own `operation_id`
-and reuse it on retry.
+and reuse it on retry. `context_open` with a `checkpoint_id` is refused with `invalid_argument` while
+the same context is open in that server; close it first.
 
 See [Install](plugins/chrono-mcp.md#install),
 [Client configuration](plugins/chrono-mcp.md#client-configuration-claude-code-codex-antigravity),

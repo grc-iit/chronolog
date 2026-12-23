@@ -698,14 +698,16 @@ class ChronologApp:
         while True:
             response = await self._open_once(
                 agent, chronicle, story, access, create, processed, resume=resume and checkpoint_id is None,
+                at_checkpoint=checkpoint_id is not None,
             )
             if response is not None:
                 return response
 
     async def _open_once(self, agent: str, chronicle: str, story: str, access: str, create: bool,
-                         processed: Any, *, resume: bool) -> str | None:
+                         processed: Any, *, resume: bool, at_checkpoint: bool = False) -> str | None:
         """Reuse the open session or acquire and publish a new one. None: the session to reuse was
-        closed meanwhile, start over.
+        closed meanwhile, start over. ``at_checkpoint`` refuses to reuse an open session: it would
+        keep its own position, not the checkpoint's.
 
         Once acquired, the hold token has one owner at every await: this call, until it is handed to
         an orphan record or to a session. A session is published only by the step that returns its
@@ -716,7 +718,8 @@ class ChronologApp:
             reusable = self._touch_existing(agent, chronicle, story, access) is not None
         if reusable:
             recovery = await self._recovery_ids(agent, chronicle, story)
-            response = self._reuse(agent, chronicle, story, access, recovery, resumed)
+            response = self._reuse(agent, chronicle, story, access, recovery, resumed,
+                                   at_checkpoint=at_checkpoint)
             if response is not None:
                 return response
         try:
@@ -765,7 +768,7 @@ class ChronologApp:
             return outcome.response
         if refused is not None:
             return self._fail("unbound", refused)
-        return self._reuse(agent, chronicle, story, access, recovery, resumed)
+        return self._reuse(agent, chronicle, story, access, recovery, resumed, at_checkpoint=at_checkpoint)
 
     def _closed_reason(self) -> str | None:
         """Why this server can no longer connect or admit operations. None while admission is open."""
@@ -791,8 +794,9 @@ class ChronologApp:
         return existing
 
     def _reuse(self, agent: str, chronicle: str, story: str, access: str,
-               recovery: tuple[list[str], list[str]], resumed: Any) -> str | None:
-        """Answer with the session that is open now, or None when there is none."""
+               recovery: tuple[list[str], list[str]], resumed: Any, *, at_checkpoint: bool = False) -> str | None:
+        """Answer with the session that is open now, or None when there is none. With
+        ``at_checkpoint``, an open session is refused instead."""
         with self._lock:
             refused = self._refusal()
             if refused is not None:
@@ -800,6 +804,12 @@ class ChronologApp:
             existing = self._touch_existing(agent, chronicle, story, access)
             if existing is None:
                 return None
+            if at_checkpoint:
+                return self._fail(
+                    "invalid_argument",
+                    f"{chronicle}/{story} is already open for agent {agent!r} ({access}); "
+                    "close it before opening it at a checkpoint",
+                )
             _advance_processed(existing, resumed)
             return self._opened(existing, recovery, already_open=True)
 
@@ -2153,7 +2163,11 @@ def build_mcp(app: ChronologApp):
     async def context_open(name: str | None = None, ref_token: str | None = None, agent: str = "self",
                            create: bool = False, access: str = "read_write", resume: bool = False,
                            checkpoint_id: str | None = None) -> str:
-        """Open a story for an agent label. create makes the chronicle; both access modes acquire."""
+        """Open a story for an agent label. create makes the chronicle; both access modes acquire.
+
+        On a context already open here, resume=true moves the open session forward to the saved
+        position (never back), and checkpoint_id is refused: close the context first.
+        """
         return await app.context_open(name, ref_token, agent, create, access, resume, checkpoint_id)
 
     @mcp.tool()

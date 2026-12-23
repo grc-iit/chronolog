@@ -282,6 +282,60 @@ def test_resume_and_checkpoint_restore_processed_positions(tmp_path):
     assert backend.held()[("chronolog", "notes")] == 3
 
 
+def test_checkpoint_open_on_an_open_context_is_refused(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    app.state.save_checkpoint(
+        [{"agent": "self", "story": "chronolog/notes", "position": {"at": 5}}],
+        "checkpoint-notes",
+    )
+    app.state.set_processed("self", "chronolog/notes", {"at": 9})
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", create=True, resume=True))
+        refused = _loads(await app.context_open(name="notes", checkpoint_id="checkpoint-notes"))
+        again = _loads(await app.context_open(name="notes"))
+        closed = _loads(await app.context_close(first["session_handle"]))
+        reopened = _loads(await app.context_open(name="notes", checkpoint_id="checkpoint-notes"))
+        return first, refused, again, closed, reopened
+
+    first, refused, again, closed, reopened = _run(scenario())
+    assert first["processed"] == {"at": 9}
+    assert refused["verdict"] == "invalid_argument"
+    assert refused["session_handle"] is None
+    assert "close" in refused["message"]
+    # The open session keeps its position; the refusal does not move it or count another holder.
+    assert again["already_open"] is True and again["session_handle"] == first["session_handle"]
+    assert again["processed"] == {"at": 9}
+    assert closed["verdict"] == "closed"
+    assert reopened["verdict"] == "open"
+    assert reopened["already_open"] is False
+    assert reopened["processed"] == {"at": 5}
+    assert cluster.acquires == 2
+    assert backend.held()[("chronolog", "notes")] == 1
+
+
+def test_resume_on_an_open_context_only_moves_it_forward(tmp_path):
+    _cluster, backend, app = _make(tmp_path)
+    app.state.set_processed("self", "chronolog/notes", {"time": 5})
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", create=True))
+        ahead = _loads(await app.context_open(name="notes", resume=True))
+        app.state.set_processed("self", "chronolog/notes", {"time": 3})
+        behind = _loads(await app.context_open(name="notes", resume=True))
+        plain = _loads(await app.context_open(name="notes"))
+        return first, ahead, behind, plain
+
+    first, ahead, behind, plain = _run(scenario())
+    assert first["processed"] is None
+    assert ahead["already_open"] is True and ahead["session_handle"] == first["session_handle"]
+    assert ahead["processed"] == {"time": 5}
+    # A saved position behind the session's does not move it back.
+    assert behind["already_open"] is True and behind["processed"] == {"time": 5}
+    assert plain["already_open"] is True and plain["processed"] == {"time": 5}
+    assert backend.held()[("chronolog", "notes")] == 1
+
+
 def test_resume_without_identity_is_refused(tmp_path):
     cluster, _backend, app = _make(tmp_path, identity=None)
     body = _loads(_run(app.context_open(name="notes", create=True, access="read_only", resume=True)))
