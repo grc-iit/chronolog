@@ -86,7 +86,7 @@ It then prints the client configuration it loaded:
 [QUERY_CONF]
   protocol: ofi+tcp
   IP: 127.0.0.1
-  port: 5557
+  port: 0
   provider ID: 57
 [LOG_CONF]
   ...
