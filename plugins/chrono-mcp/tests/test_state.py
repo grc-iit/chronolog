@@ -27,6 +27,23 @@ from chronomcp.state import (
 )
 
 
+# The key every State these tests open is bound to, as a connected server's would be. An unbound
+# State matches no saved record.
+DEPLOYMENT = "deployment:test"
+
+
+@pytest.fixture(autouse=True)
+def _bound_open(monkeypatch):
+    opened = State.open
+
+    def open_bound(*args, **kwargs):
+        state = opened(*args, **kwargs)
+        state.bind(DEPLOYMENT)
+        return state
+
+    monkeypatch.setattr(State, "open", staticmethod(open_bound))
+
+
 def _op(name, outcome="unknown", floor=0, time=None, client_id=None, digest=None):
     return {
         "op": name,
@@ -35,17 +52,18 @@ def _op(name, outcome="unknown", floor=0, time=None, client_id=None, digest=None
         "time": time,
         "client_id": client_id,
         "floor": floor,
+        "deployment": DEPLOYMENT,
     }
 
 
 def _seed(home, identity, operations):
-    """Write a version-1 file without going through State, so a cap test need not fsync 10,000 times."""
+    """Write a state file without going through State, so a cap test need not fsync 10,000 times."""
     directory = state_directory(identity, home)
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
     contexts = {}
     for (agent, story), ops in operations.items():
-        contexts.setdefault(agent, {})[story] = {"operations": ops, "processed": None}
+        contexts.setdefault(agent, {})[story] = {"operations": ops, "processed": None, "deployment": None}
     document = {
         "version": STATE_VERSION,
         "contexts": contexts,
@@ -185,6 +203,7 @@ def test_process_killed_before_rename_keeps_the_old_file(tmp_path):
         from chronomcp.state import State
         home, identity = sys.argv[1], sys.argv[2]
         state = State.open(identity, home=home)
+        state.bind("deployment:test")
         state.record_unknown("self", "notes", "op-1", "digest-1", floor=10)
         def die(src, dst):
             os.kill(os.getpid(), 9)
@@ -210,6 +229,7 @@ def test_second_process_is_read_only_and_names_the_holder(tmp_path):
         import json, os, sys
         from chronomcp.state import State
         state = State.open(sys.argv[2], home=sys.argv[1])
+        state.bind("deployment:test")
         state.record_unknown("self", "notes", "op-1", "digest-1", floor=4)
         print(json.dumps({"pid": os.getpid()}), flush=True)
         if sys.stdin.readline().strip() != "write":
@@ -677,10 +697,10 @@ def test_frontier_does_not_move_backward_and_defers_seen_at(tmp_path):
         assert state.frontier("notes") == {"value": 1000, "seen_at": 12}
         state.record_unknown("self", "notes", "op-1", "digest-1", floor=1000)
         stored = json.loads(state.path.read_text(encoding="utf-8"))["frontiers"]["notes"]
-        assert stored == {"value": 1000, "seen_at": 12}
+        assert stored == {"value": 1000, "seen_at": 12, "deployment": DEPLOYMENT}
         assert state.set_frontier("notes", 1500, seen_at=20) == {"value": 1500, "seen_at": 20}
         stored = json.loads(state.path.read_text(encoding="utf-8"))["frontiers"]["notes"]
-        assert stored == {"value": 1500, "seen_at": 20}
+        assert stored == {"value": 1500, "seen_at": 20, "deployment": DEPLOYMENT}
     finally:
         state.close()
 
@@ -703,6 +723,7 @@ def test_forked_child_cannot_write_the_inherited_state(tmp_path):
         import os, sys
         from chronomcp.state import State, StateError
         state = State.open(sys.argv[2], home=sys.argv[1])
+        state.bind("deployment:test")
         pid = os.fork()
         if pid == 0:
             try:

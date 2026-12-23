@@ -19,7 +19,7 @@ from chronomcp.backend import (
 )
 from chronomcp.envelope import Memory, encode
 from chronomcp.tokens import decode_cursor, encode_at, encode_cursor, encode_ref
-from tests.fake_backend import NS, FakeBackend, FakeCluster
+from tests.fake_backend import NS, FakeBackend, FakeCluster, bind_fake
 
 
 def _run(coro):
@@ -46,6 +46,7 @@ def _make(tmp_path, *, identity="writer-a", portal_up=True, **cluster_kwargs):
         idle_close_s=0.0,
         work_dir=str(tmp_path / "work"),
     )
+    bind_fake(app)
     return cluster, backend, app
 
 

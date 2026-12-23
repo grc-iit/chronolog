@@ -82,7 +82,9 @@ See [Install](plugins/chrono-mcp.md#install),
 `context_remember` returns `stored`: `durable`, `ram_only_may_vanish`, `rejected` or `unknown`. The
 default, `durability="durable"`, needs the keeper WAL and is `rejected` without it.
 `durability="accepted"` returns `ram_only_may_vanish` for a write that a keeper crash can lose. For
-an `unknown` write, `context_reconcile` answers LANDED, ABSENT or UNKNOWN.
+an `unknown` write, `context_reconcile` answers LANDED, ABSENT or UNKNOWN. A retried `operation_id`
+that the recovery state recorded against another deployment (another work directory, or the same one
+after `deploy_local.sh --clean`) returns `conflict` and writes nothing.
 
 Read results carry `answer_complete`, and `holding_back` names what holds an answer back. With
 `ingest_window_mode` `off`, `context_follow` returns the verdict `frontier_unavailable` and no

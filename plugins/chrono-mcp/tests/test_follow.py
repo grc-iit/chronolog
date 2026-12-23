@@ -20,7 +20,7 @@ from chronomcp.backend import (
 )
 from chronomcp.envelope import Memory, encode
 from chronomcp.tokens import context_id, decode_follow, encode_follow
-from tests.fake_backend import FakeBackend, FakeCluster
+from tests.fake_backend import FakeBackend, FakeCluster, bind_fake
 
 
 class Clock:
@@ -61,6 +61,7 @@ def _bind(cluster, tmp_path, *, identity="writer-a"):
         idle_close_s=0.0,
         work_dir=str(tmp_path / "work"),
     )
+    bind_fake(app)
     clock = Clock()
 
     async def sleep(seconds: float) -> None:

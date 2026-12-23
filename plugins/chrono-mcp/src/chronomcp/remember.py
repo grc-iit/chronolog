@@ -29,7 +29,7 @@ from chronomcp.backend import (
 )
 from chronomcp.envelope import Decoded, EnvelopeError, Memory, decode, digest, encode
 from chronomcp.results import bound, event_id_json, finalize_result, format_holding_back, result
-from chronomcp.state import StateError
+from chronomcp.state import FOREIGN_OPERATION, StateError
 from chronomcp.tokens import compact, context_id, encode_at, encode_follow
 
 NS = 1_000_000_000
@@ -799,10 +799,18 @@ class RememberService:
 
             # Step 1: check existing recorded operation.
             try:
-                existing = await asyncio.to_thread(state.operation, agent, story_key, operation_id)
+                existing, foreign = await asyncio.to_thread(
+                    lambda: (state.operation(agent, story_key, operation_id),
+                             state.foreign_operation(agent, story_key, operation_id)))
             except StateError as exc:
                 return self._remember_json(
                     exc.verdict, True, operation_id, "rejected", "REJECTED", None, message=exc.verdict,
+                )
+            if existing is None and foreign:
+                # Its outcome says nothing about this deployment, and a write under the same id
+                # would make the id name two events. Nothing is written.
+                return self._remember_json(
+                    "conflict", True, operation_id, "rejected", "REJECTED", None, message=FOREIGN_OPERATION,
                 )
 
             is_resend = False
@@ -1197,12 +1205,16 @@ class RememberService:
                         return None
                     return current.op, current.is_write
 
+            # The same deployment-aware view as the reconcile below: an id recorded only under
+            # another deployment key is reported as such, not as blocked.
             state_ok = True
             try:
-                all_ops, active = await asyncio.to_thread(state.operations_with, agent, story_key, _read_holder)
+                all_ops, foreign_ids, active = await asyncio.to_thread(
+                    state.operations_view, agent, story_key, explicit_ids or (), _read_holder)
             except StateError:
                 state_ok = False
                 all_ops = []
+                foreign_ids = set()
                 active = _read_holder()
 
             unresolved_ids, perm_ids = split_unresolved(all_ops)
@@ -1218,7 +1230,8 @@ class RememberService:
                 reports = [
                     _recorded_report(oid, recorded.get(oid, "unknown"))
                     or _op_report(
-                        oid, "UNKNOWN", absence_provable=False, reason=f"blocked behind {holder_op}",
+                        oid, "UNKNOWN", absence_provable=False,
+                        reason=FOREIGN_OPERATION if oid in foreign_ids else f"blocked behind {holder_op}",
                         permanently_unknown=oid in perm_ids,
                     )
                     for oid in target_ids
@@ -1245,7 +1258,8 @@ class RememberService:
             reports = [
                 _recorded_report(oid, recorded.get(oid, "unknown"))
                 or _op_report(
-                    oid, "UNKNOWN", absence_provable=False, reason=unknown_reason,
+                    oid, "UNKNOWN", absence_provable=False,
+                    reason=FOREIGN_OPERATION if oid in foreign_ids else unknown_reason,
                     permanently_unknown=oid in perm_ids,
                 )
                 for oid in target_ids
@@ -1285,7 +1299,8 @@ class RememberService:
                 return self._reconcile_json(text, True, False, [], [], [], [], 0, message=text)
 
             try:
-                all_ops = await asyncio.to_thread(state.operations, agent, story_key)
+                all_ops, foreign_ids, _ = await asyncio.to_thread(
+                    state.operations_view, agent, story_key, explicit_ids or ())
             except StateError as exc:
                 return self._reconcile_json(exc.verdict, True, False, [], [], [], [], 0, message=exc.verdict)
 
@@ -1328,7 +1343,8 @@ class RememberService:
                     if rec is None:
                         op_reports.append(_op_report(
                             op_id, "UNKNOWN", absence_provable=False,
-                            reason="operation_id never recorded in state file",
+                            reason=(FOREIGN_OPERATION if op_id in foreign_ids
+                                    else "operation_id never recorded in state file"),
                         ))
                         continue
                     if rec.get("unconfirmed"):

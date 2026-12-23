@@ -52,7 +52,7 @@ from chronomcp.backend import (
     verdict_of,
 )
 from chronomcp.follow import Gathered, Sub, follow as follow_stories, shape_follow
-from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S
+from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S, resolved_portal
 from chronomcp.reads import latest as read_latest, recall as read_recall
 from chronomcp.remember import (
     DEFAULT_MAX_READ_CALLS,
@@ -353,6 +353,9 @@ class ChronologApp:
         self.idle_thread: threading.Thread | None = None
         self.state: State | None = None
         self.state_error: str | None = None
+        # The key of the deployment the backend is connected to (see _deployment_key). None before
+        # the first connection.
+        self.deployment: str | None = None
         if identity:
             try:
                 self.state = State.open(identity, home=home)
@@ -688,9 +691,22 @@ class ChronologApp:
             text = self.state.verdict or (
                 f"identity lock held by pid {self.state.holder_pid or os.getpid()}; state is read-only")
             return self._fail(text, text)
+        if checkpoint_id is not None:
+            # Before the lookup: an open context refuses any checkpoint, a missing one included.
+            with self._lock:
+                if self._find(agent, chronicle, story, access) is not None:
+                    return self._open_at_checkpoint_refused(agent, chronicle, story, access)
+        if resume or checkpoint_id is not None:
+            # A saved position counts only for the deployment it was saved against, which is known
+            # once the backend is connected.
+            refused = await self._require_connected()
+            if refused is not None:
+                return refused
         try:
             # In a thread: the state lock can be held across an fsync.
             processed = await asyncio.to_thread(self._lookup_processed, agent, chronicle, story, resume, checkpoint_id)
+        except _ForeignCheckpoint as exc:
+            return self._fail("invalid_argument", str(exc))
         except LookupError as exc:
             return self._fail("not_found", str(exc))
         except StateError as exc:
@@ -786,6 +802,13 @@ class ChronologApp:
             return "the server is shutting down"
         return reason
 
+    def _open_at_checkpoint_refused(self, agent: str, chronicle: str, story: str, access: str) -> str:
+        return self._fail(
+            "invalid_argument",
+            f"{chronicle}/{story} is already open for agent {agent!r} ({access}); "
+            "close it before opening it at a checkpoint",
+        )
+
     def _touch_existing(self, agent: str, chronicle: str, story: str, access: str) -> _Session | None:
         """The open session for this context, marked as used now. Caller holds ``_lock``."""
         existing = self._find(agent, chronicle, story, access)
@@ -805,11 +828,7 @@ class ChronologApp:
             if existing is None:
                 return None
             if at_checkpoint:
-                return self._fail(
-                    "invalid_argument",
-                    f"{chronicle}/{story} is already open for agent {agent!r} ({access}); "
-                    "close it before opening it at a checkpoint",
-                )
+                return self._open_at_checkpoint_refused(agent, chronicle, story, access)
             _advance_processed(existing, resumed)
             return self._opened(existing, recovery, already_open=True)
 
@@ -1151,6 +1170,7 @@ class ChronologApp:
             state_path=None if self.state is None else str(self.state.path),
             work_dir=self.work_dir,
             identity=self.identity,
+            deployment=self.deployment,
         )
 
     @_context_tool
@@ -1867,7 +1887,9 @@ class ChronologApp:
         closed = self._closed_reason()
         if closed is not None:
             raise BackendUnbound(closed, permanent=True)
-        if self.backend.state == "connected" and not (own and self._elsewhere()):
+        # A connection is usable once its deployment key is bound: before that, recovery reads would
+        # match no key, and a tool admitted in that window could miss a saved outcome.
+        if self.backend.state == "connected" and self.deployment is not None and not (own and self._elsewhere()):
             return
         # One step in one thread: a cancelled caller cannot leave a connection without its lease.
         await _in_daemon_thread("chronolog-mcp-connect", lambda: self._connect_leased(own))
@@ -1895,8 +1917,36 @@ class ChronologApp:
                     # An unconfirmed Connect keeps the lease until its Disconnect is settled.
                     if self.backend.teardown_settled:
                         self._instance.release()
-            elif own and self._elsewhere():
-                raise _OtherDeployment(self._instance.lease_error)
+                if self.backend.state == "connected":
+                    self._bind_deployment(leased)
+            else:
+                if own and self._elsewhere():
+                    raise _OtherDeployment(self._instance.lease_error)
+                if self.deployment is None:
+                    # Connected without passing through here (a test, or a bind that raised).
+                    self._bind_deployment(self._instance.lease is not None)
+
+    def _deployment_key(self, leased: bool) -> str:
+        """The key that recovery records carry for the deployment just connected.
+
+        With the work directory's lease it is the id ``deploy_local.sh`` keeps in
+        ``visor/deployment-id``, which a restart keeps and ``--clean`` replaces. A missing or unreadable
+        id gives a key no other connection shares, so no saved outcome is reused. Without the lease the
+        backend is another deployment, known only by its portal.
+        """
+        if leased:
+            deployment = self._instance.deployment_id()
+            if deployment is not None:
+                return f"deployment:{deployment}"
+            return f"unknown:{secrets.token_hex(8)}"
+        return f"portal:{resolved_portal(self.backend.describe_endpoints())}"
+
+    def _bind_deployment(self, leased: bool) -> None:
+        key = self._deployment_key(leased)
+        if self.state is not None:
+            self.state.bind(key)
+        # Set last: a non-None key admits tools through the fast path in ``_connect``.
+        self.deployment = key
 
     async def _require_connected(self) -> str | None:
         try:
@@ -1949,6 +1999,10 @@ class ChronologApp:
         key = _recovery_story(chronicle, story)
         if checkpoint_id is not None:
             found = state.checkpoint(checkpoint_id)
+            if found is None and state.foreign_checkpoint(checkpoint_id):
+                raise _ForeignCheckpoint(
+                    f"checkpoint {checkpoint_id!r} was saved against another deployment; "
+                    "open without it or with a checkpoint from this deployment")
             if found is None:
                 raise LookupError(f"no checkpoint {checkpoint_id!r}")
             for item in found["contexts"]:
@@ -2046,6 +2100,10 @@ def _advance_processed(session: _Session, position: Any) -> None:
     new = processed_key(position)
     if old is None or (new is not None and new >= old):
         session.processed = position
+
+
+class _ForeignCheckpoint(Exception):
+    """The checkpoint exists, under another deployment key. The open answers invalid_argument."""
 
 
 class _ServerClosed(Exception):
@@ -2182,7 +2240,7 @@ def build_mcp(app: ChronologApp):
 
     @mcp.tool()
     async def context_status(session_handle: str | None = None, agent: str | None = None) -> str:
-        """Sessions, unresolved ids, endpoints, and the state file path."""
+        """Sessions, unresolved ids, endpoints, the state file path, and the deployment key."""
         return await app.context_status(session_handle, agent)
 
     @mcp.tool()

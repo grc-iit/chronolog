@@ -23,8 +23,7 @@ import pytest
 from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED, CL_ERR_RPC_CAPACITY
 from chronomcp.instance import Instance, LeaseError
 from chronomcp.server import ChronologApp
-from chronomcp.state import State
-from tests.fake_backend import FakeBackend, FakeCluster
+from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
 
 PLUGIN = pathlib.Path(__file__).resolve().parents[1]
 ROOT = PLUGIN.parents[1]
@@ -68,6 +67,9 @@ class _Deployment:
 
     def template_portal(self):
         return "ofi+tcp://fake:5555/55"
+
+    def deployment_id(self):
+        return "fa" * 16
 
     def run(self, *arguments, **options):
         self.calls.append(arguments)
@@ -166,6 +168,7 @@ def test_stdio_eof_closes_sessions_and_flushes_before_return(tmp_path, monkeypat
     from chronomcp import server as server_mod
 
     cluster, backend, app = _make(tmp_path)
+    bind_fake(app)
     app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
 
     async def scenario():
@@ -186,7 +189,7 @@ def test_stdio_eof_closes_sessions_and_flushes_before_return(tmp_path, monkeypat
 
         monkeypatch.setattr("mcp.server.stdio.stdio_server", fake_stdio)
         await server_mod.serve_stdio(mcp, app)
-        again = State.open("writer-a", home=tmp_path)
+        again = open_state("writer-a", tmp_path)
         try:
             return (
                 again.unresolved("self", "chronolog/notes"),

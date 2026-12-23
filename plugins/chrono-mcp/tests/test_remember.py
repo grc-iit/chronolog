@@ -34,9 +34,9 @@ from chronomcp.backend import (
     TailResult,
 )
 from chronomcp.envelope import MAX_RECORD_BYTES, Memory, decode, digest, encode
-from chronomcp.state import MAX_OPERATIONS, State, state_directory
+from chronomcp.state import MAX_OPERATIONS, state_directory
 from chronomcp.tokens import decode_at, decode_follow
-from tests.fake_backend import NS, FakeBackend, FakeCluster
+from tests.fake_backend import FAKE_DEPLOYMENT, NS, FakeBackend, FakeCluster, bind_fake, open_state
 
 PLUGIN = pathlib.Path(__file__).resolve().parents[1]
 _MCP_MISSING = importlib.util.find_spec("mcp") is None
@@ -102,6 +102,7 @@ def _make(
         write_attempts=write_attempts,
         reconcile_page_size=reconcile_page_size,
     )
+    bind_fake(app)
     return cluster, backend, app
 
 
@@ -111,8 +112,9 @@ def _seed_ops(home, identity, operations):
     os.chmod(directory, 0o700)
     contexts = {}
     for (agent, story), ops in operations.items():
-        contexts.setdefault(agent, {})[story] = {"operations": ops, "processed": None}
-    doc = {"version": 1, "contexts": contexts, "frontiers": {}, "checkpoints": {}}
+        tagged = [dict(op, deployment=FAKE_DEPLOYMENT) for op in ops]
+        contexts.setdefault(agent, {})[story] = {"operations": tagged, "processed": None, "deployment": None}
+    doc = {"version": 2, "contexts": contexts, "frontiers": {}, "checkpoints": {}}
     path = directory / "state.json"
     path.write_text(json.dumps(doc), encoding="utf-8")
     os.chmod(path, 0o600)
@@ -678,7 +680,7 @@ _CRASH_CHILD = textwrap.dedent(
     import asyncio, json, os, signal, sys
 
     from chronomcp.server import ChronologApp
-    from tests.fake_backend import FakeBackend, FakeCluster
+    from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
 
     async def main():
         home, dump_path, should_land = sys.argv[1:4]
@@ -1411,7 +1413,7 @@ def test_shutdown_drains_inflight_write_step3_before_closing_state(tmp_path):
             await unblock
 
     _run(scenario())
-    reopened = State.open("team/planner", home=tmp_path)
+    reopened = open_state("team/planner", tmp_path)
     try:
         assert reopened.writable is True
         rec = reopened.operation("self", "chronolog/notes", "op-shut")
@@ -1974,7 +1976,7 @@ def test_reopen_after_step3_directory_fsync_failure_stays_unknown_until_synced(t
         ))
         # Drop the identity lock without shutting the server down, then reopen the visible file.
         app.state.close()
-        app.state = State.open(app.identity, home=app.home)
+        app.state = open_state(app.identity, app.home)
         reopened = _loads(await app.context_remember(
             session_handle=h, operation_id="op-reopen", content="body",
         ))
@@ -2108,7 +2110,7 @@ def test_unconfirmed_outcome_is_not_evicted_at_the_operation_cap(tmp_path, monke
             session_handle=h, operation_id="op-masked", content="masked",
         ))
         app.state.close()
-        app.state = State.open(app.identity, home=app.home)
+        app.state = open_state(app.identity, app.home)
 
         def fail_every_dir_fsync(fd):
             if stat.S_ISDIR(os.fstat(fd).st_mode):
@@ -2150,7 +2152,7 @@ def test_frontier_seen_at_does_not_block_outcome_confirmation(tmp_path, monkeypa
 
         monkeypatch.setattr(os, "fsync", fail_dir_fsync)
         app.state.close()
-        app.state = State.open(app.identity, home=app.home)
+        app.state = open_state(app.identity, app.home)
         cached = app.state.frontier("chronolog/notes")
         assert cached is not None
         # Same value, newer seen_at: the writable-open seed's repeat observation.
@@ -2193,7 +2195,7 @@ def _unconfirmed_state(app, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", fail_dir_fsync)
     app.state.close()
-    app.state = State.open(app.identity, home=app.home)
+    app.state = open_state(app.identity, app.home)
     return real_fsync
 
 
@@ -3026,14 +3028,14 @@ def test_reconcile_reports_and_id_lists_agree_when_the_sync_recovers_midway(tmp_
         h = _loads(await app.context_open(name="notes", create=True))["session_handle"]
         await app.context_remember(session_handle=h, operation_id="op-1", content="body")
         real_fsync = _unconfirmed_state(app, monkeypatch)
-        real_operations = app.state.operations
+        real_view = app.state.operations_view
 
-        def operations_then_recover(*args):
-            view = real_operations(*args)
+        def view_then_recover(*args):
+            view = real_view(*args)
             monkeypatch.setattr(os, "fsync", real_fsync)
             return view
 
-        app.state.operations = operations_then_recover
+        app.state.operations_view = view_then_recover
         first = _loads(await app.context_reconcile(session_handle=h, operation_ids=["op-1"]))
         second = _loads(await app.context_reconcile(session_handle=h, operation_ids=["op-1"]))
         return first, second

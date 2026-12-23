@@ -230,7 +230,7 @@ Shell tests that check scripts without deploying anything. Each is one CTest ent
 | CTest Name | Source File | What it covers |
 |---|---|---|
 | `Unit_Deploy_ArchiveCleanup` | `deploy_archive_cleanup_test.sh` | `deploy_local.sh -c` cleans the archive through the manifest and leaves other data |
-| `Unit_Deploy_LocalWal` | `deploy_local_wal_test.sh` | `deploy_local.sh --wal` in the generated keeper confs, the checks on `--restart-keeper` and `--force`, the `--stop` table of exit summaries, the absolute `catalog_db_path` in the visor conf and the catalog files `--clean` removes |
+| `Unit_Deploy_LocalWal` | `deploy_local_wal_test.sh` | `deploy_local.sh --wal` in the generated keeper confs, the checks on `--restart-keeper` and `--force`, the `--stop` table of exit summaries, the absolute `catalog_db_path` in the visor conf, the catalog files `--clean` removes, and the `visor/deployment-id` file a start writes (mode 0600, replacing a symlink without touching its target), a restart keeps and `--clean` removes before the catalog |
 | `Unit_Deploy_ClusterWal` | `deploy_cluster_wal_test.sh` | The keeper WAL handling of `deploy_cluster.sh --stop`, `--clean` and `--restart-keeper` against made-up keeper hosts, and the visor catalog path: `--catalog-dir`, a path already in the conf, the NFS warning, and a `--clean` that fails to remove the catalog and keeps the archive |
 | `Unit_Deploy_WalDirProbe` | `wal_dir_probe_test.sh` | `wal_dir_probe.sh` choosing a WAL directory on made-up hosts, and `deploy_cluster.sh` writing the choice into a keeper's conf |
 | `Unit_Deploy_ClockCheck` | `deploy_clock_check_test.sh` | The clock synchronization and offset warnings of `deploy_cluster.sh` against stub `timedatectl`, `chronyc` and `ssh` |

@@ -17,8 +17,10 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -33,6 +35,10 @@ COMMAND_TIMEOUT_S = 30.0
 # chronolog-instance waits up to 60 s for the daemons.
 START_TIMEOUT_S = 90.0
 DOWN_CHECK_S = 5.0
+# deploy_local.sh writes 32 hex digits and a newline.
+# The whole file: 32 lowercase hex digits and an optional newline, as deploy_local.sh writes it.
+_DEPLOYMENT_ID = re.compile(rb"([0-9a-f]{32})\n?")
+_DEPLOYMENT_ID_MAX = 33
 # deployment_lifecycle.IDENTITY, plus the deployment the record belongs to.
 _IDENTITY = ("host", "pid", "uid", "executable", "config", "start_ticks", "boot_id", "deployment_id")
 
@@ -73,6 +79,11 @@ def _resolved(portal: str) -> str:
         return portal
 
 
+def resolved_portal(portal: str) -> str:
+    """``portal`` with its host as an address, as ``claim`` compares portals."""
+    return _resolved(portal)
+
+
 def _portal_in(path: pathlib.Path) -> str | None:
     """The visor portal the backend loads from this file, with its defaults."""
     try:
@@ -98,6 +109,39 @@ class Instance:
         """The file name of the lease held now, as ``status`` lists it. Does not block."""
         held = self._held
         return None if held is None else held[1].name
+
+    def deployment_id(self) -> str | None:
+        """The id in ``<work_dir>/visor/deployment-id``.
+
+        ``deploy_local.sh`` writes it on the first start in a work directory, a restart keeps it, and
+        ``--clean`` removes it before the visor catalog, so the next start writes a new one. None when
+        there is no work directory or no file, when the path is a symlink or not a regular file, or
+        when the file holds anything but 32 lowercase hex digits and an optional newline.
+        """
+        if self.work_dir is None:
+            return None
+        try:
+            # O_NONBLOCK: opening a FIFO for reading does not wait for a writer.
+            fd = os.open(self.work_dir / "visor" / "deployment-id",
+                         os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            # One byte more than an id and its newline, so trailing data is seen.
+            data = b""
+            while len(data) < _DEPLOYMENT_ID_MAX + 1:
+                chunk = os.read(fd, _DEPLOYMENT_ID_MAX + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        match = _DEPLOYMENT_ID.fullmatch(data)
+        return None if match is None else match.group(1).decode("ascii")
 
     def template_portal(self) -> str | None:
         """The portal in ``conf/default-chrono-client-conf.json`` that a start publishes."""

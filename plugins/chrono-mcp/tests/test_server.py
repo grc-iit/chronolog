@@ -18,9 +18,8 @@ import time
 import pytest
 
 from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED, CL_ERR_RPC_CAPACITY
-from chronomcp.state import State
 from chronomcp.tokens import decode_ref, encode_ref
-from tests.fake_backend import FakeBackend, FakeCluster
+from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
 
 PLUGIN = pathlib.Path(__file__).resolve().parents[1]
 LABEL_NOTE = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
@@ -65,6 +64,7 @@ def _make(tmp_path, *, portal_up=True, identity="writer-a", chronicle="chronolog
         monotonic=clock,
         work_dir=str(tmp_path / "work"),
     )
+    bind_fake(app)
     return cluster, backend, app
 
 
@@ -293,16 +293,20 @@ def test_checkpoint_open_on_an_open_context_is_refused(tmp_path):
     async def scenario():
         first = _loads(await app.context_open(name="notes", create=True, resume=True))
         refused = _loads(await app.context_open(name="notes", checkpoint_id="checkpoint-notes"))
+        # The open context is refused before the checkpoint is looked up, so an unknown id gets the
+        # same answer rather than not_found.
+        unknown = _loads(await app.context_open(name="notes", checkpoint_id="checkpoint-missing"))
         again = _loads(await app.context_open(name="notes"))
         closed = _loads(await app.context_close(first["session_handle"]))
         reopened = _loads(await app.context_open(name="notes", checkpoint_id="checkpoint-notes"))
-        return first, refused, again, closed, reopened
+        return first, refused, unknown, again, closed, reopened
 
-    first, refused, again, closed, reopened = _run(scenario())
+    first, refused, unknown, again, closed, reopened = _run(scenario())
     assert first["processed"] == {"at": 9}
-    assert refused["verdict"] == "invalid_argument"
-    assert refused["session_handle"] is None
-    assert "close" in refused["message"]
+    for answer in (refused, unknown):
+        assert answer["verdict"] == "invalid_argument"
+        assert answer["session_handle"] is None
+        assert "close it before opening it at a checkpoint" in answer["message"]
     # The open session keeps its position; the refusal does not move it or count another holder.
     assert again["already_open"] is True and again["session_handle"] == first["session_handle"]
     assert again["processed"] == {"at": 9}
@@ -345,7 +349,7 @@ def test_resume_without_identity_is_refused(tmp_path):
 
 
 def test_writable_open_reports_a_read_only_state_lock(tmp_path):
-    holder = State.open("writer-a", home=tmp_path)
+    holder = open_state("writer-a", tmp_path)
     try:
         cluster, _backend, app = _make(tmp_path)
         assert app.state.writable is False
@@ -492,7 +496,7 @@ def test_shutdown_retries_a_failed_disconnect(tmp_path, capsys):
     assert after_first == (2, True, set())
     assert after_second == (2, True, set())
     assert capsys.readouterr().err == ""
-    reopened = State.open("writer-a", home=tmp_path)
+    reopened = open_state("writer-a", tmp_path)
     try:
         assert reopened.writable is True
     finally:
@@ -578,7 +582,7 @@ def test_shutdown_releases_every_session_and_flushes_state(tmp_path):
     assert backend.state == "closed"
     assert _holders(cluster, "chronolog", "notes") == set()
     assert _holders(cluster, "chronolog", "other") == set()
-    reopened = State.open("writer-a", home=tmp_path)
+    reopened = open_state("writer-a", tmp_path)
     try:
         assert reopened.writable is True
         assert reopened.unresolved("self", "notes") == ["op-1"]
@@ -797,7 +801,7 @@ _CHILD = textwrap.dedent(
 
     from chronomcp.server import ChronologApp, build_mcp, serve_stdio
     from chronomcp.state import State
-    from tests.fake_backend import FakeBackend, FakeCluster
+    from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
 
     async def main():
         home, marker, result = sys.argv[1:4]
@@ -812,7 +816,7 @@ _CHILD = textwrap.dedent(
             open(marker, "w").write(opened["session_handle"])
 
         await serve_stdio(mcp, app, ready=ready)
-        again = State.open("writer-a", home=home)
+        again = open_state("writer-a", home)
         try:
             payload = {
                 "holders": sorted(cluster.holders("chronolog", "notes")),
@@ -876,7 +880,7 @@ _HTTP_CHILD = textwrap.dedent(
 
     from chronomcp.server import ChronologApp, build_mcp, serve_http
     from chronomcp.state import State
-    from tests.fake_backend import FakeBackend, FakeCluster
+    from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
 
     async def main():
         home, marker, result, port = sys.argv[1:5]
@@ -890,7 +894,7 @@ _HTTP_CHILD = textwrap.dedent(
 
         async def shutdown():
             await real_shutdown()
-            again = State.open("writer-a", home=home)
+            again = open_state("writer-a", home)
             try:
                 payload = {
                     "holders": sorted(cluster.holders("chronolog", "notes")),
@@ -1202,7 +1206,7 @@ def test_shutdown_reports_unresolved_teardown_to_stderr_when_budget_exhausted(tm
     assert "chronolog/other" in err
     assert "CL_ERR_DEADLINE_EXCEEDED" in err
     assert "CL_ERR_RPC_CAPACITY" in err
-    still_locked = State.open("writer-a", home=tmp_path)
+    still_locked = open_state("writer-a", tmp_path)
     try:
         assert still_locked.writable is False
     finally:
@@ -1222,7 +1226,7 @@ _UNRESOLVED_STDIO_CHILD = textwrap.dedent(
 
     from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED, CL_ERR_RPC_CAPACITY
     from chronomcp.server import ChronologApp, build_mcp, serve_stdio
-    from tests.fake_backend import FakeBackend, FakeCluster
+    from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
 
     async def main():
         home, marker = sys.argv[1:3]

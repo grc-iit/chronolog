@@ -7,23 +7,34 @@ and the identity directory are created at mode 0700, and an existing ``mcp/``
 or identity directory is tightened to 0700. Missing ancestors above the home
 are created with default permissions; existing ones are left alone.
 
-Version 1::
+Version 2::
 
     {
-      "version": 1,
+      "version": 2,
       "contexts": {
         "<agent>": {
           "<story>": {
             "operations": [
-              {"op", "digest", "outcome", "time", "client_id", "floor"}
+              {"op", "digest", "outcome", "time", "client_id", "floor", "deployment"}
             ],
-            "processed": null
+            "processed": null,
+            "deployment": null
           }
         }
       },
-      "frontiers": {"<story>": {"value": <ns>, "seen_at": <host ns>}},
-      "checkpoints": {"<id>": {"contexts": [{"agent", "story", "position"}]}}
+      "frontiers": {"<story>": {"value": <ns>, "seen_at": <host ns>, "deployment": "<key>"}},
+      "checkpoints": {"<id>": {"contexts": [{"agent", "story", "position"}], "deployment": "<key>"}}
     }
+
+``deployment`` names the ChronoLog deployment a record was made against (the server's
+deployment key), or is null. A context's ``deployment`` belongs to its ``processed`` position.
+A version 1 file has no ``deployment`` fields. It loads as version 2 with every ``deployment``
+null and is written back as version 2.
+
+``bind`` sets the key of the deployment this process is connected to. Operation reads and
+frontier, processed and checkpoint reads see only records made under that key; ``foreign_operation``
+says whether an id was recorded under another one. Before the first ``bind`` the key is None and
+no saved record matches, a null one included. A null record never matches a bound key.
 
 ``outcome`` is ``durable``, ``ram_only_may_vanish``, ``rejected``, ``unknown``,
 ``permanently_unknown``, ``landed`` or ``absent``. ``unknown`` and
@@ -67,10 +78,11 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import weakref
 
-STATE_VERSION = 1
+STATE_VERSION = 2
+_OP_FIELDS = frozenset({"op", "digest", "outcome", "time", "client_id", "floor"})
 MAX_OPERATIONS = 10000
 _UINT64_MAX = (1 << 64) - 1
 
@@ -123,6 +135,9 @@ def _after_fork_child() -> None:
 
 
 os.register_at_fork(after_in_child=_after_fork_child)
+
+
+FOREIGN_OPERATION = "operation_id was recorded against another deployment; use a new operation_id"
 
 
 class StateError(Exception):
@@ -197,6 +212,31 @@ def _json_copy(value, label: str):
     return json.loads(encoded)
 
 
+def _loaded_key(value, label: str) -> None:
+    if value is not None and (not isinstance(value, str) or value == ""):
+        raise _corrupt(f"{label} deployment is not a key")
+
+
+def _upgrade(document: dict) -> dict:
+    """A version 1 document as version 2, every record from an unknown deployment."""
+    contexts = {}
+    for agent, stories in document["contexts"].items():
+        contexts[agent] = {
+            story: {
+                "operations": [dict(item, deployment=None) for item in context["operations"]],
+                "processed": context["processed"],
+                "deployment": None,
+            }
+            for story, context in stories.items()
+        }
+    return {
+        "version": STATE_VERSION,
+        "contexts": contexts,
+        "frontiers": {story: dict(item, deployment=None) for story, item in document["frontiers"].items()},
+        "checkpoints": {key: dict(body, deployment=None) for key, body in document["checkpoints"].items()},
+    }
+
+
 def _public_op(item: dict) -> dict:
     return {
         "op": item["op"],
@@ -212,12 +252,14 @@ def _corrupt(detail: str) -> StateError:
     return StateError(f"state file is corrupt: {detail}")
 
 
-def _validate_op(item, seen: set[str]) -> None:
+def _validate_op(item, seen: set[str], version: int) -> None:
     if not isinstance(item, dict):
         raise _corrupt("operation is not an object")
-    expected = {"op", "digest", "outcome", "time", "client_id", "floor"}
+    expected = _OP_FIELDS if version == 1 else _OP_FIELDS | {"deployment"}
     if set(item) != expected:
         raise _corrupt("operation fields do not match the schema")
+    if version != 1:
+        _loaded_key(item["deployment"], "operation")
     if not isinstance(item["op"], str) or item["op"] == "":
         raise _corrupt("operation id is empty")
     if item["op"] in seen:
@@ -232,7 +274,8 @@ def _validate_op(item, seen: set[str]) -> None:
     _loaded_uint(item["floor"], "floor")
 
 
-def _validate(document: dict) -> None:
+def _validate(document: dict, version: int) -> None:
+    tagged = version != 1
     if set(document) != {"version", "contexts", "frontiers", "checkpoints"}:
         raise _corrupt("unexpected top-level fields")
     contexts = document["contexts"]
@@ -246,26 +289,33 @@ def _validate(document: dict) -> None:
         for story, context in stories.items():
             if not isinstance(story, str) or story == "" or not isinstance(context, dict):
                 raise _corrupt("story entry is not an object")
-            if set(context) != {"operations", "processed"}:
+            if set(context) != ({"operations", "processed", "deployment"} if tagged else {"operations", "processed"}):
                 raise _corrupt("context fields do not match the schema")
+            if tagged:
+                _loaded_key(context["deployment"], "processed position")
             operations = context["operations"]
             if not isinstance(operations, list):
                 raise _corrupt("operations is not a list")
             seen: set[str] = set()
             for item in operations:
-                _validate_op(item, seen)
+                _validate_op(item, seen, version)
     for story, frontier in frontiers.items():
         if not isinstance(story, str) or story == "" or not isinstance(frontier, dict):
             raise _corrupt("frontier entry is not an object")
-        if set(frontier) != {"value", "seen_at"}:
+        if set(frontier) != ({"value", "seen_at", "deployment"} if tagged else {"value", "seen_at"}):
             raise _corrupt("frontier fields do not match the schema")
+        if tagged:
+            _loaded_key(frontier["deployment"], "frontier")
         _loaded_uint(frontier["value"], "frontier")
         _loaded_uint(frontier["seen_at"], "seen_at")
     for checkpoint_id, body in checkpoints.items():
         if not isinstance(checkpoint_id, str) or checkpoint_id == "" or not isinstance(body, dict):
             raise _corrupt("checkpoint entry is not an object")
-        if set(body) != {"contexts"} or not isinstance(body["contexts"], list):
+        if set(body) != ({"contexts", "deployment"} if tagged else {"contexts"}) or not isinstance(
+                body["contexts"], list):
             raise _corrupt("checkpoint fields do not match the schema")
+        if tagged:
+            _loaded_key(body["deployment"], "checkpoint")
         for item in body["contexts"]:
             if not isinstance(item, dict) or set(item) != {"agent", "story", "position"}:
                 raise _corrupt("checkpoint context fields do not match the schema")
@@ -324,10 +374,10 @@ def _load_existing(path: pathlib.Path) -> dict | None:
         raise StateError(
             f"state file version {version} is newer than this server ({STATE_VERSION}); refusing to read or write it"
         )
-    if version != STATE_VERSION:
+    if version not in (1, STATE_VERSION):
         raise StateError(f"state file version {version} is not supported")
-    _validate(document)
-    return document
+    _validate(document, version)
+    return _upgrade(document) if version == 1 else document
 
 
 def _ensure_dir(path: pathlib.Path, chmod_existing: bool) -> None:
@@ -483,7 +533,8 @@ def _atomic_write(directory: pathlib.Path, path: pathlib.Path, payload: bytes, r
 
 
 def _make_room(operations: list, *, outcomes_confirmed: bool) -> None:
-    """Drop the oldest resolved operation until one slot is free. Never drop unresolved ops.
+    """Drop the oldest resolved operation, of any deployment, until one slot is free. Never drop an
+    unresolved one, whichever deployment made it.
 
     An unconfirmed outcome is shown as unknown, so it counts as unresolved here too.
     """
@@ -512,8 +563,9 @@ def _put_context(document: dict, agent: str, story: str, context: dict) -> dict:
 
 def _context_copy(existing: dict | None) -> dict:
     if existing is None:
-        return {"operations": [], "processed": None}
-    return {"operations": list(existing["operations"]), "processed": existing["processed"]}
+        return {"operations": [], "processed": None, "deployment": None}
+    return {"operations": list(existing["operations"]), "processed": existing["processed"],
+            "deployment": existing["deployment"]}
 
 
 def _lookup(document: dict, agent: str, story: str) -> dict | None:
@@ -573,6 +625,8 @@ class State:
         self._sync = _Sync.UNCONFIRMED if writable and loaded else _Sync.SYNCED
         self._cache_key = None
         self._cache_doc = None
+        # The deployment this process is connected to. None until the first bind.
+        self.deployment: str | None = None
         _LIVE.add(self)
 
     @classmethod
@@ -634,6 +688,17 @@ class State:
             handle.close()
         except OSError:
             return
+
+    def bind(self, deployment: str) -> None:
+        """Make ``deployment`` the key that new records carry and that reads match."""
+        deployment = _require_name(deployment, "deployment")
+        with self._mutex:
+            self.deployment = deployment
+
+    def _mine(self, tagged: dict) -> bool:
+        # Before the first bind no deployment is known, so no saved record matches, not even a
+        # version 1 record whose key is null.
+        return self.deployment is not None and tagged["deployment"] == self.deployment
 
     def _require_writable(self) -> None:
         if self._closed:
@@ -811,11 +876,15 @@ class State:
             "time": None,
             "client_id": None,
             "floor": floor,
+            "deployment": None,
         }
         with self._mutex:
             self._require_writable()
+            record["deployment"] = self.deployment
             context = _context_copy(_lookup(self._doc, agent, story))
             match = next((index for index, item in enumerate(context["operations"]) if item["op"] == op), None)
+            if match is not None and not self._mine(context["operations"][match]):
+                raise StateError(FOREIGN_OPERATION)
             if match is not None:
                 current = context["operations"][match]
                 if not resend_after_absent or current["outcome"] != "absent" or current["digest"] != digest:
@@ -828,7 +897,7 @@ class State:
             _make_room(context["operations"], outcomes_confirmed=self._sync is not _Sync.UNCONFIRMED)
             context["operations"].append(record)
             self._persist(_put_context(self._doc, agent, story, context), require_dir_sync=False)
-        return dict(record)
+        return _public_op(record)
 
     def record_outcome(
         self,
@@ -853,7 +922,7 @@ class State:
             self._require_writable()
             context = _context_copy(_lookup(self._doc, agent, story))
             for index, item in enumerate(context["operations"]):
-                if item["op"] != op:
+                if item["op"] != op or not self._mine(item):
                     continue
                 if item["outcome"] not in _UNRESOLVED_OUTCOMES:
                     raise StateError("only an unknown operation can record an outcome")
@@ -870,7 +939,7 @@ class State:
                 self._persist(_put_context(self._doc, agent, story, context))
                 if after_commit is not None:
                     after_commit()
-                return dict(updated)
+                return _public_op(updated)
         raise StateError("operation not recorded")
 
     def _masked_ops(
@@ -891,16 +960,68 @@ class State:
             self._confirm_locked()
             document = self._doc if self.writable else self._cached_document()
             context = _lookup(document, agent, story)
-            ops = [] if context is None else [self._visible_op(item) for item in context["operations"]]
+            ops = [] if context is None else [
+                self._visible_op(item) for item in context["operations"] if self._mine(item)
+            ]
             if after_read is not None:
                 after_read()
             return ops
 
     def operations_with(self, agent: str, story: str, observe: Callable[[], Any]) -> tuple[list[dict], Any]:
         """Return ``(operations, observe())`` from one ``_mutex`` hold after confirmation."""
-        seen: list[Any] = []
-        ops = self._masked_ops(agent, story, lambda: seen.append(observe()))
-        return ops, seen[0]
+        ops, _foreign, observed = self.operations_view(agent, story, (), observe)
+        return ops, observed
+
+    def operations_view(
+        self,
+        agent: str,
+        story: str,
+        ids: Iterable[str],
+        observe: Callable[[], Any] | None = None,
+    ) -> tuple[list[dict], set[str], Any]:
+        """``(operations, foreign, observe())`` from one ``_mutex`` hold after confirmation.
+
+        ``foreign`` holds the ids among ``ids`` recorded for this context only under another
+        deployment key. ``observe`` is None when not given.
+        """
+        wanted = list(ids)
+        foreign: set[str] = set()
+        seen: list[Any] = [None]
+
+        def after_read() -> None:
+            if wanted:
+                foreign.update(self._foreign_locked(agent, story, wanted))
+            if observe is not None:
+                seen[0] = observe()
+
+        ops = self._masked_ops(agent, story, after_read)
+        return ops, foreign, seen[0]
+
+    def _foreign_locked(self, agent: str, story: str, ops: Iterable[str]) -> set[str]:
+        """The ids among ``ops`` that ``foreign_operation`` reports, for a caller that holds ``_mutex``.
+
+        One pass over the context's records, however many ids are asked.
+        """
+        document = self._doc if self.writable else self._cached_document()
+        context = _lookup(document, agent, story)
+        if context is None:
+            return set()
+        wanted = set(ops)
+        recorded: set[str] = set()
+        mine: set[str] = set()
+        for item in context["operations"]:
+            if item["op"] in wanted:
+                recorded.add(item["op"])
+                if self._mine(item):
+                    mine.add(item["op"])
+        return recorded - mine
+
+    def foreign_operation(self, agent: str, story: str, op: str) -> bool:
+        """Whether ``op`` is recorded for this context only under another deployment key."""
+        with self._mutex:
+            if self._closed:
+                raise StateError("state is closed")
+            return op in self._foreign_locked(agent, story, (op,))
 
     def operation(self, agent: str, story: str, op: str) -> dict | None:
         for item in self._masked_ops(agent, story):
@@ -927,7 +1048,7 @@ class State:
     def frontier(self, story: str) -> dict | None:
         """``{"value", "seen_at"}`` for this story, or None when the cache is empty."""
         found = self._view()["frontiers"].get(story)
-        if found is None:
+        if found is None or not self._mine(found):
             return None
         return {"value": found["value"], "seen_at": found["seen_at"]}
 
@@ -939,13 +1060,16 @@ class State:
         with self._mutex:
             self._require_writable()
             existing = self._doc["frontiers"].get(story)
+            if existing is not None and not self._mine(existing):
+                # Another deployment's frontier says nothing about this one.
+                existing = None
             if existing is not None:
                 seen_at = max(seen_at, existing["seen_at"])
             if existing is not None and value <= existing["value"]:
                 self._remember_frontier(story, existing["value"], seen_at)
                 return {"value": existing["value"], "seen_at": seen_at}
             frontiers = dict(self._doc["frontiers"])
-            frontiers[story] = {"value": value, "seen_at": seen_at}
+            frontiers[story] = {"value": value, "seen_at": seen_at, "deployment": self.deployment}
             updated = dict(self._doc)
             updated["frontiers"] = frontiers
             self._persist(updated)
@@ -953,7 +1077,7 @@ class State:
 
     def _remember_frontier(self, story: str, value: int, seen_at: int) -> None:
         frontiers = dict(self._doc["frontiers"])
-        frontiers[story] = {"value": value, "seen_at": seen_at}
+        frontiers[story] = {"value": value, "seen_at": seen_at, "deployment": self.deployment}
         updated = dict(self._doc)
         updated["frontiers"] = frontiers
         self._doc = updated
@@ -962,7 +1086,7 @@ class State:
     def processed(self, agent: str, story: str):
         """The last processed position for this context, or None."""
         context = _lookup(self._view(), agent, story)
-        if context is None:
+        if context is None or not self._mine(context):
             return None
         position = context.get("processed")
         if position is None:
@@ -978,6 +1102,7 @@ class State:
             self._require_writable()
             context = _context_copy(_lookup(self._doc, agent, story))
             context["processed"] = position
+            context["deployment"] = self.deployment
             self._persist(_put_context(self._doc, agent, story, context))
 
     def save_checkpoint(self, contexts: list[dict], checkpoint_id: str) -> str:
@@ -1005,24 +1130,31 @@ class State:
                 raise StateError("checkpoint id already recorded")
             for item in copied:
                 found = _lookup(self._doc, item["agent"], item["story"])
-                stored = None if found is None else found.get("processed")
+                stored = None if found is None or not self._mine(found) else found.get("processed")
                 old = processed_key(stored)
                 new = processed_key(item["position"])
                 if old is not None and new is not None and new < old:
                     raise StateError("processed position regressed")
             checkpoints = dict(self._doc["checkpoints"])
-            checkpoints[checkpoint_id] = {"contexts": copied}
+            checkpoints[checkpoint_id] = {"contexts": copied, "deployment": self.deployment}
             updated = dict(self._doc)
             updated["checkpoints"] = checkpoints
             for item in copied:
                 context = _context_copy(_lookup(updated, item["agent"], item["story"]))
                 context["processed"] = item["position"]
+                context["deployment"] = self.deployment
                 updated = _put_context(updated, item["agent"], item["story"], context)
             self._persist(updated)
         return checkpoint_id
 
     def checkpoint(self, checkpoint_id: str) -> dict | None:
+        """``{"contexts": [...]}`` saved under the current key, or None."""
         found = self._view()["checkpoints"].get(checkpoint_id)
-        if found is None:
+        if found is None or not self._mine(found):
             return None
-        return _json_copy(found, "checkpoint")
+        return {"contexts": _json_copy(found["contexts"], "checkpoint")}
+
+    def foreign_checkpoint(self, checkpoint_id: str) -> bool:
+        """Whether ``checkpoint_id`` was saved under another deployment key."""
+        found = self._view()["checkpoints"].get(checkpoint_id)
+        return found is not None and not self._mine(found)

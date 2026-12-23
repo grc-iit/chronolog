@@ -76,6 +76,22 @@ Two more environment variables override the client configuration file:
 The recovery state file is `$CHRONOLOG_HOME/mcp/<sha256 of the identity>/state.json`. `CHRONOLOG_HOME` defaults to
 `${XDG_STATE_HOME:-~/.local/state}/chronolog`.
 
+Each record in the state file carries the key of the deployment it was made against. When the server holds the
+attach lease of its work directory, the key is the random id in `visor/deployment-id` there. `deploy_local.sh`
+(which `chronolog-instance up` runs) writes that file on the first start, a restart keeps it, and `--clean` deletes
+it after the keeper WAL check and before it deletes the WAL or the visor catalog, so the next start is a new
+deployment, and a refused clean keeps it. A symlink at that path is replaced, never followed. The script refuses a
+work directory whose path contains a newline. If the file is missing, is not a regular file, or holds anything but the id (32 lowercase hex digits and
+an optional newline), the key is new for each connection and no saved outcome is reused. Without the lease (the
+client configuration names another deployment, such as a remote cluster, or the work directory is on NFS) the key is
+the visor portal, and a deployment recreated behind the same portal is not detected: after recreating it, use a new
+identity or clear the state directory. A retried `operation_id` recorded under another key gets the verdict
+`conflict` with `stored: "rejected"` and no receipt, and nothing is written; use a new `operation_id`.
+`context_reconcile` does not resolve such ids. A checkpoint saved under another key is refused with
+`invalid_argument`, and a frontier or `resume` position saved under another key is ignored. A state file written
+before this release has no keys, so its records count as another deployment's. `context_status` shows the key in
+use as `deployment`.
+
 ## Client configuration (Claude Code, Codex, Antigravity)
 
 The installed launcher lives at `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. Set `CHRONOLOG_MCP_IDENTITY` for writable memory contexts and checkpoint resume; omitting it blocks writable memory contexts and checkpoint resume only (it is not an access boundary: an agent without an identity can still call `instance_control` or create a story with `context_open(access="read_only", create=true)`).
@@ -142,7 +158,7 @@ below is taken from `src/chronomcp/server.py`.
 | `context_checkpoint` | `session_handle` (optional), `processed` | Saves processed follow tokens in the state file and returns a `checkpoint_id` for `context_open(resume=true)` or `context_open(checkpoint_id=...)`. |
 | `context_close` | `session_handle` | Releases the story and writes the state already recorded. A `read_only` context writes nothing. |
 | `context_list` | `chronicle` (default `--chronicle`) | Lists the stories of a chronicle with a `ref_token` per story. Metadata only. |
-| `context_status` | `session_handle` or `agent` | Sessions, unresolved and permanently unknown operation ids, `ingest_window_mode` (`not yet known`, `available` or `off`), endpoints, the state file path, the work directory and the identity. |
+| `context_status` | `session_handle` or `agent` | Sessions, unresolved and permanently unknown operation ids, `ingest_window_mode` (`not yet known`, `available` or `off`), endpoints, the state file path, the work directory, the identity and the deployment key (`deployment`). |
 | `instance_list` | `probe=false` | Verdict `ok` and one record in `instances`: this server's deployment. `instances[0].state` is `ready`, `starting`, `partial`, `stopping`, `stopped` or `unknown`. The record also has daemons, endpoints, WAL and live-tail settings, attached MCP servers, and `bound` and `connected`. `lease_error` is set when the server is not connected. `probe=true` also checks the visor's portal port. |
 | `instance_control` | `action` (`up`, `down`, `restart_keeper`, `attach` or `detach`), `name="default"`, `create`, `keepers=1`, `groups=1`, `wal=true`, `live_tail=true`, `keeper`, `force=false`, `on_last_detach`, `idle_grace_s` | Starts, stops and attaches the deployment of the work directory. Only `name="default"` exists, and `create` is accepted and ignored. `on_last_detach` and `idle_grace_s` return `unsupported`. On success `down` waits until the session is released and chronolog-instance has answered, then returns verdict `stopping`. Its reason points to `instance_list` for `stopped`. A failed stop returns its own verdict. |
 

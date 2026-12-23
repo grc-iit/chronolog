@@ -150,14 +150,37 @@ def _bound_end(bound: Key) -> int:
     return bound[0] + 1 if bound[1] and bound[0] < (1 << 64) - 1 else bound[0]
 
 
+FAKE_PORTAL = "ofi+tcp://fake:5555/55"
+# The deployment key a server connected to a FakeCluster with the default portal and no lease binds.
+FAKE_DEPLOYMENT = f"portal:{FAKE_PORTAL}"
+
+
+def bind_fake(app) -> None:
+    """Bind the app's state as its first connection to the default FakeCluster will, so records a
+    test seeds before connecting belong to that deployment."""
+    if app.state is not None:
+        app.state.bind(FAKE_DEPLOYMENT)
+
+
+def open_state(identity: str, home):
+    """``State.open`` bound to the default FakeCluster's deployment key, as a connected server's is."""
+    from chronomcp.state import State
+
+    state = State.open(identity, home=home)
+    state.bind(FAKE_DEPLOYMENT)
+    return state
+
+
 class FakeCluster:
     """A 3.x deployment in memory. Public attributes may be changed by the test at any time."""
 
     def __init__(self, clock: FakeClock | None = None, *, lag_s: float = 16, early_bound_s: float = 30,
                  keepers: list[str] | None = None, live_tail_read: bool = True, wal: bool = True,
                  portal_up: bool = True, archive_file_s: float = 10,
-                 replay_max_events: int = REPLAY_MAX_EVENTS):
+                 replay_max_events: int = REPLAY_MAX_EVENTS, portal: str = FAKE_PORTAL):
         self.clock = clock or FakeClock()
+        # The portal the backend names. Another value is another deployment to the server.
+        self.portal = portal
         self.lag_s = lag_s
         self.early_bound_s = early_bound_s
         self.keepers = list(keepers or ["keeper-1"])
@@ -681,7 +704,7 @@ class FakeBackend(Backend):
         self._next_index = 0
 
     def describe_endpoints(self) -> str:
-        return "ofi+tcp://fake:5555/55"
+        return self.cluster.portal
 
     def stamp(self) -> int:
         stamp = max(self.cluster.clock.now_ns() + self.host_offset_ns, self._last_stamp + 1)

@@ -724,6 +724,9 @@ class _Deployment:
     def template_portal(self):
         return "ofi+tcp://fake:5555/55"
 
+    def deployment_id(self):
+        return "fa" * 16
+
     def run(self, *arguments, **options):
         self.calls.append(arguments)
         on_start = options.get("on_start")
