@@ -287,7 +287,8 @@ after a full restart claimed completeness but omitted events. This can happen wh
 grapher restart together and the grapher loses its in-memory frontier.
 
 `demo/clio_memory.sh` runs the same deployment by hand through two headless Clio-coder sessions.
-It is not part of CI. The caller sets `CLIO_PROVIDER_URL` and `CLIO_MODEL`; if either is missing,
+It is not part of CI; `demo/clio_memory_offline.sh` checks the script against stub tools, with no deployment
+and no model, and CTest runs that as `Unit_ChronoMCP_ClioMemoryOffline`. The caller sets `CLIO_PROVIDER_URL` and `CLIO_MODEL`; if either is missing,
 the script exits before it copies an install or starts a daemon. `clio-coder` is taken from
 `PATH` or `~/.local/bin`. The model server is not started by the script.
 

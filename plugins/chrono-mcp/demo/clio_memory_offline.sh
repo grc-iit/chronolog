@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Offline checks for clio_memory.sh. This does not deploy ChronoLog and is not part of CI.
+# Offline checks for clio_memory.sh against stub tools. It deploys nothing and needs no
+# model. CTest runs it as Unit_ChronoMCP_ClioMemoryOffline.
 set -uo pipefail
 
 demo=$(cd "$(dirname "$0")" && pwd)/clio_memory.sh
