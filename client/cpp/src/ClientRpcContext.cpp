@@ -242,6 +242,7 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
                       requestedQueryAddress,
                       portError);
             initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+            abandonReaderEngine();
             return initializeStatus_;
         }
         boundQueryPort = port;
@@ -268,6 +269,7 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
                           "returned null",
                           queryListenAddress);
                 initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+                abandonReaderEngine();
                 return initializeStatus_;
             }
         }
@@ -279,6 +281,7 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
                       queryListenAddress,
                       error.what());
             initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+            abandonReaderEngine();
             return initializeStatus_;
         }
         catch(...)
@@ -288,6 +291,7 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
             LOG_ERROR("[ClientRpcContext] Failed to create reader query service at {}: unknown exception",
                       queryListenAddress);
             initializeStatus_ = CL_ERR_QUERY_SERVICE_UNAVAILABLE;
+            abandonReaderEngine();
             return initializeStatus_;
         }
     }
@@ -296,6 +300,21 @@ int ClientRpcContext::initialize(rpc::RpcDeadline const& deadline)
     if(beforeInitializeUnlock_)
         beforeInitializeUnlock_();
     return deadline.expired() ? CL_ERR_DEADLINE_EXCEEDED : CL_SUCCESS;
+}
+void ClientRpcContext::abandonReaderEngine()
+{
+    // margo_init returned a live MID and a later reader step failed. Finalize
+    // that engine and retire its Argobots streams, pool and MID reservation
+    // now, the way a null MID releases its reservation inside initialize. The
+    // process generation stays until cleanup(), so a later Connect on this
+    // context returns the stored error and does not start another MID.
+    native_.finalize();
+    delete reader;
+    reader = nullptr;
+    procedures.reset();
+    engine.reset();
+    native_.awaitApplicationReferences();
+    native_.retireLiveMid();
 }
 
 std::pair<int, ClientQueryService*> ClientRpcContext::admitReader(rpc::RpcDeadline const& deadline)

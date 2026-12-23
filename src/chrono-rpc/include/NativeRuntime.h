@@ -69,6 +69,12 @@ public:
     void finalize();
     // Calls finalize first if the owner has not.
     void cleanup();
+    // Finalizes a MID margo_init returned, drops this runtime's engine wrapper,
+    // and retires the handler streams, pool and MID reservation. The process
+    // generation stays for cleanup(), as a null MID's reservation release does.
+    // No-op when the MID is no longer retained.
+    void retireLiveMid();
+    NativeRetirementSnapshot snapshot() const noexcept { return process_->snapshot(); }
     std::shared_ptr<thallium::engine> engine() const { return engine_; }
     bool cleanupComplete() const noexcept { return complete_.load(std::memory_order_acquire); }
     // The references thallium objects outside this runtime still hold on the

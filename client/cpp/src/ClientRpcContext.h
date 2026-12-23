@@ -147,6 +147,10 @@ private:
     // its last facade drops. The call state is a member so an unconfirmed
     // dispatch stays rooted with the quarantined owner.
     void disconnectFinalOwner();
+    // margo_init returned a live MID and a later reader step failed. Finalize
+    // that engine and retire its Argobots reservation before initialize
+    // returns. The process generation stays until cleanup().
+    void abandonReaderEngine();
     rpc::RpcCallState finalDisconnect_;
     // Sends one renewal on renewalRuntime_, never on the runtime that writes
     // and control calls share, so a renewal neither waits for their two slots
