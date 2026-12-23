@@ -1,0 +1,492 @@
+---
+sidebar_position: 2
+title: "API Reference"
+---
+
+# Python Client API
+
+All classes described here are part of the `py_chronolog_client` module.
+
+```python
+import py_chronolog_client
+```
+
+---
+
+## `ClientPortalServiceConf` Class
+
+Holds the connection parameters for the ChronoVisor portal service (used for chronicle and story management and event logging).
+
+### Constructor
+
+```python
+ClientPortalServiceConf(proto, ip, port, provider_id)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `proto` | `str` | Transport protocol (e.g. `"ofi+tcp"`) |
+| `ip` | `str` | IP address of the ChronoVisor portal service |
+| `port` | `int` | Port number of the portal service |
+| `provider_id` | `int` | Margo/Thallium provider ID |
+
+**Default values** (matching `ClientConfiguration` defaults):
+
+| Field | Default |
+|-------|---------|
+| `proto` | `"ofi+tcp"` |
+| `ip` | `"127.0.0.1"` |
+| `port` | `5555` |
+| `provider_id` | `55` |
+
+---
+
+## `ClientQueryServiceConf` Class
+
+Holds the connection parameters for the ChronoPlayer query service (used for story replay). Only needed when constructing a client in WRITER + READER mode.
+
+### Constructor
+
+```python
+ClientQueryServiceConf(proto, ip, port, provider_id)
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `proto` | `str` | Transport protocol (e.g. `"ofi+tcp"`) |
+| `ip` | `str` | IP address of the ChronoPlayer query service |
+| `port` | `int` | Port number of the query service |
+| `provider_id` | `int` | Margo/Thallium provider ID |
+
+**Default values**:
+
+| Field | Default |
+|-------|---------|
+| `proto` | `"ofi+tcp"` |
+| `ip` | `"127.0.0.1"` |
+| `port` | `5557` |
+| `provider_id` | `57` |
+
+---
+
+## `Client` Class
+
+The `Client` class manages the connection to ChronoVisor and provides all chronicle, story, and event operations.
+
+### Constructors
+
+```python
+# WRITER mode — event logging only
+Client(portal_conf: ClientPortalServiceConf)
+
+# WRITER + READER mode — event logging and story replay
+Client(portal_conf: ClientPortalServiceConf, query_conf: ClientQueryServiceConf)
+```
+
+- The first constructor creates a write-only client connected to the ChronoVisor portal service.
+- The second constructor additionally connects to the ChronoPlayer query service, enabling `ReplayStory`. Calling `ReplayStory` on a write-only client returns `-11` (`CL_ERR_NOT_READER_MODE`).
+
+### Connection
+
+```python
+Client.Connect() -> int
+```
+
+- Establish a session with ChronoVisor. The client advertises its wire-protocol version as part of the handshake.
+- Returns `0` (`CL_SUCCESS`) on success, `-13` (`CL_ERR_PROTOCOL_VERSION_MISMATCH`) if the server rejects the client's protocol version, or another error code on failure.
+
+:::warning
+A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.8.0, and run the visor, keepers, graphers and players at the same version.
+
+3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
+
+3.8.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it. In 3.10.0 the internal keeper range fetch carries an extra field for live replay. Upgrade ChronoPlayers and ChronoKeepers together.
+:::
+
+```python
+Client.Disconnect() -> int
+```
+
+- Close the active session. Any stories still acquired by this client are auto-released by the Visor as part of disconnect.
+- Returns `0` (`CL_SUCCESS`) on success, error code otherwise.
+
+### Chronicle Management
+
+```python
+Client.CreateChronicle(chronicle_name: str) -> int
+```
+
+- Create a new chronicle named `chronicle_name`.
+- Returns `0` (`CL_SUCCESS`) on success, `-6` (`CL_ERR_CHRONICLE_EXISTS`) if a chronicle with that name already exists, or another error code on failure.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle name.
+
+```python
+Client.DestroyChronicle(chronicle_name: str) -> int
+```
+
+- Request deletion of the chronicle and all its stories, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
+- Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if any story within the chronicle is currently acquired (by any client), or another error code on failure.
+
+```python
+Client.ShowChronicles() -> tuple[int, list[str]]
+```
+
+- Returns a tuple `(return_code, names)`. On success, `return_code` is `0` and `names` is the list of all chronicles visible to this client. On failure, `names` is empty.
+
+### Story Management
+
+```python
+Client.AcquireStory(chronicle_name: str,
+                    story_name: str) -> tuple[int, StoryHandle]
+```
+
+- Open the story `story_name` inside `chronicle_name` for data access. If the story does not exist it is created.
+- Returns a tuple `(return_code, handle)`. On success, `return_code` is `0` and `handle` is a valid `StoryHandle`; on failure, `handle` is `None`.
+- Returns `-3` (`CL_ERR_NOT_EXIST`) if the chronicle does not exist.
+- Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle or story name.
+- If the connection lease expired and the visor returns `CL_ERR_NO_CONNECTION`, call `Disconnect()`, then `Connect()` and acquire the stories again. See [Leases and visor restart](../../user-guide/architecture/chronovisor.md#leases-and-visor-restart).
+
+```python
+Client.ReleaseStory(chronicle_name: str,
+                    story_name: str) -> int
+```
+
+- Release the story handle obtained from `AcquireStory`. Pending events buffered by this client are flushed before the call returns.
+- Returns `0` (`CL_SUCCESS`) on success, `-5` (`CL_ERR_NOT_ACQUIRED`) if the story was not acquired by this client.
+
+```python
+Client.DestroyStory(chronicle_name: str,
+                    story_name: str) -> int
+```
+
+- Request deletion of the story, including archive data. The call can return `CL_SUCCESS` while deletion is [pending for a recording group](../../user-guide/architecture/chronovisor.md#pending-destroys) whose grapher is absent. Its files are removed when the grapher returns and finishes the work.
+- Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if the story is currently acquired (by any client), or another error code on failure.
+
+```python
+Client.ShowStories(chronicle_name: str) -> tuple[int, list[str]]
+```
+
+- Returns a tuple `(return_code, names)`. On success, `return_code` is `0` and `names` is the list of all stories in `chronicle_name`. On failure (e.g. `-3` `CL_ERR_NOT_EXIST` if the chronicle does not exist), `names` is empty.
+
+### Event Replay
+
+```python
+Client.ReplayStory(chronicle_name: str,
+                   story_name: str,
+                   start: int,
+                   end: int,
+                   event_series: EventList) -> int
+```
+
+- Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
+- The story must be acquired by this client with `AcquireStory`; otherwise the call returns `-5` (`CL_ERR_NOT_ACQUIRED`) and sends no request.
+- Events are appended to `event_series` (an `EventList` instance that must be created by the caller) in chronological order.
+- Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, or another error code on failure.
+- Returns `-18` (`CL_ERR_PARTIAL_RESULT`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
+- Returns `-24` (`CL_ERR_RPC_CAPACITY`) at once when ChronoPlayer is at capacity: it runs at most two queries at a time, for all its clients. The query was not run; retry after a short delay.
+- When every keeper answered and one of them reports no persisted watermark, this call also returns archived events a restarted keeper had already freed. The status stays `0` unless a reply was truncated or the archive read failed. See [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
+
+```python
+Client.ReplayStoryInfo(chronicle: str,
+                       story: str,
+                       start: int,
+                       end: int) -> tuple[int, EventList, int, list[tuple[str, HoldingBackReason]]]
+```
+
+Range read with coverage. Returns `(status, events, complete_through, holding_back)`.
+
+The story must be acquired by this client with `AcquireStory`; otherwise the call returns
+`CL_ERR_NOT_ACQUIRED` and sends no request. With keeper `live_tail_read` enabled, replay
+can also return events from open, unsealed keeper chunks. Replay can miss an
+acknowledged event for up to about 1 s until the keeper's next collection pass
+puts it in the open chunk, where replay can read it before the chunk seals.
+Open events do not raise `complete_through`. `TailStory` remains sealed-only.
+See [ReplayInfo](../cpp/api.md#replayinfo) and [Story Tail](#story-tail).
+
+- `status` is the status `ReplayStory` returns for the same reply. No error code was added.
+- `events` is a new `EventList`. The caller does not pass one in.
+- `complete_through` is the time below which every event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release).
+- `holding_back` is a list of `(keeper, reason)`. `keeper` is `ServiceId{protocol:ip:port:provider}`, or `""` for the archive and for no roster. A call that gets no reply returns an empty list, and `status` says why (not reader mode, not connected, not acquired, no capacity, a failed submission, or a timeout).
+- The call can block for the replay budget. The binding releases the GIL around it.
+
+### `HoldingBackReason`
+
+A `pybind11` enum. Compare with `==` and print by name (`HoldingBackReason.NO_ANSWER`).
+
+| Name | Value | Meaning |
+|---|---:|---|
+| `NONE` | 0 | No reason. |
+| `NO_ANSWER` | 1 | The keeper did not answer, was never fetched, or answered with no frontier state. |
+| `MODE_OFF` | 2 | The keeper's ingest window mode is `off`. It makes no claim. |
+| `RESTART_GATE` | 3 | The keeper has not passed its restart gate. |
+| `NO_ROSTER` | 4 | The player knows no keeper for the story. `keeper` is `""`. |
+| `ARCHIVE_UNREADABLE` | 5 | The archive read failed. `keeper` is `""`, and `complete_through` is capped at the replay's start (1 when the caller passed 0). |
+| `CLAIM` | 6 | The keeper's sealed frontier is the lowest bound, a claim of 0 included. |
+| `TRUNCATED` | 7 | The keeper's reply was cut at its event limit. Its bound is the last event it served, or the fetch's start when it served none. |
+
+The keeper-side claim is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier). How the player combines the replies, and the limits, are [Range reads](../../user-guide/architecture/chronoplayer.md#range-reads).
+
+### Story Tail
+
+A tail returns the events of one story after a resume position and within the delivery bound, each
+once, in event order, and the position to resume from. The delivery bound is the lower, in event
+order, of the story bound and, when the call read the archive, the time where the archive read
+stopped. It is a time, and the tail returns the events below it, or the last event a keeper served
+in a reply cut at `max_events` when that keeper sets the story bound, and the tail returns the
+events up to and including it. A time orders before every event at that time, so with a story bound
+at the event (40, client 2, index 0) an archive stop at 40 returns no event at time 40, and a stop
+at 41 leaves the bound at that event. The C++ [Story Tail](../cpp/api.md#story-tail)
+section states the full behaviour; the binding keeps it. The terms are on
+[Ingest Window Terms](../../user-guide/architecture/ingest-window-terms.md#tail), and the limits are
+[Limits of a tail](../../user-guide/architecture/chronoplayer.md#limits-of-a-tail).
+
+#### `TailPosition`
+
+```python
+TailPosition()                      # time 0, no identity, as FromStart()
+TailPosition.FromStart() -> TailPosition
+TailPosition.FromTime(event_time: int) -> TailPosition
+TailPosition.After(event: Event) -> TailPosition
+```
+
+- Fields `time`, `has_id`, `client_id` and `index` can be read and set. Save those four to keep a
+  position and set them to restore it.
+- `FromStart()` starts at the story's first event. `FromTime(t)` starts at the first event at or
+  after `t`. `After(event)` starts at the event after `event` in event order (timestamp, client id,
+  index).
+- `==` and `!=` compare in event order; a position with no identity ignores `client_id` and `index`.
+
+#### `Client.TailStory`
+
+```python
+Client.TailStory(chronicle: str,
+                 story: str,
+                 position: TailPosition,
+                 max_events: int) -> tuple[int, EventList, TailInfo]
+```
+
+- Returns `(status, events, info)`. `events` is a new `EventList` with the events after `position`
+  and within the delivery bound, in event order, at most `max_events`. It can be empty, for example
+  for a story with no events yet, or a stall.
+- The story must be acquired by this client (`AcquireStory`), otherwise `-5`
+  (`CL_ERR_NOT_ACQUIRED`). `AcquireStory` creates a missing story, so a misspelled story name gives
+  an empty tail, not an error.
+- `max_events` 0 returns `-2` (`CL_ERR_INVALID_ARG`). The player clamps the limit to [1, 262144].
+- `status` is `0`, or `-31` (`CL_ERR_FRONTIER_UNAVAILABLE`) when a keeper of the story answers that
+  it runs `ingest_window_mode` `off`: no events, `info.next` equal to `position`, `info.frontier` 0. A stall
+  is a reply whose delivery bound is at or before `position`: `0` with no events, `info.next` equal
+  to `position` and a non-empty `info.holding_back`. An empty reply can still advance `info.next`:
+  from `FromTime(10)` with a delivery bound of `FromTime(100)` and no events between, `info.next`
+  is `FromTime(100)`. A
+  status that comes without a reply (not reader mode, not connected, not acquired, no capacity, a
+  failed submission, a player at capacity, a timeout) leaves `info.next` at `position`, `info.frontier` 0 and
+  `info.holding_back` empty.
+- The call can block for the replay budget. The binding releases the GIL around it.
+
+#### `TailInfo`
+
+| Field | Meaning |
+|---|---|
+| `status` | The returned status. |
+| `next` | The `TailPosition` the next call resumes from. Never before `position`. It is `position` on a stall (the delivery bound is at or before `position`), the last returned event when the cut at `max_events` left out an eligible event, and otherwise the delivery bound. |
+| `frontier` | The time of the story bound. `StoryTail` retries a reply with no events at once only when `info.next` moved past `position` and `info.next.time < info.frontier`, and otherwise waits a poll interval. This is a polling rule for empty replies, not a test of whether another call can return events: with `max_events` 1 and two events at time 60 from one keeper, a reply can have `next.time == frontier == 60` and the next call returns the second event. `next.time < frontier` alone is not the rule either: a failed archive read leaves `next` at `position` with `frontier` at the keepers' bound. |
+| `holding_back` | A list of `(keeper, HoldingBackReason)`, as `ReplayStoryInfo` returns. `keeper` is `""` for the archive and for no roster. |
+
+#### `StoryTail`
+
+```python
+StoryTail(client: Client,
+          chronicle: str,
+          story: str,
+          position: TailPosition = TailPosition.FromStart(),
+          max_events: int = 4096,
+          poll_interval_ms: int = 1000)
+
+StoryTail.next(max_wait_ms: int) -> tuple[int, EventList]
+StoryTail.position() -> TailPosition
+```
+
+- `next` polls `TailStory` from `position()`. It returns `(0, events)` as soon as a call returns
+  events and moves `position()` to that reply's `next`. With no events it calls again at once only
+  when the reply moved past the position it was called with and `next.time` is below `frontier`;
+  otherwise it waits one poll interval. `-24` (`CL_ERR_RPC_CAPACITY`) waits one poll interval and
+  tries again.
+- When `max_wait_ms` runs out while `next` is polling with no batch, it returns an empty `EventList`
+  with the last call's status:
+  `(0, events)` after a reply with no events, `(-24, events)` when the last call found no free slot.
+  `-24` is transient: call `next` again. A `-24` return does not mean `position()` did not move:
+  an earlier reply with no events in the same `next` can have advanced it. The first call always
+  runs, and a call in flight can still return events after the wait has run out: `next(0)` makes
+  one call and returns its events if it has any. Any other error returns at once with an empty `EventList`,
+  and the failed call does not move `position()`.
+- `max_wait_ms` bounds the waits between calls, not the length of `next`. A call is not cancelled,
+  so one that starts just before `max_wait_ms` runs out can take up to its `replay_ms` budget
+  (180 s by default) more.
+- The `StoryTail` keeps its `Client` alive. The GIL is released while `next` runs. Calls on one
+  `StoryTail` are serialized: a `position()` call from another thread during `next()` waits until
+  `next()` returns.
+
+The example [Gap-free Tail Reader](./examples.md#gap-free-tail-reader-storytail) saves the position
+to a file and resumes from it.
+
+---
+
+## `StoryHandle` Class
+
+`StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story.
+
+The binding releases the Python GIL around blocking client calls, including connect, disconnect, metadata operations, replay, playback and tail reads. Other Python threads can run while those calls wait. After a successful release or disconnect, using the handle raises `StoryReleasedError` (a `RuntimeError`). The handle keeps its `Client` alive, and `DestroyStory` does not end handles. A release or disconnect that returns `CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED` may also end them. If a handle call cannot get the lock within its time budget, it returns `CL_ERR_DEADLINE_EXCEEDED`, except `log_event(record)`, which returns 0, and `append_event`, which returns `AppendResult{CL_ERR_DEADLINE_EXCEEDED, NotSubmitted}`. `log_event(record, options)` returns `CL_ERR_DEADLINE_EXCEEDED` with event time 0, and playback returns the same code without changing its output. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.
+
+```python
+StoryHandle.log_event(event_string: str) -> int
+```
+
+- Append a new event with the log record `event_string`, within the client's `append_ms` (5 s by
+  default).
+- Returns the `uint64_t` timestamp (as a Python `int`) assigned to the event by the client library
+  once the keeper acknowledged it, and `0` otherwise. Up to 3.5.0 it returned the timestamp whatever
+  the keeper answered. A keeper also refuses an event outside its
+  [ingest window](./error-codes.md#ingest-window-codes). A `0` can also mean the append was sent and not answered in time, so the
+  event may be stored; the overload below returns the code.
+- A keeper crash before ChronoGrapher writes the event loses it. Use the overload below with
+  `Durability.Durable` when the call must not return until the event is on the keeper's disk.
+
+```python
+StoryHandle.log_event(log_string: str, options: LogEventOptions) -> tuple[int, int]
+```
+
+- Append a new event and wait until it has reached `options.durability`. Returns a tuple
+  `(status, event_time)`. `status` is `0` (`CL_SUCCESS`) once the event got there; `event_time` is
+  the event's timestamp on success and with `-21`, and `0` with every other status.
+- With `Durability.Accepted` (the default) it takes the same path as `log_event(event_string)` and
+  returns the code: the keeper's status when it answered (a keeper that is shutting down returns
+  `-1` and stores nothing; `-14` or `-15` means the timestamp is outside the keeper's
+  [ingest window](./error-codes.md#ingest-window-codes)), otherwise `-22`, `-24` or, for an append sent but not answered, `-23`.
+  See [Error Codes](./error-codes.md#deadline-and-capacity-codes).
+- With `Durability.Durable` it returns `0` only after the keeper wrote the event to its write-ahead
+  log (WAL) and `fdatasync` returned. A keeper that cannot make the event durable answers with an
+  error and stores nothing, except that `-21` means it may be stored; the write is never downgraded
+  to Accepted. The WAL is off by default on the keepers, and with it off every durable write
+  returns `-19` (`CL_ERR_DURABILITY_UNAVAILABLE`). See
+  [Keeper WAL](../../user-guide/architecture/keeper-wal.md).
+- A durable call can block for up to `options.attempts × options.timeout_ms` (30 s with the
+  defaults). It releases the GIL while it waits, so other Python threads keep running. Do not change
+  the `options` object from another thread during the call.
+- Retries, at-least-once storage and the return codes are the same as in C++: see
+  [the C++ API](../cpp/api.md#storyhandle-class) and [Error Codes](./error-codes.md#durability-error-codes).
+  In short, every retry carries the same `(time, client id, index)`, copies collapse on read, so a
+  reader sees the event once; `-2` means a bad argument (an empty record, or `attempts` or
+  `timeout_ms` of 0 on a durable write), `-7` no keepers, `-14` and `-15` a timestamp outside the
+  keeper's [ingest window](./error-codes.md#ingest-window-codes) (not retried; `event_time` is 0), and `-19`, `-20`, `-21` are the durability
+  codes.
+
+```python
+options = py_chronolog_client.LogEventOptions()
+options.durability = py_chronolog_client.Durability.Durable
+
+status, event_time = story.log_event("sensor reading 42", options)
+if status == 0:
+    pass                      # on the keeper's disk
+elif status == -20:
+    pass                      # nothing stored; back off and write again
+elif status == -21:
+    pass                      # may be stored; a new log_event creates a second event.
+                              # event_time is the event's timestamp: replay the story
+                              # around it to see whether the event is there
+else:
+    print(f"durable write failed: {status}")   # nothing stored (for -14 or -15 after a retry, see Error Codes)
+```
+
+A Python subclass of `StoryHandle` that overrides `log_event` serves both forms with one method. To
+handle options itself, the override accepts an optional `options` argument and, when given one,
+returns the `(status, event_time)` pair. An override that takes only `event_string`, as written for
+earlier releases, keeps working when the C++ side calls `log_event(record, options)`
+(`StoryHandle.log_event(handle, record, options)` does too): the default body sends Accepted writes
+through it and answers Durable ones with `-19`. Calling `handle.log_event(record, options)` on such a
+subclass from Python still reaches its one-argument method directly and raises `TypeError`.
+
+```python
+StoryHandle.playback(n: int, events: EventList) -> int
+```
+
+- **On-Demand Playback**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
+- **Not a tail**: `playback` returns the last `n` events in keeper memory, with no resume position and no completeness claim. To read every event of a story once, in order, use [`Client.TailStory` or `StoryTail`](#story-tail).
+- `events` is an `EventList` instance populated in place with the returned `Event` objects in ascending order.
+- Returns `0` (`CL_SUCCESS`) on success, `-7` (`CL_ERR_NO_KEEPERS`), `-12` (`CL_ERR_QUERY_TIMED_OUT`), `-18` (`CL_ERR_PARTIAL_RESULT`), `-22` (`CL_ERR_DEADLINE_EXCEEDED`), or `-1` (`CL_ERR_UNKNOWN`).
+- Supported in writer-only client mode (`ClientPortalServiceConf` only).
+- Playback uses this client's acquired story. After `ReleaseStory` or `Disconnect`, the old handle raises `StoryReleasedError`. Use the handle a new `AcquireStory` returns before reading it.
+
+
+---
+
+## `Durability` Enum
+
+How far an event must get before `StoryHandle.log_event(log_string, options)` returns `0`.
+
+| Value | Meaning |
+|-------|---------|
+| `Durability.Accepted` | In keeper memory; what `log_event(event_string)` gives. The default. |
+| `Durability.Durable` | Written to the keeper's WAL and `fdatasync`'d. |
+
+---
+
+## `LogEventOptions` Class
+
+```python
+options = py_chronolog_client.LogEventOptions()
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `durability` | `Durability` | `Durability.Accepted` | Level the call waits for |
+| `timeout_ms` | `int` | `10000` | Durable writes only: deadline of each attempt, in milliseconds |
+| `attempts` | `int` | `3` | Durable writes only: attempts to send before giving up; an attempt that gets no answer is retried |
+
+---
+
+## `Event` Class
+
+`Event` is the smallest data unit in ChronoLog. Events are returned by `Client.ReplayStory` inside an `EventList`.
+
+### Constructor
+
+```python
+Event(event_time: int = 0,
+      client_id: int = 0,
+      index: int = 0,
+      log_record: str = "")
+```
+
+### Getters
+
+```python
+Event.time()       -> int   # event timestamp (uint64_t)
+Event.client_id()  -> int   # originating client ID
+Event.index()      -> int   # per-client sequence index (uint32_t)
+Event.log_record() -> str   # the log record string
+Event.log_record_bytes() -> bytes  # record bytes, without UTF-8 decoding
+```
+
+`log_record()` decodes the record as UTF-8 and can raise `UnicodeDecodeError`.
+Use `log_record_bytes()` for arbitrary binary records, including records with
+NUL bytes.
+
+---
+
+## `EventList` Class
+
+`EventList` is the container returned (by reference) by `Client.ReplayStory`. Create an empty instance before calling `ReplayStory` and pass it as the last argument.
+
+```python
+event_series = py_chronolog_client.EventList()
+ret = client.ReplayStory("MyChronicle", "MyStory", start, end, event_series)
+
+print(len(event_series))   # number of events replayed
+
+for event in event_series:
+    print(event.time(), event.client_id(), event.index(), event.log_record())
+```
+
+---
+
+See [Error Codes](./error-codes.md) for the full list of integer return codes produced by the methods above.

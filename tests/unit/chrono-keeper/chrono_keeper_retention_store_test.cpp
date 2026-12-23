@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
@@ -87,6 +88,142 @@ drainOne(chl::StoryChunkExtractionQueue& q, chl::KeeperChunkRetentionStore& stor
         store.markSendFailed(chunk);
     }
     return chunk;
+}
+
+class OpenRangeSource: public chl::ActiveTailSource
+{
+public:
+    std::vector<chl::EventSequence> activeTailSequences(std::size_t) override { return {}; }
+    bool findActiveEvent(chl::EventSequence const&, chl::LogEvent&) override { return false; }
+
+    std::vector<chl::LogEvent> activeRange(uint64_t start, uint64_t end, std::size_t max) override
+    {
+        std::vector<chl::LogEvent> result;
+        for(auto const& event: events)
+        {
+            if(result.size() == max)
+            {
+                break;
+            }
+            if(start <= event.time() && event.time() < end)
+            {
+                result.push_back(event);
+            }
+        }
+        if(after_copy)
+        {
+            after_copy();
+        }
+        return result;
+    }
+
+    std::vector<chl::LogEvent> events;
+    std::function<void()> after_copy;
+};
+
+TEST(KeeperChunkRetentionStore, OpenRangeKeepsOneCopyOfEventsSealedDuringFetch)
+{
+    ensureLogger();
+    chl::StoryId const story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    OpenRangeSource source;
+    chl::KeeperChunkRetentionStore store(queue, 100, 0, true);
+    source.events = {{story, 12, 1, 0, "open"}, {story, 22, 2, 0, "open"}};
+    source.after_copy = [&]
+    {
+        store.ingestSealedChunk(story, makeChunk(story, 10, 20, 12, 1, 1, "confirmed"));
+        ASSERT_NE(drainOne(queue, store, true), nullptr);
+        store.ingestSealedChunk(story, makeChunk(story, 20, 30, 22, 1, 2, "unconfirmed"));
+        source.events.clear();
+    };
+    store.registerActiveSource(story, &source);
+
+    auto const reply = store.fetchRange(story, 10, 30, 2, {}, true);
+    ASSERT_EQ(reply.events.size(), 1u);
+    EXPECT_EQ(reply.events.front().getRecord(), "confirmed#0");
+    ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(reply.unconfirmed_events.front().getRecord(), "unconfirmed#0");
+    EXPECT_FALSE(reply.truncated);
+}
+
+TEST(KeeperChunkRetentionStore, OpenRangeKeepsItsCopyWhenTheEventReachesTheArchive)
+{
+    ensureLogger();
+    chl::StoryId const story = 42;
+    uint64_t const watermark = 21;
+    chl::LogEvent const event{story, 12, 1, 0, "open"};
+    for(bool free_chunk: {false, true})
+    {
+        SCOPED_TRACE(free_chunk);
+        chl::StoryChunkExtractionQueue queue;
+        OpenRangeSource source;
+        chl::KeeperChunkRetentionStore store(queue, 100, 0, true);
+        source.events = {event};
+        source.after_copy = [&]
+        {
+            store.ingestSealedChunk(story, makeChunk(story, 10, 20, 12, 1, 1, "retained"));
+            ASSERT_NE(drainOne(queue, store, true), nullptr);
+            store.confirmPersisted(story, watermark);
+            if(free_chunk)
+            {
+                store.releaseStoryTail(story);
+            }
+            EXPECT_EQ(store.retainedChunkCount(story), free_chunk ? 0u : 1u);
+            source.events.clear();
+        };
+        store.registerActiveSource(story, &source);
+
+        auto const reply = store.fetchRange(story, 10, 20, 4, {}, true);
+        EXPECT_EQ(reply.known_W, watermark);
+        EXPECT_TRUE(reply.events.empty());
+        ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+        EXPECT_EQ(reply.unconfirmed_events.front(), event);
+        EXPECT_EQ(reply.unconfirmed_events.front().getRecord(), "open");
+        EXPECT_FALSE(reply.truncated);
+
+        auto const archived = store.fetchRange(story, 10, 20, 4);
+        EXPECT_TRUE(archived.events.empty());
+        EXPECT_TRUE(archived.unconfirmed_events.empty());
+    }
+}
+
+TEST(KeeperChunkRetentionStore, OpenRangeAndRetentionShareAChronologicalCap)
+{
+    ensureLogger();
+    chl::StoryId const story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    OpenRangeSource source;
+    chl::KeeperChunkRetentionStore store(queue, 100, 0, true);
+    store.ingestSealedChunk(story, makeChunk(story, 10, 20, 15, 1, 1, "confirmed"));
+    ASSERT_NE(drainOne(queue, store, true), nullptr);
+    store.ingestSealedChunk(story, makeChunk(story, 10, 20, 12, 1, 2, "unconfirmed"));
+    chl::LogEvent const open_first{story, 11, 1, 0, "first"};
+    chl::LogEvent const open_middle{story, 13, 1, 0, "middle"};
+    chl::LogEvent const open_last{story, 20, 1, 0, "last"};
+    source.events = {open_first, open_middle, open_last};
+    store.registerActiveSource(story, &source);
+
+    auto const zero = store.fetchRange(story, 10, 30, 0, {}, true);
+    EXPECT_TRUE(zero.truncated);
+    EXPECT_TRUE(zero.events.empty());
+    EXPECT_TRUE(zero.unconfirmed_events.empty());
+
+    auto const prefix = store.fetchRange(story, 10, 30, 3, {}, true);
+    EXPECT_TRUE(prefix.truncated);
+    EXPECT_TRUE(prefix.events.empty());
+    EXPECT_EQ(prefix.unconfirmed_events,
+              (std::vector<chl::LogEvent>{open_first, {story, 12, 2, 0, "unconfirmed#0"}, open_middle}));
+
+    auto const full = store.fetchRange(story, 10, 30, 5, {}, true);
+    EXPECT_FALSE(full.truncated);
+    EXPECT_EQ(full.events, (std::vector<chl::LogEvent>{{story, 15, 1, 0, "confirmed#0"}}));
+    EXPECT_EQ(full.unconfirmed_events,
+              (std::vector<chl::LogEvent>{open_first, {story, 12, 2, 0, "unconfirmed#0"}, open_middle, open_last}));
+
+    auto const open_only = store.fetchRange(story, 20, 30, 0, {}, true);
+    EXPECT_TRUE(open_only.truncated);
+    EXPECT_TRUE(open_only.events.empty());
+    EXPECT_TRUE(open_only.unconfirmed_events.empty());
 }
 
 // ---- empty / degenerate queries -------------------------------------------

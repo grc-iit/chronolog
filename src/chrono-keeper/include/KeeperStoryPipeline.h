@@ -77,17 +77,21 @@ public:
     uint64_t TimelineEnd() const
     {
         return (*storyTimelineMap.rbegin()).second->getEndTime();
-    } // storyTimelineMap is never left empty
+    } // The timeline holds chunks until finalization.
 
-    // ActiveTailSource: serve the most-recent events of the active (unsealed)
-    // timeline. Both walk storyTimelineMap under sequencingMutex, so they are
+    // ActiveTailSource: read the active (unsealed) timeline.
+    // These walk storyTimelineMap under sequencingMutex, so they are
     // safe against the background ingestion-merge and decay operations.
     std::vector<EventSequence> activeTailSequences(std::size_t n) override;
 
     bool findActiveEvent(EventSequence const& seq, LogEvent& out) override;
 
+    std::vector<LogEvent> activeRange(uint64_t start, uint64_t end, std::size_t max) override;
+
 
 private:
+    friend class KeeperDataStore;
+
     // Caller holds sequencingMutex, or is constructing the pipeline.
     uint64_t timelineStartLocked() const { return storyTimelineMap.begin()->first; }
     // Caller holds sequencingMutex. Erases the head chunk, keeps at least two
@@ -134,7 +138,9 @@ private:
 
     std::map<uint64_t, StoryChunk*>::iterator appendStoryChunk();
 
-    void finalize();
+    // Called after the data store detaches the pipeline from ingestion and
+    // frontier sampling. Also used by the destructor for standalone pipelines.
+    void finalize() noexcept;
 };
 
 } // namespace chronolog
