@@ -3341,3 +3341,46 @@ def test_step3_commit_and_slot_drop_are_atomic_for_blocked_reconcile(tmp_path):
     assert body["answer_complete"] is True
     assert body["blocking_operation_id"] is None
     assert "still in flight" not in body.get("message", "")
+
+
+def test_an_operation_id_older_than_the_cap_is_treated_as_new(tmp_path, monkeypatch):
+    """Ids are remembered for the last MAX_OPERATIONS operations per agent and story only."""
+    import chronomcp.state as state_module
+
+    # The README, the 3.10.0 plugin page, the skill and the tool description all state the rule.
+    assert MAX_OPERATIONS == 10000
+    paths = [PLUGIN / "README.md", PLUGIN / "skills" / "chronolog" / "SKILL.md",
+             PLUGIN / "src" / "chronomcp" / "server.py"]
+    page = PLUGIN.parents[1] / "docs" / "versioned_docs" / "version-3.10.0" / "plugins" / "chrono-mcp.md"
+    if (PLUGIN.parents[1] / "docs").is_dir():  # absent in an unpacked sdist
+        paths.append(page)
+    for path in paths:
+        text = " ".join(path.read_text().split()).lower()
+        assert "for up to 10,000 operations per agent and story" in text, path
+        assert "unresolved records are always kept" in text, path
+        assert "no longer retained is treated as new" in text, path
+    monkeypatch.setattr(state_module, "MAX_OPERATIONS", 2)
+    cluster, _backend, app = _make(tmp_path)
+
+    async def scenario():
+        handle = _loads(await app.context_open(name="notes", create=True))["session_handle"]
+
+        async def remember(op, text):
+            return _loads(await app.context_remember(session_handle=handle, operation_id=op, content=text))
+
+        first = await remember("op-a", "one")
+        await remember("op-b", "two")
+        kept = await remember("op-a", "other")
+        await remember("op-c", "three")
+        dropped = await remember("op-a", "other")
+        return first, kept, dropped
+
+    first, kept, dropped = _run(scenario())
+    assert first["stored"] == "durable"
+    # Within the cap, reuse with other content is rejected and nothing is written.
+    assert kept["stored"] == "rejected"
+    assert "operation_id reused with other content" in kept["message"]
+    # op-c pushed op-a out of the two remembered ids, so op-a is a new write.
+    assert dropped["stored"] == "durable"
+    ops = [decode(event.record).op for event in cluster.stored("chronolog", "notes")]
+    assert ops == ["op-a", "op-b", "op-c", "op-a"]

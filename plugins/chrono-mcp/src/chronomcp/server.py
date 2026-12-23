@@ -2235,6 +2235,9 @@ def build_mcp(app: ChronologApp):
                                span_id: str | None = None, resend_after_absent: bool = False) -> str:
         """Store one memory. Reuse operation_id when retrying after an error or timeout.
 
+        Ids are retained for up to 10,000 operations per agent and story. Unresolved records are
+        always kept; an id no longer retained is treated as new.
+
         Live receipts include story and time; client_id and index are nullable (null on live
         writes) and are populated when read back or reported LANDED by context_reconcile.
         """
