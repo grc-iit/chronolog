@@ -30,6 +30,10 @@ and needs network access. `CHRONOLOG_MCP=1` does the same. The launcher is
 `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. If the dependencies are missing,
 the launcher prints `chronolog-mcp: MCP dependencies are not installed. Reinstall with local_single_user_deploy.sh --install --with-mcp` and exits with status 1.
 
+The server is outside the CMake build and the Spack environment. Of what it uses, CMake installs only the
+native client module (`py_chronolog_client`) and `bin/chronolog-instance`. The deploy script's install step runs `tools/deploy/install_chrono_mcp.sh`,
+which writes the launcher on every install and creates `venv/` with the server and `mcp` only with `--with-mcp`.
+
 ## Run
 
 The server starts with or without a running stack. A server that is not connected answers context tools with
@@ -61,6 +65,13 @@ Server options. Five flags take their default from an environment variable, name
 | `--idle-close-s` | none | 1800 | Close idle sessions after this many seconds. 0 disables it. |
 | `--transport` | `MCP_TRANSPORT` | `stdio` | `stdio` or `http`. |
 | `--host`, `--port`, `--allowed-host` | none | `127.0.0.1`, `8000` | HTTP transport only. `--allowed-host` may repeat. |
+
+Two more environment variables override the client configuration file:
+
+| Environment | Meaning |
+| --- | --- |
+| `CHRONOLOG_PORTAL` | Visor client portal, `[protocol://]host[:port][/provider_id]`. Parts left out keep the value from the client configuration (or the template default without one). |
+| `CHRONOLOG_QUERY` | Player query service, in the same form. Parts left out keep the value from the client configuration, else `ofi+tcp://127.0.0.1:0/57`. |
 
 The recovery state file is `$CHRONOLOG_HOME/mcp/<sha256 of the identity>/state.json`. `CHRONOLOG_HOME` defaults to
 `${XDG_STATE_HOME:-~/.local/state}/chronolog`.
@@ -126,7 +137,7 @@ below is taken from `src/chronomcp/server.py`.
 | `context_remember` | `session_handle`, `operation_id`, `content`, `content_type`, `attributes`, `kind`, `links`, `durability="durable"`, `trace_id`, `span_id`, `resend_after_absent=false` | Stores one memory. Returns `operation_id`, `stored` (`durable`, `ram_only_may_vanish`, `rejected` or `unknown`), `outcome` and `receipt` (`{story, time, client_id, index}`, null when nothing was acknowledged). `time` is a decimal string. `client_id` and `index` are null on a live write. Reuse the `operation_id` when retrying; reusing it with other content is rejected before the write is sent. This server retains operation ids for up to 10,000 operations per agent and story. Unresolved records are always kept; an id no longer retained is treated as new and its write is sent. |
 | `context_recall` | `session_handle`, `cursor`, `start`, `end`, `since`, `until` (also `"now"`), `max_events=50`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Returns events in writer-time order, a page at a time, over `[start, end)` or `[since, until)`. `start` and `end` take the event token returned as `at`; an int64 or RFC 3339 string is refused. `since` and `until` take writer time. With neither `end` nor `until`, a frontier past 0 pins the first page to that frontier. Frontier 0 returns no events. With the ingest window off, an omitted end means now. `until="now"` reads past the frontier. |
 | `context_latest` | `session_handle`, `n=10`, `before`, `until`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | The last `n` events before a bound, oldest first, with `as_of` and `selection_complete`. `before` takes the event token returned as `at`; an int64 or RFC 3339 string is refused. `until` takes the same writer-time forms as in `context_recall`. Omitting `until` and passing `"now"` both read up to now when `before` is absent. Passing `until`, including `"now"`, together with `before` is refused. |
-| `context_follow` | `subscriptions=[{session_handle, from}]`, `timeout_s=10` (at most 60), `max_events=50`, `max_json_bytes`, `view="compact"` | Waits on several contexts under one deadline and returns the events past each position, with a `next_follow_token` per context. It never claims completeness. A tail call in flight at the deadline finishes first (up to 5 s on a stalled keeper), so a call can run up to about 5 s past `timeout_s`. |
+| `context_follow` | `subscriptions=[{session_handle, from}]`, `timeout_s=10` (at most 60), `max_events=50`, `max_json_bytes`, `view="compact"` | Waits on several contexts under one deadline and returns the events past each position, with a `next_follow_token` per context. `max_events` applies to each subscription; `max_json_bytes` is one budget for the whole result, shared by the subscriptions in order. It never claims completeness. A tail call in flight at the deadline finishes first (up to 5 s on a stalled keeper), so a call can run up to about 5 s past `timeout_s`. |
 | `context_reconcile` | `session_handle`, `operation_ids`, `max_read_calls=32` | Gives LANDED, ABSENT or UNKNOWN for each operation id. Pass every id whose outcome you have not seen. |
 | `context_checkpoint` | `session_handle` (optional), `processed` | Saves processed follow tokens in the state file and returns a `checkpoint_id` for `context_open(resume=true)` or `context_open(checkpoint_id=...)`. |
 | `context_close` | `session_handle` | Releases the story and writes the state already recorded. A `read_only` context writes nothing. |

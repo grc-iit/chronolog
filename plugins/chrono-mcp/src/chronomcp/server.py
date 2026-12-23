@@ -2217,7 +2217,10 @@ def build_mcp(app: ChronologApp):
     @mcp.tool()
     async def context_follow(subscriptions: list, timeout_s: float = 10, max_events: int = DEFAULT_MAX_EVENTS,
                              max_json_bytes: int | None = None, view: str = "compact") -> str:
-        """Wait for new events on one or more open contexts. Never complete; resume with next_follow_token."""
+        """Wait for new events on one or more open contexts. Never complete; resume with next_follow_token.
+
+        max_events applies to each subscription; max_json_bytes is one budget for the whole result.
+        """
         return await app.context_follow(subscriptions, timeout_s, max_events, max_json_bytes, view)
 
     @mcp.tool()

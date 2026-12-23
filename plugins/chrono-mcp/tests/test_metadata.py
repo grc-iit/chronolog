@@ -193,7 +193,8 @@ def test_package_metadata_uses_bsd_2_clause_and_ships_root_license():
     assert "BSD 2-Clause License" in license_text
     assert "Redistribution and use in source and binary forms" in license_text
     if repo_license.is_file():
-        assert plugin_license.read_bytes() == repo_license.read_bytes()
+        # The same text; the plugin copy ends at its last line, without the root file's blank line.
+        assert license_text == repo_license.read_text(encoding="utf-8").rstrip("\n") + "\n"
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
