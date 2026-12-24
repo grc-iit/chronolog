@@ -98,12 +98,11 @@ The table below lists the default ports for every service across all ChronoLog c
 | **ChronoVisor** | `VisorKeeperRegistryService` | 8888 | 88 | ChronoKeeper, ChronoGrapher, ChronoPlayer |
 | **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoClient (event logging & tail reads) |
 | **ChronoKeeper** | `KeeperDataStoreAdminService` | 7777 | 77 | ChronoVisor (admin) |
-| **ChronoKeeper** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoGrapher |
 | **ChronoGrapher** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoKeeper |
 | **ChronoGrapher** | `DataStoreAdminService` | 4444 | 44 | ChronoVisor (admin) |
 | **ChronoPlayer** | `PlayerStoreAdminService` | 2222 | 22 | ChronoVisor (admin) |
-| **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (queries) |
-| **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper (sealed chunks) |
+| **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (replay queries) |
+| **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper with `dual_endpoint_rdma_extractor` |
 | **ChronoClient** | `VisorClientPortalService` | 5555 | 55 | → ChronoVisor |
 | **ChronoClient** | `ClientQueryService` | 5557 | 57 | ← ChronoPlayer (responses) |
 
@@ -129,7 +128,7 @@ On `node01` (`chrono_visor` block):
 }
 ```
 
-On `node02` (`chrono_keeper` and `chrono_grapher` blocks), the `VisorKeeperRegistryService` entry points **to** the visor:
+On `node02`, `chrono_keeper.VisorKeeperRegistryService` and `chrono_grapher.VisorRegistryService` point to the visor. Set `KeeperRecordingService` in the keeper block to the keeper host:
 ```json
 "VisorKeeperRegistryService": {
   "rpc": { "service_ip": "10.0.0.1", "service_base_port": 8888, ... }

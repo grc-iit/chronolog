@@ -40,7 +40,7 @@ Give the daemons cores of their own, or leave them headroom. Setting `MPIR_CVAR_
 
 ## Checking an installation
 
-A Debug build includes `chronolog-test-mpi-lifecycle-probe` under `tests/integration/watermark-replay/` (installed under `chronolog/tests/` when `CHRONOLOG_INSTALL_TESTS` is on). Run it against a running deployment with its client configuration:
+A build with `CHRONOLOG_BUILD_TESTING` enabled includes `chronolog-test-mpi-lifecycle-probe` under `tests/integration/watermark-replay/` (installed under `chronolog/tests/` when `CHRONOLOG_INSTALL_TESTS` is on). Run it against a running deployment with its client configuration:
 
 ```bash
 mpiexec -n 4 \
