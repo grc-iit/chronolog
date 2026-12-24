@@ -182,7 +182,7 @@ ChronoLog uses [Thallium](https://mochi.readthedocs.io/en/latest/thallium.html) 
 
 | Term                | Definition                                                                                                                                                                                  |
 | ---------------------| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **Chronicle**       | A named collection of Stories. Carries metadata, indexing granularity and type (standard/priority).                                                                                          |
+| **Chronicle**       | A named collection of Stories. Its attributes (indexing granularity, type) are reserved and not set by the client API.                                                                       |
 | **Story**           | An individual, named log stream within a Chronicle. The unit of data acquisition — clients acquire and release stories.                                                                     |
 | **StoryChunk**      | A time-range-bound container of log events for a single story. Defined by a start time and end time; events within are ordered by timestamp.                                                |
 | **LogEvent**        | A single timestamped record: `{storyId, eventTime, clientId, eventIndex, logRecord}`.                                                                                                       |
