@@ -9,14 +9,16 @@ ChronoLog is a scalable, high-performance distributed shared log store designed 
 
 ![ChronoLog Design](/img/ChronoLogDesign.png)
 
+The diagram shows the broader design. In 2.4.0 the client timestamps events, the Keeper groups them in memory, the Grapher writes HDF5, and the Player reads that archive. Clock synchronization, Keeper tail reads, and the illustrated external tiers are outside the 2.4.0 implementation.
+
 ## Core Features
 
-- **Multi-Tiered Storage:** Leverages multiple storage tiers (e.g., persistent memory, flash storage) to scale log capacity and optimize performance.
+- **Multi-Tiered Storage:** Keeps current chunks in memory and archives older chunks to HDF5.
 - **High Concurrency:** Supports multiple writers and multiple readers (MWMR) for efficient concurrent access to the log.
 - **Partial Data Retrieval:** Enables efficient range queries for partial log processing, enhancing data exploration capabilities.
-- **Total Ordering:** Guarantees strict ordering of log entries across distributed environments, eliminating the need for costly synchronization.
+- **Total Ordering:** Orders events within a Story by timestamp, client ID, and event index.
 - **Synchronization-Free:** Employs physical time for log ordering, avoiding expensive synchronization operations.
-- **Auto-Tiering:** Automatically and transparently moves log data across storage tiers based on age and access patterns.
+- **Auto-Tiering:** Automatically moves chunks from Keeper memory through the Grapher to the archive based on time windows.
 - **Elastic I/O:** Adapts to varying I/O workloads, ensuring efficient resource utilization and performance.
 
 ## Applicability
@@ -32,7 +34,7 @@ ChronoLog is designed to address the challenges of modern applications that gene
 
 ## Key Innovations
 
-- **Physical Time-Based Ordering:** A novel approach to achieving total ordering in distributed systems without synchronization overhead.
+- **Physical Time-Based Ordering:** A novel approach to ordering the events of a Story using client timestamps.
 - **3D Log Distribution:** A unique model that distributes log data horizontally across nodes and vertically across storage tiers.
 - **Decoupled Server-Pull Architecture:** Separates event ingestion from event persistence for enhanced performance and scalability.
 

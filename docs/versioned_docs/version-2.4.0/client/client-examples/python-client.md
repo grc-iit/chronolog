@@ -68,7 +68,7 @@ print("\nclient.Disconnect() returned:", return_code)
 ### Installation and Setup
 
 1. Build and install ChronoLog, ensuring `py_chronolog_client` is compiled and available in your library directory.
-2. Update environment variables:
+2. Update environment variables (`/path/to/chronolog` is the install root, `~/chronolog-install/chronolog` by default):
    - Add the library path to `LD_LIBRARY_PATH`:
      ```bash
      export LD_LIBRARY_PATH=/path/to/chronolog/lib:$LD_LIBRARY_PATH

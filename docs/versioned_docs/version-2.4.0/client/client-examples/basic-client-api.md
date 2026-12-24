@@ -22,6 +22,7 @@ Below is a simple example that demonstrates the basic use of the ChronoLog Clien
 
 ```cpp
 #include <chronolog_client.h>
+#include <ClientConfiguration.h>
 #include <iostream>
 #include <cassert>
 
@@ -30,8 +31,11 @@ int main() {
     std::string conf_file_path = "./conf.json";
 
     // Initialize the ChronoLog client
-    ChronoLog::ConfigurationManager confManager(conf_file_path);
-    chronolog::Client client(confManager);
+    chronolog::ClientConfiguration confManager;
+    if (!confManager.load_from_file(conf_file_path)) {
+        return 1;
+    }
+    chronolog::Client client(confManager.PORTAL_CONF);
 
     // Connect to the ChronoVisor
     int ret = client.Connect();
@@ -47,7 +51,8 @@ int main() {
     // Create a chronicle
     std::map<std::string, std::string> chronicle_attrs;
     chronicle_attrs.emplace("Priority", "High");
-    ret = client.CreateChronicle(chronicle_name, chronicle_attrs, 0);
+    int flags = 0;
+    ret = client.CreateChronicle(chronicle_name, chronicle_attrs, flags);
     if (ret != chronolog::CL_SUCCESS && ret != chronolog::CL_ERR_CHRONICLE_EXISTS) {
         std::cerr << "Failed to create chronicle. Error code: " << ret << std::endl;
         return -1;
@@ -55,7 +60,7 @@ int main() {
 
     // Acquire a story in the chronicle
     std::map<std::string, std::string> story_attrs;
-    auto acquire_ret = client.AcquireStory(chronicle_name, story_name, story_attrs, 0);
+    auto acquire_ret = client.AcquireStory(chronicle_name, story_name, story_attrs, flags);
     if (acquire_ret.first != chronolog::CL_SUCCESS) {
         std::cerr << "Failed to acquire story. Error code: " << acquire_ret.first << std::endl;
         return -1;

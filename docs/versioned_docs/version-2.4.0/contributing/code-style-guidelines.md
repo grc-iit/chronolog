@@ -13,7 +13,7 @@ Maintaining a consistent code style is crucial for project readability and maint
 
 The code style files are readily available in the CodeStyleFiles directory of our repository. To access these files, navigate to:
 
-[https://github.com/grc-iit/ChronoLog/tree/master/CodeStyleFiles](https://github.com/grc-iit/ChronoLog/tree/master/CodeStyleFiles)
+[https://github.com/grc-iit/ChronoLog/tree/ChronoLog_2.4.0/CodeStyleFiles](https://github.com/grc-iit/ChronoLog/tree/ChronoLog_2.4.0/CodeStyleFiles)
 
 Here, you will find style configuration files that can be used with various IDEs and code editors to maintain consistent formatting.
 
