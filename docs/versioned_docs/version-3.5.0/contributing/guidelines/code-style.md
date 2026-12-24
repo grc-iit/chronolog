@@ -72,7 +72,7 @@ Point your editor's clang-format integration at the `.github/code-style/ChronoLo
 
 ## CI Enforcement
 
-The **Clang Format Check** workflow runs on every pull request that touches C/C++ files (`.cpp`, `.h`, `.hpp`, `.cc`, `.cxx`, `.c`). When formatting issues are found:
+The **Check Format** workflow runs on every pull request that touches C/C++ files (`.cpp`, `.h`, `.hpp`, `.cc`, `.cxx`, `.c`). When formatting issues are found:
 
 1. The workflow posts a comment on your PR listing the affected files
 2. A `clang-format-patches` artifact is uploaded with patch files
@@ -101,17 +101,17 @@ git push
 | Methods / Functions | camelCase | `acquireStory()`, `processEvent()` |
 | Member variables | camelCase, private members prefixed with `the` | `theStoryId`, `theEventQueue` |
 | Local variables | camelCase | `storyName`, `eventCount` |
-| Enums | PascalCase name, UPPER_CASE values | `enum class CLogStoryAcquisitionResult { CL_SUCCESS, CL_ERR_UNKNOWN }` |
+| Enums | PascalCase name, UPPER_CASE values | `enum ClientErrorCode { CL_SUCCESS, CL_ERR_UNKNOWN }` |
 | Typedefs / Aliases | PascalCase | `StoryId`, `ChunkMap` |
 | Namespaces | lowercase | `chronolog` |
-| Header guards | `#ifndef` with full path | `#ifndef CHRONO_COMMON_CHRONOLOG_ERRCODE_H` |
+| Header guards | `#ifndef`, upper case, ending in `_H` | `#ifndef CHRONOLOG_ARCHIVE_MANIFEST_H` |
 | Constants / Macros | UPPER_CASE | `MAX_STORY_CHUNK_SIZE` |
 
 ## Error Handling and Logging
 
 ### Error Codes
 
-ChronoLog uses integer error codes defined in `src/chrono-common/include/chronolog_errcode.h`. Return `CL_SUCCESS` (0) on success and negative values on failure. The file provides `to_string()` conversion functions for human-readable log output.
+ChronoLog uses integer error codes. The codes a client sees are defined in `client/cpp/include/client_errcode.h` (`ClientErrorCode`), and the codes only the servers use in `src/chrono-common/include/chronolog_errcode.h` (`ServerErrorCode`). Return `CL_SUCCESS` (0) on success and negative values on failure. Both files provide `to_string()` conversion functions for human-readable log output.
 
 ### Logging
 
@@ -119,8 +119,8 @@ ChronoLog uses [spdlog](https://github.com/gabime/spdlog) through wrapper macros
 
 | Macro | Use |
 |---|---|
-| `LOG_TRACE(...)` | Verbose debugging (off in release) |
-| `LOG_DEBUG(...)` | Developer-facing diagnostics |
+| `LOG_TRACE(...)` | Verbose debugging (compiled out when `NDEBUG` is defined: `Release` and `RelWithDebInfo`) |
+| `LOG_DEBUG(...)` | Developer-facing diagnostics (compiled out when `NDEBUG` is defined) |
 | `LOG_INFO(...)` | Normal operational messages |
 | `LOG_WARNING(...)` | Unexpected but recoverable situations |
 | `LOG_ERROR(...)` | Failures that affect a single operation |

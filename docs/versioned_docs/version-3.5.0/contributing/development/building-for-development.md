@@ -98,7 +98,7 @@ Use this script for development on a multi-node cluster. It follows the same mod
 
 ### Options
 
-All options from `local_single_user_deploy.sh` apply, plus:
+The cluster script takes the common build and deployment options. Keeper placement comes from the host list instead of `--keepers`. The cluster script also takes:
 
 | Option | Default | Description |
 |--------|---------|-------------|

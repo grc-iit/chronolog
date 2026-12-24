@@ -158,16 +158,16 @@ $INSTALL_DIR/bin/client_reader_stream_influx \
 | `-c` | Path to client configuration file |
 | `-r` | Chronicle name |
 | `-s` | Comma-separated list of story names to stream |
-| `--window-sec` | Replay window size in seconds |
-| `--poll-interval-sec` | Polling interval in seconds |
+| `--window-sec` | Initial backfill window in seconds: the first poll of each story starts this far back (default 300) |
+| `--poll-interval-sec` | Polling interval in seconds (default 5) |
 | `--influx-url` | InfluxDB v2 write endpoint URL |
 | `--influx-token` | InfluxDB authentication token |
 
-To stop the reader, press `Ctrl+Z` and then terminate the process:
+To stop the reader, press `Ctrl+C` or send it `SIGTERM`. It handles both and exits within about a second of finishing the current read:
 
 ```bash
 ps -ef | grep client_reader_stream_influx
-kill -KILL <pid>
+kill -TERM <pid>
 ```
 
 ### Viewing Dashboards
