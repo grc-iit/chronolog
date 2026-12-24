@@ -141,7 +141,7 @@ docker pull ghcr.io/grc-iit/chronolog-dev:develop
 The image is automatically published on every push to the `develop` branch by the CI pipeline. It comes with:
 - All Spack dependencies pre-installed
 - A **Debug build** of ChronoLog compiled and installed at `/home/grc-iit/chronolog-install/chronolog`
-- The full source tree at `/home/grc-iit/chronolog-src`
+- The full source tree at `/home/grc-iit/chronolog-repo`
 - `PATH`, `LD_LIBRARY_PATH`, and `CHRONOLOG_HOME` already configured
 
 No additional setup is required to start building or running.
@@ -152,7 +152,7 @@ No additional setup is required to start building or running.
 docker run -it --rm ghcr.io/grc-iit/chronolog-dev:develop bash
 ```
 
-This opens an interactive shell as the `grc-iit` user, starting in `/home/grc-iit/chronolog-src` with ChronoLog already built and installed.
+This opens an interactive shell as the `grc-iit` user, starting in `/home/grc-iit` with ChronoLog already built and installed.
 
 ## Mount Local Source (Recommended for Active Development)
 
@@ -160,7 +160,7 @@ To develop with your own local edits — edit on the host, build inside the cont
 
 ```bash
 docker run -it --rm \
-  -v $(pwd):/home/grc-iit/chronolog-src \
+  -v $(pwd):/home/grc-iit/chronolog-repo \
   ghcr.io/grc-iit/chronolog-dev:develop bash
 ```
 

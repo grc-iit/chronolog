@@ -17,20 +17,14 @@ The **Python Client** is a [pybind11](https://pybind11.readthedocs.io/) binding 
 
 ### Installation and Setup
 
-1. Build and install ChronoLog, ensuring `py_chronolog_client` is compiled and available in your library directory.
-2. Update environment variables:
-   - Add the library path to `LD_LIBRARY_PATH`:
-     ```bash
-     export LD_LIBRARY_PATH=/path/to/chronolog/lib:$LD_LIBRARY_PATH
-     ```
-   - Add the library path to `PYTHONPATH`:
-     ```bash
-     export PYTHONPATH=/path/to/chronolog/lib:$PYTHONPATH
-     ```
-3. Create a symbolic link for the Python client:
+1. Build and install ChronoLog with the Python module enabled.
+2. Add the installation's `lib/` directory to `PYTHONPATH`:
+
    ```bash
-   ln -s /path/to/chronolog/lib/py_chronolog_client.[python-version-linux-version].so /path/to/chronolog/lib/py_chronolog_client.so
+   export PYTHONPATH="/path/to/chronolog/lib${PYTHONPATH:+:$PYTHONPATH}"
    ```
+
+3. Run the Python version used to build the module. The installed extension has the filename Python expects and an install RPATH.
 
 ### Client Modes
 
@@ -38,10 +32,10 @@ The `Client` class supports two modes depending on which constructor is used:
 
 | Mode | Constructor | Capabilities |
 |------|-------------|-------------|
-| **WRITER_MODE** | `Client(ClientPortalServiceConf)` | Event logging only |
-| **WRITER + READER MODE** | `Client(ClientPortalServiceConf, ClientQueryServiceConf)` | Event logging and story replay |
+| **WRITER_MODE** | `Client(ClientPortalServiceConf)` | Chronicle and story management, event logging, and in-memory playback |
+| **WRITER + READER MODE** | `Client(ClientPortalServiceConf, ClientQueryServiceConf)` | Writer-mode operations, and historical replay |
 
-Use the single-argument constructor when you only need to produce events. Pass both a portal and a query service configuration to also enable `ReplayStory`.
+Use the single-argument constructor for writer mode. Pass both a portal and a query service configuration to enable `ReplayStory`.
 
 ### Connection Lifecycle
 

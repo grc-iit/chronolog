@@ -5,7 +5,7 @@ title: "API Reference"
 
 # C++ Client API
 
-All types described here are defined in `chronolog_client.h` under the `chronolog` namespace.
+The public types are in the `chronolog` namespace. Include `chronolog_client.h` for the client.
 
 ```cpp
 #include <chronolog_client.h>
@@ -28,16 +28,16 @@ The `Client` class manages the connection to ChronoVisor and provides all chroni
 ### Constructors
 
 ```cpp
-// WRITER mode — event logging only
+// WRITER mode — metadata, event logging, and in-memory playback
 Client::Client(ClientPortalServiceConf const& portalConf);
 
-// WRITER + READER mode — event logging and story replay
+// WRITER + READER mode — also supports replay
 Client::Client(ClientPortalServiceConf const& portalConf,
                ClientQueryServiceConf const& queryConf);
 ```
 
-- The first constructor creates a write-only client connected to the ChronoVisor portal service.
-- The second constructor additionally connects to the ChronoPlayer query service, enabling `ReplayStory`. Calling `ReplayStory` on a write-only client returns `CL_ERR_NOT_READER_MODE`.
+- The first constructor configures the ChronoVisor portal endpoint for `Connect()`. The client can manage metadata, log events and play back recent events.
+- The second constructor also configures the local query service that receives ChronoPlayer replies, enabling `ReplayStory`. Replay returns `CL_ERR_NOT_READER_MODE` in writer mode.
 
 ### Connection
 
@@ -76,8 +76,8 @@ int Client::CreateChronicle(std::string const& chronicle_name);
 int Client::DestroyChronicle(std::string const& chronicle_name);
 ```
 
-- Permanently delete the chronicle, including all of its stories and any persisted archive data.
-- Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if any story within the chronicle is currently acquired (by any client), or another error code on failure.
+- Request deletion of the chronicle, its stories and their archived data.
+- Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if any story within the chronicle is acquired by another client, or another error code on failure. The visor releases the caller's own acquisitions as part of the destroy.
 
 ```cpp
 std::pair<int, std::vector<std::string>> Client::ShowChronicles();
@@ -103,7 +103,7 @@ int Client::ReleaseStory(std::string const& chronicle_name,
                          std::string const& story_name);
 ```
 
-- Release the story handle obtained from `AcquireStory`. Pending events buffered by this client are flushed before the call returns, so a successful `ReleaseStory` guarantees that everything written via `log_event` is visible to subsequent readers.
+- Release the acquisition and invalidate the story handle. Read visibility still depends on the keeper and archive.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_ACQUIRED` if the story was not acquired by this client.
 
 ```cpp
@@ -111,8 +111,8 @@ int Client::DestroyStory(std::string const& chronicle_name,
                          std::string const& story_name);
 ```
 
-- Permanently delete the story, including any persisted archive data.
-- Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if the story is currently acquired (by any client), or another error code on failure.
+- Request deletion of the story and its archived data.
+- Returns `CL_SUCCESS` on success, `CL_ERR_ACQUIRED` if another client holds the story, or another error code on failure. The visor releases the caller's own acquisition as part of the destroy.
 
 ```cpp
 std::pair<int, std::vector<std::string>> Client::ShowStories(
@@ -131,9 +131,9 @@ int Client::ReplayStory(std::string const& chronicle_name,
                         std::vector<Event>& event_series);
 ```
 
-- Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
-- Events are appended to `event_series` in chronological order.
-- Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
+- Retrieve the available events in an acquired story within the half-open range `[start, end)`.
+- On success or a partial result, events replace the contents of `event_series` in chronological order.
+- Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, `CL_ERR_NOT_ACQUIRED` if this client has not acquired the story, or another error code on failure.
 - Returns `CL_ERR_PARTIAL_RESULT` (`-18`) when ChronoPlayer answered but knows the series is short: a keeper of the story did not answer within its 5-second fetch deadline, a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
 
 ```cpp
@@ -165,8 +165,8 @@ uint64_t StoryHandle::log_event(std::string const& event_record);
 
 - Append a new event with the log record `event_record`.
 - Returns the `uint64_t` timestamp assigned to the event by the client library.
-- The keeper's answer is discarded. A keeper crash before ChronoGrapher writes the event loses it
-  without the caller being told. Use the overload below with `Durability::Durable` when the call
+- The call waits for the keeper and returns `0` when the keeper does not answer `CL_SUCCESS`. A keeper crash
+  before ChronoGrapher writes an accepted event can lose it without the caller being told. Use the overload below with `Durability::Durable` when the call
   must not return until the event is on the keeper's disk.
 
 ```cpp
@@ -197,7 +197,7 @@ library's handle sets it to `0`. The default `StoryHandle` implementation, for s
 `CL_ERR_DURABILITY_UNAVAILABLE` to Durable without touching `event_time`.
 
 - **`Durability::Accepted`** (the default) takes the same path as `log_event(event_record)`, and
-  returns the keeper's status instead of discarding it. `CL_SUCCESS` means the keeper holds the
+  returns the keeper's status. `CL_SUCCESS` means the keeper holds the
   event in memory; a keeper that is shutting down returns `CL_ERR_UNKNOWN` and stores nothing. There
   is no deadline and no retry, as with `log_event(event_record)`.
 - **`Durability::Durable`** returns `CL_SUCCESS` only after the keeper wrote the event to its
@@ -223,13 +223,11 @@ the wait below. A timed-out attempt has already used its `timeout_ms`; one that 
 as a forward to a dead keeper, waits until `timeout_ms` has passed, so a keeper restarted at the
 same address can answer a later attempt. The retry budget is therefore `attempts × timeout_ms`, 30 s
 with the defaults, and the call can block that long. Every attempt carries the same identity,
-`(time, client id, index)`. The keeper choice depends only on the timestamp, so a retry reaches the
-same keeper while the story's keeper list is unchanged, and the keeper answers a retry of an event
-it already holds with `CL_SUCCESS` without storing it again, also after a crash and restart. The
-keeper holds the event until the grapher confirms it written, which is at least about a minute after
-the event's timestamp, so the default retry budget always finds it. A budget longer than that can
-send a retry after the confirmation; the keeper then stores the event again, and the copies collapse
-on read as below.
+`(time, client id, index)`. The keeper answers a retry of an event it already holds with
+`CL_SUCCESS` without storing it again, also after a crash and restart. This deduplication lasts
+while the keeper tracks the identity. With a grapher it usually does so until the grapher confirms
+the event's chunk. A retry that reaches the keeper after it forgets the identity is treated as a
+new write and can store a second copy. Copies collapse on read as described below.
 
 **Storage is at-least-once; reads see each event once.** If a keeper left the story's keeper list
 between attempts, the retry lands on another keeper and both may store the event. Copies with the
@@ -295,10 +293,13 @@ int StoryHandle::playback(size_t n, std::vector<Event>& events);
 - **Ordering**: Events in `events` are populated in ascending `EventSequence` order (`(chrono_time, clientId, index)`).
 - **Writer-Mode Supported**: Works with clients instantiated with `ClientPortalServiceConf` only (no `ClientQueryServiceConf` needed).
 - **Return Values**:
-  - `CL_SUCCESS` (`0`): Tail read succeeded. If the story has fewer than `n` events in keeper memory, returns all available tail events.
+  - `CL_SUCCESS` (`0`): Playback succeeded. If the keepers have fewer than `n` events visible to playback, returns all of those events.
   - `CL_ERR_NO_KEEPERS` (`-7`): No keepers are assigned to this story.
-  - `CL_ERR_QUERY_TIMED_OUT` (`-12`): Keeper RPC timed out during phase 1 or phase 2.
-  - `CL_ERR_PARTIAL_RESULT` (`-18`): Promised events were evicted from keeper memory between phase 1 and phase 2 due to capacity limits. `events` contains the events that were successfully retrieved.
+  - `CL_ERR_QUERY_TIMED_OUT` (`-12`): No keeper answered a phase and at least one RPC timed out.
+  - `CL_ERR_UNKNOWN` (`-1`): No keeper answered a phase and the RPCs failed without a timeout.
+  - `CL_ERR_PARTIAL_RESULT` (`-18`): All requested payload RPCs answered, but some of the selected events left keeper memory before the fetch. `events` contains the events that were successfully retrieved.
+
+A successful playback can contain fewer than `n` events when only some keepers answer or when the story holds fewer events.
 
 
 ---
@@ -340,7 +341,7 @@ bool Event::operator< (Event const& other) const; // ordered by time, then clien
 std::string Event::to_string() const;
 ```
 
-- Returns a string in the format: `{Event:<eventTime>:<clientId>:<eventIndex>:<logRecord>}`
+- Returns a string in the format: `{Event: <eventTime>:<clientId>:<eventIndex>:<logRecord>}`
 
 ---
 
