@@ -29,7 +29,8 @@
 #
 # With no --work-dir, the script copies bin, lib, tools, and the two default
 # configuration templates from ~/chronolog-install/chronolog into a scratch
-# directory and removes that directory after the deployment stops. It deploys
+# directory, and links venv to the install venv when that directory exists.
+# It removes the scratch directory after the deployment stops. It deploys
 # with chronolog-instance up -k 1 -r 1 --wal --live-tail, holds the daemon lock
 # while daemons run, and stops the deployment on every exit, including SIGHUP.
 # A HUP, INT, or TERM at any point, including during the stop, ends with the stop
@@ -820,6 +821,12 @@ copy_install_files() {
             command cp -f "$src" "$work_dir/conf/$name" || return 1
         fi
     done
+    # The venv is large and its interpreter paths are absolute, so the scratch
+    # tree links to the source rather than copying it. rm -rf unlinks that
+    # symlink and leaves the source venv in place.
+    if [ -d "$default_install/venv" ]; then
+        ln -s "$(realpath "$default_install/venv")" "$work_dir/venv" || return 1
+    fi
 }
 
 acquire_daemon_lock() {

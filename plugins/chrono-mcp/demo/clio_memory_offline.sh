@@ -411,6 +411,74 @@ case "$demo_out" in
 esac
 rm -rf "$root"
 
+say "default staging links the install venv and cleanup leaves it"
+root=$(mktemp -d)
+install_fake "$root" '#!/bin/bash
+prompt=${!#}
+if [[ $prompt == *context_recall* ]]; then
+    id=recall-2
+    src=$CLIO_FIXTURE/recall.jsonl
+else
+    id=remember-1
+    src=$CLIO_FIXTURE/remember.jsonl
+fi
+mkdir -p "$CLIO_CODER_HOME/state/sessions/main/$id"
+command cp -f "$src" "$CLIO_CODER_HOME/state/sessions/main/$id/current.jsonl"
+printf "%s\n" "{\"type\":\"session\",\"id\":\"$id\"}"
+'
+install=$root/home/chronolog-install/chronolog
+mkdir -p "$install/venv/bin" "$install/venv/lib"
+printf '%s\n' 'mcp 1.26.0' >"$install/venv/.chronolog-mcp-complete"
+printf '%s\n' '#!/bin/bash' 'exec /usr/bin/python3 "$@"' >"$install/venv/bin/python"
+chmod +x "$install/venv/bin/python"
+command mv "$install/bin/chronolog-instance" "$install/bin/chronolog-instance.real"
+cat >"$install/bin/chronolog-instance" << EOF
+#!/bin/bash
+work=
+args=("\$@")
+while [ \$# -gt 0 ]; do
+    case \$1 in
+        --work-dir) work=\$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ "\${args[0]:-}" = --work-dir ] && [ "\${args[2]:-}" = up ]; then
+    if [ ! -L "\$work/venv" ] || [ "\$(realpath "\$work/venv")" != "\$(realpath "$install/venv")" ]; then
+        printf 'scratch venv is not the source install venv in %s\n' "\$work" >&2
+        exit 1
+    fi
+    if [ ! -f "\$work/venv/.chronolog-mcp-complete" ]; then
+        printf 'scratch venv is missing the MCP marker in %s\n' "\$work" >&2
+        exit 1
+    fi
+fi
+exec "$install/bin/chronolog-instance.real" "\${args[@]}"
+EOF
+chmod +x "$install/bin/chronolog-instance"
+events=()
+write_pair "$root/fixture/remember.jsonl" "$root/fixture/blank" \
+    "clio-memory-1|100|alpha: the build host is dragon|7|1" \
+    "clio-memory-2|200|beta: the gate holds mini|7|2" \
+    "clio-memory-3|300|gamma: reports go to orch/out|7|3"
+write_recall "$root/fixture/recall.jsonl" yes "${events[@]}"
+rc=0
+demo_out=$(
+    HOME=$root/home TMPDIR=$root/tmp FAKE_LOG=$root/instance.log CLIO_FIXTURE=$root/fixture \
+        CLIO_PROVIDER_URL=http://127.0.0.1:9/v1 CLIO_MODEL=demo-model \
+        env -u DAEMONS_LOCK -u CLIO_API_KEY_ENV bash "$demo" --daemon-lock "$root/daemons.lock" \
+        2>"$root/err"
+) || rc=$?
+assert_eq "venv staging status" 0 "$rc"
+assert_eq "venv staging result" "PASS clio-memory" "$(printf '%s\n' "$demo_out" | tail -n 1)"
+if [ "$(cat "$install/venv/.chronolog-mcp-complete")" != "mcp 1.26.0" ] \
+    || [ ! -x "$install/venv/bin/python" ]; then
+    fail "source venv was removed or changed"
+fi
+if [ -s "$root/err" ]; then
+    fail "venv staging stderr: $(cat "$root/err")"
+fi
+rm -rf "$root"
+
 say "named key variable reaches clio only, and transcripts default to the work directory"
 root=$(mktemp -d)
 install_fake "$root" '#!/bin/bash

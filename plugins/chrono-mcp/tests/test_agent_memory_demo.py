@@ -226,6 +226,7 @@ def test_default_runs_copy_only_static_install_files_and_use_fresh_dirs(monkeypa
             assert (deployment.work_dir / relative).read_text() == content
         for relative in runtime:
             assert not (deployment.work_dir / relative).exists()
+        assert not (deployment.work_dir / "venv").exists()
 
     monkeypatch.setattr(demo, "Deployment", FakeDeployment)
     monkeypatch.setattr(demo, "exercise", inspect_work_dir)
@@ -241,6 +242,55 @@ def test_default_runs_copy_only_static_install_files_and_use_fresh_dirs(monkeypa
         if path.is_file()
     }
     assert capsys.readouterr().out.count('"default": true') == 2
+
+
+def test_default_staging_symlinks_install_venv_and_cleanup_keeps_source(monkeypatch, tmp_path, pidfd_support):
+    install = tmp_path / "home/chronolog-install/chronolog"
+    for relative, content in {
+        "bin/chrono-visor": "binary",
+        "lib/libchrono.so": "library",
+        "conf/default-chrono-conf.json": "{}",
+        "conf/default-chrono-client-conf.json": "{}",
+        "tools/deploy/deploy_local.sh": "script",
+        "venv/.chronolog-mcp-complete": "mcp 1.26.0",
+        "venv/bin/python": "interpreter",
+        "venv/lib/python3.14/site-packages/mcp/__init__.py": "mcp",
+    }.items():
+        path = install / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    source_venv = install / "venv"
+    source_marker = (source_venv / ".chronolog-mcp-complete").read_bytes()
+    monkeypatch.setattr(demo.Path, "home", staticmethod(lambda: install.parents[1]))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "scratch"))
+    monkeypatch.setattr(demo, "daemon_pids", lambda: [])
+    work_dirs = []
+
+    class FakeDeployment:
+        needs_cleanup = False
+
+        def __init__(self, work_dir):
+            self.work_dir = work_dir
+
+    async def inspect_work_dir(deployment, _client_conf, _state_home):
+        work_dirs.append(deployment.work_dir)
+        staged = deployment.work_dir / "venv"
+        assert staged.is_symlink()
+        assert staged.resolve() == source_venv.resolve()
+        assert (staged / ".chronolog-mcp-complete").read_bytes() == source_marker
+        assert (staged / "bin/python").read_text() == "interpreter"
+
+    monkeypatch.setattr(demo, "Deployment", FakeDeployment)
+    monkeypatch.setattr(demo, "exercise", inspect_work_dir)
+    monkeypatch.setattr(sys, "argv", [str(DEMO), "--daemon-lock", ""])
+    assert demo.main() == 0
+
+    assert work_dirs and not work_dirs[0].exists()
+    assert source_venv.is_dir()
+    assert not source_venv.is_symlink()
+    assert (source_venv / ".chronolog-mcp-complete").read_bytes() == source_marker
+    assert (source_venv / "bin/python").read_text() == "interpreter"
+    assert (source_venv / "lib/python3.14/site-packages/mcp/__init__.py").read_text() == "mcp"
 
 
 @pytest.mark.parametrize(

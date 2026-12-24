@@ -334,6 +334,12 @@ def copy_install_files(source, destination):
         path = source / "conf" / name
         if path.is_file():
             shutil.copy2(path, conf_dir / name)
+    # The venv is large and its interpreter paths are absolute, so the scratch
+    # tree links to the source rather than copying it. rmtree unlinks that
+    # symlink and leaves the source venv in place.
+    venv = source / "venv"
+    if venv.is_dir():
+        os.symlink(venv.resolve(), destination / "venv", target_is_directory=True)
 
 
 def acquire_daemon_lock(path, interrupted=None):
