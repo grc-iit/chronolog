@@ -50,7 +50,7 @@ Once these are installed, you're ready to move on to setting up ChronoLog!
 First, let's grab the ChronoLog repository. Open your terminal on the desired folder and run:
 
 ```bash
-git clone https://github.com/grc-iit/ChronoLog.git
+git clone --branch v3.1.1 https://github.com/grc-iit/ChronoLog.git
 ```
 
 This will download the project to your local machine. Now you've got all the code you need!
@@ -111,7 +111,7 @@ This sets up ChronoLog in a local directory so you can use it.
 You're almost there! To deploy ChronoLog, simply run:
 
 ```bash
-./local_single_user_deploy.sh -d -w /home/$USER/chronolog-install/chronolog/
+./local_single_user_deploy.sh -d -w $HOME/chronolog-install/chronolog/
 ```
 
 ChronoLog is now deployed and ready for action.
@@ -130,16 +130,17 @@ If you see 4 processes like the ones listed on the command, congratulations! Chr
 
 ---
 
-## Running the Interactive Client Admin
+## Running the Interactive Client
 
-Now that you've got ChronoLog installed and deployed, it's time to explore its capabilities with the **Interactive Client Admin**. This tool lets you interact with the ChronoLog system in real time, and it's perfect for getting hands-on experience.
+Now that you've got ChronoLog installed and deployed, it's time to explore its capabilities with the **Interactive Client**. This tool lets you interact with the ChronoLog system in real time, and it's perfect for getting hands-on experience.
 
-### Step 8: Launch the Interactive Client Admin
+### Step 8: Launch the Interactive Client
 
-Let's fire up the interactive client! Open your terminal, navigate to the `/bin` directory on the location where ChronoLog is installed (`/home/$USER/chronolog-install/chronolog/bin` by default), and run:
+Open a terminal and run the CLI from the install directory:
 
 ```bash
-./chrono-client_admin -i ../conf/default-chrono-client-conf.json
+cd "$HOME/chronolog-install/chronolog"
+tools/cli/chrono-client-cli --config conf/default-chrono-client-conf.json
 ```
 
 This will launch the interactive interface, where you can manage **Chronicles**, **Stories**, and **Events** directly.
@@ -184,13 +185,13 @@ Replace the text inside the quotation marks with your own message. Each event yo
 
 ### Step 12: Release the Story
 
-Once you've finished working with a Story, release it. Story needs to be released for peaceful and safe close. To do so:
+Once you've finished working with a Story, release it. Disconnect releases any remaining acquisitions. To do so:
 
 ```bash
 -q -s my_chronicle my_story
 ```
 
-This frees up resources while keeping the data intact.
+The last release begins retirement of the story's recording pipelines.
 
 ---
 

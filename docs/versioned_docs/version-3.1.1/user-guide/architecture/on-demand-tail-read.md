@@ -44,7 +44,7 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   <rect x="36" y="202" width="428" height="56" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="52" cy="222" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="60" y="226" fill="#c3e04d" fontSize="9" fontWeight="600">KeeperTailStore (Per-Story Tail Index)</text>
-  <text x="60" y="238" fill="#9ca3b0" fontSize="7">{"In-memory index: EventSequence \u2192 StoryChunk* (zero-copy single payload)"}</text>
+  <text x="60" y="238" fill="#9ca3b0" fontSize="7">{"In-memory index: EventSequence \u2192 StoryChunk*"}</text>
   <text x="60" y="248" fill="#9ca3b0" fontSize="6.5">{"Manages tail_capacity, tail_retention_secs age-out, and pin protection (kPinTicks)"}</text>
 
   {/* Arrow: KeeperTailStore -> Extraction Queue */}
@@ -56,7 +56,7 @@ ChronoLog 3.1 introduces **On-Demand Keeper Tail Read** (`playback`), allowing c
   <rect x="36" y="280" width="428" height="48" rx="6" fill="#252b3b" stroke="#3a4050" strokeWidth="0.75"/>
   <circle cx="52" cy="298" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="60" y="302" fill="#e4e7ed" fontSize="9" fontWeight="600">StoryChunk Extraction Queue</text>
-  <text x="60" y="316" fill="#9ca3b0" fontSize="7">Retired chunks drained via RDMA bulk transfer to ChronoGrapher / Player</text>
+  <text x="60" y="316" fill="#9ca3b0" fontSize="7">Retired chunks drained by Thallium bulk transfer to ChronoGrapher / Player</text>
 
   {/* === CLIENT TAIL READ CONSUMER (Right Side) === */}
   <rect x="500" y="110" width="200" height="170" rx="8" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
@@ -99,7 +99,7 @@ Many real-time use cases — such as live dashboards, monitoring alerts, stream 
 On-Demand Tail Read provides:
 - **Direct Client $\leftrightarrow$ Keeper Communication**: Clients communicate directly with the story's assigned ChronoKeepers via lightweight Thallium RPCs. No ChronoPlayer or ChronoVisor is in the read path.
 - **Zero-Copy In-Memory Indexing**: Events are indexed directly by their memory pointers in sealed chunks retained before extraction.
-- **Two-Phase Scatter/Gather Protocol**: Minimal network transfer — exactly $N$ payloads cross the wire across the entire keeper group.
+- **Two-Phase Scatter/Gather Protocol**: Minimal network transfer — up to $N$ payloads cross the wire across the entire keeper group.
 - **Writer-Mode Compatibility**: Clients instantiated in writer-only mode (`ClientPortalServiceConf` only) can perform tail reads without configuring query endpoints.
 
 :::tip Trying it without writing code
@@ -266,7 +266,7 @@ A story's events are striped across its assigned ChronoKeepers. To gather the gl
 
   {/* Phase 2 Box (Gather: Fetch Winning Payloads) */}
   <rect x="180" y="272" width="510" height="116" rx="6" fill="#1e2330" fillOpacity="0.6" stroke="#4a90a4" strokeWidth="0.75" strokeDasharray="5,3" strokeOpacity="0.4"/>
-  <text x="195" y="286" fill="#4a90a4" fontSize="7" fontWeight="600">{"Phase 2 (Gather): Fetch Winning Payloads (Exact N Payloads Across Group)"}</text>
+  <text x="195" y="286" fill="#4a90a4" fontSize="7" fontWeight="600">{"Phase 2 (Gather): Fetch Winning Payloads (Up to N Payloads Across Group)"}</text>
 
   {/* TR -> K1 tail_get_events */}
   <line x1="270" y1="302" x2="466" y2="302" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.8"/>
@@ -299,7 +299,7 @@ A story's events are striped across its assigned ChronoKeepers. To gather the gl
   <text x="175" y="444" textAnchor="middle" fill="#e4e7ed" fontSize="7">{"std::vector<Event> (ascending order)"}</text>
 
   {/* Bottom Summary Annotation */}
-  <text x="360" y="482" textAnchor="middle" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">{"Bounded latency (max keeper time) \u2022 Exactly N payloads over wire \u2022 No redundant payload transfer"}</text>
+  <text x="360" y="482" textAnchor="middle" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">{"Bounded latency (max keeper time) \u2022 Up to N payloads over wire \u2022 No redundant payload transfer"}</text>
 </svg>
 
 ### Phase 1 — Scatter (Keys Only)
@@ -315,7 +315,7 @@ The client merges all returned keys into a single globally-ordered collection, p
 2. Each keeper retrieves the specific `LogEvent` payloads using `KeeperTailStore::getTailEvents`.
 3. The client inserts returned events into a `std::map<EventSequence, Event>` to ensure cross-keeper deduplication and ascending ordering, returning a `std::vector<Event>`.
 
-**Network Guarantee**: Exactly $N$ event payloads are transmitted across the network, independent of the number of keepers in the recording group.
+**Network Guarantee**: Up to $N$ event payloads are transmitted across the network, independent of the number of keepers in the recording group.
 
 ---
 
@@ -359,6 +359,6 @@ To prevent data loss when stories are released, retired, or unhooked:
 | Metric | Persistent Replay (`ReplayStory`) | Sealed Tail Read (`playback`) | Live Tail Read (`live_tail_read = true`) |
 |---|---|---|---|
 | **Query Latency** | ~1000–2500 ms (disk / HDF5) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
-| **Visibility Delay** | After HDF5 archival (~60–240 s) | After chunk seal (~25–30 s) | **~0.5 s mean, ~1 s max** (one ingestion tick) |
+| **Visibility Delay** | After the player receives the chunk, or after archival | After chunk seal (~25–30 s) | **~0.5 s mean, ~1 s max** (one ingestion tick) |
 | **Network Overhead** | Full range transfer via Player | Exactly $N$ payloads | Exactly $N$ payloads |
 | **Consistency** | Strictly ordered / final | Strictly ordered / final | Provisional within acceptance window |

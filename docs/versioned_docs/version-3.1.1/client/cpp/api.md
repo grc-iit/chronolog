@@ -28,7 +28,7 @@ The `Client` class manages the connection to ChronoVisor and provides all chroni
 ### Constructors
 
 ```cpp
-// WRITER mode — event logging only
+// WRITER mode — event logging and in-memory playback
 Client::Client(ClientPortalServiceConf const& portalConf);
 
 // WRITER + READER mode — event logging and story replay
@@ -36,8 +36,8 @@ Client::Client(ClientPortalServiceConf const& portalConf,
                ClientQueryServiceConf const& queryConf);
 ```
 
-- The first constructor creates a write-only client connected to the ChronoVisor portal service.
-- The second constructor additionally connects to the ChronoPlayer query service, enabling `ReplayStory`. Calling `ReplayStory` on a write-only client returns `CL_ERR_NOT_READER_MODE`.
+- The portal-only constructor supports writing and in-memory playback.
+- The second constructor also enables replay. The query service receives replay results at the client.
 
 ### Connection
 
@@ -103,7 +103,7 @@ int Client::ReleaseStory(std::string const& chronicle_name,
                          std::string const& story_name);
 ```
 
-- Release the story handle obtained from `AcquireStory`. Pending events buffered by this client are flushed before the call returns, so a successful `ReleaseStory` guarantees that everything written via `log_event` is visible to subsequent readers.
+- Release the story acquired by `AcquireStory`. The handle must not be used after release.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_ACQUIRED` if the story was not acquired by this client.
 
 ```cpp
@@ -131,8 +131,8 @@ int Client::ReplayStory(std::string const& chronicle_name,
                         std::vector<Event>& event_series);
 ```
 
-- Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
-- Events are appended to `event_series` in chronological order.
+- Retrieve available events in the story whose timestamps fall within the half-open range `[start, end)`.
+- The reply replaces the contents of `event_series` with events in chronological order.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
 
 ```cpp
@@ -219,7 +219,7 @@ bool Event::operator< (Event const& other) const; // ordered by time, then clien
 std::string Event::to_string() const;
 ```
 
-- Returns a string in the format: `{Event:<eventTime>:<clientId>:<eventIndex>:<logRecord>}`
+- Returns a string in the format: `{Event: <eventTime>:<clientId>:<eventIndex>:<logRecord>}`
 
 ---
 

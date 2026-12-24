@@ -9,8 +9,7 @@ The **C++ Client** is ChronoLog's native client library, providing direct integr
 
 ### Key Features
 
-- No serialization overhead — events are passed as plain `std::string` records.
-- Direct memory access to the ChronoLog event pipeline.
+- Applications pass event payloads as `std::string` records.
 - On-demand in-memory tail reads (`StoryHandle::playback`) for millisecond-scale retrieval of the most recent $N$ events directly from ChronoKeeper RAM.
 - Full API coverage: chronicle and story lifecycle management, event logging, in-memory tail reading, and historical story replay.
 - Configurable structured logging via [spdlog](https://github.com/gabime/spdlog).
@@ -35,10 +34,10 @@ The `Client` class supports two modes depending on which constructor is used:
 
 | Mode | Constructor | Capabilities |
 |------|-------------|-------------|
-| **WRITER_MODE** | `Client(ClientPortalServiceConf const &)` | Event logging only |
+| **WRITER_MODE** | `Client(ClientPortalServiceConf const &)` | Event logging and in-memory playback |
 | **WRITER + READER MODE** | `Client(ClientPortalServiceConf const &, ClientQueryServiceConf const &)` | Event logging and story replay |
 
-Use the single-argument constructor when you only need to produce events. Pass both a portal and a query service configuration to also enable `ReplayStory`.
+Use the single-argument constructor when you need to produce events or play back events directly from keepers. Pass both a portal and a query service configuration to also enable `ReplayStory`.
 
 ### Configuration
 
