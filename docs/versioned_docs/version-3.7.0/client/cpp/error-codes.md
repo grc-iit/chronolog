@@ -5,7 +5,7 @@ title: "Error Codes"
 
 # Error Codes
 
-All Client API methods return an `int` status code. Check the return value against `chronolog::CL_SUCCESS` (0) before proceeding — any negative value indicates an error. All codes are defined in the `chronolog` namespace.
+Client API methods that report a status use an `int`, either directly or in their result. `chronolog::CL_SUCCESS` (0) means success. A negative status indicates an error, and a partial read can still return records. All codes are defined in the `chronolog` namespace.
 
 ```cpp
 #include <client_errcode.h>
@@ -19,22 +19,22 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_UNKNOWN` | -1 | Generic/unexpected error |
 | `CL_ERR_INVALID_ARG` | -2 | Invalid argument or parameter |
 | `CL_ERR_NOT_EXIST` | -3 | Chronicle or Story does not exist |
-| `CL_ERR_ACQUIRED` | -4 | Resource is acquired and cannot be destroyed |
+| `CL_ERR_ACQUIRED` | -4 | A resource is acquired. For destroy, another client holds it |
 | `CL_ERR_NOT_ACQUIRED` | -5 | Resource is not acquired and cannot be released |
 | `CL_ERR_CHRONICLE_EXISTS` | -6 | Chronicle with that name already exists |
 | `CL_ERR_NO_KEEPERS` | -7 | No ChronoKeeper nodes available |
 | `CL_ERR_NO_CONNECTION` | -8 | No connection to ChronoVisor |
-| `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized |
+| `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized. The `authentication` configuration is parsed but does not enforce access control |
 | `CL_ERR_NO_PLAYERS` | -10 | No ChronoPlayer nodes available |
-| `CL_ERR_NOT_READER_MODE` | -11 | Client is in WRITER_MODE; read operations unavailable |
-| `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay query or tail-read RPC timed out |
+| `CL_ERR_NOT_READER_MODE` | -11 | Historical replay requires reader mode. In-memory playback works in writer mode |
+| `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay or playback timed out, including an unanswered query to a player at capacity |
 | `CL_ERR_PROTOCOL_VERSION_MISMATCH` | -13 | Client and server disagree on the wire-protocol version |
-| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for a tail read, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
+| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for playback, a keeper could not be read or selected events were no longer in memory; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
 | `CL_ERR_DURABILITY_UNAVAILABLE` | -19 | Durable write: the keeper has no WAL, its WAL failed, it is shutting down, or it lacks the durable RPC. Nothing was stored |
 | `CL_ERR_DURABILITY_FULL` | -20 | Durable write: the keeper's WAL file system is below its reserve, or the keeper holds more unconfirmed data than `durable_cap_mb`. Nothing was stored |
 | `CL_ERR_DURABILITY_UNKNOWN` | -21 | Durable write: the event may be stored. `event_time` holds its timestamp (see [Durability error codes](#durability-error-codes)) |
-| `CL_ERR_DEADLINE_EXCEEDED` | -22 | The call's budget ran out before its request was sent. Nothing was sent (see [Deadline and capacity codes](#deadline-and-capacity-codes)) |
-| `CL_ERR_OUTCOME_UNCONFIRMED` | -23 | The request was sent, but no answer came within the budget. The operation may have taken effect |
+| `CL_ERR_DEADLINE_EXCEEDED` | -22 | The local budget expired. A mutation or append returning this code was not sent. See [Deadline and capacity codes](#deadline-and-capacity-codes) |
+| `CL_ERR_OUTCOME_UNCONFIRMED` | -23 | A dispatched operation has no confirmed outcome, or an earlier unconfirmed change blocks this request |
 | `CL_ERR_RPC_CAPACITY` | -24 | Every RPC slot of the client is taken, or the client is closing. Nothing was sent |
 | `CL_ERR_CLOCK_UNAVAILABLE` | -25 | The event time could not be read. Nothing was sent |
 | `CL_ERR_TIMESTAMP_EXHAUSTED` | -26 | No timestamp larger than the client's last one can be assigned. Nothing was sent |
@@ -43,7 +43,7 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 
 :::note Reserved range
-Codes `-14` through `-17` are intentionally unassigned. They are reserved for the ingest acceptance-window and collision-policy work developing in parallel, so that branch and this one never assign the same number to different meanings.
+Codes `-14` through `-17` and `-29` are unassigned.
 :::
 
 ## Durability error codes
@@ -56,7 +56,7 @@ be stored, which decides what the caller does next.
 |------|-----------------------|-------|------------|
 | `CL_ERR_DURABILITY_UNAVAILABLE` (-19) | No | The keeper runs with the WAL off; its WAL hit a write or `fdatasync` error and stays failed until the keeper restarts; the keeper is shutting down; or the keeper is older than 3.4.0 and lacks the durable RPC. | Retrying will not help until an operator acts: turn the WAL on, restart the keeper whose WAL failed (its log has a critical line), wait until a keeper that is shutting down has been restarted, or upgrade the keepers. The client returns it at once, with no retry. If losing the event on a keeper crash is acceptable, write it with `Durability::Accepted`; the client never does that by itself. |
 | `CL_ERR_DURABILITY_FULL` (-20) | No | The free space on the keeper's WAL file system is below the reserve (the larger of `reserve_min_bytes` and `reserve_percent` of the file system), or the keeper holds more than `durable_cap_mb` of chunks the grapher has not confirmed. Usually ChronoGrapher is behind or down, so the keeper can release nothing. | Retry later, with a backoff. The keeper samples its free space every 100 ms and admits durable writes again once the space is back above the reserve and the unconfirmed chunks are down to three quarters of `durable_cap_mb`. A chunk stops counting when the grapher confirms it, even while the tail index still holds it. |
-| `CL_ERR_DURABILITY_UNKNOWN` (-21) | Maybe | No attempt got an answer within `timeout_ms`, after `attempts` attempts. Also returned when an earlier attempt went unanswered and a later one got -19, -20 or found no durable RPC, and when the story's keeper list became empty between attempts: the unanswered attempt may have reached a keeper that stored the event. And when the keeper answers -21 itself: its WAL failed while writing the event and could not erase the bytes it wrote, so they may be on disk. | The caller decides. A new `log_event` call creates a second event, with a new timestamp and index, so if both are stored a reader sees two events. To make that safe, put an identifier of your own in the record and drop repeats when reading. To find out whether the event was stored, use `event_time`; see below. |
+| `CL_ERR_DURABILITY_UNKNOWN` (-21) | Maybe | No attempt got an answer within `timeout_ms`, after `attempts` attempts. Also returned when an earlier attempt went unanswered and a later one got -19, -20 or found no durable RPC, or an attempt could not be sent: the unanswered attempt may have reached a keeper that stored the event. And when the keeper answers -21 itself: its WAL failed while writing the event and could not erase the bytes it wrote, so they may be on disk. | The caller decides. A new `log_event` call creates a second event, with a new timestamp and index, so if both are stored a reader sees two events. To make that safe, put an identifier of your own in the record and drop repeats when reading. To find out whether the event was stored, use `event_time`; see below. |
 
 A durable write that gets -19 or -20 was not ingested either: the event does not appear in
 `playback` or in a replay. With -21 it may appear, once.
@@ -108,14 +108,16 @@ timestamp.
 
 ## Deadline and capacity codes
 
-Since 3.6.0 every client call has a budget from the client's [`RpcPolicy`](../../user-guide/configuration/network-and-rpc.md#rpc-deadlines) (`append_ms`, `control_ms`, `tail_ms`, `replay_ms`). What a caller does next depends on whether the request left the process:
+When the player is at capacity, it leaves a replay query unanswered and the call returns `CL_ERR_QUERY_TIMED_OUT` (-12) when `replay_ms` runs out.
+
+Since 3.6.0 every bounded RPC call has a budget from the client's [`RpcPolicy`](../../user-guide/configuration/network-and-rpc.md#rpc-deadlines) (`append_ms`, `control_ms`, `tail_ms`, `replay_ms`). What a caller does next depends on whether the request left the process:
 
 | Code | Was the request sent? | What to do |
 |------|-----------------------|------------|
-| `CL_ERR_DEADLINE_EXCEEDED` (-22) | No | Retrying is safe. The budget ran out while the call waited for a slot, looked up the server or prepared the request. |
-| `CL_ERR_OUTCOME_UNCONFIRMED` (-23) | Yes | Do not treat it as a failure. An accepted write may be stored: use `append_event`, which returns the event's timestamp with this code, and check for the event as for a [-21](#checking-whether-a--21-event-was-stored). A metadata change may have taken effect; see [Unconfirmed metadata changes](#unconfirmed-metadata-changes). |
+| `CL_ERR_DEADLINE_EXCEEDED` (-22) | No for a mutation or append. A list request may have been sent. | Retrying is safe. The local budget ran out. |
+| `CL_ERR_OUTCOME_UNCONFIRMED` (-23) | This request or an earlier one may have been sent. | The operation may have taken effect. An accepted write may be stored: use `append_event`, which returns the event's timestamp with this code, and check for the event as for a [-21](#checking-whether-a--21-event-was-stored). A metadata change may have taken effect; see [Unconfirmed metadata changes](#unconfirmed-metadata-changes). |
 | `CL_ERR_RPC_CAPACITY` (-24) | No | Retry after a short backoff. The client has two RPC slots. A slot whose call got no answer stays taken until Mercury is done with it, so a server that stopped answering can hold both, and every later call returns -24 at once. A `Client` constructed while the previous last `Client` of the process is still closing gets -24 for its whole life. |
-| `CL_ERR_CLOCK_UNAVAILABLE` (-25), `CL_ERR_TIMESTAMP_EXHAUSTED` (-26) | No | The client could not give the event a timestamp. Timestamps are strictly increasing per client, also across a clock step back; -26 means the clock is at the largest value. |
+| `CL_ERR_CLOCK_UNAVAILABLE` (-25), `CL_ERR_TIMESTAMP_EXHAUSTED` (-26) | No | The client could not give the event a timestamp. Timestamps are strictly increasing per client, also across a clock step back; -26 means the last assigned timestamp is already the largest value. |
 | `CL_ERR_NATIVE_RUNTIME_UNSUPPORTED` (-28) | No | ChronoLog must initialize the process's Argobots and Margo itself. Build MPI applications against an MPICH without Argobots (`~argobots`, as the shipped Spack environment does), and do not initialize Argobots or Margo before `Connect`. |
 
 ### Unconfirmed metadata changes

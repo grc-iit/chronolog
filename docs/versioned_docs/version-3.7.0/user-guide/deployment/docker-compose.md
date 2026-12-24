@@ -17,13 +17,13 @@ title: "Docker Compose"
 
 ## Docker Image
 
-All containers use `ghcr.io/grc-iit/chronolog:v3.7.0` (or `ghcr.io/grc-iit/chronolog:latest`). The image provides:
+The default image is `ghcr.io/grc-iit/chronolog:latest`. Pass `-i ghcr.io/grc-iit/chronolog:v3.7.0` to use this release. The image provides:
 
 - Ubuntu 24.04 base
 - Spack package manager with pre-installed dependencies (MPICH, Mochi/Thallium, etc.)
 - `grc-iit` user account
 - ChronoLog pre-installed at `$CHRONOLOG_HOME` (`/home/grc-iit/chronolog-install/chronolog/`)
-- OpenSSH server for inter-container SSH (started automatically by the container entrypoint)
+- OpenSSH server for inter-container SSH (started by the generated Compose command)
 
 ChronoLog is **pre-built and ready to deploy** — no compilation is needed inside the containers.
 
@@ -47,7 +47,8 @@ All containers are connected to the `chronolog_net` bridge network and mount the
 | `-n` | `4` | >= 2; must equal 1 + K + G + P | Total number of containers |
 | `-k` | `1` | >= 1 | Number of ChronoKeeper containers |
 | `-g` | `1` | >= 1 | Number of ChronoGrapher containers |
-| `-p` | `1` | >= 1 | Number of ChronoPlayer containers |
+| `-p` | `1` | >= 1 and equal to the grapher count for one player per group | Number of ChronoPlayer containers |
+| `-i` | `ghcr.io/grc-iit/chronolog:latest` | | Image to use |
 
 The script exits with an error if `-n` does not equal `1 + k + g + p`.
 
@@ -85,10 +86,11 @@ cd docker
 
 ## Stopping
 
-Bring down the containers:
+Stop the services, then bring down the containers. Run Compose from the directory where you ran `dynamic_deploy.sh`:
 
 ```bash
-docker compose -f docker/dynamic-compose.yaml down
+docker exec chronolog-c1 bash -c 'cd "$CHRONOLOG_HOME" && tools/deploy/deploy_cluster.sh --stop --work-dir "$CHRONOLOG_HOME"'
+docker compose -f dynamic-compose.yaml down
 ```
 
 The default deployment stores the archive (`output/`) and ChronoVisor catalog
@@ -103,9 +105,9 @@ A 3.6.0 deployment only has an archive to save. See the
 Use this command when you are ready to delete the volume.
 
 ```bash
-docker compose -f docker/dynamic-compose.yaml down -v
+docker compose -f dynamic-compose.yaml down -v
 ```
 
 :::note
-`dynamic-compose.yaml` is generated at runtime in the `docker/` directory. A static 4-node reference file is available at `docker/distributed.docker-compose.yaml` if you need a fixed, pre-defined topology without running the generation script.
+`dynamic-compose.yaml` is generated in the current directory when you run `dynamic_deploy.sh`. A static 4-node reference file is available at `docker/distributed.docker-compose.yaml` if you need a fixed, pre-defined topology without running the generation script.
 :::

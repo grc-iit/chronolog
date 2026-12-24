@@ -74,7 +74,7 @@ A deletion covers the files its log recorded before it, except those its writer 
 created again after the destroy. A deletion without those two fields covers every earlier file of
 the log.
 
-The player finds a story's files through these records and never lists the archive directories.
+The player finds a story's files through these records. It lists `%manifest/` to find the manifest logs.
 Before each replay it reads what the logs gained since the previous one, so a file can be replayed
 as soon as its record is appended.
 

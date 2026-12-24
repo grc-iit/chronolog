@@ -43,7 +43,7 @@ if return_tuple[0] == 0:
     story_handle.log_event("py_event_4")
     print("\nLogged 4 events to 'my_story'")
 
-# Release the story (flushes buffered events)
+# Release the story
 return_code = client.ReleaseStory("py_chronicle", "my_story")
 print("\nclient.ReleaseStory() returned:", return_code)
 
@@ -60,13 +60,13 @@ print("\nclient.Disconnect() returned:", return_code)
 | **CreateChronicle** | Registers a top-level namespace. Returns `-6` (`CL_ERR_CHRONICLE_EXISTS`) if one already exists with that name, which is safe to ignore when you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story. Returns a `tuple` — check `[0]` for the return code and use `[1]` as the `StoryHandle`. |
 | **log_event** | Appends an event record and waits for the keeper to acknowledge it, at most the client's `append_ms` (5 s by default). Returns the event's timestamp, or 0 if the keeper did not acknowledge it. |
-| **ReleaseStory** | Flushes buffered events and releases the story handle. |
+| **ReleaseStory** | Releases the acquisition and invalidates the story handle. |
 
 ---
 
 ## Reader Client
 
-This example demonstrates WRITER + READER mode: writing events and then replaying them back using `ReplayStory`. It corresponds to the `reader_client.py` file in the source tree.
+This example demonstrates WRITER + READER mode by replaying events written by another example using `ReplayStory`. It is adapted from `reader_client.py` in the source tree.
 
 ```python
 import py_chronolog_client
@@ -83,7 +83,7 @@ client = py_chronolog_client.Client(client_conf, query_conf)
 return_code = client.Connect()
 print("\nclient.Connect() returned:", return_code)
 
-# Acquire the story to read from (must already exist and have events)
+# Acquire the story to read from (use a story that already has events to replay)
 return_tuple = client.AcquireStory("py_chronicle", "my_story")
 print("\nclient.AcquireStory() returned:", return_tuple)
 
@@ -91,8 +91,8 @@ print("\nclient.AcquireStory() returned:", return_tuple)
 event_series = py_chronolog_client.EventList()
 
 # Replay events within the half-open range [start, end) (uint64_t nanosecond timestamps)
-start_time = 1750968060000000000
-end_time   = 1750968200000000000
+start_time = 1
+end_time   = 2000000000000000000
 return_code = client.ReplayStory("py_chronicle", "my_story", start_time, end_time, event_series)
 
 print("\nclient.ReplayStory() returned:", return_code)
@@ -118,7 +118,7 @@ print("\nclient.Disconnect() returned:", return_code)
 | **`ClientQueryServiceConf`** | Required for reader mode. The address and port the client listens on for ChronoPlayer's replay results (default port `5557`). |
 | **`Client(client_conf, query_conf)`** | Passing both configs enables WRITER + READER mode and unlocks `ReplayStory`. |
 | **`EventList()`** | An empty container that `ReplayStory` populates. Supports `len()` and iteration. |
-| **`ReplayStory`** | Fetches every event whose timestamp falls in the half-open range `[start, end)`, from the archive and, for the most recent ones, from keeper memory. Returns `-11` if the client is not in READER mode. |
+| **`ReplayStory`** | Fetches available events whose timestamps fall in the half-open range `[start, end)`, from the archive and, for the most recent ones, from keeper memory. Returns `-11` if the client is not in READER mode. |
 | **`event.time()`** | The `uint64_t` timestamp assigned when the event was logged. |
 | **`event.log_record()`** | The string payload that was passed to `log_event`. |
 
@@ -146,7 +146,7 @@ Actual timestamps and client IDs will differ on each run.
 
 ## Tail Reader Client (`playback`)
 
-This example demonstrates on-demand tail reading (`StoryHandle.playback`) directly from ChronoKeeper in-memory buffers. It corresponds to `tail_reader_client.py` in the repository.
+This example uses `StoryHandle.playback` to read recent events directly from ChronoKeeper in-memory buffers. It is adapted from `tail_reader_client.py` in the repository.
 
 ```python
 import time
@@ -173,6 +173,9 @@ if return_tuple[0] == 0:
     print(f"\nLogging {event_count} events for tail_story...")
     for i in range(event_count):
         story_handle.log_event(f"py_tail_event.{i}")
+
+    # Keep the story acquired while the keeper partial chunks seal.
+    time.sleep(40)
 
     # Play back the most recent 10 events directly from keeper memory
     events = py_chronolog_client.EventList()
