@@ -17,8 +17,13 @@ NC='\033[0m' # No Color
 NUM_KEEPERS=1
 NUM_RECORDING_GROUPS=1
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_WORK_DIR="$(realpath -m "${SCRIPT_DIR}/..")"
+# $(pwd) and $(realpath) drop trailing newlines, so keep the path with a
+# sentinel and strip only that. A work dir whose path ends in a newline
+# would otherwise become the sibling without it.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd && printf x)"
+SCRIPT_DIR="${SCRIPT_DIR%$'\nx'}"
+DEFAULT_WORK_DIR="$(realpath -m -- "${SCRIPT_DIR}/.." && printf x)"
+DEFAULT_WORK_DIR="${DEFAULT_WORK_DIR%$'\nx'}"
 DEFAULT_INSTALL_WORK_DIR="$HOME/chronolog-install/chronolog"
 WORK_DIR_USER_SET=false
 OUTPUT_DIR_USER_SET=false
@@ -353,17 +358,43 @@ refresh_paths_for_work_dir() {
     fi
 }
 
+# Refuse a work dir that realpath cannot resolve, or whose given or resolved
+# path holds a newline. Start and clean both call this before the fence.
+require_resolved_work_dir() {
+    local resolved
+    resolved=$(realpath -m -- "${WORK_DIR}" && printf x) || {
+        echo -e "${ERR}Work dir $(printf '%q' "${WORK_DIR}") cannot be resolved.${NC}" >&2
+        exit 1
+    }
+    resolved=${resolved%$'\nx'}
+    if [[ -z "${resolved}" ]]; then
+        echo -e "${ERR}Work dir $(printf '%q' "${WORK_DIR}") cannot be resolved.${NC}" >&2
+        exit 1
+    fi
+    # A newline would not survive the command substitutions that resolve
+    # paths under the work dir: the deployment id and the WAL could be looked
+    # for in another directory than the one cleaned. A symlink can resolve
+    # to a path with a newline even when the argument has none.
+    if [[ "${WORK_DIR}" == *$'\n'* || "${resolved}" == *$'\n'* ]]; then
+        echo -e "${ERR}Work dir $(printf '%q' "${WORK_DIR}") contains a newline; use a path without one.${NC}" >&2
+        exit 1
+    fi
+}
+
 check_work_dir() {
     # Only attempt auto-detection if the user did not set --work-dir
     if [[ -z "${WORK_DIR}" ]]; then
         WORK_DIR="${DEFAULT_WORK_DIR}"
     fi
 
+    require_resolved_work_dir
+
     # If the default work dir looks empty (no bin), try the typical install location
     if [[ "${WORK_DIR_USER_SET}" == "false" && ! -d "${WORK_DIR}/bin" ]]; then
         if [[ -d "${DEFAULT_INSTALL_WORK_DIR}/bin" ]]; then
             echo -e "${DEBUG}Default work dir missing binaries; using installed tree at ${DEFAULT_INSTALL_WORK_DIR}${NC}"
             WORK_DIR="${DEFAULT_INSTALL_WORK_DIR}"
+            require_resolved_work_dir
         fi
     fi
 
@@ -423,12 +454,12 @@ report_wal_exit_summaries() {
     return ${status}
 }
 
-# Removes the keeper WAL directories under $1. Refuses, removing nothing, when
-# any of them has no exit-summary or one with pending events, unless $2 is
-# true: those events are durable but the grapher has not confirmed them, and
-# only that keeper's next start replays them. An empty directory holds nothing
-# to lose and is removed.
-clean_wal_dirs() {
+# Checks the keeper WAL directories under $1 before they are removed, and
+# removes nothing. Refuses when any of them has no exit-summary or one with
+# pending events, unless $2 is true: those events are durable but the grapher
+# has not confirmed them, and only that keeper's next start replays them. An
+# empty directory holds nothing to lose.
+check_wal_dirs() {
     local wal_root="$1"
     local force="$2"
     [[ -d "${wal_root}" ]] || return 0
@@ -454,9 +485,28 @@ clean_wal_dirs() {
         echo -e "${DEBUG}--force: discarding unconfirmed events in:${NC}"
         printf '  %s\n' "${refused[@]}"
     fi
+}
+
+# Removes the keeper WAL directories under $1, and $1 once it is empty.
+# check_wal_dirs decides whether they may go.
+remove_wal_dirs() {
+    local wal_root="$1" dir
+    [[ -d "${wal_root}" ]] || return 0
     echo -e "${DEBUG}Removing keeper WAL directories under ${wal_root}${NC}"
-    rm -rf -- "${wal_root}"/keeper-*
+    rm -rf -- "${wal_root}"/keeper-* || return 1
+    for dir in "${wal_root}"/keeper-*; do
+        if [[ -e "${dir}" || -L "${dir}" ]]; then
+            echo -e "${ERR}Keeper WAL directory ${dir} was not removed${NC}" >&2
+            return 1
+        fi
+    done
     rmdir -- "${wal_root}" 2>/dev/null || true
+}
+
+# Checks, then removes, the keeper WAL directories under $1; see
+# check_wal_dirs.
+clean_wal_dirs() {
+    check_wal_dirs "$1" "$2" && remove_wal_dirs "$1"
 }
 
 # Relaunches keeper $1 of the running deployment with the conf start generated
@@ -499,6 +549,10 @@ start() {
     fence_mutation start
     mkdir -p "${MONITOR_DIR}" "${OUTPUT_DIR}"
     check_installation
+    ensure_deployment_id || {
+        echo -e "${ERR}Could not write the deployment id in ${WORK_DIR}/visor${NC}" >&2
+        exit 1
+    }
     local wal_root=""
     if wal_enabled; then
         wal_root=$(realpath -m "${WORK_DIR}/wal")
@@ -579,6 +633,71 @@ visor_catalog_path() {
     realpath -m "${WORK_DIR}/visor/catalog.sqlite"
 }
 
+# The deployment's id file, <work>/visor/deployment-id: the path chronolog-mcp
+# reads, always, wherever the catalog file links. chronolog-mcp keys its
+# recovery state by it, so a saved outcome is never reused on another
+# deployment. The file name itself is not resolved: a symlink there is
+# replaced or removed, never followed. Fails, printing nothing, when realpath
+# cannot resolve the work directory or its resolved path holds a newline: a
+# command substitution would cut a trailing one and name another directory.
+deployment_id_path() {
+    local work
+    work=$(realpath -m -- "${WORK_DIR}" && printf x) || return 1
+    work=${work%$'\nx'}
+    [[ -n "${work}" && "${work}" != *$'\n'* ]] || return 1
+    printf '%s/visor/deployment-id\n' "${work}"
+}
+
+# Writes a random id (32 hex digits and a newline, mode 0600) to the
+# deployment id file unless it is a plain file that holds one, as
+# chronolog-mcp reads it: exactly 32 lowercase hex digits and an optional
+# newline. A restart keeps it; --clean removes it, so the next start makes a
+# new one. Written to a temp file and renamed, so a reader never sees a
+# partial id, and a symlink at the path is replaced without touching its
+# target.
+ensure_deployment_id() {
+    local path dir id tmp size
+    path=$(deployment_id_path) || return 1
+    if [[ ! -L "${path}" && -f "${path}" ]]; then
+        size=$(wc -c < "${path}" 2> /dev/null) || size=
+        if [[ "${size}" =~ ^3[23]$ && "$(head -c 32 -- "${path}" 2> /dev/null)" =~ ^[0-9a-f]{32}$ ]] \
+            && { [[ ${size} -eq 32 ]] || [[ "$(tail -c 1 -- "${path}" | od -An -tx1 | tr -d ' \n')" == 0a ]]; }; then
+            return 0
+        fi
+    fi
+    dir=$(dirname "${path}")
+    mkdir -p -- "${dir}" || return 1
+    id=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || return 1
+    [[ "${id}" =~ ^[0-9a-f]{32}$ ]] || return 1
+    tmp=$(mktemp "${dir}/.deployment-id.XXXXXX") || return 1
+    if ! { chmod 600 -- "${tmp}" && printf '%s\n' "${id}" > "${tmp}" && mv -fT -- "${tmp}" "${path}"; }; then
+        rm -f -- "${tmp}"
+        return 1
+    fi
+}
+
+# Removes the deployment id file at the path chronolog-mcp reads (a symlink
+# there is removed, not its target). --clean runs it before the catalog goes,
+# so neither a catalog file that links elsewhere nor a clean interrupted after
+# this step leaves the old id in place.
+clean_deployment_id() {
+    local path existed=0
+    path=$(deployment_id_path) || return 1
+    # -e and -L are false when visor/ cannot be traversed, so attempt the
+    # removal directly. rm -f fails on EACCES; a missing file stays success.
+    if [[ -e "${path}" || -L "${path}" ]]; then
+        existed=1
+    fi
+    rm -f -- "${path}" || return 1
+    if [[ -e "${path}" || -L "${path}" ]]; then
+        echo -e "${ERR}Deployment id file ${path} was not removed${NC}" >&2
+        return 1
+    fi
+    if [[ ${existed} -eq 1 ]]; then
+        echo -e "${DEBUG}Removed deployment id file ${path}${NC}"
+    fi
+}
+
 # Removes the catalog file and its -wal and -shm siblings, so a cleaned
 # deployment starts with no chronicles or stories that name deleted archive
 # files. Takes the catalog path; only those three names are touched.
@@ -603,12 +722,29 @@ clean() {
     echo -e "${INFO}Cleaning ChronoLog...${NC}"
     check_work_dir
     fence_mutation clean
-    # First, so a refusal leaves the generated confs a restart needs.
-    clean_wal_dirs "${WORK_DIR}/wal" "${force}" || exit 1
+    # First, and removing nothing, so a refusal leaves the generated confs a
+    # restart needs, the deployment id, the catalog and the archive.
+    check_wal_dirs "${WORK_DIR}/wal" "${force}" || exit 1
+
+    # The deployment id goes next, before anything is deleted: once it is
+    # gone, chronolog-mcp treats the deployment as new even if the rest of the
+    # clean does not finish, so no saved receipt outlives the WAL or the
+    # archive that held its event.
+    echo -e "${DEBUG}Removing deployment id${NC}"
+    clean_deployment_id || {
+        echo -e "${ERR}Deployment id not removed; the WAL, the catalog and the archive in ${OUTPUT_DIR} are kept. Run --clean again${NC}" >&2
+        exit 1
+    }
+
+    remove_wal_dirs "${WORK_DIR}/wal" || {
+        echo -e "${ERR}Keeper WAL not removed; the catalog and the archive in ${OUTPUT_DIR} are kept. Run --clean again${NC}" >&2
+        exit 1
+    }
 
     # Before the confs, the logs and the archive: a catalog that cannot be
     # removed keeps all three, and a catalog without its archive would name
     # files that are gone.
+
     echo -e "${DEBUG}Removing visor catalog${NC}"
     clean_visor_catalog "$(visor_catalog_path)" || {
         echo -e "${ERR}Visor catalog not removed; the archive in ${OUTPUT_DIR} is kept. Run --clean again${NC}" >&2

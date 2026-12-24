@@ -15,7 +15,9 @@ DEBUG='\033[0;33m'
 NC='\033[0m' # No Color
 
 # Script location
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# cd prints a CDPATH match on stdout, which would corrupt command substitutions.
+CDPATH=
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 REPO_ROOT="$(realpath "${SCRIPT_DIR}/../../")"
 DEPLOY_LOCAL_SCRIPT="${SCRIPT_DIR}/deploy_local.sh"
 
@@ -47,6 +49,7 @@ CLIENT_CONF_FILE="$WORK_DIR/conf/default-chrono-client-conf.json"
 # Booleans
 build=false
 install=false
+with_mcp=false
 start=false
 stop=false
 clean=false
@@ -81,6 +84,9 @@ install() {
 
     if [[ -n "$INSTALL_DIR" ]]; then
         install_args+=("-I" "$INSTALL_DIR")
+    fi
+    if [[ "$with_mcp" == true || "${CHRONOLOG_MCP:-}" == "1" ]]; then
+        install_args+=("--with-mcp")
     fi
 
     echo -e "${DEBUG}Running: ${install_args[*]}${NC}"
@@ -153,6 +159,7 @@ usage() {
     echo "  -t|--build-type <Debug|Release>  Define type of build (default: Release) [Modes: Build, Install]"
     echo "  -B|--build-dir <path>            Set the build directory (default: $HOME/chronolog-build/) [Modes: Build, Install]"
     echo "  -I|--install-dir <path>          Set the installation directory (default: $HOME/chronolog-install/) [Modes: Build, Install]"
+    echo "  --with-mcp                       Install MCP dependencies into the install tree (needs network). CHRONOLOG_MCP=1 does the same. [Modes: Install]"
     echo "  --cxx-flags <flags>              Extra flags appended to CMAKE_CXX_FLAGS (e.g. '-O2 -g -fno-omit-frame-pointer') [Modes: Build]"
     echo "  --c-flags   <flags>              Extra flags appended to CMAKE_C_FLAGS [Modes: Build]"
     echo ""
@@ -236,6 +243,9 @@ parse_args() {
             -I|--install-dir)
                 INSTALL_DIR=$(realpath -m "$2")
                 shift 2 ;;
+            --with-mcp)
+                with_mcp=true
+                shift ;;
             --cxx-flags)
                 EXTRA_CXX_FLAGS="$2"
                 shift 2 ;;

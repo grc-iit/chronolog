@@ -405,4 +405,15 @@ if(TARGET py_chronolog_client)
         COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_tail_gapfree_reader_test.py
                 ${CMAKE_SOURCE_DIR}/client/python/examples/tail_gapfree_reader.py)
     set_tests_properties(Unit_PyClient_TailGapfreeReader PROPERTIES TIMEOUT 30)
+
+    # The chrono-mcp fake-backend suite. It does not import the binding, so it
+    # does not use py_client_test_environment. The build interpreter usually
+    # has no mcp package; the runner exits 77 and ctest skips it.
+    add_test(NAME Unit_ChronoMCP_FakeBackend
+        COMMAND ${Python_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/plugins/chrono-mcp/ctest_entry.py
+                ${CMAKE_SOURCE_DIR}/plugins/chrono-mcp)
+    set_tests_properties(Unit_ChronoMCP_FakeBackend PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
 endif()

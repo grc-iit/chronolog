@@ -1,0 +1,810 @@
+"""Tools through an in-process MCP client on the fake backend.
+
+Direct-call tests already cover the scenarios in depth. These drive the same
+tools through ``mcp`` ``ClientSession`` over memory streams and check that
+schemas, JSON results, and structured errors survive the protocol.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib.util
+import json
+from datetime import timedelta
+
+import pytest
+
+from chronomcp.backend import CL_ERR_DURABILITY_UNKNOWN
+from tests.fake_backend import FakeBackend, FakeCluster
+
+pytestmark = pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
+
+_READ_TIMEOUT = timedelta(seconds=20)
+
+# Arguments the published schema requires. Every other parameter has a default.
+_REQUIRED = {
+    "context_open": set(),
+    "context_close": {"session_handle"},
+    "context_list": set(),
+    "context_status": set(),
+    "context_recall": {"session_handle"},
+    "context_latest": {"session_handle"},
+    "context_follow": {"subscriptions"},
+    "context_checkpoint": set(),
+    "context_remember": {"session_handle", "operation_id", "content"},
+    "context_reconcile": {"session_handle"},
+    "instance_list": set(),
+    "instance_control": {"action"},
+}
+
+_PROPERTIES = {
+    "context_open": {"name", "ref_token", "agent", "create", "access", "resume", "checkpoint_id"},
+    "context_close": {"session_handle"},
+    "context_list": {"chronicle"},
+    "context_status": {"session_handle", "agent"},
+    "context_recall": {
+        "session_handle", "cursor", "start", "end", "since", "until", "max_events", "max_json_bytes",
+        "max_read_calls", "view",
+    },
+    "context_latest": {"session_handle", "n", "before", "until", "max_json_bytes", "max_read_calls", "view"},
+    "context_follow": {"subscriptions", "timeout_s", "max_events", "max_json_bytes", "view"},
+    "context_checkpoint": {"session_handle", "processed"},
+    "context_remember": {
+        "session_handle", "operation_id", "content", "content_type", "attributes", "kind", "links",
+        "durability", "trace_id", "span_id", "resend_after_absent",
+    },
+    "context_reconcile": {"session_handle", "operation_ids", "max_read_calls"},
+    "instance_list": {"probe"},
+    "instance_control": {
+        "action", "name", "create", "keepers", "groups", "wal", "live_tail", "keeper", "force",
+        "on_last_detach", "idle_grace_s",
+    },
+}
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _text(result) -> str:
+    assert result.content, result
+    block = result.content[0]
+    assert getattr(block, "type", None) == "text", block
+    return block.text
+
+
+def _body(result) -> dict:
+    """The tool's JSON object, as the protocol delivered it."""
+    assert result.isError is False, _text(result)
+    text = _text(result)
+    structured = result.structuredContent
+    assert isinstance(structured, dict) and structured.get("result") == text, structured
+    body = json.loads(text)
+    assert list(body)[:4] == ["verdict", "answer_complete", "has_more", "next_cursor"], body
+    assert body["json_bytes"] == len(text.encode("utf-8"))
+    return body
+
+
+def _protocol_error(result, tool: str, field: str) -> None:
+    """A missing field or a wrong type is the tool JSON, and it names the field.
+
+    The generic MCP fallback (``Error executing tool``) is not this envelope.
+    """
+    text = _text(result)
+    assert "Error executing tool" not in text, (tool, text)
+    body = _body(result)
+    assert body["verdict"] == "invalid_argument", (tool, body)
+    assert field in body["message"], (tool, field, body["message"])
+
+
+def _texts(body: dict) -> list[str]:
+    return [event["content"]["data"] for event in body["events"]]
+
+
+def _page_texts(body: dict, handle: str) -> list[str]:
+    pages = [page for page in body["pages"] if page["session_handle"] == handle]
+    assert len(pages) == 1, body
+    return [event["content"]["data"] for event in pages[0]["events"]]
+
+
+def _follow_token(body: dict, handle: str) -> str:
+    pages = [page for page in body["pages"] if page["session_handle"] == handle]
+    assert len(pages) == 1, body
+    token = pages[0]["next_follow_token"]
+    assert isinstance(token, str) and token
+    return token
+
+
+def _seal(cluster: FakeCluster) -> None:
+    cluster.clock.advance(cluster.lag_s + 1)
+
+
+def _types(prop: dict) -> set[str]:
+    found: set[str] = set()
+    if "type" in prop:
+        value = prop["type"]
+        found.update(value if isinstance(value, list) else [value])
+    for key in ("anyOf", "oneOf"):
+        for item in prop.get(key, []):
+            if isinstance(item, dict) and "type" in item:
+                value = item["type"]
+                found.update(value if isinstance(value, list) else [value])
+    return found
+
+
+class _Session:
+    """One in-process client wired to a server on the fake backend."""
+
+    def __init__(self, tmp_path, *, portal_up=True, cluster=None, identity="writer-a"):
+        self.tmp_path = tmp_path
+        self.portal_up = portal_up
+        self.cluster = cluster
+        self.identity = identity
+        self._stack = None
+
+    async def __aenter__(self):
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        from chronomcp.server import ChronologApp, build_mcp
+
+        if self.cluster is None:
+            self.cluster = FakeCluster(portal_up=self.portal_up)
+        self.backend = FakeBackend(self.cluster)
+        self.app = ChronologApp(
+            self.backend,
+            identity=self.identity,
+            chronicle="chronolog",
+            home=self.tmp_path,
+            idle_close_s=0.0,
+            work_dir=str(self.tmp_path / "work"),
+        )
+        clock = _Clock()
+
+        async def sleep(seconds: float) -> None:
+            clock.now += float(seconds)
+            await asyncio.sleep(0)
+
+        # Idle follow must not wait on the wall clock. A reply that already has events returns at once.
+        self.app._follow_clock = clock
+        self.app._follow_sleep = sleep
+        self.mcp = build_mcp(self.app)
+        self._stack = create_connected_server_and_client_session(self.mcp, read_timeout_seconds=_READ_TIMEOUT)
+        self.client = await self._stack.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            if self._stack is not None:
+                await self._stack.__aexit__(exc_type, exc, tb)
+        finally:
+            # Release story holds before the next server on this home opens the state file.
+            await self.app.shutdown()
+            if self.app.state is not None:
+                self.app.state.close()
+
+    async def call(self, name: str, arguments: dict | None = None):
+        return await self.client.call_tool(name, arguments or {})
+
+
+def _open_session(tmp_path, **kwargs):
+    return _Session(tmp_path, **kwargs)
+
+
+def test_list_tools_returns_the_twelve_schemas(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path, portal_up=False) as session:
+            listed = await session.client.list_tools()
+            return session.cluster.connects, listed
+
+    connects, listed = _run(scenario())
+    assert connects == 0
+    tools = {tool.name: tool for tool in listed.tools}
+    assert set(tools) == set(_REQUIRED)
+    for name, tool in tools.items():
+        assert tool.description
+        schema = tool.inputSchema
+        assert schema["type"] == "object", name
+        assert set(schema["properties"]) == _PROPERTIES[name], name
+        assert set(schema.get("required", [])) == _REQUIRED[name], name
+        output = tool.outputSchema
+        assert output["type"] == "object", name
+        assert "string" in _types(output["properties"]["result"]), name
+        assert "result" in output.get("required", []), name
+    assert "string" in _types(tools["context_close"].inputSchema["properties"]["session_handle"])
+    assert "boolean" in _types(tools["context_open"].inputSchema["properties"]["create"])
+    assert "boolean" in _types(tools["instance_list"].inputSchema["properties"]["probe"])
+    assert "string" in _types(tools["instance_control"].inputSchema["properties"]["action"])
+    assert "integer" in _types(tools["context_recall"].inputSchema["properties"]["max_events"])
+    assert "number" in _types(tools["context_follow"].inputSchema["properties"]["timeout_s"])
+    for name, field in (("context_recall", "since"), ("context_recall", "until"), ("context_latest", "until")):
+        types = _types(tools[name].inputSchema["properties"][field])
+        assert "string" in types, (name, field, types)
+        assert "integer" not in types, (name, field, types)
+    # The validation envelope does not change the published schemas.
+    blob = [{
+        "name": tool.name,
+        "input": tool.inputSchema,
+        "output": tool.outputSchema,
+    } for tool in sorted(listed.tools, key=lambda item: item.name)]
+    forms = "pass as a string: a decimal string of int64 nanoseconds, or RFC 3339"
+    # recall and latest accept the string "now" only on until (reads._recall_start, _latest_upper).
+    until_forms = forms + ', or "now"'
+    for name in ("context_recall", "context_latest"):
+        tool = tools[name]
+        assert until_forms in tool.description, tool.description
+        until_prop = tool.inputSchema["properties"]["until"]
+        assert until_prop.get("description") == until_forms, (name, until_prop)
+        since_prop = tool.inputSchema["properties"].get("since")
+        if name == "context_recall":
+            assert since_prop.get("description") == forms, since_prop
+        else:
+            assert since_prop is None
+    digest = hashlib.sha256(json.dumps(blob, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert digest == "612e34364dda8316a614eb182505a12d12acf572d612f5321ebfb4bbc41d843d", digest
+
+
+def test_argument_checks_return_structured_errors(tmp_path):
+    """Missing fields and wrong types are invalid_argument JSON that names the field."""
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            schema_errors = [
+                ("context_open", {"create": {"no": 1}}, "create"),
+                ("context_close", {"session_handle": 1}, "session_handle"),
+                ("context_close", {}, "session_handle"),
+                ("context_list", {"chronicle": 1}, "chronicle"),
+                ("context_status", {"agent": 1}, "agent"),
+                ("context_recall", {"session_handle": 1}, "session_handle"),
+                ("context_recall", {}, "session_handle"),
+                ("context_latest", {"session_handle": "h", "n": "ten"}, "n"),
+                ("context_latest", {}, "session_handle"),
+                ("context_follow", {"subscriptions": "nope"}, "subscriptions"),
+                ("context_follow", {}, "subscriptions"),
+                ("context_checkpoint", {"processed": "nope"}, "processed"),
+                ("context_remember", {"session_handle": "h", "operation_id": "op", "content": 1}, "content"),
+                ("context_remember", {}, "session_handle"),
+                ("context_reconcile", {"operation_ids": "op-1"}, "operation_ids"),
+                ("context_reconcile", {}, "session_handle"),
+                ("instance_list", {"probe": {"no": 1}}, "probe"),
+                ("instance_control", {"action": "up", "keepers": "one"}, "keepers"),
+                ("instance_control", {}, "action"),
+            ]
+            for tool, arguments, field in schema_errors:
+                _protocol_error(await session.call(tool, arguments), tool, field)
+
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            assert opened["verdict"] == "open", opened
+            handle = opened["session_handle"]
+            tool_errors = [
+                ("context_open", {"name": "bad label", "create": True}, "invalid_argument"),
+                ("context_close", {"session_handle": "missing"}, "invalid_argument"),
+                ("context_list", {"chronicle": "bad label"}, "invalid_argument"),
+                ("context_status", {"agent": "bad label"}, "invalid_argument"),
+                ("context_checkpoint", {"session_handle": handle, "processed": ["not-a-token"]},
+                 "invalid_argument"),
+                ("context_remember", {
+                    "session_handle": handle, "operation_id": "bad-durability", "content": "x",
+                    "durability": "magic",
+                }, "invalid_argument"),
+                ("context_reconcile", {"session_handle": handle, "max_read_calls": 0}, "invalid_argument"),
+                ("instance_control", {"action": "sideways"}, "invalid_argument"),
+                ("instance_control", {"action": "up", "keepers": 0}, "invalid_argument"),
+                ("instance_control", {"action": "up", "on_last_detach": "exit"}, "unsupported"),
+            ]
+            # Recall, latest, and follow reject ranges before any tail.
+            ranged = [
+                ("context_recall", {"session_handle": handle, "max_events": 0}, "invalid_argument"),
+                ("context_latest", {"session_handle": handle, "n": 0}, "invalid_argument"),
+                ("context_follow", {"subscriptions": [{"session_handle": handle}], "timeout_s": 0},
+                 "invalid_argument"),
+                ("context_follow", {"subscriptions": [{"session_handle": handle}], "timeout_s": 61},
+                 "invalid_argument"),
+            ]
+            tails = session.cluster.read_calls["tail"]
+            for tool, arguments, verdict in ranged:
+                body = _body(await session.call(tool, arguments))
+                assert body["verdict"] == verdict, (tool, arguments, body)
+            assert session.cluster.read_calls["tail"] == tails
+            for tool, arguments, verdict in tool_errors:
+                body = _body(await session.call(tool, arguments))
+                assert body["verdict"] == verdict, (tool, arguments, body)
+            # A schema error must not drop the session.
+            _protocol_error(await session.call("context_recall", {}), "context_recall", "session_handle")
+            listed = await session.client.list_tools()
+            assert {tool.name for tool in listed.tools} == set(_REQUIRED)
+            status = _body(await session.call("context_status", {}))
+            assert status["verdict"]
+
+    _run(scenario())
+
+
+def test_time_bounds_refuse_integers_above_2_53_through_the_protocol(tmp_path):
+    """A JSON integer a double cannot hold is invalid_argument; the decimal string of it is accepted."""
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            nineteen = 1_797_653_203_030_199_400
+            for tool, field, value in (
+                ("context_recall", "until", 2**53),
+                ("context_recall", "since", -(2**53)),
+                ("context_latest", "until", 2**53),
+            ):
+                body = _body(await session.call(tool, {"session_handle": handle, field: value}))
+                assert body["verdict"] == "ok", (tool, field, value, body)
+            for tool, field, value in (
+                ("context_recall", "until", 2**53 + 1),
+                ("context_recall", "since", 2**53 + 1),
+                ("context_latest", "until", nineteen),
+                ("context_recall", "until", nineteen),
+            ):
+                body = _body(await session.call(tool, {"session_handle": handle, field: value}))
+                assert body["verdict"] == "invalid_argument", (tool, field, value, body)
+                assert field in body["message"], (tool, field, body["message"])
+                assert "decimal string" in body["message"], body["message"]
+            for tool, field in (("context_recall", "until"), ("context_latest", "until")):
+                body = _body(await session.call(tool, {"session_handle": handle, field: str(nineteen)}))
+                assert body["verdict"] != "invalid_argument", (tool, field, body)
+
+    _run(scenario())
+
+
+def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path):
+    """A float, a bool, or a non-integer number is invalid_argument with the field named."""
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            rounded = 1.7976532030301993e18
+            for tool, field, value, message in (
+                ("context_recall", "since", 5.0, "since: pass the time as a decimal string"),
+                ("context_recall", "until", 5.0, "until: pass the time as a decimal string"),
+                ("context_latest", "until", 5.0, "until: pass the time as a decimal string"),
+                ("context_recall", "since", rounded, "since: pass the time as a decimal string"),
+                ("context_recall", "until", rounded, "until: pass the time as a decimal string"),
+                ("context_latest", "until", rounded, "until: pass the time as a decimal string"),
+                ("context_recall", "since", True, "since: does not match the tool schema"),
+                ("context_recall", "until", True, "until: does not match the tool schema"),
+                ("context_latest", "until", True, "until: does not match the tool schema"),
+                ("context_recall", "since", 1.5, "since: does not match the tool schema"),
+                ("context_recall", "until", 1.5, "until: does not match the tool schema"),
+                ("context_latest", "until", 1.5, "until: does not match the tool schema"),
+            ):
+                body = _body(await session.call(tool, {"session_handle": handle, field: value}))
+                assert body["verdict"] == "invalid_argument", (tool, field, value, body)
+                assert body["message"] == message, (tool, field, value, body)
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(("tool", "arguments", "field"), [
+    ("instance_control", {"action": "up", "keepers": True}, "keepers"),
+    ("instance_control", {"action": "up", "keepers": "2"}, "keepers"),
+    ("context_open", {"name": "notes", "create": "true"}, "create"),
+    ("context_follow", {"subscriptions": [], "timeout_s": "1.5"}, "timeout_s"),
+    ("context_follow", {"subscriptions": "[]"}, "subscriptions"),
+    ("context_remember", {"session_handle": "h", "operation_id": "op", "content": "x",
+                          "links": ["{}"]}, "links"),
+])
+def test_schema_types_are_checked_before_dispatch(tmp_path, monkeypatch, tool, arguments, field):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            deployment = _Deployment(session.cluster, tmp_path / "work")
+            session.app._instance = deployment
+            handler = AsyncMock(wraps=getattr(session.app, tool))
+            monkeypatch.setattr(session.app, tool, handler)
+
+            reply = await session.call(tool, arguments)
+            assert deployment.calls == []
+            assert session.cluster.connects == 0
+            handler.assert_not_called()
+            _protocol_error(reply, tool, field)
+
+    _run(scenario())
+
+
+def test_schema_valid_json_text_is_passed_as_a_string(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            content = '{"temperature": 21}'
+            saved = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "text", "content": content,
+            }))
+            assert saved["stored"] == "durable"
+            latest = _body(await session.call("context_latest", {"session_handle": handle, "n": 1.0}))
+            assert _texts(latest) == [content]
+
+    _run(scenario())
+
+
+def test_validation_error_inside_tool_stays_an_execution_error(tmp_path, monkeypatch):
+    from pydantic import BaseModel
+
+    class InternalRecord(BaseModel):
+        internal_id: int
+
+    async def close(session_handle):
+        assert session_handle == "h"
+        InternalRecord.model_validate({})
+
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            monkeypatch.setattr(session.app, "context_close", close)
+            reply = await session.call("context_close", {"session_handle": "h"})
+            assert reply.isError is True
+            assert "Error executing tool context_close" in _text(reply)
+            assert "internal_id" in _text(reply)
+
+    _run(scenario())
+
+
+def test_budgets_are_honored_through_the_protocol(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            for op, text in (("page-a", "a"), ("page-b", "b")):
+                stored = _body(await session.call("context_remember", {
+                    "session_handle": handle, "operation_id": op, "content": text,
+                }))
+                assert stored["stored"] == "durable", stored
+            _seal(session.cluster)
+            page = _body(await session.call("context_recall", {"session_handle": handle, "max_events": 1}))
+            assert _texts(page) == ["a"]
+            assert page["has_more"] is True and page["next_cursor"]
+            rest = _body(await session.call("context_recall", {
+                "session_handle": handle, "cursor": page["next_cursor"], "max_events": 1,
+            }))
+            assert _texts(rest) == ["b"]
+
+            wide = _body(await session.call("context_open", {"name": "wide", "create": True}))
+            wide_handle = wide["session_handle"]
+            big = _body(await session.call("context_remember", {
+                "session_handle": wide_handle, "operation_id": "page-big", "content": "x" * 4000,
+            }))
+            assert big["stored"] == "durable", big
+            after = _body(await session.call("context_remember", {
+                "session_handle": wide_handle, "operation_id": "page-after", "content": "after",
+            }))
+            assert after["stored"] == "durable", after
+            _seal(session.cluster)
+            overrun = _body(await session.call("context_recall", {
+                "session_handle": wide_handle, "max_json_bytes": 1024,
+            }))
+            assert overrun["json_overrun"] == "single event exceeds max_json_bytes"
+            assert _texts(overrun) == ["x" * 4000]
+            assert overrun["has_more"] is True
+
+            # One native read is not enough once part of the story is archived.
+            start = session.cluster.clock.now_ns()
+            session.cluster.clock.set_ns(start)
+            archived = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "arch-0", "content": "archived-0",
+            }))
+            assert archived["stored"] == "durable", archived
+            session.cluster.clock.set_ns(start + 10 * 1_000_000_000)
+            archived_1 = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "arch-1", "content": "archived-1",
+            }))
+            assert archived_1["stored"] == "durable", archived_1
+            _seal(session.cluster)
+            session.cluster.archive("chronolog", "notes", session.cluster.frontier("chronolog", "notes"))
+            hot = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "hot", "content": "hot",
+            }))
+            assert hot["stored"] == "durable", hot
+            _seal(session.cluster)
+            short = _body(await session.call("context_recall", {
+                "session_handle": handle, "max_read_calls": 1, "max_events": 10,
+            }))
+            assert short["has_more"] is True and short["answer_complete"] is False
+            assert "hot" not in _texts(short)
+            before = dict(session.cluster.read_calls)
+            latest = _body(await session.call("context_latest", {
+                "session_handle": handle, "n": 1, "max_read_calls": 1,
+            }))
+            after = session.cluster.read_calls
+            # One playback is the whole budget. Replay would mean the limit was dropped.
+            assert _texts(latest) == ["hot"], latest
+            assert latest["has_more"] is True
+            assert latest["selection_complete"] is False
+            assert after["playback"] == before["playback"] + 1
+            assert after["replay"] == before["replay"]
+            assert after["tail"] == before["tail"]
+
+            # Two subscriptions share max_events and max_json_bytes. The event that does not
+            # fit is still the next one when the caller resumes.
+            left = _body(await session.call("context_open", {"name": "left", "create": True}))
+            right = _body(await session.call("context_open", {"name": "right", "create": True}))
+            left_handle, right_handle = left["session_handle"], right["session_handle"]
+            for handle_i, op, text in (
+                    (left_handle, "cut-1", "n1"), (left_handle, "cut-2", "n2"),
+                    (right_handle, "cut-big", "x" * 4000)):
+                stored = _body(await session.call("context_remember", {
+                    "session_handle": handle_i, "operation_id": op, "content": text,
+                }))
+                assert stored["stored"] == "durable", stored
+            _seal(session.cluster)
+            followed = _body(await session.call("context_follow", {
+                "subscriptions": [
+                    {"session_handle": left_handle, "from": "beginning"},
+                    {"session_handle": right_handle, "from": "beginning"},
+                ],
+                "timeout_s": 10, "max_events": 1, "max_json_bytes": 3072,
+            }))
+            assert _page_texts(followed, left_handle) == ["n1"]
+            assert _page_texts(followed, right_handle) == []
+            left_token = _follow_token(followed, left_handle)
+            right_token = _follow_token(followed, right_handle)
+            rest_left = _body(await session.call("context_follow", {
+                "subscriptions": [{"session_handle": left_handle, "from": left_token}],
+                "timeout_s": 10, "max_events": 10, "max_json_bytes": 4096,
+            }))
+            assert _page_texts(rest_left, left_handle) == ["n2"]
+            rest_right = _body(await session.call("context_follow", {
+                "subscriptions": [{"session_handle": right_handle, "from": right_token}],
+                "timeout_s": 10, "max_events": 10, "max_json_bytes": 8192,
+            }))
+            assert _page_texts(rest_right, right_handle) == ["x" * 4000]
+
+    _run(scenario())
+
+
+def test_remember_then_recall_and_latest(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            for op, text in (("mem-1", "alpha"), ("mem-2", "beta")):
+                stored = _body(await session.call("context_remember", {
+                    "session_handle": handle, "operation_id": op, "content": text,
+                }))
+                assert stored["stored"] == "durable", stored
+                assert stored["receipt"]["story"] == "notes"
+                assert stored["receipt"]["time"]
+            _seal(session.cluster)
+            recalled = _body(await session.call("context_recall", {"session_handle": handle}))
+            assert _texts(recalled) == ["alpha", "beta"]
+            assert recalled["answer_complete"] is True and recalled["has_more"] is False
+            latest = _body(await session.call("context_latest", {"session_handle": handle, "n": 1}))
+            assert _texts(latest) == ["beta"]
+            assert "selection_complete" in latest
+
+    _run(scenario())
+
+
+def test_follow_token_is_reused_across_a_server_restart(tmp_path):
+    async def first():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            for op, text in (("fol-a", "a"), ("fol-b", "b")):
+                stored = _body(await session.call("context_remember", {
+                    "session_handle": handle, "operation_id": op, "content": text,
+                }))
+                assert stored["stored"] == "durable", stored
+            _seal(session.cluster)
+            followed = _body(await session.call("context_follow", {
+                "subscriptions": [{"session_handle": handle, "from": "beginning"}], "timeout_s": 10,
+            }))
+            assert _page_texts(followed, handle) == ["a", "b"]
+            assert followed["answer_complete"] is False
+            token = _follow_token(followed, handle)
+            stored = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "fol-c", "content": "c",
+            }))
+            assert stored["stored"] == "durable", stored
+            _seal(session.cluster)
+            return session.cluster, token
+
+    cluster, token = _run(first())
+    assert cluster.holders("chronolog", "notes") == set()
+
+    async def second():
+        async with _open_session(tmp_path, cluster=cluster) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            followed = _body(await session.call("context_follow", {
+                "subscriptions": [{"session_handle": handle, "from": token}], "timeout_s": 10,
+            }))
+            assert _page_texts(followed, handle) == ["c"]
+            assert "a" not in _page_texts(followed, handle)
+            assert "b" not in _page_texts(followed, handle)
+
+    _run(second())
+
+
+def test_checkpoint_and_resume_round_trip(tmp_path):
+    async def first():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            stored = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "ck-a", "content": "a",
+            }))
+            assert stored["stored"] == "durable", stored
+            _seal(session.cluster)
+            followed = _body(await session.call("context_follow", {
+                "subscriptions": [{"session_handle": handle, "from": "beginning"}], "timeout_s": 10,
+            }))
+            token = _follow_token(followed, handle)
+            saved = _body(await session.call("context_checkpoint", {
+                "session_handle": handle, "processed": [token],
+            }))
+            assert saved["stored"] == "durable", saved
+            assert saved["checkpoint_id"]
+            later = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "ck-b", "content": "b",
+            }))
+            assert later["stored"] == "durable", later
+            _seal(session.cluster)
+            return session.cluster, token, saved["checkpoint_id"]
+
+    cluster, token, checkpoint_id = _run(first())
+    assert cluster.holders("chronolog", "notes") == set()
+
+    async def second():
+        async with _open_session(tmp_path, cluster=cluster) as session:
+            named = _body(await session.call("context_open", {
+                "name": "notes", "checkpoint_id": checkpoint_id,
+            }))
+            assert named["verdict"] == "open", named
+            assert named["processed"]["token"] == token
+            closed = _body(await session.call("context_close", {"session_handle": named["session_handle"]}))
+            assert closed["verdict"] == "closed", closed
+            resumed = _body(await session.call("context_open", {"name": "notes", "resume": True}))
+            assert resumed["verdict"] == "open", resumed
+            assert resumed["processed"]["token"] == token
+            followed = _body(await session.call("context_follow", {
+                "subscriptions": [{"session_handle": resumed["session_handle"], "from": token}],
+                "timeout_s": 10,
+            }))
+            assert _page_texts(followed, resumed["session_handle"]) == ["b"]
+
+    _run(second())
+
+
+def test_reconcile_after_an_uncertain_write(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path) as session:
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            handle = opened["session_handle"]
+            session.cluster.script_write(CL_ERR_DURABILITY_UNKNOWN, lands_after_s=5)
+            first = _body(await session.call("context_remember", {
+                "session_handle": handle, "operation_id": "op-uncertain", "content": "delayed",
+            }))
+            assert first["stored"] == "unknown", first
+            assert first["outcome"] == "UNKNOWN"
+            assert "context_reconcile" in first["verdict"]
+            early = _body(await session.call("context_reconcile", {
+                "session_handle": handle, "operation_ids": ["op-uncertain"],
+            }))
+            assert early["answer_complete"] is False
+            assert early["operations"][0]["outcome"] == "UNKNOWN"
+            session.cluster.clock.advance(5)
+            landed = _body(await session.call("context_reconcile", {
+                "session_handle": handle, "operation_ids": ["op-uncertain"],
+            }))
+            assert landed["answer_complete"] is True
+            assert landed["operations"][0]["outcome"] == "LANDED"
+            assert landed["operations"][0]["event_id"]["story"] == "notes"
+
+    _run(scenario())
+
+
+class _Deployment:
+    """A deployment record the instance tools can list, start, and then open a context on."""
+
+    def __init__(self, cluster, work):
+        self.cluster = cluster
+        self.work_dir = work
+        self.identity = "writer-a"
+        self.lease_error = None
+        self._lease = None
+        self.calls: list[tuple] = []
+
+    @property
+    def lease(self):
+        return self._lease
+
+    def template_portal(self):
+        return "ofi+tcp://fake:5555/55"
+
+    def deployment_id(self):
+        return "fa" * 16
+
+    def run(self, *arguments, **options):
+        self.calls.append(arguments)
+        on_start = options.get("on_start")
+        if on_start is not None:
+            on_start()
+        command = arguments[0] if arguments else ""
+        if command == "up":
+            self.cluster.portal_up = True
+            return self._record("ready", changed=True)
+        if command == "status":
+            if self.cluster.portal_up:
+                return self._record("ready", changed=False)
+            return self._record("stopped", changed=False)
+        return {"ok": False, "verdict": "invalid_argument", "message": f"unknown command {command}"}
+
+    def claim(self, portal):
+        if portal != "ofi+tcp://fake:5555/55":
+            self.lease_error = f"other deployment {portal}"
+            return False
+        if not self.cluster.portal_up:
+            from chronomcp.instance import LeaseError
+            raise LeaseError(f"no ChronoVisor of {self.work_dir} runs (deployment is stopped)")
+        self._lease = "lease-a.json"
+        self.lease_error = None
+        return True
+
+    def attach(self):
+        self._lease = "lease-a.json"
+        return True
+
+    def detach(self):
+        self._lease = None
+
+    def release(self):
+        self._lease = None
+
+    def _record(self, state, *, changed):
+        attached = []
+        if self._lease is not None:
+            attached = [{"lease": self._lease, "pid": 1, "identity": self.identity}]
+        return {
+            "ok": True, "state": state, "changed": changed, "reason": None,
+            "attached": attached, "operation": None, "daemons": [],
+            "endpoints": {"portal": "ofi+tcp://fake:5555/55", "query": None},
+        }
+
+
+def test_unbound_context_tool_reaches_instance_tools(tmp_path):
+    """A fake deployment's record is usable, and up on that session opens a context."""
+
+    async def scenario():
+        async with _open_session(tmp_path, portal_up=False) as session:
+            work = tmp_path / "work"
+            work.mkdir(exist_ok=True)
+            session.app._instance = _Deployment(session.cluster, work)
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            assert opened["verdict"] == "unbound", opened
+            assert "no ChronoVisor" in opened["message"]
+            assert session.cluster.connects == 0
+            listed = _body(await session.call("instance_list", {}))
+            assert listed["verdict"] == "ok", listed
+            assert len(listed["instances"]) == 1
+            record = listed["instances"][0]
+            assert record["state"] == "stopped" and record["bound"] is True
+            assert record["id"] == str(work)
+            assert record["connected"] is False
+            up = _body(await session.call("instance_control", {
+                "action": "up", "name": "default", "create": True,
+            }))
+            assert up["verdict"] == "ready", up
+            assert up["changed"] is True and up["instance"]["connected"] is True
+            assert any(call[:1] == ("up",) for call in session.app._instance.calls)
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            assert opened["verdict"] == "open", opened
+            assert session.cluster.connects == 1
+            refused = _body(await session.call("instance_control", {"action": "sideways"}))
+            assert refused["verdict"] == "invalid_argument", refused
+            again = _body(await session.call("context_recall", {"session_handle": "missing"}))
+            assert again["verdict"] == "invalid_argument", again
+
+    _run(scenario())

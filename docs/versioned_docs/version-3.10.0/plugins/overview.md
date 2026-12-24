@@ -44,6 +44,7 @@ When you call a plugin operation, it serializes the call arguments into a Chrono
 | [ChronoStream](./chronostream.md) | Event stream consumer | Real-time processing, ordered delivery, stream replay |
 | [ChronoViz](./chronoviz.md) | Grafana data source | Dashboard visualization, interactive exploration, time-range queries |
 | [LDMS Store](./chrono-ldms.md) | `ldmsd` store plugin | Cluster telemetry capture, HPC monitoring, metric archival |
+| [ChronoLog MCP server](./chrono-mcp.md) | Model Context Protocol server | Agent memory: durable writes, complete recall, follow and checkpoints |
 
 ## Choosing a plugin
 
@@ -54,5 +55,7 @@ Use **ChronoStream** when your application produces or consumes a continuous flo
 Use **ChronoViz** when you want to explore and visualize ChronoLog data interactively through Grafana dashboards. It connects Grafana directly to a running ChronoLog service, letting you browse chronicles and stories, query events over arbitrary time ranges, and render the results in any Grafana panel without writing custom export scripts.
 
 Use the **LDMS Store** when you already run [OVIS/LDMS](https://github.com/ovis-hpc/ldms) for cluster monitoring and want its metric streams to land in ChronoLog. Unlike the other plugins, it is not an API your application calls: it is an `ldmsd` store plugin that an LDMS aggregator drives, so adopting it is a configuration change on the monitoring side rather than a code change on yours. It is a good fit for capturing node-level telemetry alongside application data in the same tiered log.
+
+Use the **ChronoLog MCP server** when an AI agent should write and read its memory in ChronoLog through an MCP client such as Claude Code, Codex or Antigravity. Like the LDMS Store it is not a library you link: `chronolog-mcp` is a Python server that the client starts, and its tools say whether each write is stored and each read is complete. It is not built by CMake or installed by Spack; `tools/deploy/local_single_user_deploy.sh -i --with-mcp` installs it into the install tree. See [Install](./chrono-mcp.md#install).
 
 If no plugin fits your use case, the raw ChronoLog [C++ client API](../client/cpp/overview.md) is always available and provides full control over record layout and storage semantics.
