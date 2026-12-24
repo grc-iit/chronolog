@@ -13,11 +13,11 @@ Every new feature and bug fix should include tests. ChronoLog uses **Google Test
 |---|---|---|---|
 | Unit | `tests/unit/` | One component in isolation; also shell tests of the deploy and CI scripts | No |
 | Functional | `tests/functional/` | One component's real code paths, such as file deletion | No |
-| Integration | `tests/integration/<scope>/` | Two or more components talking to each other | Yes |
+| Integration | `tests/integration/<scope>/` | Two or more components talking to each other | Some: `Integration_Client_*`, `Integration_KeeperGrapher_*` and the plugin tests; the rest start in-process servers |
 | Integration scripts | `tests/integration/*.sh` | Scenarios across keepers, graphers and players; each deploys and stops its own daemons | No (they start one) |
 | End-to-end | `tests/end-to-end/` | Client APIs against a deployment: playback, destroy, data integrity | Yes |
 | Distributed | `tests/distributed/` | The NFS pass that the distributed pipeline runs, and the visor kill and restart of `docker/local_distributed_ci.sh --visor-restart` | The NFS pass by the pipeline; the visor restart only locally |
-| Communication | `tests/communication/` | Thallium RPC and MPI | Yes |
+| Communication | `tests/communication/` | Thallium RPC and MPI; each test starts its own processes | No |
 | Overhead | `tests/overhead/` | Clock and lock costs | No |
 
 ## Writing Unit Tests
@@ -59,7 +59,7 @@ A binary with its own `main()` is not a GTest binary: register it with a plain `
 
 ## Writing Integration and End-to-End Tests
 
-Integration and end-to-end tests are custom executables (GTest or not) that connect to a deployment someone else started. Name them `Integration_<Scope>_<Subject>` or `EndToEnd_<Area>_<Subject>`:
+Integration and end-to-end tests are custom executables (GTest or not). End-to-end tests and some integration tests connect to a deployment someone else started; others start in-process servers. Name them `Integration_<Scope>_<Subject>` or `EndToEnd_<Area>_<Subject>`:
 
 ```cmake
 add_test(NAME EndToEnd_TailRead_Playback

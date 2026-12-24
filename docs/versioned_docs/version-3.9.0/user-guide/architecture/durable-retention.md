@@ -142,11 +142,11 @@ are the exception: above `durable_cap_mb` of chunks the grapher has not confirme
 gets `CL_ERR_DURABILITY_FULL` and nothing is stored, until the keeper is back under three quarters of
 the cap. Accepted writes are not refused.
 
-Even with nothing wrong, a keeper holds roughly **115 seconds of ingest**: about 15 s until it seals
+Even with nothing wrong, a keeper holds roughly **116 seconds of ingest**: about 15 s until it seals
 and ships a chunk (`story_chunk_duration_secs` + `ingest_late_bound_secs`), up to 90 s until the grapher
-writes the window holding it (its own two windows), a report round, and `archive_visibility_delay_secs`.
+writes the window holding it (its own two windows), up to 1 s for the next watermark report, and `archive_visibility_delay_secs`.
 The warning should mean the grapher is behind, not that the system is working, so set the cap above
-that: about `3 × 115 s × peak per-keeper MB/s`. The template's `4096` suits a keeper taking around
+that: about `3 × 116 s × peak per-keeper MB/s`. The template's `4096` suits a keeper taking around
 10 MB/s.
 
 A chunk also stays in memory for `archive_visibility_delay_secs` after it is confirmed written, so
@@ -165,7 +165,7 @@ retires.
 | `watermark_report_interval_secs` | grapher | `1` | How often the grapher sends changed watermarks and receipts to the keepers. |
 | `watermark_resend_timeout_secs` | keeper | `300` | How long a keeper waits for a chunk to be confirmed written before sending it again. Keep it well above the grapher's `story_chunk_duration_secs` plus `acceptance_window_secs` (90 s in the template), or healthy chunks are sent twice. |
 | `archive_visibility_delay_secs` | keeper | `10` | How long a keeper keeps a chunk, and serves its events to replays, after the grapher confirms it written. The grapher records the file in the archive manifest before it confirms, and a replay reads the manifest before it reads the archive, so this only covers a replay already under way when the confirmation arrives. `0` frees the chunk on confirmation. |
-| `retention_cap_mb` | keeper | `4096` | Retained-memory level that triggers a warning; set it above the ~115 s of ingest a healthy keeper holds. `0` turns the warning off. |
+| `retention_cap_mb` | keeper | `4096` | Retained-memory level that triggers a warning; set it above the ~116 s of ingest a healthy keeper holds. `0` turns the warning off. |
 | `shutdown_confirm_timeout_secs` | keeper | `150` | How long a keeper stopped with SIGTERM waits for the grapher to confirm its chunks written. Cover the grapher's `story_chunk_duration_secs` plus `acceptance_window_secs` (90 s in the template): a chunk that has just arrived is written only after both. `0` exits without waiting. |
 
 All five live in the component's `DataStoreInternals` block; see
