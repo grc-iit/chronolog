@@ -120,7 +120,8 @@ deployment is cleaned (`deploy_local.sh -c`, `deploy_cluster.sh -c`).
 
 Every grapher runs the destroy, and each appends a deletion record to its own log. The player drops
 the files a deletion's log recorded before it, without looking them up. A file that is gone before
-the deletion's record arrives is skipped without failing the replay.
+the deletion's record arrives is skipped without failing the replay; a tail call reports it as
+`archive_unreadable` instead (see [Limits of a tail](./chronoplayer.md#limits-of-a-tail)).
 
 The archive directory itself may be a symlink, but no chronicle or story directory below it may be
 one. A destroy that meets such a directory deletes nothing in it, records no deletion and fails;

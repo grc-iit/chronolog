@@ -29,7 +29,7 @@ See [Python Client](./python/overview.md) for setup instructions and the API ref
 
 ### CLI Tool
 
-`client_admin` is a command-line utility for interacting with a running ChronoLog deployment. It supports both interactive and scripted modes, making it useful for ad-hoc administration, quick smoke tests, and automated performance benchmarks.
+`chrono-client-cli` is a command-line utility for interacting with a running ChronoLog deployment. It supports both interactive and scripted modes, making it useful for ad-hoc administration, quick smoke tests, and automated performance benchmarks.
 
 See [CLI Tool](./cli/overview.md) for the full command reference and usage examples.
 
@@ -41,8 +41,8 @@ ChronoLog 3.1 provides two distinct modes for reading events:
 
 | Feature | On-Demand Tail Read (`playback`) | Historical Replay (`ReplayStory`) |
 |---|---|---|
-| **Target Data** | Most recent $N$ events of a story | All events in time range `[start, end)` |
-| **Data Source** | ChronoKeeper in-memory buffers (`KeeperTailStore`) | ChronoPlayer / HDF5 persistent archives |
+| **Target Data** | Most recent $N$ events of a story | Available events in time range `[start, end)` |
+| **Data Source** | ChronoKeeper in-memory buffers (`KeeperTailStore`) | ChronoPlayer memory and the HDF5 archive |
 | **Latency** | **~0.4 ms median, 1–5 ms at p90–p99** | Batch (~1–2 seconds) |
 | **Client Mode** | Writer-only mode supported | Requires Reader mode (`ClientQueryServiceConf`) |
 | **Use Cases** | Live dashboards, real-time alerts, stream tailing | Historical analysis, batch processing, audit logs |

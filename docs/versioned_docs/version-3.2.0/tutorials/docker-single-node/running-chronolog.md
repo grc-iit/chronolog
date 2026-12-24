@@ -35,10 +35,10 @@ If you see a version number, you're good to go!
 First, pull the pre-built ChronoLog image from GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/grc-iit/chronolog:v3.0.0
+docker pull ghcr.io/grc-iit/chronolog:v3.2.0
 ```
 
-This downloads the ChronoLog v3.0.0 image to your local machine, with a pre-installed release build ready to use.
+This downloads the ChronoLog v3.2.0 image to your local machine, with a pre-installed release build ready to use.
 
 ---
 
@@ -47,7 +47,7 @@ This downloads the ChronoLog v3.0.0 image to your local machine, with a pre-inst
 Next, launch the ChronoLog container:
 
 ```bash
-docker run -it --rm --name chronolog-instance ghcr.io/grc-iit/chronolog:v3.0.0
+docker run -it --rm --name chronolog-instance ghcr.io/grc-iit/chronolog:v3.2.0 bash
 ```
 
 This command:
@@ -57,7 +57,7 @@ This command:
 - **Removes** the container (`--rm`) when it stops, so it doesn't persist unnecessarily.
 - **Assigns a name** (`--name chronolog-instance`) for easier reference.
 
-Once executed, you should see a welcome message. At this point, you are **inside** the ChronoLog container. The working directory is automatically set to the ChronoLog installation (`$CHRONOLOG_HOME`).
+The command opens Bash in the ChronoLog installation (`$CHRONOLOG_HOME`). Pass `bash` explicitly because the image's default command attempts a `chown` as the non-root user.
 
 ---
 
@@ -73,7 +73,7 @@ You should see a container named `chronolog-instance`. For example:
 
 ```bash
 CONTAINER ID   IMAGE                                    COMMAND       CREATED          STATUS          PORTS     NAMES
-bfbc93af1d50   ghcr.io/grc-iit/chronolog:v3.0.0        "/bin/bash"   X seconds ago    Up X seconds             chronolog-instance
+bfbc93af1d50   ghcr.io/grc-iit/chronolog:v3.2.0        "/bin/bash"   X seconds ago    Up X seconds             chronolog-instance
 ```
 
 This indicates your ChronoLog container is up and running successfully!
@@ -87,7 +87,7 @@ With the ChronoLog environment set up, it's time to deploy the system. We'll use
 Inside the container, execute the deployment script to start the ChronoLog system:
 
 ```bash
-tools/deploy/deploy_local.sh --start
+tools/deploy/deploy_local.sh --start --work-dir "$CHRONOLOG_HOME"
 ```
 
 No `cd` is needed — the container's working directory is already set to the ChronoLog installation.
@@ -96,8 +96,8 @@ This command will deploy a **basic ChronoLog architecture**, including:
 
 - One **ChronoVisor** (log controller)
 - One **ChronoKeeper** (log store manager)
-- One **ChronoGrapher** (query and indexing service)
-- One **ChronoPlayer** (stream processor)
+- One **ChronoGrapher** (merges and archives chunks)
+- One **ChronoPlayer** (serves replay queries)
 
 ### Step 2: Verify That ChronoLog Components Are Running
 
@@ -123,13 +123,13 @@ If all four processes appear, your ChronoLog deployment is successfully running!
 To stop all ChronoLog services:
 
 ```bash
-tools/deploy/deploy_local.sh --stop
+tools/deploy/deploy_local.sh --stop --work-dir "$CHRONOLOG_HOME"
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-tools/deploy/deploy_local.sh --clean
+tools/deploy/deploy_local.sh --clean --work-dir "$CHRONOLOG_HOME"
 ```
 
 ## Next: Client + Performance test

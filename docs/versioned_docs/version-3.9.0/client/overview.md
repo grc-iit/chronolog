@@ -16,7 +16,7 @@ The Client API section documents every interface available for interacting with 
 | CLI Tool | Shell | Admin tasks, quick tests, and scripted workflows | [CLI Tool](./cli/overview.md) |
 
 :::warning
-All three interfaces use the same C++ client library, so a client of any kind built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers, and a newer client cannot reach 3.4.0 or older servers: the request gets no answer and no error. Build clients and servers from the same version.
+All three interfaces use the same C++ client library, so a client of any kind built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers, and a newer client cannot reach 3.4.0 or older servers: the request gets no server reply. Build clients and servers from the same version.
 :::
 
 ### C++ Client
@@ -45,7 +45,7 @@ ChronoLog provides these modes for reading events:
 
 | Feature | On-Demand Playback (`playback`) | Historical Replay (`ReplayStory`) |
 |---|---|---|
-| **Target Data** | Most recent $N$ events of a story | All events in time range `[start, end)` |
+| **Target Data** | Most recent $N$ events of a story | Available events in time range `[start, end)` |
 | **Data Source** | ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`) | ChronoPlayer: HDF5 archives, plus ChronoKeeper memory for events not yet persisted |
 | **Latency** | **~0.4 ms median, 1–5 ms at p90–p99** | Batch (~1–2 seconds) |
 | **Client Mode** | Writer-only mode supported | Requires Reader mode (`ClientQueryServiceConf`) |

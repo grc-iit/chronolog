@@ -5,12 +5,12 @@ title: "Client Configuration"
 
 # Client Configuration
 
-The ChronoLog client uses a separate JSON configuration file that is independent of the server-side `default_conf.json`. This file is passed to client applications via the `--config` flag and tells the client how to locate and connect to a running ChronoVisor.
+The ChronoLog client uses a separate JSON configuration file that is independent of the server-side `default_conf.json`. The file tells the client how to reach ChronoVisor. The CLI and benchmark accept it via `--config`. For your application, pass the file path to the client configuration loader.
 
 ## Passing the Config File
 
 ```bash
-./my_chronolog_app --config /path/to/default_client_conf.json
+tools/cli/chrono-client-cli --config conf/default-chrono-client-conf.json
 ```
 
 ## File Structure
@@ -93,13 +93,13 @@ Controls client-side logging. Uses the same structure as the server-side monitor
 
 | Field | Default | Description |
 |---|---|---|
-| `type` | `"file"` | Log sink type. Currently only `"file"` is supported. |
+| `type` | `"file"` | Log sink type. Use `"file"` or `"console"`. |
 | `file` | `"chrono-client.log"` | Log file name (written to the working directory). |
-| `level` | `"debug"` | Minimum log level to record: `"debug"`, `"info"`, `"warning"`, `"error"`. |
+| `level` | `"debug"` | Minimum log level to record: `"trace"`, `"debug"`, `"info"`, `"warning"`, `"error"`, `"critical"`, or `"off"`. |
 | `name` | `"ChronoClient"` | Logger name that appears in log entries. |
 | `filesize` | `1048576` | Maximum log file size in bytes (1 MB) before rotation. |
 | `filenum` | `3` | Number of rotated log files to retain. |
-| `flushlevel` | `"warning"` | Minimum level at which log entries are flushed to disk immediately. |
+| `flushlevel` | `"warning"` | Minimum level at which the log sink flushes. |
 
 ## Connecting to a Remote ChronoVisor
 

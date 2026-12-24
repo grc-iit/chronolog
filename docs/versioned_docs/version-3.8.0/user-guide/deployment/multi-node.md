@@ -5,7 +5,7 @@ title: "Multi-Node Deployment"
 
 # Multi-Node (Cluster) Deployment
 
-`deploy_cluster.sh` deploys ChronoLog across multiple nodes using `parallel-ssh` for remote process management. Like `deploy_local.sh`, it operates on an already-installed ChronoLog tree and supports starting, stopping, and cleaning only — no build or install steps. The script is located at `tools/deploy/deploy_cluster.sh` in the repository.
+`deploy_cluster.sh` deploys ChronoLog across multiple nodes using SSH and the Python deployment controller. Like `deploy_local.sh`, it operates on an installed ChronoLog tree. It can start, stop, and clean a deployment, or restart one keeper or the visor. The script is located at `tools/deploy/deploy_cluster.sh` in the repository.
 
 ## Prerequisites
 
@@ -14,11 +14,11 @@ The following tools must be available on `PATH` of the **launch node**:
 | Tool | Purpose |
 |------|---------|
 | `jq` | Parse and generate JSON configuration files |
-| `parallel-ssh` | Launch/stop remote processes in parallel |
+| `parallel-ssh` | Query keeper WAL status and clean remote WAL directories |
 | `ssh` | Remote command execution and hostname resolution |
 | `ldd` | Inspect shared library dependencies |
-| `nohup` | Run processes independent of the shell session |
-| `pkill` | Stop processes by name/path |
+| `python3` | Run the managed deployment controller |
+| `sha256sum` | Derive the install hash used in keeper WAL paths |
 | `readlink` | Resolve symbolic links |
 | `realpath` | Canonicalize file paths |
 | `chrpath` | Adjust RPATH entries in binaries |
@@ -31,7 +31,7 @@ Without a Slurm job ID, the script reads host lists from plain-text files under 
 
 | File | Role |
 |------|------|
-| `hosts_visor` | Node(s) running ChronoVisor — typically one entry |
+| `hosts_visor` | Host running ChronoVisor |
 | `hosts_grapher` | Nodes running ChronoGraphers — one per recording group |
 | `hosts_player` | Nodes running ChronoPlayers — one per recording group |
 | `hosts_keeper` | Nodes running ChronoKeepers — all keeper nodes |
@@ -63,13 +63,13 @@ To start an interactive session first:
 
 ```bash
 salloc -N 8 --time=01:00:00
-# then, from the interactive shell:
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --record-groups 2
+# In the interactive shell, from the installation root:
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start --job-id $SLURM_JOB_ID --record-groups 2
 ```
 
 ## Recording Groups
 
-`--record-groups` controls how many ChronoGrapher + ChronoPlayer pairs are deployed. Each recording group handles a disjoint subset of ChronoKeepers. Increasing the number of recording groups improves write throughput for large deployments.
+`--record-groups` controls how many ChronoGrapher + ChronoPlayer pairs are deployed. Each recording group handles a disjoint subset of ChronoKeepers. Multiple groups let different stories use different sets of keepers and graphers, which can raise write throughput for large deployments.
 
 The value of `--record-groups` must be ≤ the total number of keeper nodes.
 
@@ -115,10 +115,11 @@ Lustre keeps client caches coherent through its lock manager, so this section is
 ## Clock synchronization
 
 Synchronize the clocks of every host that runs a ChronoLog service or a client with NTP or chrony,
-and keep their offsets well under the keepers' `ingest_late_bound_secs` (5 s). A client stamps an
-event with its own clock and the keeper judges the stamp with its clock: if a client is behind a
-keeper by more than the late bound, that keeper refuses all its events as too late, and if it is ahead
-by more than `ingest_early_bound_secs` (30 s), as too early. See
+and keep their offsets well under the keepers' `ingest_late_bound_secs` (5 s in the template).
+The client stamps events using its host clock. In the default `reject` mode, the keeper refuses
+an event whose timestamp is below its admission floor or more than `ingest_early_bound_secs`
+(30 s in the template) ahead of its clock. The floor is at least the keeper's clock minus the
+late bound at admission. Clock skew and delivery delays both affect the check. See
 [ChronoKeeper → Ingest Window](../architecture/chronokeeper.md#ingest-window).
 
 `deploy_cluster.sh --start` checks the clocks over ssh, once on each host in the visor, grapher,
@@ -127,14 +128,14 @@ keeper and player host files, and prints a warning naming the host when:
 - `timedatectl show -p NTPSynchronized --value` does not answer `yes`, or fails;
 - `chronyc tracking` reports a `Leap status` other than `Normal`;
 - `chronyc tracking` reports an offset from NTP above half of `ingest_late_bound_secs`, which it
-  reads from the `chrono_keeper` section of the `-f` conf (5 if absent);
+  reads from the `chrono_keeper` section of the `-f` conf (5 if absent or invalid);
 - neither tool confirms that the clock is synchronized, for example neither is installed, or
   `chronyc` is the only one and cannot reach its daemon;
 - the check on a host does not finish within 20 s, or ssh cannot run it, for example the host does
   not answer.
 
-A tool that is not installed is skipped when the other one confirms synchronization. The check only warns;
-the deployment goes ahead. It does not check client hosts that are in none of those files, and it does
+A tool that is absent is skipped when the other confirms synchronization. The check only warns.
+It does not set host clocks, and ChronoVisor does not synchronize them. It does not check client hosts that are in none of those files, and it does
 not run on `--stop`, `--clean`, `--restart-keeper` or `--restart-visor`. `deploy_local.sh` does not
 check clocks.
 
@@ -250,7 +251,7 @@ Exactly one mode must be specified per invocation:
 | Mode | Description |
 |------|-------------|
 | `--start` | Start all ChronoLog processes across the cluster. Each process writes a status record next to its generated conf (`<conf>.lifecycle.json`); `--start` refuses, with status 27, while a process recorded by an earlier start may still run, and replaces the old records once every recorded process is gone |
-| `--stop` | Stop all ChronoLog processes: keepers first, since each waits for ChronoGrapher to confirm its chunks written, then the players, graphers and the visor. Each gets SIGTERM only, within one budget of the keeper's `shutdown_confirm_timeout_secs` plus 180 s (330 s with the template). A process still running when the budget ends is not killed: the stop exits with status 27 (`CL_ERR_SHUTDOWN_INCOMPLETE`) and leaves the processes and their records in place; run `--stop` again. With the keeper WAL on, it then prints each keeper's WAL state and exits nonzero unless every one is clean (see [Keeper WAL](#keeper-wal)). |
+| `--stop` | The visor quiesces its public requests and the players wait for their queries to finish. The controller then sends only SIGTERM to the keepers (each waits for ChronoGrapher to confirm its chunks were written), then to the players and graphers, then to the visor. All phases share one budget of the keeper's `shutdown_confirm_timeout_secs` plus 180 s (330 s with the template). A process still running when the budget ends is not killed: the stop exits with status 27 (`CL_ERR_SHUTDOWN_INCOMPLETE`) and leaves the processes and their records in place; run `--stop` again. With the keeper WAL on, it then prints each keeper's WAL state and exits nonzero unless every one is clean (see [Keeper WAL](#keeper-wal)). |
 | `--clean` | Remove generated config files, per-group host files and logs, and the archive in the output directory: the files its manifest names, their story directories if empty, then `%manifest`. Other files in the output directory stay. With the keeper WAL on, the WAL directories go first; then, before anything else, it removes the visor's catalog file and its `-wal` and `-shm` files on the visor host. If the visor host does not answer or a file stays, it keeps the archive, the confs and the host files, prints an error and exits non-zero, and `--clean` can be run again. It needs the same `-f` conf that `--start` used, because it reads the catalog path from it. With the keeper WAL on, it refuses, removing nothing, while a keeper's state is `pending`, `missing` or `unreachable`, unless `--force` is given; an `empty` one does not stop it. All processes must be stopped first. |
 | `--restart-keeper <host>` | Relaunch the keeper on `<host>` with the configuration `--start` generated for it, so it reuses its ports and its WAL directory and replays what the WAL holds. Give it the same path and host options `--start` was given (`--work-dir`, `--keeper-bin`, `--conf-file`, the host files or `--job-id`). `--wal` is not needed: the generated conf already has the WAL on. It is for a deployment whose visor and graphers still run, not for one that `--stop` stopped. Refused while the keeper it recorded still runs; exits with status 3 if the new keeper exits during startup, leaving the rest of the deployment running. |
 | `--restart-visor` | Relaunch only ChronoVisor in a running deployment, on the first host listed in the visor hosts file. Use the same work directory, visor binary, configuration and host selection (host file or job ID) as at start. The command returns when the visor is running. Other daemons may still be registering again. See [Leases and visor restart](../architecture/chronovisor.md#leases-and-visor-restart). |
@@ -260,7 +261,7 @@ Exactly one mode must be specified per invocation:
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-w, --work-dir <path>` | Script location `/../` | Root of the installed ChronoLog tree |
-| `-r, --record-groups <n>` | `1` (or count of lines in `hosts_grapher` if it exists) | Number of recording groups |
+| `-r, --record-groups <n>` | `1`, or the number of lines in a nonempty `hosts_grapher` when setting `--work-dir` | Number of recording groups. Put an explicit `--record-groups` after `--work-dir`. |
 | `-j, --job-id <id>` | _(none)_ | Slurm job ID; overrides host files when set |
 | `-m, --monitor-dir <path>` | `<work-dir>/monitor` | Directory for remote process launch logs |
 | `-u, --output-dir <path>` | `<work-dir>/output` | Directory for story file output |
@@ -281,45 +282,45 @@ Exactly one mode must be specified per invocation:
 
 ## Examples
 
-Start with pre-configured host files (default work-dir):
+From the installation root, start with pre-configured host files:
 
 ```bash
-./deploy_cluster.sh --start
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start
 ```
 
 Start using a Slurm job with 2 recording groups:
 
 ```bash
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --record-groups 2
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start --job-id $SLURM_JOB_ID --record-groups 2
 ```
 
 Start from a custom installation with 3 recording groups:
 
 ```bash
-./deploy_cluster.sh --start --work-dir /shared/chronolog --record-groups 3
+tools/deploy/deploy_cluster.sh --work-dir /shared/chronolog --start --record-groups 3
 ```
 
 Stop the deployment using existing host files:
 
 ```bash
-./deploy_cluster.sh --stop
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --stop
 ```
 
 Stop using a Slurm job (re-derives hosts from job):
 
 ```bash
-./deploy_cluster.sh --stop --job-id $SLURM_JOB_ID
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --stop --job-id $SLURM_JOB_ID
 ```
 
 Start with the keeper WAL on, then relaunch one keeper after it crashed:
 
 ```bash
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --wal
-./deploy_cluster.sh --restart-keeper node03 --job-id $SLURM_JOB_ID
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start --job-id $SLURM_JOB_ID --wal
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --restart-keeper node03 --job-id $SLURM_JOB_ID
 ```
 
 Clean up generated files (run after stopping):
 
 ```bash
-./deploy_cluster.sh --clean
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --clean
 ```

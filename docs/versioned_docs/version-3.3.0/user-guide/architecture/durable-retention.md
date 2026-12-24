@@ -60,8 +60,7 @@ it and sends it again, however far other keepers' data has moved the watermark.
 For a replay of `[start, end)`, the player asks each keeper of the story for the events it still
 holds in the range, the watermark it last received, and the oldest event time it holds. The boundary
 `B` is the highest of those watermarks: the archive serves `[start, B)`, the keepers serve
-`[B, end)`. Everything below `B` is on disk, and a keeper never frees a chunk its own watermark does
-not cover, so every event at or above `B` is still in some keeper's memory. If no keeper has received
+`[B, end)`. The split directs the archive read. Unconfirmed keeper events can still fall below `B`. If no keeper has received
 a watermark yet, no keeper has freed anything, and `B` is the oldest event time any keeper holds.
 
 - Events in a chunk the grapher has not yet confirmed written come from the keeper even below `B`,
@@ -110,11 +109,11 @@ Keeper memory grows while the grapher falls behind, since nothing is freed until
 `retention_cap_mb` does not limit that: it logs a warning each time retained memory crosses it, and
 drops nothing. Size keeper memory for the longest grapher outage you want to ride out.
 
-Even with nothing wrong, a keeper holds roughly **125 seconds of ingest**: 25 s until it seals and
+A healthy keeper can hold roughly **126 seconds of ingest** before confirmation and release: 25 s until it seals and
 ships a chunk (`story_chunk_duration_secs` + `acceptance_window_secs`), up to 90 s until the grapher
-writes the window holding it (its own two windows), a report round, and `archive_visibility_delay_secs`.
+writes the window holding it (its own two windows), 1 s for a watermark report, and 10 s for `archive_visibility_delay_secs`.
 The warning should mean the grapher is behind, not that the system is working, so set the cap above
-that: about `3 × 125 s × peak per-keeper MB/s`. The template's `4096` suits a keeper taking around
+that: about `3 × 126 s × peak per-keeper MB/s`. The template's `4096` suits a keeper taking around
 10 MB/s.
 
 A chunk also stays in memory for `archive_visibility_delay_secs` after it is confirmed written, so
@@ -133,7 +132,7 @@ retires.
 | `watermark_report_interval_secs` | grapher | `1` | How often the grapher sends changed watermarks and receipts to the keepers. |
 | `watermark_resend_timeout_secs` | keeper | `300` | How long a keeper waits for a chunk to be confirmed written before sending it again. Keep it well above the grapher's `story_chunk_duration_secs` plus `acceptance_window_secs` (90 s in the template), or healthy chunks are sent twice. |
 | `archive_visibility_delay_secs` | keeper | `10` | How long a keeper keeps a chunk, and serves its events to replays, after the grapher confirms it written. The grapher records the file in the archive manifest before it confirms, and a replay reads the manifest before it reads the archive, so this only covers a replay already under way when the confirmation arrives. `0` frees the chunk on confirmation. |
-| `retention_cap_mb` | keeper | `4096` | Retained-memory level that triggers a warning; set it above the ~125 s of ingest a healthy keeper holds. `0` turns the warning off. |
+| `retention_cap_mb` | keeper | `4096` | Retained-memory level that triggers a warning; set it above the ~126 s of ingest a healthy keeper holds. `0` turns the warning off. |
 | `shutdown_confirm_timeout_secs` | keeper | `150` | How long a keeper stopped with SIGTERM waits for the grapher to confirm its chunks written. Cover the grapher's `story_chunk_duration_secs` plus `acceptance_window_secs` (90 s in the template): a chunk that has just arrived is written only after both. `0` exits without waiting. |
 
 All five live in the component's `DataStoreInternals` block; see

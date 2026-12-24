@@ -93,7 +93,7 @@ int main(int argc, char** argv)
     story_handle->log_event("Event 3");
 
     // ── 8. Wait for persistence ──────────────────────────────────────────────
-    // Background processes in ChronoLog need time to flush and index events
+    // The Grapher needs time to archive Keeper chunks
     // before they become visible to ReplayStory. The required duration depends
     // on system configuration and load.
     //
@@ -142,10 +142,10 @@ int main(int argc, char** argv)
 | **Connect** | Opens a session with ChronoVisor over the configured transport (`ofi+sockets` by default). |
 | **CreateChronicle** | Registers a top-level namespace. Returns `CL_ERR_CHRONICLE_EXISTS` if one already exists with that name, which is safe to ignore if you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story within the chronicle. The returned `StoryHandle*` is used for all subsequent writes. |
-| **log_event** | Appends an event record to the story. The call is non-blocking; events are buffered and flushed in the background. |
+| **log_event** | Appends an event record to the story. The call waits for the Keeper to acknowledge receipt. Archiving happens in the background. |
 | **sleep(120)** | Waits for background persistence to complete before issuing a replay. See the note in the code above. |
-| **ReplayStory** | Fetches all persisted events in the given time range. Requires the client to have been constructed with a `ClientQueryServiceConf` (READER mode). |
-| **ReleaseStory** | Flushes buffered events and releases the story handle. Must be called before `DestroyStory`. |
+| **ReplayStory** | Fetches available archived events in the given time range. Requires the client to have been constructed with a `ClientQueryServiceConf` (READER mode). |
+| **ReleaseStory** | Releases the story handle. Must be called before `DestroyStory`. |
 | **DestroyStory / DestroyChronicle** | Permanently removes the story and chronicle. Both fail with `CL_ERR_ACQUIRED` if the resource is still held by any client. |
 
 ### Expected Console Output

@@ -18,7 +18,7 @@ chrono-client-cli [-c <config_file>] [-u|--usage]
 | `-c`, `--config` | `<config_file>` | Path to a ChronoLog client configuration file |
 | `-u`, `--usage` | — | Print the usage page and exit |
 
-On startup, `chrono-client-cli` connects to the ChronoVisor portal (and, if configured, the ChronoPlayer query service) and enters an interactive REPL on stdin. Each line is parsed as a single command.
+On startup, `chrono-client-cli` connects to the ChronoVisor portal and starts a local query service for ChronoPlayer replies. It reads one command per line from stdin. The optional `chrono_client.ClientQueryService.rpc` config section overrides the local service defaults.
 
 :::warning
 The CLI and the deployment must be the same version. A `chrono-client-cli` from ChronoLog 3.4.0 or older cannot reach 3.5.0 servers, and a 3.5.0 one cannot reach older servers: its connection at startup gets no answer and no error.
@@ -32,24 +32,24 @@ The CLI and the deployment must be the same version. A `chrono-client-cli` from 
 |---|---|---|
 | `-c` | `<chronicle>` | Create a Chronicle with the given name |
 | `-l -c` | — | List all Chronicles visible to this client |
-| `-d -c` | `<chronicle>` | Destroy a Chronicle (and all its Stories) |
+| `-d -c` | `<chronicle>` | Request deletion of a Chronicle and all its Stories |
 
 ### Story Operations
 
 | Command | Arguments | Description |
 |---|---|---|
 | `-a -s` | `<chronicle> <story>` | Acquire (open) a Story in a Chronicle. Creates the Story if it does not exist. |
-| `-q -s` | `<chronicle> <story>` | Release the currently acquired Story |
+| `-q -s` | `<chronicle> <story>` | Release the named Story |
 | `-l -s` | `<chronicle>` | List all Stories in a Chronicle |
-| `-d -s` | `<chronicle> <story>` | Destroy a Story |
+| `-d -s` | `<chronicle> <story>` | Request deletion of a Story |
 
 ### Event Operations
 
 | Command | Arguments | Description |
 |---|---|---|
 | `-w` | `<event>` | Write an Event with the given string payload to the currently acquired Story |
-| `-p` | `<num_events>` | Tail-read: play back the most recent `<num_events>` Events of the currently acquired Story from ChronoKeeper memory and print them to stdout |
-| `-r` | `<chronicle> <story> <start> <end>` | Replay events from `[start, end)` and print them to stdout |
+| `-p` | `<num_events>` | Playback: print the last `<num_events>` Events of the currently acquired Story in ChronoKeeper memory (`StoryHandle::playback`), with no resume position and no completeness claim |
+| `-r` | `<chronicle> <story> <start> <end>` | Replay events from `[start, end)` and print them to stdout on success. Use positive timestamps: a zero, non-numeric or out-of-range timestamp exits the whole CLI without `-disconnect`. |
 
 ### Session
 
@@ -63,8 +63,8 @@ The CLI and the deployment must be the same version. A `chrono-client-cli` from 
 - `-l` is used for both Chronicle and Story listing in the same way.
 - `-w` writes into the most recently acquired Story; `-a -s` must be called first.
 - `-p` reads from the most recently acquired Story, so like `-w` it requires `-a -s` first. This is why it takes only a count, while `-r` takes explicit Chronicle and Story names.
-- `-p` does **not** require READER mode. The tail read talks directly to the Story's assigned ChronoKeepers, so a writer-only configuration (`ClientPortalServiceConf` alone) is sufficient — no `ClientQueryServiceConf` and no ChronoPlayer are involved. See [On-Demand Tail Read](../../user-guide/architecture/on-demand-tail-read.md).
-- `-p` only sees Events whose chunk has sealed (`chunk_duration + acceptance_window`, ~25–30 s with the shipped defaults). Enable the keeper's `live_tail_read` knob to also read the open, unsealed chunk.
+- Playback talks directly to the Story's assigned ChronoKeepers. The underlying `StoryHandle::playback` API also works for library clients in writer-only mode. See [On-Demand Playback](../../user-guide/architecture/on-demand-tail-read.md).
+- By default, `-p` sees Events in sealed chunks. With the shipped keeper settings, a chunk becomes eligible to seal 25 s after its time range starts (10 s range plus 15 s grace). Enable the keeper's `live_tail_read` to also read events from open chunks.
 - Requesting more Events than the Story holds is **not** an error: `-p 100` against a Story with 8 retained Events returns all 8 and reports a complete result.
-- If Events are evicted from the keeper tail between the tail read's two internal phases, the CLI prints the Events it did retrieve and appends a note naming `CL_ERR_PARTIAL_RESULT`, rather than discarding a usable answer. See [Error Codes](../cpp/error-codes.md).
-- `-r` requires the CLI to be running in WRITER + READER mode (a `ClientQueryServiceConf` is set in the config file).
+- On `CL_ERR_PARTIAL_RESULT`, the CLI prints the Events it retrieved and appends a note with the status. Playback can report this status if all payload requests answer but selected Events leave keeper memory between phases. See [Error Codes](../cpp/error-codes.md).
+- Before `-r`, acquire the named Story with `-a -s`. If ChronoPlayer returns `CL_ERR_PARTIAL_RESULT`, the CLI prints the status and omits the events from that reply.

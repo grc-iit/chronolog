@@ -9,7 +9,7 @@ title: "ChronoPlayer"
 
 ChronoLog provides two complementary event consumption mechanisms:
 - **On-Demand Tail Read (`StoryHandle::playback`)**: Directly queries the in-memory `KeeperTailStore` on ChronoKeeper compute nodes for the most recent $N$ events with millisecond-scale latency (~0.4 ms median, 1–5 ms at p90–p99), bypassing ChronoPlayer and HDF5 storage entirely. See [On-Demand Tail Read](./on-demand-tail-read.md).
-- **Historical Story Replay (`Client::ReplayStory`)**: Queries **ChronoPlayer** for historical events across an arbitrary time range `[start, end)`, serving responses from both active in-memory chunks and persistent HDF5 archives.
+- **Historical Story Replay (`Client::ReplayStory`)** queries ChronoPlayer for a time range `[start, end)`. It reads recent events from the player's in-memory store and older events from the HDF5 archive.
 
 <svg viewBox="0 0 720 710" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="710" rx="10" fill="#1e2330"/>
@@ -190,7 +190,7 @@ ChronoLog provides two complementary event consumption mechanisms:
   {/* Playback/Replay Response Transfer Agent 1 */}
   <rect x="18" y="432" width="280" height="36" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="34" cy="450" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="42" y="454" fill="#c3e04d" fontSize="9" fontWeight="600">Playback/Replay Response Transfer Agent for Story 1</text>
+  <text x="42" y="454" fill="#c3e04d" fontSize="9" fontWeight="600">Playback/Replay Response Transfer Agent for Receiver 1</text>
 
   {/* Arrow from Playback/Replay Service to Transfer Agent 1 */}
   <line x1="128" y1="412" x2="128" y2="430" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
@@ -199,7 +199,7 @@ ChronoLog provides two complementary event consumption mechanisms:
   {/* Playback/Replay Response Transfer Agent 2 */}
   <rect x="18" y="484" width="280" height="36" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="34" cy="502" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="42" y="506" fill="#c3e04d" fontSize="9" fontWeight="600">Playback/Replay Response Transfer Agent for Story 2</text>
+  <text x="42" y="506" fill="#c3e04d" fontSize="9" fontWeight="600">Playback/Replay Response Transfer Agent for Receiver 2</text>
 
   {/* Arrow from Transfer Agent 1 to Transfer Agent 2 */}
   <line x1="128" y1="468" x2="128" y2="482" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
@@ -220,9 +220,9 @@ ChronoLog provides two complementary event consumption mechanisms:
   <text x="424" y="396" fill="#c3e04d" fontSize="10" fontWeight="600">Archive Reading Agent</text>
   <text x="424" y="410" fill="#9ca3b0" fontSize="7">{"Reads from HDF5 Archives"}</text>
 
-  {/* Arrow from Archive Reading Agent up to Player Data Store */}
-  <line x1="535" y1="372" x2="535" y2="342" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="535,336 531,342 539,342" fill="#c3e04d" fillOpacity="0.6"/>
+  {/* Archive reads feed the query response agent */}
+  <line x1="400" y1="414" x2="304" y2="448" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
+  <polygon points="298,450 303,444 306,451" fill="#c3e04d" fillOpacity="0.6"/>
 
   {/* Arrow from Persistent Storage up to Archive Reading Agent */}
   <line x1="535" y1="472" x2="535" y2="428" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
@@ -241,7 +241,7 @@ ChronoLog provides two complementary event consumption mechanisms:
   <rect x="646" y="492" width="14" height="10" rx="1" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
 
   {/* Bottom annotation */}
-  <text x="535" y="530" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">Complete StoryChunks are retrieved from the HDF5 archive</text>
+  <text x="535" y="530" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">Stored StoryChunks are retrieved from the HDF5 archive</text>
   </g>
 </svg>
 
@@ -251,6 +251,6 @@ ChronoLog provides two complementary event consumption mechanisms:
 | **Player Data Store Admin Service**         | Listens to Start/Stop Story recording notifications from ChronoVisor. These notifications trigger instantiation or dismantling of the appropriate active StoryPipelines based on client data access requests.                                                                                                                 |
 | **Player Recording Service**                | The RPC service that receives partial StoryChunks from ChronoKeeper processes — the same partial story chunks sent to ChronoGrapher to be merged and committed to the Persistent Storage layer.                                                                                                                               |
 | **Player Data Store**                       | Maintains the most recent segment of StoryPipeline for every active story, applying the same chunk merging logic as ChronoGrapher. This allows ChronoPlayer to have the most recent story events sorted, merged, and available for playback/replay requests before they are available in the slower Persistent Storage layer. |
-| **Playback/Replay Service**                 | Listens to Story playback/replay queries from client applications and serves responses. Returns all sorted events for a specific story within the requested time range. The most recent events may come from the active Player Data Store; the majority of requests are satisfied from the Persistent Storage layer.          |
-| **Playback/Replay Response Transfer Agent** | The RPC client responsible for bulk transfer of the range query response event series back to the requesting client application. Instantiated by the Playback Service for each client query, using the client's response-receiving service credentials provided in the query request.                                         |
-| **Archive Reading Agent**                   | Reads Chronicle and Story data persisted in HDF5 Archives, extracts the subset of events relevant to the requested range query as StoryChunks for use by the Playback Service.                                                                                                                                                |
+| **Playback/Replay Service**                 | Listens to Story playback/replay queries from client applications and serves responses. Returns all sorted events for a specific story within the requested time range. The most recent events may come from the active Player Data Store; the older portion is read from HDF5 archives.          |
+| **Playback/Replay Response Transfer Agent** | The RPC client responsible for bulk transfer of the range query response event series back to the requesting client application. The Playback Service reuses an agent for queries that share a response-receiving endpoint.                                         |
+| **Archive Reading Agent**                   | Reads the requested range from the HDF5 archive and hands the chunks to the query's response transfer agent.                                                                                                                                                |

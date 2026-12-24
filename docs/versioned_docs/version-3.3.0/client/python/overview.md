@@ -38,10 +38,10 @@ The `Client` class supports two modes depending on which constructor is used:
 
 | Mode | Constructor | Capabilities |
 |------|-------------|-------------|
-| **WRITER_MODE** | `Client(ClientPortalServiceConf)` | Event logging only |
+| **WRITER_MODE** | `Client(ClientPortalServiceConf)` | Event logging and in-memory playback |
 | **WRITER + READER MODE** | `Client(ClientPortalServiceConf, ClientQueryServiceConf)` | Event logging and story replay |
 
-Use the single-argument constructor when you only need to produce events. Pass both a portal and a query service configuration to also enable `ReplayStory`.
+Use the single-argument constructor when you need to produce events or play back events directly from keepers. Pass both a portal and a query service configuration to also enable `ReplayStory`.
 
 ### Connection Lifecycle
 

@@ -20,7 +20,7 @@ The same file can be shared across all server processes: each executable only re
 
 The server configuration is organized into two groups of top-level keys:
 
-- **Shared blocks** — `clock`, `authentication`. Their semantics are identical for every ChronoLog process.
+- **Shared blocks** — `clock`, `authentication`. The loader parses these settings. ChronoLog uses neither the configured clock nor the authentication module at runtime.
 - **Per-component sections** — `chrono_visor`, `chrono_keeper`, `chrono_grapher`, `chrono_player`. Each process reads only its own section.
 
 ```json
@@ -44,7 +44,7 @@ Starting with ChronoLog v2.6.0 the configuration system is split into a lightwei
 
 `chrono_common/include/ConfigurationManager.h` parses the JSON file once and exposes:
 
-- `ClockConf CLOCK_CONF` — clock-source settings parsed from `clock`.
+- `ClockConf CLOCK_CONF` — values parsed from `clock`.
 - `AuthConf AUTH_CONF` — authentication settings parsed from `authentication`.
 - `json_object* VISOR_JSON_CONF`, `KEEPER_JSON_CONF`, `GRAPHER_JSON_CONF`, `PLAYER_JSON_CONF` — unparsed JSON subtrees for each component.
 
@@ -52,7 +52,7 @@ The loader does **not** know the fields of any component. It simply hands the re
 
 ```cpp
 chronolog::ConfigurationManager confManager(conf_file_path);
-// confManager.CLOCK_CONF and confManager.AUTH_CONF are ready to use.
+// confManager.CLOCK_CONF and confManager.AUTH_CONF hold the parsed values.
 // confManager.VISOR_JSON_CONF / KEEPER_JSON_CONF / ... hold the raw JSON
 // subtree for each component — only the process that needs it will parse it.
 ```

@@ -5,7 +5,7 @@ title: "Error Codes"
 
 # Python Client Error Codes
 
-All `Client` methods return a plain `int` status code. A return value of `0` means success — any negative value indicates an error. The Python binding returns the same integer values as the underlying C++ `ClientErrorCode` enum.
+`Client` methods return an integer status directly or as the first element of a tuple. Status `0` means success. A negative status indicates an error, and a partial read can still return records. The Python binding returns the same integer values as the underlying C++ `ClientErrorCode` enum.
 
 ## Error Code Table
 
@@ -15,23 +15,23 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_UNKNOWN` | -1 | Generic/unexpected error |
 | `CL_ERR_INVALID_ARG` | -2 | Invalid argument or parameter |
 | `CL_ERR_NOT_EXIST` | -3 | Chronicle or Story does not exist |
-| `CL_ERR_ACQUIRED` | -4 | Resource is acquired and cannot be destroyed |
+| `CL_ERR_ACQUIRED` | -4 | A resource is acquired. For destroy, another client holds it |
 | `CL_ERR_NOT_ACQUIRED` | -5 | Resource is not acquired and cannot be released |
 | `CL_ERR_CHRONICLE_EXISTS` | -6 | Chronicle with that name already exists |
 | `CL_ERR_NO_KEEPERS` | -7 | No ChronoKeeper nodes available |
 | `CL_ERR_NO_CONNECTION` | -8 | No connection to ChronoVisor |
-| `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized |
+| `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized. The `authentication` configuration is parsed but does not enforce access control |
 | `CL_ERR_NO_PLAYERS` | -10 | No ChronoPlayer nodes available |
-| `CL_ERR_NOT_READER_MODE` | -11 | Client is in WRITER_MODE; read operations unavailable |
+| `CL_ERR_NOT_READER_MODE` | -11 | Replay requires reader mode. In-memory playback works in writer mode |
 | `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay query or tail-read RPC timed out |
 | `CL_ERR_PROTOCOL_VERSION_MISMATCH` | -13 | Client and server disagree on the wire-protocol version |
-| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for a tail read, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
+| `CL_ERR_PARTIAL_RESULT` | -18 | The result is short. For playback, every payload RPC answered, but selected events left keeper memory between phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
 | `CL_ERR_DURABILITY_UNAVAILABLE` | -19 | Durable write: the keeper has no WAL, its WAL failed, it is shutting down, or it lacks the durable RPC. Nothing was stored |
 | `CL_ERR_DURABILITY_FULL` | -20 | Durable write: the keeper's WAL file system is below its reserve, or the keeper holds more unconfirmed data than `durable_cap_mb`. Nothing was stored |
 | `CL_ERR_DURABILITY_UNKNOWN` | -21 | Durable write: the event may be stored. `event_time` holds its timestamp |
 
 :::note Reserved range
-Codes `-14` through `-17` are intentionally unassigned. They are reserved for the ingest acceptance-window and collision-policy work developing in parallel, so that branch and this one never assign the same number to different meanings.
+Codes `-14` through `-17` are unassigned.
 :::
 
 ## Durability error codes
@@ -84,7 +84,7 @@ if ret != 0:
 else:
     print("Connected successfully")
 
-ret = client.CreateChronicle("MyChronicle", {}, 1)
+ret = client.CreateChronicle("MyChronicle")
 if ret == 0 or ret == -6:   # success or already exists — both are acceptable
     print("Chronicle ready")
 else:

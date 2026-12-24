@@ -33,13 +33,13 @@ Each service in `default_conf.json` contains an `rpc` sub-block:
 
 ## Protocol Options
 
-The transport is set via `protocol_conf`. The three supported values correspond to the `ChronoLogRPCImplementation` enum:
+The transport is set via `protocol_conf`. ChronoLog passes this string to Thallium. The shipped configuration uses `ofi+sockets`.
 
-| `protocol_conf` value | Enum constant | Use case |
-|---|---|---|
-| `"ofi+sockets"` | `CHRONOLOG_THALLIUM_SOCKETS` (0) | TCP sockets via libfabric. Works everywhere, no special hardware required. Recommended for development and single-node testing. |
-| `"ofi+verbs"` | `CHRONOLOG_THALLIUM_TCP` (1) | InfiniBand Verbs via libfabric. Requires InfiniBand hardware. Use on HPC clusters with IB interconnects. |
-| `"ofi+roce"` | `CHRONOLOG_THALLIUM_ROCE` (2) | RDMA over Converged Ethernet. Requires RoCE-capable NICs. Use for high-performance Ethernet deployments. |
+| `protocol_conf` value | Use case |
+|---|---|
+| `"ofi+sockets"` | TCP sockets via libfabric. Works everywhere, no special hardware required. Recommended for development and single-node testing. |
+| `"ofi+verbs"` | InfiniBand Verbs via libfabric. Requires InfiniBand hardware. Use on HPC clusters with IB interconnects. |
+| `"ofi+roce"` | RDMA over Converged Ethernet. Requires RoCE-capable NICs. Use for high-performance Ethernet deployments. |
 
 :::note
 All components in a deployment must use the same `protocol_conf`. Mixing transports is not supported.
@@ -55,12 +55,11 @@ The table below lists the default ports for every service across all ChronoLog c
 | **ChronoVisor** | `VisorKeeperRegistryService` | 8888 | 88 | ChronoKeeper, ChronoGrapher, ChronoPlayer |
 | **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoClient (event logging & tail reads) |
 | **ChronoKeeper** | `KeeperDataStoreAdminService` | 7777 | 77 | ChronoVisor (admin) |
-| **ChronoKeeper** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoGrapher |
 | **ChronoGrapher** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoKeeper |
 | **ChronoGrapher** | `DataStoreAdminService` | 4444 | 44 | ChronoVisor (admin) |
 | **ChronoPlayer** | `PlayerStoreAdminService` | 2222 | 22 | ChronoVisor (admin) |
-| **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (queries) |
-| **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper (sealed chunks) |
+| **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (replay queries) |
+| **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper with `dual_endpoint_rdma_extractor` |
 | **ChronoClient** | `VisorClientPortalService` | 5555 | 55 | → ChronoVisor |
 | **ChronoClient** | `ClientQueryService` | 5557 | 57 | ← ChronoPlayer (responses) |
 
@@ -86,7 +85,7 @@ On `node01` (`chrono_visor` block):
 }
 ```
 
-On `node02` (`chrono_keeper` and `chrono_grapher` blocks), the `VisorKeeperRegistryService` entry points **to** the visor:
+On `node02`, use `VisorKeeperRegistryService` in `chrono_keeper` and `VisorRegistryService` in `chrono_grapher` to point to the visor. The keeper block is shown here:
 ```json
 "VisorKeeperRegistryService": {
   "rpc": { "service_ip": "10.0.0.1", "service_base_port": 8888, ... }

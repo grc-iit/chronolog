@@ -29,6 +29,6 @@ See [Python Client](./python/overview.md) for setup instructions and the API ref
 
 ### CLI Tool
 
-`client_admin` is a command-line utility for interacting with a running ChronoLog deployment. It supports both interactive and scripted modes, making it useful for ad-hoc administration, quick smoke tests, and automated performance benchmarks.
+`chrono-client-cli` is an interactive command-line utility for ad-hoc administration and smoke tests. Use `chrono-bench` for scripted performance workloads.
 
 See [CLI Tool](./cli/overview.md) for the full command reference and usage examples.

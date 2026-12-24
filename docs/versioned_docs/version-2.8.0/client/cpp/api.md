@@ -20,7 +20,7 @@ Client::Client(ClientPortalServiceConf const &portalConf, ClientQueryServiceConf
 ```
 
 - The first constructor creates a write-only client connected to the ChronoVisor portal service.
-- The second constructor additionally connects to the ChronoPlayer query service, enabling `ReplayStory`. Calling `ReplayStory` on a write-only client returns `CL_ERR_NOT_READER_MODE`.
+- The second constructor configures the local query service to receive replay responses from ChronoPlayer. Calling `ReplayStory` on a write-only client returns `CL_ERR_NOT_READER_MODE`.
 
 ### Connection
 
@@ -47,8 +47,8 @@ int Client::CreateChronicle(std::string const &chronicle_name,
 ```
 
 - Create a new chronicle named `chronicle_name`.
-- `attrs` sets chronicle properties (e.g. tiering policy); pass an empty map for defaults.
-- `flags` enables or disables optional creation flags.
+- The server accepts and logs `attrs`. The Chronicle is created with its default attributes.
+- Pass a flags argument. This release defines no creation flags.
 - Returns `CL_SUCCESS` on success, `CL_ERR_CHRONICLE_EXISTS` if a chronicle with that name already exists, or another error code on failure.
 
 ```cpp
@@ -103,7 +103,7 @@ int Client::ReleaseStory(std::string const &chronicle_name,
                           std::string const &story_name)
 ```
 
-- Release the story handle obtained from `AcquireStory`. Buffered events are flushed.
+- Release the story handle obtained from `AcquireStory`.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_ACQUIRED` if the story was not acquired by this client.
 
 ```cpp
@@ -132,7 +132,8 @@ int Client::ReplayStory(std::string const &chronicle_name,
                          std::vector<Event> &event_series)
 ```
 
-- Retrieve all events in the story whose timestamps fall within `[start, end]`.
+- Retrieve available archived events in the acquired Story over `[start, end)`. Keep the Story acquired until replay finishes.
+- Once the Player acknowledges the request, the client waits for the event response. If it has received no response by the query deadline, it returns `CL_ERR_QUERY_TIMED_OUT`. Start a new replay only after the previous one returns.
 - Events are appended to `event_series` in chronological order.
 - Returns `CL_SUCCESS` on success, `CL_ERR_NOT_READER_MODE` if the client was constructed without a `ClientQueryServiceConf`, `CL_ERR_QUERY_TIMED_OUT` if the query did not complete in time, or another error code on failure.
 
@@ -147,7 +148,7 @@ uint64_t StoryHandle::log_event(std::string const &event_record)
 ```
 
 - Append a new event with the log record `event_record`.
-- Returns the `uint64_t` timestamp assigned to the event by the client library.
+- Returns the `uint64_t` timestamp assigned to the event by the client library when the Keeper acknowledges it. Returns zero on failure.
 
 ---
 

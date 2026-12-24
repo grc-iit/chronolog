@@ -45,8 +45,8 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
   <rect x="190" y="96" width="230" height="56" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="206" cy="113" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="214" y="117" fill="#c3e04d" fontSize="10" fontWeight="600">Keeper Durable Writer</text>
-  <text x="202" y="131" fill="#9ca3b0" fontSize="6.5">Appends the event to the WAL, answers CL_SUCCESS</text>
-  <text x="202" y="142" fill="#9ca3b0" fontSize="6.5">after the sync, then passes it to the queue</text>
+  <text x="202" y="131" fill="#9ca3b0" fontSize="6.5">Appends the event to the WAL; after the sync,</text>
+  <text x="202" y="142" fill="#9ca3b0" fontSize="6.5">passes it to the queue, then answers CL_SUCCESS</text>
 
   {/* Durable Writer -> Keeper WAL */}
   <line x1="190" y1="124" x2="177" y2="124" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
@@ -223,6 +223,7 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
   <rect x="190" y="406" width="500" height="34" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="206" cy="423" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="214" y="427" fill="#c3e04d" fontSize="10" fontWeight="600">StoryChunk Extraction Queue</text>
+  <text x="380" y="427" fill="#9ca3b0" fontSize="6.5">Sealed chunks; the Chunk Retention Store keeps each until ChronoGrapher confirms</text>
 
   {/* Arrows to extractors */}
   <line x1="350" y1="440" x2="300" y2="462" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
@@ -258,7 +259,7 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
 | **Keeper Recording Service**    | Listens to incoming streams of log events from client applications (`record_event` for accepted writes, `record_event_durable` for durable ones), serves on-demand tail reads directly from keeper memory via `tail_get_sequences` and `tail_get_events`, and serves ChronoPlayer's replay range fetches (`story_range_fetch`). |
 | **Keeper Durable Writer (`KeeperDurableWriter`)** | Answers `record_event_durable`. It checks that the story id matches the chronicle and story names, refuses the write with `CL_ERR_DURABILITY_FULL` above `durable_cap_mb` of chunks ChronoGrapher has not confirmed, appends the event to the WAL, and answers `CL_SUCCESS` only after the WAL's sync; then it passes the event to the Ingestion Queue. A retry of an event the WAL already holds gets the first attempt's answer. See [Keeper WAL](./keeper-wal.md). |
 | **Keeper WAL (`KeeperWal`)** | The write-ahead log, used only when `WAL.enabled` is set. It writes every durable event queued while the previous `fdatasync` ran as one group to pre-zeroed segments on a local drive, and answers the whole group after the sync. The retention store tells it when a chunk is confirmed, and a segment is deleted once none of its events are pending. At startup the keeper recovers the WAL and replays its events into sealed chunks before it takes requests. See [Keeper WAL](./keeper-wal.md). |
-| **Keeper Chunk Retention Store (`KeeperChunkRetentionStore`)** | Owns every sealed StoryChunk until ChronoGrapher confirms it is written to HDF5, and indexes the most recent sealed events per story to serve `playback(N)` from memory with no payload copy. See [Durable Chunk Retention](./durable-retention.md). |
+| **Keeper Chunk Retention Store (`KeeperChunkRetentionStore`)** | Owns every sealed StoryChunk until ChronoGrapher confirms it is written to HDF5, and indexes the most recent sealed events per story to serve `playback(N)` from memory: the index points at the retained events and the reply copies the selected payloads. See [Durable Chunk Retention](./durable-retention.md). |
 | **Ingestion Queue**             | A collection of IngestionHandles for actively recorded stories the ChronoKeeper is expecting events for. Receives log events from the Keeper Recording Service and attributes them to the appropriate Story Ingestion Handles. Also recovers late orphaned events for retired stories before archival.                                                                                                                                            |
 | **StoryChunk Extraction Queue** | A mutex-protected deque of StoryChunk pointers, serving as the communication boundary between the Chunk Retention Store and the ExtractionModule. |
 | **ExtractionModule**            | A configurable pipeline of extractors that consumes retired StoryChunks from the extraction queue and forwards each chunk through every extractor in the chain. The module owns a fixed-size pool of extraction-stream threads (`extraction_stream_count`) that drain the queue in parallel. Available extractor types: **`csv_extractor`** writes chunks to a local POSIX directory; **`single_endpoint_rdma_extractor`** drains chunks to a single RDMA endpoint (typically a ChronoGrapher); **`dual_endpoint_rdma_extractor`** fans chunks out to two RDMA endpoints simultaneously (typically a ChronoGrapher and a ChronoPlayer). The chain is assembled from JSON at startup — see [Server Configuration → ExtractionModule](../configuration/server-configuration.md#extractionmodule). |
@@ -274,5 +275,5 @@ In ChronoLog 3.1+, ChronoKeeper directly serves tail-read queries from client ap
 1. **`tail_get_sequences(story_id, n)`**: Returns up to $n$ newest `EventSequence` keys for a story held in keeper memory.
 2. **`tail_get_events(story_id, seqs)`**: Returns the full `LogEvent` payloads for the specific sequences requested by the client after client-side global merging.
 
-For full architectural details on zero-copy indexing, capacity bounds, and live unsealed reads, see [On-Demand Tail Read Architecture](./on-demand-tail-read.md). How sealed chunks are kept until they are persisted is described in [Durable Chunk Retention](./durable-retention.md).
+For full architectural details on the in-memory index, capacity bounds, and live unsealed reads, see [On-Demand Tail Read Architecture](./on-demand-tail-read.md). How sealed chunks are kept until they are persisted is described in [Durable Chunk Retention](./durable-retention.md).
 

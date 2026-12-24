@@ -23,7 +23,7 @@ See [Code Style](./code-style.md) for the complete style guide.
 
 ### CI/CD
 
-GitHub Actions powers ChronoLog's continuous integration and deployment pipeline. This page explains the workflows that run on each push and pull request, what they check, and how to troubleshoot common failures.
+GitHub Actions powers ChronoLog's continuous integration and deployment pipeline. This page explains the workflows and their triggers, what they check, and how to troubleshoot common failures.
 
 See [CI/CD](./ci-cd.md) for workflow details and troubleshooting tips.
 

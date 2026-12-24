@@ -15,8 +15,7 @@ The following tools must be available on `PATH`:
 |------|---------|
 | `jq` | Parse and generate JSON configuration files |
 | `ldd` | Inspect shared library dependencies |
-| `nohup` | Run processes independent of the shell session |
-| `pkill` | Stop processes by name/path |
+| `python3` | Run the managed deployment controller |
 | `readlink` | Resolve symbolic links |
 | `realpath` | Canonicalize file paths |
 | `chrpath` | Adjust RPATH entries in binaries |
@@ -34,7 +33,7 @@ The script operates on a ChronoLog installation tree with the following structur
 └── output/       # Story file output (created automatically)
 ```
 
-If `--work-dir` is not specified, the script first looks relative to its own location, then falls back to `$HOME/chronolog-install/chronolog`.
+If `--work-dir` is absent, the script looks one directory above the script directory and falls back to `$HOME/chronolog-install/chronolog` if it finds no `bin/` there. For the installed script under `tools/deploy/`, pass the installation root explicitly to select a different install.
 
 ## Configuration Files
 
@@ -54,7 +53,7 @@ Exactly one mode must be specified per invocation:
 | Mode | Description |
 |------|-------------|
 | `--start` | Start all ChronoLog processes. Each process writes a status record next to its generated conf (`<conf>.lifecycle.json`); `--start` refuses, with status 27, while a process recorded by an earlier start may still run, and replaces the old records once every recorded process is gone |
-| `--stop` | Stop all ChronoLog processes: keepers first, then the players, graphers and the visor, each with SIGTERM only, within one budget of the keeper's `shutdown_confirm_timeout_secs` plus 180 s (330 s with the template). A process still running when the budget ends is not killed: the stop exits with status 27 (`CL_ERR_SHUTDOWN_INCOMPLETE`) and leaves the processes and their records in place; run `--stop` again. With the keeper WAL on, it then reads each keeper's `exit-summary` and reports durable events still pending in a WAL |
+| `--stop` | The visor quiesces its public requests and the players wait for their queries to finish. The controller then sends only SIGTERM to the keepers, then to the players and graphers, then to the visor. All phases share one budget of the keeper's `shutdown_confirm_timeout_secs` plus 180 s (330 s with the template). A process still running when the budget ends is not killed: the stop exits with status 27 (`CL_ERR_SHUTDOWN_INCOMPLETE`) and leaves the processes and their records in place; run `--stop` again. With the keeper WAL on, it then reads each keeper's `exit-summary` and reports durable events still pending in a WAL |
 | `--clean` | Remove generated config files and logs, and the archive in the output directory: the files its manifest names, their story directories if empty, then `%manifest`. Other files in the output directory stay. It also removes the visor's catalog (`<work-dir>/visor/catalog.sqlite` and its `-wal` and `-shm` files), so the next start has no chronicles or stories; without `--clean` a restart keeps them. Requires all processes to be stopped first. A keeper WAL directory is removed only when its `exit-summary` shows no pending events; one with pending events or no summary is reported and nothing is removed, unless `--force` is given |
 | `--restart-keeper <n>` | Start keeper `n` again with the configuration `--start` generated for it, so it reuses the same ports and WAL directory. Refused while the keeper it recorded still runs. Exits with status 3 if the new keeper exits during startup (a WAL it cannot recover, for one), leaving the rest of the deployment running |
 | `--restart-visor` | Relaunch only ChronoVisor in a running deployment, using its generated configuration and existing catalog. Pass the same work directory and `-f` path used at start. The command returns when the visor is running. Other daemons may still be registering again. See [Leases and visor restart](../architecture/chronovisor.md#leases-and-visor-restart). |
@@ -79,56 +78,56 @@ Exactly one mode must be specified per invocation:
 
 ## Process Startup Order
 
-When `--start` is invoked, processes are launched in the following order, with 2-second delays between groups:
+When `--start` is invoked, the deployment controller starts processes in this order:
 
 1. **ChronoVisor** — the central coordinator
-2. **ChronoGraphers** — one per recording group (after 2 s)
-3. **ChronoPlayers** — one per recording group (after 2 s)
-4. **ChronoKeepers** — distributed evenly across recording groups (after 2 s)
+2. **ChronoGraphers** — one per recording group
+3. **ChronoPlayers** — one per recording group
+4. **ChronoKeepers** — distributed evenly across recording groups
 
-All processes are launched with `nohup` and their output is written to `<monitor-dir>/`.
+The Python deployment controller launches each process in its own session. Launch output goes to `<monitor-dir>/`.
 
 ## Examples
 
-Start with default settings (auto-detects installation):
+From the installation root, start with default settings:
 
 ```bash
-./deploy_local.sh --start
+tools/deploy/deploy_local.sh --start --work-dir "$PWD"
 ```
 
 Start with 5 keepers and 2 recording groups:
 
 ```bash
-./deploy_local.sh --start --keepers 5 --record-groups 2
+tools/deploy/deploy_local.sh --start --work-dir "$PWD" --keepers 5 --record-groups 2
 ```
 
 Start from a custom installation directory:
 
 ```bash
-./deploy_local.sh --start --work-dir /path/to/install
+tools/deploy/deploy_local.sh --start --work-dir /path/to/install
 ```
 
 Stop the deployment:
 
 ```bash
-./deploy_local.sh --stop
+tools/deploy/deploy_local.sh --work-dir "$PWD" --stop
 ```
 
 Clean up generated files (run after stopping):
 
 ```bash
-./deploy_local.sh --clean
+tools/deploy/deploy_local.sh --work-dir "$PWD" --clean
 ```
 
 Start with the keeper WAL on, so durable writes are accepted, and restart keeper 1 after it stops or crashes:
 
 ```bash
-./deploy_local.sh --start --wal
-./deploy_local.sh --restart-keeper 1
+tools/deploy/deploy_local.sh --start --work-dir "$PWD" --wal
+tools/deploy/deploy_local.sh --work-dir "$PWD" --restart-keeper 1
 ```
 
 Restart only ChronoVisor in the running deployment.
 
 ```bash
-./deploy_local.sh --restart-visor
+tools/deploy/deploy_local.sh --work-dir "$PWD" --restart-visor
 ```

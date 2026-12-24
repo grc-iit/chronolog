@@ -20,7 +20,7 @@ The same file can be shared across all server processes: each executable only re
 
 The server configuration is organized into two groups of top-level keys:
 
-- **Shared blocks** — `clock`, `authentication`. Their semantics are identical for every ChronoLog process.
+- **Shared blocks** — `clock`, `authentication`. The server loader parses these blocks. The loader validates them (a block that is not an object, or a field of the wrong type, exits with `CL_ERR_INVALID_CONF`), and the settings have no other runtime effect.
 - **Per-component sections** — `chrono_visor`, `chrono_keeper`, `chrono_grapher`, `chrono_player`. Each process reads only its own section.
 
 ```json
@@ -44,7 +44,7 @@ The configuration system is split into a lightweight loader and a set of per-com
 
 `src/chrono-common/include/ConfigurationManager.h` parses the JSON file once and exposes:
 
-- `ClockConf CLOCK_CONF` — clock-source settings parsed from `clock`.
+- `ClockConf CLOCK_CONF` — values parsed from `clock`.
 - `AuthConf AUTH_CONF` — authentication settings parsed from `authentication`.
 - `json_object* VISOR_JSON_CONF`, `KEEPER_JSON_CONF`, `GRAPHER_JSON_CONF`, `PLAYER_JSON_CONF` — unparsed JSON subtrees for each component.
 
@@ -52,7 +52,7 @@ The loader does **not** know the fields of any component. It simply hands the re
 
 ```cpp
 chronolog::ConfigurationManager confManager(conf_file_path);
-// confManager.CLOCK_CONF and confManager.AUTH_CONF are ready to use.
+// confManager.CLOCK_CONF and confManager.AUTH_CONF hold the parsed values.
 // confManager.VISOR_JSON_CONF / KEEPER_JSON_CONF / ... hold the raw JSON
 // subtree for each component — only the process that needs it will parse it.
 ```
@@ -82,11 +82,11 @@ if (visorConf.parseJsonConf(confManager.VISOR_JSON_CONF) != chronolog::CL_SUCCES
 
 ### Shared Configuration Blocks
 
-Configuration fragments that appear in more than one component are defined once in `src/chrono-common/include/ConfigurationBlocks.h` and composed into each per-component class:
+Configuration fragments that appear in more than one component are defined once in `src/chrono-common/include/ConfigurationBlocks.h` and used by the loader or the component classes:
 
 | Block                 | Purpose                                                                |
 | --------------------- | ---------------------------------------------------------------------- |
-| `ClockConf`           | Clock source and drift calibration parameters (`clock` block).         |
+| `ClockConf`           | Parsed clock values (`clock` block).         |
 | `AuthConf`            | Authentication type and module path (`authentication` block).          |
 | `RPCProviderConf`     | One Thallium endpoint: protocol, IP, port, provider id (`rpc` block).  |
 | `LogConf`             | Per-process log sink configuration (`Monitoring.monitor` block).       |
@@ -96,7 +96,7 @@ Configuration fragments that appear in more than one component are defined once 
 
 ### Why the Split Matters
 
-- **Independent evolution.** A change to Keeper-specific fields no longer forces a rebuild of ChronoVisor, ChronoGrapher, and ChronoPlayer.
+- **Independent evolution.** Keeper-specific fields live in the keeper configuration class.
 - **Smaller blast radius.** Each process parses and validates only the section it cares about; an unknown field inside `chrono_keeper` cannot affect ChronoVisor start-up.
 
 This split was introduced in [PR #564](https://github.com/grc-iit/ChronoLog/pull/564). A process reads its configuration once, at startup; changing the file takes effect when the process is restarted.

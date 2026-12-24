@@ -9,7 +9,7 @@ ChronoLog uses **GitHub Actions** with two workflows that must pass before a pul
 
 ## Clang Format Check
 
-**File:** `.github/workflows/clang-format-check.yml`
+**File:** `.github/workflows/check-format.yml`
 
 | | |
 |---|---|

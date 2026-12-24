@@ -7,11 +7,11 @@ title: "How to Run a Performance Test"
 
 ## Introduction
 
-Welcome to the second tutorial for ChronoLog! In this tutorial, we will run a performance test on the system using the **Scripted Client Admin** tool. By the end of this guide, you'll be able to execute a scripted test and analyze the system's performance metrics.
+Welcome to the second tutorial for ChronoLog! In this tutorial, we will run a performance test on the system using **`chrono-bench`**, the benchmark client installed under `tools/benchmark/`. By the end of this guide, you'll be able to execute a scripted test and analyze the system's performance metrics.
 
 ### Prerequisites
 
-Before starting, ensure that you have completed **Tutorial 1** (First Steps with ChronoLog), where we set up the system and ran the first test. This tutorial assumes that your ChronoLog system is already running.
+Before starting, ensure that you have completed **Tutorial 1** (First Steps with ChronoLog), where we set up the system and used the interactive CLI. This tutorial assumes that your ChronoLog system is already running.
 
 ---
 
@@ -29,38 +29,38 @@ If this command does not show all four ChronoLog services, it means ChronoLog is
 
 ## Step 2: Prepare the Payload file (Optional)
 
-We will use **Scripted Client Admin** to run a performance test. To do this, create a payload file (e.g., `payload.txt`) containing a set of messages to be sent during the test.
+We will use **`chrono-bench`** to run a performance test. To do this, create a payload file (e.g., `payload.txt`) containing syslog-style event lines beginning with a timestamp in `Mon DD HH:MM:SS` format.
 
 Example:
 
 ```
-event 1
-event 2
-event 3
-event 4
-event 5
-event 6
-event 7
-event 8
-event 9
-event 10
+Nov  5 14:36:49 node app: event 1
+Nov  5 14:36:50 node app: event 2
+Nov  5 14:36:51 node app: event 3
+Nov  5 14:36:52 node app: event 4
+Nov  5 14:36:53 node app: event 5
+Nov  5 14:36:54 node app: event 6
+Nov  5 14:36:55 node app: event 7
+Nov  5 14:36:56 node app: event 8
+Nov  5 14:36:57 node app: event 9
+Nov  5 14:36:58 node app: event 10
 ```
 
 ---
 
 ## Step 3: Run the Performance Test
 
-Execute the following command to start the performance test:
+Execute the following command from the `tools/benchmark` directory of the installation (`/home/$USER/chronolog-install/chronolog/tools/benchmark` by default) to start the performance test:
 
 ```bash
-./chrono-client_admin -f payload.txt -c /home/$USER/chronolog-install/chronolog/conf/default-chrono-client-conf.json --perf
+./chrono-bench -f payload.txt -c /home/$USER/chronolog-install/chronolog/conf/default-chrono-client-conf.json --perf
 ```
 
 ### Breakdown of the Command
 
-- `-f payload.txt`: Specifies the payload file containing all event payloads, one event per line.
+- `-f payload.txt`: Specifies the payload file containing all event payloads, one timestamped event per line. Omit `-f` to use generated payloads.
 - `-c /home/$USER/chronolog-install/chronolog/conf/default-chrono-client-conf.json`: Points to the system's configuration file for clients.
-- `--perf`: Enables performance testing mode.
+- `--perf`: Reports performance metrics after the test completes.
 
 ---
 
@@ -70,30 +70,43 @@ Once you run the test, the result will display several sections, including syste
 
 ### Parameters
 
-After executing the command, you will see the system's operational status:
+After executing the command, you will see the parameters of the run:
 
 ```bash
-Config file specified: /home/$USER/chronolog-install/chronolog/conf/default-chrono-conf.json
-Interactive mode: off
-Chronicle count: 1
-Story count: 1
-Event input file specified: scripted.sh
-Barrier: false
-Shared story: false
-[ConfigurationManager] Loading configuration from file: /home/$USER/chronolog-install/chronolog/conf/default-chrono-conf.json
+Config file specified: /home/$USER/chronolog-install/chronolog/conf/default-chrono-client-conf.json
+Number of processes: 1
+Chronicle count (#chronicles per proc): 1
+Story count (#stories per proc): 1
+Event payload file specified (event payloads in lines): payload.txt
+Barrier (hold on next ChronoLog API call until completion of the previous one): false
+Shared story (all procs access the same story): false
+[PerformanceTest] Configuration file loaded successfully from '/home/$USER/chronolog-install/chronolog/conf/default-chrono-client-conf.json'.
 ```
 
 ### Configuration Details
 
-The system will then output its configuration settings:
+The tool will then output the client configuration it loaded:
 
 ```bash
-******** Start of configuration output ********
-CLOCK_CONF: CLOCKSOURCE_TYPE: CPP_STYLE, DRIFT_CAL_SLEEP_SEC: 10, DRIFT_CAL_SLEEP_NSEC: 0
-AUTH_CONF: AUTH_TYPE: RBAC, MODULE_PATH: /path/to/auth_module
-...
-CLIENT_CONF: [VISOR_CLIENT_PORTAL_SERVICE_CONF: [RPC_CONF: [PROTO_CONF: ofi+sockets, IP: 127.0.0.1, BASE_PORT: 5555, SERVICE_PROVIDER_ID: 55, PORTS: ]], CLIENT_LOG_CONF:[TYPE: file, FILE: chrono_client.log, LEVEL: DEBUG, NAME: ChronoClient, LOGFILESIZE: 1048576, LOGFILENUM: 3, FLUSH LEVEL: WARN]]
-******** End of configuration output ********
+===== ChronoLog Client Configuration =====
+[PORTAL_CONF]
+  protocol: ofi+sockets
+  IP: 127.0.0.1
+  port: 5555
+  provider ID: 55
+[QUERY_CONF]
+  protocol: ofi+sockets
+  IP: 127.0.0.1
+  port: 5557
+  provider ID: 57
+[LOG_CONF]
+  type: file
+  file: chrono-client.log
+  level: debug
+  name: ChronoClient
+  filesize: 1048576
+  filenum: 3
+  flushlevel: warning
 ```
 
 ### Performance Results
@@ -101,9 +114,9 @@ CLIENT_CONF: [VISOR_CLIENT_PORTAL_SERVICE_CONF: [RPC_CONF: [PROTO_CONF: ofi+sock
 Finally, the system will display the performance test results:
 
 ```bash
-======================================
-======== Performance results: ========
-======================================
+==================================================================
+=================      Performance results:      =================
+==================================================================
 Total payload written: 1638400000 bytes
 Connect throughput: 844.619 connections/s
 CreateChronicle throughput: 4093.63 creations/s
@@ -121,7 +134,7 @@ These values provide insight into how efficiently ChronoLog is handling operatio
 
 ## Conclusion
 
-Congratulations! You have successfully run a performance test on ChronoLog using the **Scripted Client Admin** tool. This process allows you to measure system throughput and analyze performance under different conditions.
+Congratulations! You have successfully run a performance test on ChronoLog using **`chrono-bench`**. This process allows you to measure system throughput and analyze performance under different conditions.
 
 If you encountered any issues, double-check that the system is running and verify your script file. For additional support, refer to the [First Steps with ChronoLog](./first-steps) tutorial or reach out to the ChronoLog community.
 

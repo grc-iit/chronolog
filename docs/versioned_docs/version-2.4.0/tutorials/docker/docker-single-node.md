@@ -87,7 +87,7 @@ With the ChronoLog environment set up, it's time to deploy the system. We'll use
 Inside the container, navigate to the deployment scripts directory:
 
 ```bash
-cd /home/grc-iit/chronolog_repo/deploy
+cd /home/grc-iit/chronolog-repo/tools/deploy/ChronoLog
 ```
 
 ### Step 2: Run the Deployment Script
@@ -95,15 +95,15 @@ cd /home/grc-iit/chronolog_repo/deploy
 Execute the deployment script to start the ChronoLog system:
 
 ```bash
-./local_single_user_deploy.sh -d -w /home/grc-iit/chronolog_install/Release
+./local_single_user_deploy.sh -d -w /home/grc-iit/chronolog-install/chronolog
 ```
 
 This command will deploy a **basic ChronoLog architecture**, including:
 
 - One **ChronoVisor** (log controller)
 - One **ChronoKeeper** (log store manager)
-- One **ChronoGrapher** (query and indexing service)
-- One **ChronoPlayer** (stream processor)
+- One **ChronoGrapher** (merges chunks and writes the archive)
+- One **ChronoPlayer** (serves replay from the archive)
 
 ### Step 3: Verify That ChronoLog Components Are Running
 
@@ -116,10 +116,10 @@ pgrep -la chrono
 You should see an active process for each ChronoLog component:
 
 ```bash
-/home/grc-iit/chronolog_install/Release/bin/chronovisor_server --config /home/grc-iit/chronolog_install/Release/conf/visor_conf.json
-/home/grc-iit/chronolog_install/Release/bin/chrono_grapher --config /home/grc-iit/chronolog_install/Release/conf/grapher_conf_1.json
-/home/grc-iit/chronolog_install/Release/bin/chrono_player --config /home/grc-iit/chronolog_install/Release/conf/player_conf_1.json
-/home/grc-iit/chronolog_install/Release/bin/chrono_keeper --config /home/grc-iit/chronolog_install/Release/conf/keeper_conf_1.json
+/home/grc-iit/chronolog-install/chronolog/bin/chronovisor_server --config /home/grc-iit/chronolog-install/chronolog/conf/visor_conf.json
+/home/grc-iit/chronolog-install/chronolog/bin/chrono_grapher --config /home/grc-iit/chronolog-install/chronolog/conf/grapher_conf_1.json
+/home/grc-iit/chronolog-install/chronolog/bin/chrono_player --config /home/grc-iit/chronolog-install/chronolog/conf/player_conf_1.json
+/home/grc-iit/chronolog-install/chronolog/bin/chrono_keeper --config /home/grc-iit/chronolog-install/chronolog/conf/keeper_conf_1.json
 ```
 
 If all four processes appear, your ChronoLog deployment is successfully running!
@@ -133,10 +133,10 @@ With the ChronoLog environment set up and all components deployed, it's time to 
 Run the following command to start the **client admin** with multiple MPI processes:
 
 ```bash
-LD_LIBRARY_PATH=~/chronolog_install/Release/lib \
-/home/grc-iit/chronolog_repo/.spack-env/view/bin/mpiexec -n 4 \
-~/chronolog_install/Release/bin/client_admin \
---config ~/chronolog_install/Release/conf/default_conf.json \
+LD_LIBRARY_PATH=~/chronolog-install/chronolog/lib \
+/home/grc-iit/chronolog-repo/.spack-env/view/bin/mpiexec -n 4 \
+~/chronolog-install/chronolog/bin/client_admin \
+--config ~/chronolog-install/chronolog/conf/client_conf.json \
 -h 2 -t 2 -a 100 -s 100 -b 100 -n 100 -p
 ```
 

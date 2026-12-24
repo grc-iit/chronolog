@@ -21,16 +21,16 @@ It can be used for both local and distributed deployments.
 ChronoKVS can be initialized using either the default configuration or a user-provided configuration file, depending on the deployment scenario.
 
 ```cpp
-chronokvs::ChronoKVS();
+auto kvs = chronokvs::ChronoKVS::Create();
 ```
 
-Default constructor. Intended for local deployments using the default configuration. No configuration file is required unless custom settings are needed.
+The factory uses the default configuration for local deployments. It returns a connected instance or `nullptr`. No configuration file is required unless custom settings are needed.
 
 ```cpp
-chronokvs::ChronoKVS(const std::string& config_path);
+auto kvs = chronokvs::ChronoKVS::Create(config_path);
 ```
 
-Constructor that loads configuration from a file. Required for distributed deployments and optional for local deployments when customizing connection or deployment parameters.
+This factory loads configuration from a file. Required for distributed deployments and optional for local deployments when customizing connection or deployment parameters.
 
 ### API
 
@@ -69,3 +69,5 @@ std::optional<EventData> get_latest(const std::string& key);
 ```
 
 Retrieves the latest (most recent) event for the given key. Returns `std::nullopt` if no events exist for that key.
+
+`flush()` releases all cached story handles. Call it before reading recently written data.

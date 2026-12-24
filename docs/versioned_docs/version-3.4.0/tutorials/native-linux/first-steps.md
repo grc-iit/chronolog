@@ -50,7 +50,7 @@ Once these are installed, you're ready to move on to setting up ChronoLog!
 First, let's grab the ChronoLog repository. Open your terminal on the desired folder and run:
 
 ```bash
-git clone https://github.com/grc-iit/ChronoLog.git
+git clone --branch v3.4.0 https://github.com/grc-iit/ChronoLog.git
 ```
 
 This will download the project to your local machine. Now you've got all the code you need!
@@ -111,7 +111,7 @@ This sets up ChronoLog in a local directory so you can use it.
 You're almost there! To deploy ChronoLog, simply run:
 
 ```bash
-./local_single_user_deploy.sh -d -w /home/$USER/chronolog-install/chronolog/
+./local_single_user_deploy.sh -d -w $HOME/chronolog-install/chronolog/
 ```
 
 ChronoLog is now deployed and ready for action.
@@ -130,16 +130,16 @@ If you see 4 processes like the ones listed on the command, congratulations! Chr
 
 ---
 
-## Running the Interactive Client Admin
+## Running the ChronoLog CLI
 
-Now that you've got ChronoLog installed and deployed, it's time to explore its capabilities with the **Interactive Client Admin**. This tool lets you interact with the ChronoLog system in real time, and it's perfect for getting hands-on experience.
+Now that you've got ChronoLog installed and deployed, it's time to explore its capabilities with the **ChronoLog CLI**. This tool lets you interact with the ChronoLog system in real time, and it's perfect for getting hands-on experience.
 
-### Step 8: Launch the Interactive Client Admin
+### Step 8: Launch the ChronoLog CLI
 
-Let's fire up the interactive client! Open your terminal, navigate to the `/bin` directory on the location where ChronoLog is installed (`/home/$USER/chronolog-install/chronolog/bin` by default), and run:
+From the ChronoLog installation directory (`$HOME/chronolog-install/chronolog` by default), start the CLI:
 
 ```bash
-./chrono-client_admin -i ../conf/default-chrono-client-conf.json
+tools/cli/chrono-client-cli -c conf/default-chrono-client-conf.json
 ```
 
 This will launch the interactive interface, where you can manage **Chronicles**, **Stories**, and **Events** directly.
@@ -175,22 +175,22 @@ This creates a Story named `my_story` in the Chronicle `my_chronicle` and acquir
 Events are the data payloads stored in a Story. To write an event, type:
 
 ```bash
--w "This is my first event in ChronoLog!"
+-w This is my first event in ChronoLog!
 ```
 
-Replace the text inside the quotation marks with your own message. Each event you write is logged in real time.
+The CLI joins the words after `-w` with single spaces to form the payload. Quotation marks become part of the payload. Check the CLI response to see whether the write succeeded.
 
 ---
 
 ### Step 12: Release the Story
 
-Once you've finished working with a Story, release it. Story needs to be released for peaceful and safe close. To do so:
+Once you've finished working with a Story, release it. Release drops your hold on the story:
 
 ```bash
 -q -s my_chronicle my_story
 ```
 
-This frees up resources while keeping the data intact.
+The last release starts the process of stopping the story on its recording group. Released story data remains available when you acquire it again.
 
 ---
 

@@ -5,7 +5,7 @@ title: "Multi-Node Deployment"
 
 # Multi-Node (Cluster) Deployment
 
-`deploy_cluster.sh` deploys ChronoLog across multiple nodes using `parallel-ssh` for remote process management. Like `deploy_local.sh`, it operates on an already-installed ChronoLog tree and supports starting, stopping, and cleaning only — no build or install steps. The script is located at `tools/deploy/deploy_cluster.sh` in the repository.
+`deploy_cluster.sh` deploys ChronoLog across multiple nodes using `parallel-ssh` for remote process management. Like `deploy_local.sh`, it operates on an already-installed ChronoLog tree and supports starting, stopping, restarting a keeper and cleaning — no build or install steps. The script is located at `tools/deploy/deploy_cluster.sh` in the repository.
 
 ## Prerequisites
 
@@ -64,7 +64,7 @@ To start an interactive session first:
 ```bash
 salloc -N 8 --time=01:00:00
 # then, from the interactive shell:
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --record-groups 2
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start --job-id $SLURM_JOB_ID --record-groups 2
 ```
 
 ## Recording Groups
@@ -220,7 +220,7 @@ Exactly one mode must be specified per invocation:
 | Mode | Description |
 |------|-------------|
 | `--start` | Start all ChronoLog processes across the cluster |
-| `--stop` | Stop all ChronoLog processes gracefully. Keepers stop first and get 4 minutes, since each waits for ChronoGrapher to confirm its chunks written; other processes are force-killed after 5 minutes. With the keeper WAL on, it then prints each keeper's WAL state and exits nonzero unless every one is clean (see [Keeper WAL](#keeper-wal)). |
+| `--stop` | Send SIGTERM to players and keepers concurrently, then to graphers, then the visor. The grace period is 240 seconds for keepers and 300 seconds for each other role. The script checks every 10 seconds and uses SIGKILL if a process remains after its grace period. With the keeper WAL on, it then prints each keeper's WAL state and exits nonzero unless every one is clean (see [Keeper WAL](#keeper-wal)). |
 | `--clean` | Remove generated config files, per-group host files and logs, and the archive in the output directory: the files its manifest names, their story directories if empty, then `%manifest`. Other files in the output directory stay. With the keeper WAL on, it also removes the keeper WAL directories, and refuses, removing nothing, while a keeper's state is `pending`, `missing` or `unreachable`, unless `--force` is given; an `empty` one does not stop it. All processes must be stopped first. |
 | `--restart-keeper <host>` | Relaunch the keeper on `<host>` with the configuration `--start` generated for it, so it reuses its ports and its WAL directory and replays what the WAL holds. Give it the same path and host options `--start` was given (`--work-dir`, `--keeper-bin`, `--conf-file`, the host files or `--job-id`). `--wal` is not needed: the generated conf already has the WAL on. It is for a deployment whose visor and graphers still run, not for one that `--stop` stopped. |
 
@@ -249,45 +249,45 @@ Exactly one mode must be specified per invocation:
 
 ## Examples
 
-Start with pre-configured host files (default work-dir):
+From the installation root, start with pre-configured host files:
 
 ```bash
-./deploy_cluster.sh --start
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start
 ```
 
 Start using a Slurm job with 2 recording groups:
 
 ```bash
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --record-groups 2
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start --job-id $SLURM_JOB_ID --record-groups 2
 ```
 
 Start from a custom installation with 3 recording groups:
 
 ```bash
-./deploy_cluster.sh --start --work-dir /shared/chronolog --record-groups 3
+tools/deploy/deploy_cluster.sh --work-dir /shared/chronolog --start --record-groups 3
 ```
 
 Stop the deployment using existing host files:
 
 ```bash
-./deploy_cluster.sh --stop
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --stop
 ```
 
 Stop using a Slurm job (re-derives hosts from job):
 
 ```bash
-./deploy_cluster.sh --stop --job-id $SLURM_JOB_ID
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --stop --job-id $SLURM_JOB_ID
 ```
 
 Start with the keeper WAL on, then relaunch one keeper after it crashed:
 
 ```bash
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --wal
-./deploy_cluster.sh --restart-keeper node03 --job-id $SLURM_JOB_ID
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --start --job-id $SLURM_JOB_ID --wal
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --restart-keeper node03 --job-id $SLURM_JOB_ID
 ```
 
 Clean up generated files (run after stopping):
 
 ```bash
-./deploy_cluster.sh --clean
+tools/deploy/deploy_cluster.sh --work-dir "$PWD" --clean
 ```

@@ -5,18 +5,18 @@ title: "Overview"
 
 # CLI Tool Overview
 
-`client_admin` is the command-line tool for interacting with a running ChronoLog deployment. It lets you create and destroy Chronicles, acquire and release Stories, write Events, and run scripted workloads — all without writing application code.
+`chrono-client-cli` is the interactive tool for a running ChronoLog deployment. It lets you create and destroy Chronicles, acquire and release Stories, write Events, and replay archived Events.
 
 ## Invocation Modes
 
-`client_admin` supports two modes of operation:
+The installation includes an interactive CLI and a separate benchmark tool.
 
-### Interactive Mode (`-i`)
+### Interactive Mode
 
 Launches a REPL-style session where you enter commands one at a time and see results immediately.
 
 ```bash
-client_admin -i
+tools/cli/chrono-client-cli --config conf/default-chrono-client-conf.json
 ```
 
 Use interactive mode for:
@@ -24,15 +24,15 @@ Use interactive mode for:
 - Debugging Chronicle/Story state
 - Running ad-hoc operations during development
 
-### Scripted Mode (`-f`)
+### Scripted Workloads
 
-Reads commands from a script file and executes them non-interactively.
+`chrono-bench` runs workloads with generated or file-based event payloads.
 
 ```bash
-client_admin -f scripted_workload.sh
+tools/benchmark/chrono-bench --config conf/default-chrono-client-conf.json -n 1000
 ```
 
-Use scripted mode for:
+Use the benchmark for:
 - Automation and CI/CD pipelines
 - Synthetic workload generation
 - Repeatable performance testing
@@ -41,7 +41,7 @@ Use scripted mode for:
 
 - **Chronicles** — create and destroy named Chronicle containers
 - **Stories** — acquire (open), release, and destroy Stories within a Chronicle
-- **Events** — write string-payload Events into an acquired Story
+- **Events** — write string-payload Events into an acquired Story and replay archived Events
 - **Performance metrics** — collect timing data with `--perf`
 - **Collaborative access** — test shared Story scenarios with `--shared_story`
 

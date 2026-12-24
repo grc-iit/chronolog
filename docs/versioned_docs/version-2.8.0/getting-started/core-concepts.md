@@ -102,7 +102,7 @@ A typical ChronoLog session follows these steps:
 3. **Acquire a Story** within the Chronicle
 4. **Log Events** to the Story
 5. **Replay** the Story to read back Events in time order
-6. **Release** the Story when done writing
+6. **Release** the Story when done writing and reading
 7. **Disconnect** from the cluster
 
 ```text title="Pseudocode"
@@ -127,4 +127,4 @@ client.disconnect()
 - [**Quick Start**](quick-start.md) — install ChronoLog and run your first deployment
 - [**System Overview**](../user-guide/architecture/system-overview.md) — understand the full architecture
 - [**Data Model**](../user-guide/data-model/overview.md) — learn about event ordering and storage
-- [**First Steps Tutorial**](../tutorials/native-linux/first-steps.md) — a hands-on walkthrough of recording and replaying events
+- [**First Steps Tutorial**](../tutorials/native-linux/first-steps.md) — a hands-on walkthrough of creating a chronicle and story and recording events

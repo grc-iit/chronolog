@@ -10,7 +10,7 @@ title: "Getting Started"
 To get started with ChronoLog, the first step involves cloning the repository to your system. To do so:
 
 ```bash
-git clone https://github.com/grc-iit/ChronoLog.git
+git clone --branch ChronoLog_2.4.0 https://github.com/grc-iit/ChronoLog.git
 ```
 
 ## 1.2 Prerequisites
@@ -34,7 +34,6 @@ A Spack environment needs to be created and activated using the following comman
 
 ```bash
 cd ChronoLog
-git switch develop
 spack env activate -p .
 ```
 
@@ -69,13 +68,11 @@ Ensure (by using `spack env status`) all building steps are performed within the
 For building ChronoLog the following commands must be executed.
 
 ```bash
-# Build the environment
-cd ChronoLog
-git switch develop
+# From the ChronoLog source directory with Spack activated
 mkdir build && cd build
 
 # Build the project
-cmake ..
+cmake -DCMAKE_BUILD_TYPE=Release ..
 make all
 ```
 
@@ -83,6 +80,6 @@ make all
 
 Building ChronoLog generates the following executables:
 
-- **Servers:** `chronovisor_server` for ChronoVisor, `chrono_keeper` for ChronoKeeper and `chrono_grapher` for ChronoGrapher
+- **Servers:** `chronovisor_server` for ChronoVisor, `chrono_keeper` for ChronoKeeper, `chrono_grapher` for ChronoGrapher, and `chrono_player` for ChronoPlayer
 - **Client Test Cases:** Located in `test/integration/Client/`.
-- **Admin Tool:** `client_admin` in `Client/ChronoAdmin` serves as a workload generator.
+- **Admin Tool:** `client_admin` from `tools/cli` serves as a workload generator.

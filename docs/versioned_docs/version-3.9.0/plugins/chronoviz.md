@@ -5,7 +5,7 @@ title: "ChronoViz"
 
 # ChronoViz
 
-ChronoViz is a native **Grafana data source plugin** that enables visualization and analysis of log events stored in ChronoLog. It lets you browse chronicles and stories, query events over arbitrary time ranges, and render the results in any Grafana panel — all without writing custom scripts or export pipelines.
+ChronoViz is a native **Grafana data source plugin** that enables visualization and analysis of log events stored in ChronoLog. It lets you query the events of a chronicle and story you name over arbitrary time ranges, and render the results in any Grafana panel — all without writing custom scripts or export pipelines.
 
 ## Architecture
 
@@ -119,10 +119,7 @@ Each returned event includes:
 
 ### Template Variables
 
-Grafana template variables allow dynamic, dashboard-wide filtering:
-
-- **List chronicles** — set the query to `chronicles` or `*`.
-- **List stories for a chronicle** — set the query to `stories(<chronicle_name>)`.
+The data source's variable query accepts `chronicles` or `*` (list chronicles) and `stories(<chronicle_name>)` (list the stories of a chronicle). They call the backend endpoints `/search`, `/chronicles` and `/stories/<chronicle>`, which the backend does not implement, so a variable query returns no values today. Type the chronicle and story names in the query editor.
 
 ## API Reference
 

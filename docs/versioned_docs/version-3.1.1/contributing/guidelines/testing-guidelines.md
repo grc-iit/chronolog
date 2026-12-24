@@ -5,7 +5,7 @@ title: "Testing Guidelines"
 
 # Testing Guidelines
 
-Every new feature and bug fix should include tests. ChronoLog uses **Google Test (GTest)** for unit tests and custom executables for integration and system-level tests, all registered through **CTest**.
+Every new feature and bug fix should include tests. ChronoLog uses **Google Test (GTest)** for unit tests and custom executables for integration and end-to-end tests, all registered through **CTest**.
 
 ## Test Categories
 
@@ -15,7 +15,7 @@ Every new feature and bug fix should include tests. ChronoLog uses **Google Test
 | Integration | `tests/integration/` | Test interactions between two or more components |
 | Communication | `tests/communication/` | Validate RPC (Thallium) and MPI communication layers |
 | Overhead | `tests/overhead/` | Benchmark clock synchronization and lock contention |
-| System | `test/system/` | End-to-end Python scripts for fidelity and workload simulation |
+| End-to-end | `tests/end-to-end/` | Data-integrity, destructive-API and tail-read tests against a running deployment |
 
 ## Writing Unit Tests
 
@@ -28,8 +28,8 @@ Place test files alongside the component they test:
 ```
 tests/unit/
 ├── chrono-common/
-│   ├── story_chunk_test.cpp
-│   └── chrono_common_extraction_chain_test.cpp
+│   ├── chrono_common_story_chunk_test.cpp
+│   └── chrono_common_extraction_chain_config_test.cpp
 ├── chrono-player/
 │   └── chrono_player_hdf5_archive_reader_test.cpp
 └── ...
@@ -62,13 +62,13 @@ add_test(NAME Integration_KeeperGrapher_StoryAcquisition COMMAND keeper_grapher_
 
 # Tests that need running ChronoLog services:
 add_test(NAME Integration_Client_RecordEvents COMMAND client_record_test)
-set_tests_properties(Integration_Client_RecordEvents PROPERTIES LABELS "MANUAL")
+set_tests_properties(Integration_Client_RecordEvents PROPERTIES MANUAL TRUE)
 ```
 
-Manual tests are excluded from the default `ctest` run and must be invoked explicitly:
+CTest has no `MANUAL` property and ignores it, so a plain `ctest` still runs these tests, and they fail without a deployment. Run them by name when a deployment is up, and leave them out with `ctest -E` otherwise:
 
 ```bash
-ctest -L MANUAL
+ctest -R Integration_Client_
 ```
 
 ## Test Expectations for PRs
@@ -83,7 +83,7 @@ ctest -L MANUAL
 ## Disabled and Manual Tests
 
 - **`DISABLED_` prefix** (GTest) — use when a test is temporarily broken and you need to land other work. File an issue to track re-enabling it.
-- **`MANUAL` label** (CTest) — use for tests that require a running ChronoLog deployment. These run in CI during the deployment jobs but are skipped in local `ctest` runs.
+- **`MANUAL` property** (CTest) — use for tests that require a running ChronoLog deployment. CTest ignores the property, so a plain `ctest` runs these tests too; they pass only when a deployment is up. The Local Pipeline runs CTest against its deployment.
 
 ## Further Reading
 

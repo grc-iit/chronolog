@@ -45,7 +45,7 @@ if return_tuple[0] == 0:
     story_handle.log_event("py_event_4")
     print("\nLogged 4 events to 'my_story'")
 
-# Release the story (flushes buffered events)
+# Release the story
 return_code = client.ReleaseStory("py_chronicle", "my_story")
 print("\nclient.ReleaseStory() returned:", return_code)
 
@@ -61,8 +61,8 @@ print("\nclient.Disconnect() returned:", return_code)
 | **Connect** | Opens a session with ChronoVisor over the configured transport. |
 | **CreateChronicle** | Registers a top-level namespace. Returns `-6` (`CL_ERR_CHRONICLE_EXISTS`) if one already exists with that name, which is safe to ignore when you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story. Returns a `tuple` — check `[0]` for the return code and use `[1]` as the `StoryHandle`. |
-| **log_event** | Appends an event record. The call is non-blocking; events are buffered and flushed in the background. |
-| **ReleaseStory** | Flushes buffered events and releases the story handle. |
+| **log_event** | Appends an event record. The call waits for the Keeper to acknowledge receipt. Archiving happens in the background. |
+| **ReleaseStory** | Releases the story handle. |
 
 ---
 
@@ -94,7 +94,7 @@ print("\nclient.AcquireStory() returned:", return_tuple)
 # Create an EventList to hold the replayed events
 event_series = py_chronolog_client.EventList()
 
-# Replay events within a time range [start, end] (uint64_t nanosecond timestamps)
+# Replay events within a time range [start, end) (uint64_t nanosecond timestamps)
 start_time = 1750968060000000000
 end_time   = 1750968200000000000
 return_code = client.ReplayStory("py_chronicle", "my_story", start_time, end_time, event_series)
@@ -119,15 +119,15 @@ print("\nclient.Disconnect() returned:", return_code)
 
 | Step | What it does |
 |------|-------------|
-| **`ClientQueryServiceConf`** | Required for reader mode. Points to the ChronoPlayer query service (default port `5557`). |
+| **`ClientQueryServiceConf`** | Required for reader mode. Configures the local service that receives replay responses (template port `5557`). |
 | **`Client(client_conf, query_conf)`** | Passing both configs enables WRITER + READER mode and unlocks `ReplayStory`. |
 | **`EventList()`** | An empty container that `ReplayStory` populates. Supports `len()` and iteration. |
-| **`ReplayStory`** | Fetches all persisted events whose timestamps fall in `[start, end]`. Returns `-11` if the client is not in READER mode. |
+| **`ReplayStory`** | Fetches available archived events whose timestamps fall in `[start, end)`. Returns `-11` if the client is not in READER mode. |
 | **`event.time()`** | The `uint64_t` timestamp assigned when the event was logged. |
 | **`event.log_record()`** | The string payload that was passed to `log_event`. |
 
 :::note
-Events logged by `log_event` are buffered and flushed to storage asynchronously. Allow sufficient time between writing and replaying for the background flush to complete. Future versions may provide an explicit sync mechanism.
+The Keeper acknowledges each write before archiving. Allow time for the Grapher to write the archive before replay. Future versions may provide an explicit sync mechanism.
 :::
 
 ### Expected Console Output

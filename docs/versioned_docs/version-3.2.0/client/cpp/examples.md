@@ -86,18 +86,14 @@ int main(int argc, char** argv)
     std::cout << "[ClientExample] AcquireStory: " << chronolog::to_string_client(acquire_ret) << "\n";
 
     // ── 7. Log events ────────────────────────────────────────────────────────
-    // log_event returns the uint64_t timestamp assigned to the event.
+    // log_event returns the event's uint64_t timestamp on success, or 0 on failure.
     story_handle->log_event("Event 1");
     story_handle->log_event("Event 2");
     story_handle->log_event("Event 3");
 
-    // ── 8. Wait for persistence ──────────────────────────────────────────────
-    // Background processes in ChronoLog need time to flush and index events
-    // before they become visible to ReplayStory. The required duration depends
-    // on system configuration and load.
-    //
-    // NOTE: This is a temporary workaround. Future versions may provide an
-    // explicit flush/sync mechanism that eliminates this fixed delay.
+    // ── 8. Wait for replay visibility ────────────────────────────────────────
+    // Give the keeper time to seal the events before replaying them.
+    // The required delay depends on system configuration and load.
     sleep(120);
 
     // ── 9. Replay events ─────────────────────────────────────────────────────
@@ -141,10 +137,10 @@ int main(int argc, char** argv)
 | **Connect** | Opens a session with ChronoVisor over the configured transport (`ofi+sockets` by default). |
 | **CreateChronicle** | Registers a top-level namespace. Returns `CL_ERR_CHRONICLE_EXISTS` if one already exists with that name, which is safe to ignore if you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story within the chronicle. The returned `StoryHandle*` is used for all subsequent writes. |
-| **log_event** | Appends an event record to the story. The call is non-blocking; events are buffered and flushed in the background. |
-| **sleep(120)** | Waits for background persistence to complete before issuing a replay. See the note in the code above. |
+| **log_event** | Waits for the keeper's reply and returns the event timestamp on success or `0` on failure. |
+| **sleep(120)** | Gives the keeper time to seal the events before replay. |
 | **ReplayStory** | Fetches every event in the given time range, from the archive and, for the most recent ones, from keeper memory. Requires the client to have been constructed with a `ClientQueryServiceConf` (READER mode). |
-| **ReleaseStory** | Flushes buffered events and releases the story handle. Must be called before `DestroyStory`. |
+| **ReleaseStory** | Releases the story handle. Must be called before `DestroyStory`. |
 | **DestroyStory / DestroyChronicle** | Permanently removes the story and chronicle. Both fail with `CL_ERR_ACQUIRED` if the resource is still held by any client. |
 
 ### Expected Console Output
@@ -157,9 +153,9 @@ int main(int argc, char** argv)
 [ClientExample] AcquireStory: CL_SUCCESS
 [ClientExample] ReplayStory: CL_SUCCESS
 [ClientExample] Replayed 3 event(s):
-{Event:1234567890:42:0:Event 1}
-{Event:1234567891:42:1:Event 2}
-{Event:1234567892:42:2:Event 3}
+{Event: 1234567890:42:0:Event 1}
+{Event: 1234567891:42:1:Event 2}
+{Event: 1234567892:42:2:Event 3}
 [ClientExample] ReleaseStory: CL_SUCCESS
 [ClientExample] DestroyStory: CL_SUCCESS
 [ClientExample] DestroyChronicle: CL_SUCCESS

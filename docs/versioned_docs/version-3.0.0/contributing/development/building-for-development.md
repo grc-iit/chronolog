@@ -98,7 +98,7 @@ Use this script for development on a multi-node cluster. It follows the same mod
 
 ### Options
 
-All options from `local_single_user_deploy.sh` apply, plus:
+The cluster script accepts build, install and work-directory options and the cluster options below. Use host lists or a Slurm job to place services.
 
 | Option | Default | Description |
 |--------|---------|-------------|

@@ -24,10 +24,10 @@ Key functionalities include:
 ### Execution Modes (choose only one)
 
 - **-b | --build**: Build ChronoLog with the specified build type (Debug or Release).
-- **-i | --install**: Install ChronoLog binaries and libraries into target directories. Requires a --work-dir to define where it installs by default.
-- **-d | --start**: Start the ChronoLog services. Requires a --work-dir, which houses the lib, bin, and conf directories, as well as output and monitoring directories.
-- **-s | --stop**: Stop all ChronoLog services (Visor, Grapher, Player, Keeper). Requires --work-dir.
-- **-c | --clean**: Remove generated configuration files, logs, and output artifacts. Requires --work-dir and ensures no ChronoLog processes are active.
+- **-i | --install**: Install ChronoLog binaries and libraries into target directories. Use `--install-dir` to set the installation prefix.
+- **-d | --start**: Start the ChronoLog services. The working directory houses the lib, bin, and conf directories, as well as output and monitoring directories.
+- **-s | --stop**: Stop services in the order Player, Keeper, Grapher, and Visor, with a 100-second timeout per service.
+- **-c | --clean**: Remove generated configuration files, logs, and output artifacts. The script checks that no ChronoLog processes are active.
 
 ### Options
 
@@ -39,7 +39,8 @@ Key functionalities include:
 | `-d, --start` | **(Mode)** Start ChronoLog services. |
 | `-s, --stop` | **(Mode)** Stop ChronoLog services. |
 | `-c, --clean` | **(Mode)** Clean log and config artifacts. |
-| `-w, --install-dir` | **(Mandatory)** Sets the working directory containing `bin/`, `lib/`, `conf/`, etc. |
+| `-I, --install-dir` | Installation prefix for build and install commands (default: `$HOME/chronolog-install`). |
+| `-w, --work-dir` | Installed tree for start, stop, and clean (default: `$HOME/chronolog-install/chronolog`). |
 | `-t, --build-type` | **(Optional)** Define the build type: **Debug** or **Release** (default: **Release**). |
 | `-k, --keepers` | **(Optional)** Number of **Keeper** processes to launch (default: **1**). |
 | `-r, --record-groups` | **(Optional)** Number of **Recording Groups**/**Grapher** processes (default: **1**). |
@@ -56,76 +57,85 @@ Key functionalities include:
 1. Build the project in Debug mode:
 
 ```bash
-./local_single_user_deploy.sh --build --build-type Debug --install-dir /home/user/chronolog/Debug
+./local_single_user_deploy.sh --build --build-type Debug
 ```
 
-2. Install into the default directories (requires a built project and a valid work-dir):
+2. Install into the default directories (requires a matching build):
 
 ```bash
-./local_single_user_deploy.sh --install --install-dir /home/user/chronolog/Debug
+./local_single_user_deploy.sh --install --build-type Debug --install-dir ~/chronolog-install
 ```
 
 3. Start ChronoLog with 5 Keeper processes and 2 Recording Groups:
 
 ```bash
-./local_single_user_deploy.sh --start --keepers 5 --record-groups 2 --install-dir /home/user/chronolog/Debug
+./local_single_user_deploy.sh --start --keepers 5 --record-groups 2 --work-dir ~/chronolog-install/chronolog
 ```
 
 4. Stop ChronoLog deployment:
 
 ```bash
-./local_single_user_deploy.sh --stop --install-dir /home/user/chronolog/Debug
+./local_single_user_deploy.sh --stop --work-dir ~/chronolog-install/chronolog
 ```
 
 5. Clean logs and generated config files:
 
 ```bash
-./local_single_user_deploy.sh --clean --install-dir /home/user/chronolog/Debug
+./local_single_user_deploy.sh --clean --work-dir ~/chronolog-install/chronolog
 ```
 
 ### Important Notes
 
 - Ensure only one mode (--build, --install, --start, --stop, --clean) is used per execution.
-- `INSTALL_DIR` is mandatory.
 - This script relies on certain dependencies: `jq`, `ldd`, `nohup`, `pkill`, `readlink`. Make sure they are installed.
 
 ---
 
 ## 4.2 Distributed Deployment
 
-ChronoLog is designed to work in a distributed environment. We prepare a script at `deploy/single_user_deploy.sh` to help deploying it in a distributed environment.
+ChronoLog is designed to work in a distributed environment. We prepare a script at `tools/deploy/ChronoLog/single_user_deploy.sh` to help deploying it in a distributed environment.
 
-[mpssh](https://github.com/ndenev/mpssh) and [jq](https://jqlang.github.io/jq/) are needed to run the script. Passwordless SSH needs to be configured for the script to work.
+`parallel-ssh` and [jq](https://jqlang.github.io/jq/) are needed to run the script. Passwordless SSH needs to be configured for the script to work.
 
-By default, the script reads hosts files, `hosts_visor`, `hosts_keeper`, `hosts_grapher`, and `hosts_client` to be specific, under `~/chronolog/conf` directory for the hosts to run the ChronoLog server daemons.
+By default, the script reads hosts files, `hosts_visor`, `hosts_keeper`, `hosts_grapher`, and `hosts_player` under `~/chronolog-install/chronolog/conf` directory for the hosts to run the ChronoLog server daemons.
 
 If the cluster uses **Slurm** for job scheduling, you can deploy ChronoLog in your active job using the following command:
 
 ```bash
-./deploy/single_user_deploy.sh -d -n NUM_RECORDING_GROUP -j JOB_ID
+./single_user_deploy.sh -d -r NUM_RECORDING_GROUP -j JOB_ID
 ```
 
-The script will fetch the node list from Slurm, assign the first node to run the ChronoVisor, all the nodes to run ChronoKeepers, and the last `NUM_RECORDING_GROUP` nodes to run ChronoGraphers. The `client_lib_multi_storytellers` use case will be launched at last to test if the deployment is successful.
+The script will fetch the node list from Slurm, assign the first node to run the ChronoVisor, all the nodes to run ChronoKeepers, and the last `NUM_RECORDING_GROUP` nodes to run ChronoGraphers.
 
 ```
-Usage:
--d|--deploy Start ChronoLog deployment (default: false)
+Execution modes (select only one):
+-b|--build Build ChronoLog (default: false)
+-i|--install Install ChronoLog (default: false)
+-d|--start Start ChronoLog deployment (default: false)
 -s|--stop Stop ChronoLog deployment (default: false)
--k|--kill Terminate ChronoLog deployment (default: false)
--r|--reset Reset/cleanup ChronoLog deployment (default: false)
--w|--work_dir WORK_DIR (default: ~/chronolog)
--u|--output_dir OUTPUT_DIR (default: work_dir/output)
--v|--visor VISOR_BIN (default: work_dir/bin/chronovisor_server)
--g|--grapher GRAPHER_BIN (default: work_dir/bin/chrono_grapher)
--p|--keeper KEEPER_BIN (default: work_dir/bin/chrono_keeper)
--c|--client CLIENT_BIN (default: work_dir/bin/client_lib_multi_storytellers)
--i|--visor_hosts VISOR_HOSTS (default: work_dir/conf/hosts_visor)
--a|--grapher_hosts GRAPHER_HOSTS (default: work_dir/conf/hosts_grapher)
--o|--keeper_hosts KEEPER_HOSTS (default: work_dir/conf/hosts_keeper)
--t|--client_hosts CLIENT_HOSTS (default: work_dir/conf/hosts_client)
--f|--conf_file CONF_FILE (default: work_dir/conf/default_conf.json)
--j|--job_id JOB_ID (default: "", overwrites hosts files if set)
--n|--num_recording_group NUM_RECORDING_GROUP (default: #hosts in GRAPHER_HOSTS if exists, 1 otherwise, overwrites hosts files if set)
+-c|--clean Clean ChronoLog logging artifacts and output of previous deployments (default: false)
+Build and install options:
+-t|--build-type <Debug|Release> (default: Release)
+-B|--build-dir BUILD_DIR (default: $HOME/chronolog-build/)
+-I|--install-dir INSTALL_DIR (default: $HOME/chronolog-install/)
+Deployment options:
+-r|--record-groups NUM_RECORDING_GROUP Number of RecordingGroups or ChronoGrapher processes
+-j|--job-id JOB_ID Slurm job ID to get hosts from (default: "")
+-q|--visor-hosts VISOR_HOSTS (default: work_dir/conf/hosts_visor)
+-k|--grapher-hosts GRAPHER_HOSTS (default: work_dir/conf/hosts_grapher)
+-o|--keeper-hosts KEEPER_HOSTS (default: work_dir/conf/hosts_keeper)
+Directory settings:
+-w|--work-dir WORK_DIR (default: ~/chronolog-install/chronolog)
+-m|--monitor-dir MONITOR_DIR (default: work_dir/monitor)
+-u|--output-dir OUTPUT_DIR (default: work_dir/output)
+Binary paths:
+-v|--visor-bin VISOR_BIN (default: work_dir/bin/chronovisor_server)
+-g|--grapher-bin GRAPHER_BIN (default: work_dir/bin/chrono_grapher)
+-p|--keeper-bin KEEPER_BIN (default: work_dir/bin/chrono_keeper)
+-a|--player-bin PLAYER_BIN (default: work_dir/bin/chrono_player)
+Configuration settings:
+-f|--conf-file CONF_FILE (default: work_dir/conf/default_conf.json)
+-n|--client-conf-file CLIENT_CONF_FILE (default: work_dir/conf/client_conf.json)
 -e|--verbose Enable verbose output (default: false)
--h|--help Print this page
+-h|--help Display this help and exit
 ```
