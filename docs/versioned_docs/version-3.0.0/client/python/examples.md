@@ -43,7 +43,7 @@ if return_tuple[0] == 0:
     story_handle.log_event("py_event_4")
     print("\nLogged 4 events to 'my_story'")
 
-# Release the story (flushes buffered events)
+# Release the story
 return_code = client.ReleaseStory("py_chronicle", "my_story")
 print("\nclient.ReleaseStory() returned:", return_code)
 
@@ -59,8 +59,8 @@ print("\nclient.Disconnect() returned:", return_code)
 | **Connect** | Opens a session with ChronoVisor over the configured transport. |
 | **CreateChronicle** | Registers a top-level namespace. Returns `-6` (`CL_ERR_CHRONICLE_EXISTS`) if one already exists with that name, which is safe to ignore when you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story. Returns a `tuple` — check `[0]` for the return code and use `[1]` as the `StoryHandle`. |
-| **log_event** | Appends an event record. The call is non-blocking; events are buffered and flushed in the background. |
-| **ReleaseStory** | Flushes buffered events and releases the story handle. |
+| **log_event** | Waits for the keeper's reply and returns the event timestamp on success or `0` on failure. |
+| **ReleaseStory** | Releases the story handle. |
 
 ---
 
@@ -83,7 +83,7 @@ client = py_chronolog_client.Client(client_conf, query_conf)
 return_code = client.Connect()
 print("\nclient.Connect() returned:", return_code)
 
-# Acquire the story to read from (must already exist and have events)
+# Acquire the story to read from
 return_tuple = client.AcquireStory("py_chronicle", "my_story")
 print("\nclient.AcquireStory() returned:", return_tuple)
 
@@ -121,10 +121,6 @@ print("\nclient.Disconnect() returned:", return_code)
 | **`ReplayStory`** | Fetches all persisted events whose timestamps fall in the half-open range `[start, end)`. Returns `-11` if the client is not in READER mode. |
 | **`event.time()`** | The `uint64_t` timestamp assigned when the event was logged. |
 | **`event.log_record()`** | The string payload that was passed to `log_event`. |
-
-:::note
-Events logged by `log_event` are buffered and flushed to storage asynchronously. Allow sufficient time between writing and replaying for the background flush to complete. Future versions may provide an explicit sync mechanism.
-:::
 
 ### Expected Console Output
 

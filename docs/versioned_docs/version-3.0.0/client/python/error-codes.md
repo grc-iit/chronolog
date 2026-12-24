@@ -5,7 +5,7 @@ title: "Error Codes"
 
 # Python Client Error Codes
 
-All `Client` methods return a plain `int` status code. A return value of `0` means success — any negative value indicates an error. The Python binding returns the same integer values as the underlying C++ `ClientErrorCode` enum.
+Client operations report a status directly or as the first item in a pair. A return value of `0` means success — any negative value indicates an error. The Python binding returns the same integer values as the underlying C++ `ClientErrorCode` enum.
 
 ## Error Code Table
 
@@ -16,7 +16,7 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_INVALID_ARG` | -2 | Invalid argument or parameter |
 | `CL_ERR_NOT_EXIST` | -3 | Chronicle or Story does not exist |
 | `CL_ERR_ACQUIRED` | -4 | Resource is acquired and cannot be destroyed |
-| `CL_ERR_NOT_ACQUIRED` | -5 | Resource is not acquired and cannot be released |
+| `CL_ERR_NOT_ACQUIRED` | -5 | This client has not acquired the Story it tried to release or replay |
 | `CL_ERR_CHRONICLE_EXISTS` | -6 | Chronicle with that name already exists |
 | `CL_ERR_NO_KEEPERS` | -7 | No ChronoKeeper nodes available |
 | `CL_ERR_NO_CONNECTION` | -8 | No connection to ChronoVisor |
@@ -59,7 +59,7 @@ if ret != 0:
 else:
     print("Connected successfully")
 
-ret = client.CreateChronicle("MyChronicle", {}, 1)
+ret = client.CreateChronicle("MyChronicle")
 if ret == 0 or ret == -6:   # success or already exists — both are acceptable
     print("Chronicle ready")
 else:
