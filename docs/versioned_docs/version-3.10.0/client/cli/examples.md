@@ -10,7 +10,7 @@ title: "Examples"
 Launch `chrono-client-cli` with a config file and manage a Chronicle/Story lifecycle step by step.
 
 ```bash
-chrono-client-cli -c /etc/chronolog/client_conf.json
+chrono-client-cli -c ~/chronolog-install/chronolog/conf/default-chrono-client-conf.json
 ```
 
 Once the REPL is running, enter commands one at a time:
@@ -49,7 +49,7 @@ Save the same commands to a plain text file (`scripted_workload.txt`):
 Pipe it into `chrono-client-cli`:
 
 ```bash
-chrono-client-cli -c /etc/chronolog/client_conf.json < scripted_workload.txt
+chrono-client-cli -c ~/chronolog-install/chronolog/conf/default-chrono-client-conf.json < scripted_workload.txt
 ```
 
 Scripted runs are suitable for CI pipelines, synthetic workload generation, and automated integration testing.
