@@ -112,14 +112,11 @@ Each returned event includes:
 | **Time** | Event timestamp |
 | **Log** | Log record content |
 | **Client ID** | ID of the client that recorded the event |
-| **Index** | Event index within the story |
+| **Index** | Event index assigned by the client |
 
 ### Template Variables
 
-Grafana template variables allow dynamic, dashboard-wide filtering:
-
-- **List chronicles** — set the query to `chronicles` or `*`.
-- **List stories for a chronicle** — set the query to `stories(<chronicle_name>)`.
+The data source offers Chronicle and Story variable queries, but this release’s backend has no listing endpoints. Enter the names in the panel query.
 
 ## API Reference
 
