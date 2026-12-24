@@ -4,6 +4,12 @@ title: "Release notes"
 
 # ChronoLog 3.10.0
 
+3.10.0 adds a 3.x MCP server for agent memory with `chronolog-instance` to run a local
+deployment, replay of events in a keeper's open chunks (with `live_tail_read`, off by default),
+reader query ports chosen at bind time, and Python client calls that release the GIL. Client
+protocol 7 and the stored formats do not change. See [Upgrade](#upgrade) before upgrading a
+deployment.
+
 ## Replay reads open keeper chunks
 
 With `live_tail_read` enabled on a keeper, C++ `ReplayStory` and Python

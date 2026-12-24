@@ -15,7 +15,7 @@ Get ChronoLog running on your machine in minutes. Choose the method that best fi
   - DEB package (for Debian, Ubuntu, and compatible distributions)
   - Source build using CMake and Make (for advanced users and developers)
   - Official Docker image (for containerized deployments with a pre-installed release build)
-- Each method fully supports single-node or multi-node local and distributed development.
+- The steps below start a single-node deployment. See [Multi-Node Deployment](../user-guide/deployment/multi-node.md) and [Docker Compose Deployment](../user-guide/deployment/docker-compose.md) for a distributed setup.
 - See below for detailed, step-by-step instructions for each option.
 
 
@@ -24,10 +24,10 @@ Get ChronoLog running on your machine in minutes. Choose the method that best fi
 
 ## Download the Tarball
 
-Download the pre-built binary tarball for v3.9.0 from the [ChronoLog GitHub Releases](https://github.com/grc-iit/ChronoLog/releases) page:
+Download the pre-built binary tarball for v3.10.0 from the [ChronoLog GitHub Releases](https://github.com/grc-iit/ChronoLog/releases) page:
 
 ```bash
-wget https://github.com/grc-iit/ChronoLog/releases/download/v3.9.0/chronolog-3.9.0-linux-x86_64.tar.gz
+wget https://github.com/grc-iit/ChronoLog/releases/download/v3.10.0/chronolog-3.10.0-linux-x86_64.tar.gz
 ```
 
 ## Extract the Archive
@@ -35,18 +35,18 @@ wget https://github.com/grc-iit/ChronoLog/releases/download/v3.9.0/chronolog-3.9
 Extract the tarball:
 
 ```bash
-tar -xzf chronolog-3.9.0-linux-x86_64.tar.gz
+tar -xzf chronolog-3.10.0-linux-x86_64.tar.gz
 ```
 
 Enter the extracted directory:
 
 ```bash
-cd chronolog-3.9.0
+cd chronolog-3.10.0
 ```
 
 ## Verify Executables
 
-After extracting, the `bin/` directory should contain the following executables:
+After extracting, the installation should contain the following executables:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -55,10 +55,10 @@ After extracting, the `bin/` directory should contain the following executables:
 - `tools/cli/chrono-client-cli` — interactive CLI tool
 - `tools/benchmark/chrono-bench` — scripted runs and performance test
 
-List the contents of the `bin/` directory to confirm:
+Check the binary paths:
 
 ```bash
-ls bin/
+ls bin/ tools/cli/chrono-client-cli tools/benchmark/chrono-bench
 ```
 
 ## Set Up Configuration
@@ -75,7 +75,7 @@ Refer to the [Configuration](/docs/user-guide/configuration/overview) documentat
 
 ## Start ChronoLog
 
-From inside the extracted directory (`chronolog-3.9.0`), run the deployment script:
+From inside the extracted directory (`chronolog-3.10.0`), run the deployment script:
 
 ```bash
 tools/deploy/deploy_local.sh --start
@@ -119,10 +119,10 @@ Ensure you have `rpm` and either `yum` or `dnf` available (RHEL, Fedora, Rocky L
 
 ## Download the RPM Package
 
-Download the RPM package for v3.9.0 from the [ChronoLog GitHub Releases](https://github.com/grc-iit/ChronoLog/releases/tag/v3.9.0) page:
+Download the RPM package for v3.10.0 from the [ChronoLog GitHub Releases](https://github.com/grc-iit/ChronoLog/releases/tag/v3.10.0) page:
 
 ```bash
-wget https://github.com/grc-iit/ChronoLog/releases/download/v3.9.0/chronolog-3.9.0-linux-x86_64.rpm
+wget https://github.com/grc-iit/ChronoLog/releases/download/v3.10.0/chronolog-3.10.0-linux-x86_64.rpm
 ```
 
 ## Install the Package
@@ -131,15 +131,15 @@ Install ChronoLog using your package manager:
 
 ```bash
 # With dnf (Fedora, RHEL 8+, Rocky, Alma)
-sudo dnf install ./chronolog-3.9.0-linux-x86_64.rpm
+sudo dnf install ./chronolog-3.10.0-linux-x86_64.rpm
 
 # Or with yum (RHEL 7, CentOS)
-sudo yum install ./chronolog-3.9.0-linux-x86_64.rpm
+sudo yum install ./chronolog-3.10.0-linux-x86_64.rpm
 ```
 
 ## Verify Executables
 
-After installation, the ChronoLog executables are available system-wide:
+After installation, the ChronoLog installation is under `/opt/chronolog`:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -151,27 +151,27 @@ After installation, the ChronoLog executables are available system-wide:
 Confirm the installation:
 
 ```bash
-which chrono-visor
+ls /opt/chronolog/bin/chrono-visor
 ```
 
 ## Set Up Configuration
 
-The default configuration file is installed at `/etc/chronolog/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
+The default configuration file is installed at `/opt/chronolog/conf/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
 
 View the default configuration:
 
 ```bash
-cat /etc/chronolog/default-chrono-conf.json
+cat /opt/chronolog/conf/default-chrono-conf.json
 ```
 
 Refer to the [Configuration](/docs/user-guide/configuration/overview) documentation for a full description of all available options.
 
 ## Start ChronoLog
 
-Run the deployment script:
+Run the deployment script with write access to the package installation:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --start
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --start --work-dir /opt/chronolog
 ```
 
 ## Verify Deployment
@@ -189,13 +189,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --stop
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --stop --work-dir /opt/chronolog
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --clean
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --clean --work-dir /opt/chronolog
 ```
 
 ## Next Steps
@@ -212,10 +212,10 @@ Ensure you have `apt` available (Debian, Ubuntu, and compatible distributions).
 
 ## Download the DEB Package
 
-Download the DEB package for v3.9.0 from the [ChronoLog GitHub Releases](https://github.com/grc-iit/ChronoLog/releases/tag/v3.9.0) page:
+Download the DEB package for v3.10.0 from the [ChronoLog GitHub Releases](https://github.com/grc-iit/ChronoLog/releases/tag/v3.10.0) page:
 
 ```bash
-wget https://github.com/grc-iit/ChronoLog/releases/download/v3.9.0/chronolog-3.9.0-linux-x86_64.deb
+wget https://github.com/grc-iit/ChronoLog/releases/download/v3.10.0/chronolog-3.10.0-linux-x86_64.deb
 ```
 
 ## Install the Package
@@ -223,12 +223,12 @@ wget https://github.com/grc-iit/ChronoLog/releases/download/v3.9.0/chronolog-3.9
 Install ChronoLog using `apt`:
 
 ```bash
-sudo apt install ./chronolog-3.9.0-linux-x86_64.deb
+sudo apt install ./chronolog-3.10.0-linux-x86_64.deb
 ```
 
 ## Verify Executables
 
-After installation, the ChronoLog executables are available system-wide:
+After installation, the ChronoLog installation is under `/opt/chronolog`:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -240,27 +240,27 @@ After installation, the ChronoLog executables are available system-wide:
 Confirm the installation:
 
 ```bash
-which chrono-visor
+ls /opt/chronolog/bin/chrono-visor
 ```
 
 ## Set Up Configuration
 
-The default configuration file is installed at `/etc/chronolog/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
+The default configuration file is installed at `/opt/chronolog/conf/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
 
 View the default configuration:
 
 ```bash
-cat /etc/chronolog/default-chrono-conf.json
+cat /opt/chronolog/conf/default-chrono-conf.json
 ```
 
 Refer to the [Configuration](/docs/user-guide/configuration/overview) documentation for a full description of all available options.
 
 ## Start ChronoLog
 
-Run the deployment script:
+Run the deployment script with write access to the package installation:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --start
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --start --work-dir /opt/chronolog
 ```
 
 ## Verify Deployment
@@ -278,13 +278,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --stop
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --stop --work-dir /opt/chronolog
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --clean
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --clean --work-dir /opt/chronolog
 ```
 
 ## Next Steps
@@ -333,7 +333,7 @@ Enter the repository and check out the stable release:
 
 ```bash
 cd ChronoLog
-git checkout v3.9.0
+git checkout v3.10.0
 ```
 
 Activate the Spack environment defined in the repository:
@@ -423,20 +423,20 @@ Ensure [Docker](https://docs.docker.com/get-docker/) is installed and the Docker
 Pull the official ChronoLog image from GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/grc-iit/chronolog:v3.9.0
+docker pull ghcr.io/grc-iit/chronolog:v3.10.0
 ```
 
 ## Run the Container
 
 ```bash
-docker run -it --rm ghcr.io/grc-iit/chronolog:v3.9.0 bash
+docker run -it --rm ghcr.io/grc-iit/chronolog:v3.10.0 bash
 ```
 
 This opens an interactive shell inside the container with ChronoLog pre-installed. The working directory is automatically set to the ChronoLog installation (`$CHRONOLOG_HOME`).
 
 ## Verify Executables
 
-After entering the container, the `bin/` directory should contain the following executables:
+After entering the container, the installation should contain the following executables:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -445,10 +445,10 @@ After entering the container, the `bin/` directory should contain the following 
 - `tools/cli/chrono-client-cli` — interactive CLI tool
 - `tools/benchmark/chrono-bench` — scripted runs and performance test
 
-List the contents of the `bin/` directory to confirm:
+Check the binary paths:
 
 ```bash
-ls bin/
+ls bin/ tools/cli/chrono-client-cli tools/benchmark/chrono-bench
 ```
 
 ## Set Up Configuration

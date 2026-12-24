@@ -5,7 +5,7 @@ title: "Error Codes"
 
 # Python Client Error Codes
 
-All `Client` methods return a plain `int` status code. A return value of `0` means success — any negative value indicates an error. The Python binding returns the same integer values as the underlying C++ `ClientErrorCode` enum.
+`Client` methods return an integer status directly or as the first element of a tuple. Status `0` means success. A negative status indicates an error, and a partial read can still return records. The Python binding returns the same integer values as the underlying C++ `ClientErrorCode` enum.
 
 ## Error Code Table
 
@@ -15,24 +15,24 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_UNKNOWN` | -1 | Generic/unexpected error |
 | `CL_ERR_INVALID_ARG` | -2 | Invalid argument or parameter |
 | `CL_ERR_NOT_EXIST` | -3 | Chronicle or Story does not exist |
-| `CL_ERR_ACQUIRED` | -4 | Resource is acquired and cannot be destroyed |
+| `CL_ERR_ACQUIRED` | -4 | A resource is acquired. For destroy, another client holds it |
 | `CL_ERR_NOT_ACQUIRED` | -5 | Resource is not acquired and cannot be released |
 | `CL_ERR_CHRONICLE_EXISTS` | -6 | Chronicle with that name already exists |
 | `CL_ERR_NO_KEEPERS` | -7 | No ChronoKeeper nodes available |
 | `CL_ERR_NO_CONNECTION` | -8 | No connection to ChronoVisor |
-| `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized |
+| `CL_ERR_NOT_AUTHORIZED` | -9 | Operation not authorized. The `authentication` configuration is parsed but does not enforce access control |
 | `CL_ERR_NO_PLAYERS` | -10 | No ChronoPlayer nodes available |
-| `CL_ERR_NOT_READER_MODE` | -11 | Client is in WRITER_MODE; read operations unavailable |
+| `CL_ERR_NOT_READER_MODE` | -11 | Historical replay and story tail require reader mode. In-memory playback works in writer mode |
 | `CL_ERR_QUERY_TIMED_OUT` | -12 | Replay, tail or playback RPC timed out |
 | `CL_ERR_PROTOCOL_VERSION_MISMATCH` | -13 | Client and server disagree on the wire-protocol version |
 | `CL_ERR_EVENT_TOO_LATE` | -14 | The keeper refused the event: its timestamp is older than the keeper's admission floor |
 | `CL_ERR_EVENT_TOO_EARLY` | -15 | The keeper refused the event: its timestamp is more than `ingest_early_bound_secs` ahead of the keeper's clock |
-| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for playback, events left keeper memory between its two phases; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
+| `CL_ERR_PARTIAL_RESULT` | -18 | Query returned fewer records than it should: for playback, a keeper could not be read or selected events were no longer in memory; for a replay, a keeper missed its fetch deadline or hit its event cap, or an archive file could not be read. The records that came back are valid |
 | `CL_ERR_DURABILITY_UNAVAILABLE` | -19 | Durable write: the keeper has no WAL, its WAL failed, it is shutting down, or it lacks the durable RPC. Nothing was stored |
 | `CL_ERR_DURABILITY_FULL` | -20 | Durable write: the keeper's WAL file system is below its reserve, or the keeper holds more unconfirmed data than `durable_cap_mb`. Nothing was stored |
 | `CL_ERR_DURABILITY_UNKNOWN` | -21 | Durable write: the event may be stored. `event_time` holds its timestamp |
-| `CL_ERR_DEADLINE_EXCEEDED` | -22 | The call's budget ran out before its request was sent. Nothing was sent |
-| `CL_ERR_OUTCOME_UNCONFIRMED` | -23 | The request was sent, but no answer came within the budget. The operation may have taken effect |
+| `CL_ERR_DEADLINE_EXCEEDED` | -22 | The local budget expired. A mutation or append returning this code was not sent |
+| `CL_ERR_OUTCOME_UNCONFIRMED` | -23 | A dispatched operation has no confirmed outcome, or an earlier unconfirmed change blocks this request |
 | `CL_ERR_RPC_CAPACITY` | -24 | Every RPC slot of the client is taken, or the client is closing; nothing was sent. For a replay or a tail, also that ChronoPlayer is at capacity and did not run the query |
 | `CL_ERR_CLOCK_UNAVAILABLE` | -25 | The event time could not be read. Nothing was sent |
 | `CL_ERR_TIMESTAMP_EXHAUSTED` | -26 | No timestamp larger than the client's last one can be assigned. Nothing was sent |
@@ -43,12 +43,12 @@ All `Client` methods return a plain `int` status code. A return value of `0` mea
 | `CL_ERR_QUERY_SERVICE_UNAVAILABLE` | -32 | `Connect`, `ReplayStory` or `TailStory`: the reader's query service could not bind or start. The log names the requested address and failing Margo call. The failure remains in this client context; correct the configuration and create a new client or process before retrying. Writer mode is unaffected. |
 
 :::note Reserved range
-Codes `-16` and `-17` are reserved and not assigned.
+Codes `-16`, `-17`, and `-29` are reserved.
 :::
 
 ## Ingest window codes
 
-A keeper admits only events inside its
+In `reject` mode, a keeper admits only events inside its
 [ingest window](../../user-guide/architecture/chronokeeper.md#ingest-window). Both accepted and durable
 writes can get these codes. See also the
 [ingest window terms](../../user-guide/architecture/ingest-window-terms.md).
@@ -81,13 +81,13 @@ Only `StoryHandle.log_event(log_string, options)` with `Durability.Durable` retu
 |------:|-----------------------|------------|
 | -19 | No | Retrying will not help until an operator acts: the keeper runs with the WAL off, its WAL failed and needs a restart, the keeper is shutting down (wait until it has been restarted), or the keeper predates 3.4.0. Returned at once, with no retry. |
 | -20 | No | Retry later, with a backoff: the WAL's file system is below its reserve or the keeper holds more than `durable_cap_mb` of chunks the grapher has not confirmed, usually because ChronoGrapher is behind or down. |
-| -21 | Maybe | The caller decides. Every attempt went unanswered, or an unanswered attempt was followed by -19, -20 or a keeper without the RPC, or the story's keepers left between attempts, or the keeper's WAL failed while writing the event and could not erase it. `event_time` is the event's timestamp: replay the story over a range that includes it, once the keepers have recovered, and look for your record. A new `log_event` call creates a second event with a new identity; put your own identifier in the record if repeats must be dropped. |
+| -21 | Maybe | The caller decides. Every attempt went unanswered, or an unanswered attempt was followed by -19, -20 or a keeper without the RPC, or a later attempt could not be sent, or the keeper's WAL failed while writing the event and could not erase it. `event_time` is the event's timestamp: replay the story over a range that includes it, once the keepers have recovered, and look for your record. A new `log_event` call creates a second event with a new identity; put your own identifier in the record if repeats must be dropped. |
 
 The [C++ error codes page](../cpp/error-codes.md#durability-error-codes) gives the causes in full.
 
 ## Deadline and capacity codes
 
-Since 3.6.0 every call has a budget from the client's `RpcPolicy`. -22, -24, -25 and -26 mean nothing was sent, and retrying is safe; -24 after a short backoff. -23 means the request was sent and may have taken effect. After an `AcquireStory` or `ReleaseStory` with -23, call it again: ChronoVisor's answer settles it. Any other change to that story or chronicle returns -23 until then (see [Unconfirmed metadata changes](../cpp/error-codes.md#unconfirmed-metadata-changes)). An accepted `log_event` with -23 may have stored the event. The one-argument `log_event(record)` returns 0 for every failure; `log_event(record, options)` with `Durability.Accepted` returns `(status, event_time)` with the code. With -23 its `event_time` is 0: the Python binding has no `append_event`, which in C++ keeps the timestamp of an unconfirmed event. The [C++ page](../cpp/error-codes.md#deadline-and-capacity-codes) explains each one.
+Since 3.6.0 every bounded RPC call has a budget from the client's `RpcPolicy`. A mutation or append returning -22, local -24, -25 or -26 was not sent. A list request can return -22 after dispatch. ChronoPlayer can return -24 without running a replay or tail query. Retry after a short delay on -24. With -23, this request or an earlier one may have taken effect. After an `AcquireStory` or `ReleaseStory` with -23, call it again: ChronoVisor's answer settles it. Any other change to that story or chronicle returns -23 until then (see [Unconfirmed metadata changes](../cpp/error-codes.md#unconfirmed-metadata-changes)). An accepted `log_event` with -23 may have stored the event. The one-argument `log_event(record)` returns 0 for every failure; `log_event(record, options)` with `Durability.Accepted` returns `(status, event_time)` with the code. With -23 its `event_time` is 0: the Python binding has no `append_event`, which in C++ keeps the timestamp of an unconfirmed event. The [C++ page](../cpp/error-codes.md#deadline-and-capacity-codes) explains each one.
 
 ### Service registration
 
@@ -130,6 +130,7 @@ ERROR_NAMES = {
     -28: "CL_ERR_NATIVE_RUNTIME_UNSUPPORTED",
     -30: "CL_ERR_DESTROY_PENDING",
     -31: "CL_ERR_FRONTIER_UNAVAILABLE",
+    -32: "CL_ERR_QUERY_SERVICE_UNAVAILABLE",
 }
 
 
@@ -142,7 +143,7 @@ if ret != 0:
 else:
     print("Connected successfully")
 
-ret = client.CreateChronicle("MyChronicle", {}, 1)
+ret = client.CreateChronicle("MyChronicle")
 if ret == 0 or ret == -6:   # success or already exists — both are acceptable
     print("Chronicle ready")
 else:

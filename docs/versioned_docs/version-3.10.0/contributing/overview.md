@@ -19,7 +19,7 @@ Everything you need to set up a development environment and start building:
 
 - [Development Overview](./development/overview.md) — setup-to-test workflow at a glance
 - [Environment Setup](./development/environment-setup.md) — required tools, dependencies, and workspace configuration
-- [Building for Development](./development/building-for-development.md) — CMake debug flags, symbols, and build targets
+- [Building for Development](./development/building-for-development.md) — building, installing and deploying through the deploy scripts, and their options
 - [Running Tests](./development/running-tests.md) — unit, integration, and end-to-end tests via CTest
 
 ### Guidelines

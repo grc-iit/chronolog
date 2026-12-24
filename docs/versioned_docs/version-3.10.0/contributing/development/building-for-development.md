@@ -33,6 +33,9 @@ Use this script for development and testing on a single machine.
 | `-s, --stop` | — | Stop mode |
 | `-c, --clean` | — | Clean mode |
 | `-t, --build-type <Debug\|Release>` | `Release` | CMake build type |
+| `--cxx-flags <flags>` | — | Extra flags appended to `CMAKE_CXX_FLAGS` when building (for example `-fsanitize=address`) |
+| `--c-flags <flags>` | — | Extra flags appended to `CMAKE_C_FLAGS` when building |
+| `--with-mcp` | — | At install, also install the MCP server's Python dependencies into the install tree (needs network access); `CHRONOLOG_MCP=1` does the same. See [ChronoLog MCP server](../../plugins/chrono-mcp.md#install) |
 | `-B, --build-dir <path>` | `$HOME/chronolog-build` | Directory for CMake build output |
 | `-I, --install-dir <path>` | `$HOME/chronolog-install` | Installation root; binaries land in `<install-dir>/chronolog/bin/` |
 | `-w, --work-dir <path>` | `<install-dir>/chronolog` | ChronoLog tree root (for start/stop/clean) |
@@ -96,10 +99,11 @@ Use this script for development on a multi-node cluster. It follows the same mod
 | `--stop` | Stop cluster deployment (delegates to `deploy_cluster.sh`) |
 | `--clean` | Clean generated files (delegates to `deploy_cluster.sh`) |
 | `--restart-visor` | Restart only ChronoVisor (delegates to `deploy_cluster.sh`). See [Multi-Node](../../user-guide/deployment/multi-node.md#execution-modes). |
+| `--restart-keeper <host>` | Relaunch the keeper on `<host>` (delegates to `deploy_cluster.sh`). See [Multi-Node](../../user-guide/deployment/multi-node.md#execution-modes). |
 
 ### Options
 
-All options from `local_single_user_deploy.sh` apply, plus:
+The options of `local_single_user_deploy.sh` apply, except `-k, --keepers`, `--with-mcp`, `--cxx-flags` and `--c-flags`, which this script does not have: the keepers run on the hosts of the keeper host file. It also takes:
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -108,6 +112,9 @@ All options from `local_single_user_deploy.sh` apply, plus:
 | `-k, --grapher-hosts <path>` | `<work-dir>/conf/hosts_grapher` | Grapher host file |
 | `-o, --keeper-hosts <path>` | `<work-dir>/conf/hosts_keeper` | Keeper host file |
 | `--catalog-dir <dir>` | `<work-dir>/visor` | Directory of the visor's catalog on the visor host, passed to `deploy_cluster.sh` by `--start` and `--clean`; see [Multi-Node](../../user-guide/deployment/multi-node.md#options). Give `--clean` the same one after a reinstall |
+| `--wal` | off | Turn the keeper WAL on, in a directory discovered on each keeper host (`WAL_ENABLED=1` does the same) |
+| `--wal-dir <A[:B:...]>` | — | Turn the keeper WAL on and try these base directories in order |
+| `--force` | — | With `--clean`, remove keeper WAL directories that hold unconfirmed events |
 | `-e, --verbose` | `false` | Enable verbose output |
 
 ### Typical Developer Workflow (Cluster)

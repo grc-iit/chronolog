@@ -109,7 +109,7 @@ Many real-time use cases — such as live dashboards, monitoring alerts, stream 
 On-Demand Playback provides:
 - **Direct Client $\leftrightarrow$ Keeper Communication**: Clients communicate directly with the story's assigned ChronoKeepers via lightweight Thallium RPCs. No ChronoPlayer or ChronoVisor is in the read path.
 - **Zero-Copy In-Memory Indexing**: Events are indexed directly by their memory pointers in the sealed chunks the keeper retains until they are persisted.
-- **Two-Phase Scatter/Gather Protocol**: Minimal network transfer — exactly $N$ payloads cross the wire across the entire keeper group.
+- **Two-Phase Scatter/Gather Protocol**: Minimal network transfer — at most $N$ payloads cross the wire across the entire keeper group.
 - **Writer-Mode Compatibility**: Clients instantiated in writer-only mode (`ClientPortalServiceConf` only) can call playback without configuring query endpoints.
 
 :::tip Trying it without writing code
@@ -276,7 +276,7 @@ A story's events are striped across its assigned ChronoKeepers. To gather the gl
 
   {/* Phase 2 Box (Gather: Fetch Winning Payloads) */}
   <rect x="180" y="272" width="510" height="116" rx="6" fill="#1e2330" fillOpacity="0.6" stroke="#4a90a4" strokeWidth="0.75" strokeDasharray="5,3" strokeOpacity="0.4"/>
-  <text x="195" y="286" fill="#4a90a4" fontSize="7" fontWeight="600">{"Phase 2 (Gather): Fetch Winning Payloads (Exact N Payloads Across Group)"}</text>
+  <text x="195" y="286" fill="#4a90a4" fontSize="7" fontWeight="600">{"Phase 2 (Gather): Fetch Winning Payloads (At Most N Payloads Across Group)"}</text>
 
   {/* TR -> K1 tail_get_events */}
   <line x1="270" y1="302" x2="466" y2="302" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.8"/>
@@ -309,7 +309,7 @@ A story's events are striped across its assigned ChronoKeepers. To gather the gl
   <text x="175" y="444" textAnchor="middle" fill="#e4e7ed" fontSize="7">{"std::vector<Event> (ascending order)"}</text>
 
   {/* Bottom Summary Annotation */}
-  <text x="360" y="482" textAnchor="middle" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">{"Bounded latency (max keeper time) \u2022 Exactly N payloads over wire \u2022 No redundant payload transfer"}</text>
+  <text x="360" y="482" textAnchor="middle" fill="#9ca3b0" fontSize="6.5" fontStyle="italic">{"Bounded latency (max keeper time) \u2022 At most N payloads over wire \u2022 No redundant payload transfer"}</text>
 </svg>
 
 ### Phase 1 — Scatter (Keys Only)
@@ -325,7 +325,7 @@ The client merges all returned keys into a single globally-ordered collection, p
 2. Each keeper retrieves the specific `LogEvent` payloads using `KeeperChunkRetentionStore::getTailEvents`.
 3. The client inserts returned events into a `std::map<EventSequence, Event>` to ensure cross-keeper deduplication and ascending ordering, returning a `std::vector<Event>`.
 
-**Network Guarantee**: Exactly $N$ event payloads are transmitted across the network, independent of the number of keepers in the recording group.
+**Network Guarantee**: At most $N$ event payloads are transmitted across the network, independent of the number of keepers in the recording group. Fewer cross when the keepers hold fewer than $N$ events or a selected event leaves the tail index before Phase 2.
 
 ---
 
@@ -375,5 +375,5 @@ To prevent data loss when stories are released, retired, or unhooked:
 |---|---|---|---|
 | **Query Latency** | ~1000–2500 ms (disk / HDF5) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
 | **Visibility Delay** | After chunk seal by default. When `live_tail_read` is on, replay can read open events after the next keeper collection pass (up to about 1 s after acknowledgment). | After chunk seal by default | **~0.5 s mean, ~1 s max** (one keeper collection pass) |
-| **Network Overhead** | Full range transfer via Player | Exactly $N$ payloads | Depends on reads; playback sends exactly $N$ payloads |
+| **Network Overhead** | Full range transfer via Player | At most $N$ payloads | Depends on reads; playback sends at most $N$ payloads |
 | **Consistency** | Archive and sealed events are final; open keeper events are provisional | Strictly ordered / final by default; open events are provisional when enabled | Provisional until the chunk seals |
