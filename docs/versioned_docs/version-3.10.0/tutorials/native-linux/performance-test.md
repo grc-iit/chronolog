@@ -32,8 +32,8 @@ If this command does not show all four ChronoLog services, it means ChronoLog is
 Go to the ChronoLog installation directory and start the test:
 
 ```bash
-cd /home/$USER/chronolog-install/chronolog
-tools/benchmark/chrono-bench -c conf/default-chrono-client-conf.json -w -h 1 -t 1 -n 1000 -a 1024 -s 1024 -b 1024 -p
+cd "$HOME/chronolog-install/chronolog"
+FI_TCP_IFACE=lo tools/benchmark/chrono-bench -c conf/default-chrono-client-conf.json -w -h 1 -t 1 -n 1000 -a 1024 -s 1024 -b 1024 -p
 ```
 
 ### Breakdown of the Command
@@ -43,7 +43,7 @@ tools/benchmark/chrono-bench -c conf/default-chrono-client-conf.json -w -h 1 -t 
 - `-h 1`: one Chronicle per process.
 - `-t 1`: one Story per process.
 - `-n 1000`: 1000 Events per process.
-- `-a 1024 -s 1024 -b 1024`: the minimum, average and maximum Event payload size in bytes. With different values, the sizes follow a normal distribution between the minimum and the maximum.
+- `-a 1024 -s 1024 -b 1024`: the minimum, average and maximum Event payload size in bytes. With different values, the benchmark draws sizes from a normal distribution and bounds them by the minimum and maximum.
 - `-p`: report performance metrics at the end.
 
 Run without `mpiexec`, `chrono-bench` is a single process. To run several processes, start it with the `mpiexec` of the Spack environment ChronoLog was built with, for example `/path-to-repo/.spack-env/view/bin/mpiexec -n 4 tools/benchmark/chrono-bench ...`; the counts above are then per process. Run `tools/benchmark/chrono-bench -u` for every option.
