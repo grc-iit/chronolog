@@ -203,12 +203,12 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
   {/* CSV File Extractor */}
   <rect x="190" y="464" width="220" height="40" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="206" cy="484" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="214" y="488" fill="#c3e04d" fontSize="10" fontWeight="600">CSV File Extractor</text>
+  <text x="214" y="488" fill="#c3e04d" fontSize="10" fontWeight="600">Logging Extractor</text>
 
   {/* RDMA Extractor */}
   <rect x="430" y="464" width="260" height="40" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="446" cy="484" r="3" fill="#c3e04d" fillOpacity="0.8"/>
-  <text x="454" y="488" fill="#c3e04d" fontSize="10" fontWeight="600">RDMA Extractor</text>
+  <text x="454" y="488" fill="#c3e04d" fontSize="10" fontWeight="600">Drain Extractor</text>
 
   {/* Arrows down from extractors */}
   <line x1="300" y1="504" x2="300" y2="524" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
@@ -217,7 +217,7 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
   <polygon points="560,526 556,520 564,520" fill="#c3e04d" fillOpacity="0.6"/>
 
   {/* Bottom annotation */}
-  <text x="360" y="545" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">Partial StoryChunks are drained to the ChronoGrapher or extracted to the local files</text>
+  <text x="360" y="545" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">Partial StoryChunks are logged and drained to the ChronoGrapher over the configured drain protocol</text>
   </g>
 </svg>
 
@@ -227,6 +227,6 @@ Most ChronoLog deployments would have ChronoKeeper processes running on the majo
 | **Keeper Recording Service**    | Listens to incoming streams of log events from client applications and passes the events to the Ingestion Queue module for processing.                                                                                                                                                                                                                                                                                                            |
 | **Ingestion Queue**             | A collection of IngestionHandles for actively recorded stories the ChronoKeeper is expecting events for. Receives log events from the Keeper Recording Service and attributes them to the appropriate Story Ingestion Handles. Story Ingestion Handle is part of the Story Pipeline object exposed to the Ingestion Queue at instantiation time.                                                                                                  |
 | **StoryChunk Extraction Queue** | A mutex-protected deque of StoryChunk pointers, serving as the communication boundary between the Keeper Data Store and StoryChunk Extractor modules.                                                                                                                                                                                                                                                                                             |
-| **StoryChunk Extractors**       | ChronoKeeper has two extractor types: **CSVFileStoryChunkExtractor** writes retired StoryChunks to a configurable local POSIX directory; **StoryChunkExtractorRDMA** drains retired StoryChunks to ChronoGrapher over an RDMA communication channel. Extractors can be chained if needed.                                                                                                                                                         |
+| **StoryChunk Extractors**       | The Keeper’s extraction module logs retired chunks and transfers them to ChronoGrapher through **StoryChunkExtractorRDMA**.                                                                                                                                                         |
 | **KeeperRegistryClient**        | The client side of RPC communication between the ChronoKeeper process and ChronoVisor's Recording Process Registry Service. Sends register/unregister and heartbeat/statistics messages to ChronoVisor.                                                                                                                                                                                                                                           |
 | **DataStoreAdminService**       | Listens to Start/Stop Story recording notifications from ChronoVisor. These notifications trigger instantiation or dismantling of the appropriate StoryPipelines based on client data access requests.                                                                                                                                                                                                                                            |

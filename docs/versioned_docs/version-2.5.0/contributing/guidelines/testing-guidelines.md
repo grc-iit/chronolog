@@ -55,21 +55,17 @@ Integration tests are custom executables (not necessarily GTest-based) under `te
 
 ### CTest Registration
 
-Use a descriptive prefix and mark tests that require a live deployment as `MANUAL`:
+Use a descriptive prefix and mark tests that require a live deployment with the `MANUAL` property, as the existing tests do:
 
 ```cmake
 add_test(NAME Integration_KeeperGrapher_StoryAcquisition COMMAND keeper_grapher_test)
 
 # Tests that need running ChronoLog services:
 add_test(NAME Integration_Client_RecordEvents COMMAND client_record_test)
-set_tests_properties(Integration_Client_RecordEvents PROPERTIES LABELS "MANUAL")
+set_tests_properties(Integration_Client_RecordEvents PROPERTIES MANUAL TRUE)
 ```
 
-Manual tests are excluded from the default `ctest` run and must be invoked explicitly:
-
-```bash
-ctest -L MANUAL
-```
+`MANUAL` is not a CTest property, so CTest stores it and ignores it. A plain `ctest` still runs these tests, and they fail without a deployment. `ctest -L MANUAL` selects nothing because the tests have no `MANUAL` label. Start the deployment first, or exclude them by name with `ctest -E`.
 
 ## Test Expectations for PRs
 
@@ -83,7 +79,7 @@ ctest -L MANUAL
 ## Disabled and Manual Tests
 
 - **`DISABLED_` prefix** (GTest) — use when a test is temporarily broken and you need to land other work. File an issue to track re-enabling it.
-- **`MANUAL` label** (CTest) — use for tests that require a running ChronoLog deployment. These run in CI during the deployment jobs but are skipped in local `ctest` runs.
+- **`MANUAL TRUE` property** (CTest) — marks tests that require a running ChronoLog deployment. CTest does not act on it: these tests run in a plain `ctest` and fail without a deployment.
 
 ## Further Reading
 

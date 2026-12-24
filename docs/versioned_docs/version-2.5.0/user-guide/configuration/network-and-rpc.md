@@ -33,13 +33,12 @@ Each service in `default_conf.json` contains an `rpc` sub-block:
 
 ## Protocol Options
 
-The transport is set via `protocol_conf`. The three supported values correspond to the `ChronoLogRPCImplementation` enum:
+The transport is set via `protocol_conf`. ChronoLog passes the configured string to Mercury as the address prefix. Common values include:
 
-| `protocol_conf` value | Enum constant | Use case |
-|---|---|---|
-| `"ofi+sockets"` | `CHRONOLOG_THALLIUM_SOCKETS` (0) | TCP sockets via libfabric. Works everywhere, no special hardware required. Recommended for development and single-node testing. |
-| `"ofi+verbs"` | `CHRONOLOG_THALLIUM_TCP` (1) | InfiniBand Verbs via libfabric. Requires InfiniBand hardware. Use on HPC clusters with IB interconnects. |
-| `"ofi+roce"` | `CHRONOLOG_THALLIUM_ROCE` (2) | RDMA over Converged Ethernet. Requires RoCE-capable NICs. Use for high-performance Ethernet deployments. |
+| `protocol_conf` value | Use case |
+|---|---|
+| `"ofi+sockets"` | TCP sockets via libfabric. Works everywhere, no special hardware required. Recommended for development and single-node testing. |
+| `"ofi+verbs"` | InfiniBand Verbs via libfabric. Requires InfiniBand hardware. Use on HPC clusters with IB interconnects. |
 
 :::note
 All components in a deployment must use the same `protocol_conf`. Mixing transports is not supported.
@@ -47,15 +46,15 @@ All components in a deployment must use the same `protocol_conf`. Mixing transpo
 
 ## Default Port Assignments
 
-The table below lists the default ports for every service across all ChronoLog components. These must be consistent between the component that **listens** on a port and the component that **connects** to it.
+The table below lists the template ports for every service across all ChronoLog components. These must be consistent between the component that **listens** on a port and the component that **connects** to it.
 
 | Component | Service | Default Port | Provider ID | Connects from |
 |---|---|---|---|---|
 | **ChronoVisor** | `VisorClientPortalService` | 5555 | 55 | ChronoClient |
 | **ChronoVisor** | `VisorKeeperRegistryService` | 8888 | 88 | ChronoKeeper, ChronoGrapher, ChronoPlayer |
-| **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoVisor (event routing) |
+| **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoClient (events) |
 | **ChronoKeeper** | `KeeperDataStoreAdminService` | 7777 | 77 | ChronoVisor (admin) |
-| **ChronoKeeper** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoGrapher |
+| **ChronoKeeper** | `KeeperGrapherDrainService` | 3333 | 33 | Outbound to ChronoGrapher |
 | **ChronoGrapher** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoKeeper |
 | **ChronoGrapher** | `DataStoreAdminService` | 4444 | 44 | ChronoVisor (admin) |
 | **ChronoPlayer** | `PlayerStoreAdminService` | 2222 | 22 | ChronoVisor (admin) |

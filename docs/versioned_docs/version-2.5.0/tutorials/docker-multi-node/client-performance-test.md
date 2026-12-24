@@ -16,15 +16,15 @@ With your multi-node ChronoLog deployment running, you can now run a client perf
 Run the following command directly from your host machine:
 
 ```bash
-docker exec chronolog-c1 bash -c 'echo "chronolog-c1" > ~/chronolog_install/Release/conf/hosts_client'
+docker exec chronolog-c1 bash -c 'echo "chronolog-c1" > ~/chronolog-install/chronolog/conf/hosts_client'
 ```
 
 ### Step 2: Run Client Performance Test
 
-Execute the performance test directly:
+Execute the performance test directly, using the MPICH installed by Spack:
 
 ```bash
-docker exec chronolog-c1 bash -c 'LD_LIBRARY_PATH=~/chronolog_install/Release/lib ~/chronolog_repo/.spack-env/view/bin/mpiexec -n 4 -f ~/chronolog_install/Release/conf/hosts_client ~/chronolog_install/Release/bin/client_admin --config ~/chronolog_install/Release/conf/default_client_conf.json -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p -r'
+docker exec chronolog-c1 bash -c 'source ~/spack/share/spack/setup-env.sh && mpich_prefix="$(spack location -i mpich)" && LD_LIBRARY_PATH=~/chronolog-install/chronolog/lib "$mpich_prefix/bin/mpiexec" -n 4 -f ~/chronolog-install/chronolog/conf/hosts_client ~/chronolog-install/chronolog/bin/chrono-client-admin --config ~/chronolog-install/chronolog/conf/default-chrono-client-conf.json -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p -r'
 ```
 
 ## Stopping ChronoLog

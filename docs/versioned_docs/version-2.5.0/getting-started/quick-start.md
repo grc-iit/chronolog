@@ -75,7 +75,7 @@ Refer to the [Configuration](/docs/user-guide/configuration/overview) documentat
 From inside the extracted directory (`chronolog-2.5.0`), run the deployment script:
 
 ```bash
-tools/deploy_local.sh --start
+tools/deploy_local.sh --start --work-dir "$PWD"
 ```
 
 ## Verify Deployment
@@ -93,13 +93,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-tools/deploy_local.sh --stop
+tools/deploy_local.sh --stop --work-dir "$PWD"
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-tools/deploy_local.sh --clean
+tools/deploy_local.sh --clean --work-dir "$PWD"
 ```
 
 ## Next Steps
@@ -289,7 +289,7 @@ Refer to the [Configuration](/docs/user-guide/configuration/overview) documentat
 Inside the container, run the deployment script:
 
 ```bash
-tools/deploy_local.sh --start
+tools/deploy_local.sh --start --work-dir "$PWD"
 ```
 
 ## Verify Deployment
@@ -307,13 +307,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-tools/deploy_local.sh --stop
+tools/deploy_local.sh --stop --work-dir "$PWD"
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-tools/deploy_local.sh --clean
+tools/deploy_local.sh --clean --work-dir "$PWD"
 ```
 
 ## Next Steps
