@@ -47,17 +47,17 @@ This downloads the ChronoLog v2.7.0 image to your local machine, with a pre-inst
 Next, launch the ChronoLog container:
 
 ```bash
-docker run -it --rm --name chronolog-instance ghcr.io/grc-iit/chronolog:v2.7.0
+docker run -it --rm --name chronolog-instance ghcr.io/grc-iit/chronolog:v2.7.0 bash
 ```
 
 This command:
 
 - **Starts** a new ChronoLog container.
-- **Runs it in interactive mode** (`-it`), opening a terminal session inside the container.
+- **Runs it in interactive mode** (`-it`) and starts `bash` in the container. The image keeps, as its default command, the `chown` and `tail` of the container it was built in, which fails for the image's non-root user, so name a command explicitly.
 - **Removes** the container (`--rm`) when it stops, so it doesn't persist unnecessarily.
 - **Assigns a name** (`--name chronolog-instance`) for easier reference.
 
-Once executed, you should see a welcome message. At this point, you are **inside** the ChronoLog container. The working directory is automatically set to the ChronoLog installation (`$CHRONOLOG_HOME`).
+The shell opens in the container. At this point, you are **inside** the ChronoLog container. The working directory is automatically set to the ChronoLog installation (`$CHRONOLOG_HOME`).
 
 ---
 
@@ -73,7 +73,7 @@ You should see a container named `chronolog-instance`. For example:
 
 ```bash
 CONTAINER ID   IMAGE                                    COMMAND       CREATED          STATUS          PORTS     NAMES
-bfbc93af1d50   ghcr.io/grc-iit/chronolog:v2.7.0        "/bin/bash"   X seconds ago    Up X seconds             chronolog-instance
+bfbc93af1d50   ghcr.io/grc-iit/chronolog:v2.7.0        "bash"        X seconds ago    Up X seconds             chronolog-instance
 ```
 
 This indicates your ChronoLog container is up and running successfully!
@@ -96,8 +96,8 @@ This command will deploy a **basic ChronoLog architecture**, including:
 
 - One **ChronoVisor** (log controller)
 - One **ChronoKeeper** (log store manager)
-- One **ChronoGrapher** (query and indexing service)
-- One **ChronoPlayer** (stream processor)
+- One **ChronoGrapher** (merges data and writes the archive)
+- One **ChronoPlayer** (serves replay queries from the archive)
 
 ### Step 2: Verify That ChronoLog Components Are Running
 
@@ -110,10 +110,10 @@ pgrep -fla 'chrono-visor|chrono-keeper|chrono-grapher|chrono-player'
 You should see an active process for each ChronoLog component:
 
 ```bash
-/home/grc-iit/chronolog-release-install/chronolog/bin/chrono-visor ...
-/home/grc-iit/chronolog-release-install/chronolog/bin/chrono-keeper ...
-/home/grc-iit/chronolog-release-install/chronolog/bin/chrono-grapher ...
-/home/grc-iit/chronolog-release-install/chronolog/bin/chrono-player ...
+/home/grc-iit/chronolog-install/chronolog/bin/chrono-visor ...
+/home/grc-iit/chronolog-install/chronolog/bin/chrono-keeper ...
+/home/grc-iit/chronolog-install/chronolog/bin/chrono-grapher ...
+/home/grc-iit/chronolog-install/chronolog/bin/chrono-player ...
 ```
 
 If all four processes appear, your ChronoLog deployment is successfully running!

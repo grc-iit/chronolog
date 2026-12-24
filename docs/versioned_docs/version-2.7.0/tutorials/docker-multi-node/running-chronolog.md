@@ -7,7 +7,7 @@ title: "Running ChronoLog"
 
 ## Welcome!
 
-This tutorial will guide you through quickly setting up **ChronoLog** in a multi-node environment using our automated deployment script. By the end, you'll have a fully operational **distributed ChronoLog system**, with minimal setup steps required.
+This tutorial will guide you through quickly setting up **ChronoLog** in a multi-node environment using our automated deployment script. The v2.7.0 helper starts the containers but stalls before it deploys the services.
 
 If you're looking for a simpler single-node setup instead, see [Docker (single node) - Running ChronoLog](../docker-single-node/running-chronolog).
 
@@ -15,9 +15,9 @@ If you're looking for a simpler single-node setup instead, see [Docker (single n
 
 ### What You'll Learn
 
-- Quickly deploy ChronoLog using our automated script.
+- Start the containers using the release helper.
 - Customize your ChronoLog deployment with flexible configuration options.
-- Easily interact with and verify your ChronoLog setup.
+- Check that the containers are running.
 
 ## Prerequisites: Docker & Docker Compose
 
@@ -43,7 +43,7 @@ docker compose version
 ### Step 1: Pull ChronoLog Docker Image
 
 ```bash
-docker pull ghcr.io/grc-iit/chronolog:v2.7.0
+docker pull ghcr.io/grc-iit/chronolog:latest
 ```
 
 ### Step 2: Download the Deployment Script
@@ -51,7 +51,7 @@ docker pull ghcr.io/grc-iit/chronolog:v2.7.0
 Retrieve the dynamic deployment script and make it executable:
 
 ```bash
-wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/heads/develop/CI/docker/dynamic_deploy.sh
+wget https://raw.githubusercontent.com/grc-iit/ChronoLog/v2.7.0/CI/docker/dynamic_deploy.sh
 ```
 
 ```bash
@@ -81,11 +81,11 @@ Example:
 ./dynamic_deploy.sh -n 7 -k 2 -g 2 -p 2
 ```
 
-This example will deploy a Docker instance for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
+This example starts a Docker container for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
 
-The script uses the pre-built ChronoLog release image — no source code compilation is needed. It generates a Docker Compose file, starts the containers, configures SSH between them, and deploys ChronoLog services across the cluster.
+The tagged helper hardcodes `ghcr.io/grc-iit/chronolog:latest` for its containers. It generates a Docker Compose file, starts the containers, and sets up SSH keys. The tagged helper waits for its background SSH restart jobs, which run `sleep infinity`. It stalls before generating host files. See the [SSH restart loop](https://github.com/grc-iit/ChronoLog/blob/v2.7.0/CI/docker/dynamic_deploy.sh#L133-L136). The helper expects `~/chronolog-release-install/chronolog` and `tools/deploy_cluster.sh`. The release image installs to `~/chronolog-install/chronolog` and ships the script at `tools/deploy/deploy_cluster.sh`. See the [helper paths](https://github.com/grc-iit/ChronoLog/blob/v2.7.0/CI/docker/dynamic_deploy.sh#L138-L161) and [image build](https://github.com/grc-iit/ChronoLog/blob/v2.7.0/.github/workflows/create-release.yml#L311-L320).
 
-Check your deployment:
+Check that the containers are running:
 
 ```bash
 docker ps
