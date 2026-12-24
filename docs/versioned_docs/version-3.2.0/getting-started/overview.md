@@ -7,8 +7,8 @@ title: "Overview"
 
 ChronoLog is a scalable, high-performance distributed shared log store designed to handle the ever-growing volume, velocity, and variety of modern activity data. It is tailored for applications ranging from edge computing to high-performance computing (HPC) systems, offering a versatile solution for managing log data across diverse domains. Find out more at [chronolog.dev](https://chronolog.dev).
 
-<svg viewBox="0 0 720 710" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
-  <rect x="0" y="0" width="720" height="710" rx="10" fill="#1e2330"/>
+<svg viewBox="0 0 720 620" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
+  <rect x="0" y="0" width="720" height="620" rx="10" fill="#1e2330"/>
 
   <text x="355" y="16" textAnchor="middle" fill="#9ca3b0" fontSize="8" fontWeight="600">CLIENT APPLICATIONS</text>
   <rect x="30"  y="24" width="100" height="28" rx="5" fill="#252b3b" stroke="#3a4050" strokeWidth="0.75"/>
@@ -41,7 +41,7 @@ ChronoLog is a scalable, high-performance distributed shared log store designed 
   <circle cx="76" cy="210" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="84" y="214" fill="#c3e04d" fontSize="10" fontWeight="600">ChronoVisor</text>
   <text x="72" y="230" fill="#9ca3b0" fontSize="7">Metadata (Chronicle and Story) management</text>
-  <text x="72" y="240" fill="#9ca3b0" fontSize="7">registry, clock sync, client connections</text>
+  <text x="72" y="240" fill="#9ca3b0" fontSize="7">registry, client connections</text>
 
   <line x1="20" y1="280" x2="700" y2="280" stroke="#9ca3b0" strokeWidth="0.75" strokeDasharray="6,4" strokeOpacity="0.4"/>
 
@@ -53,29 +53,23 @@ ChronoLog is a scalable, high-performance distributed shared log store designed 
   <rect x="340" y="334" width="210" height="68" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="356" cy="352" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="364" y="356" fill="#c3e04d" fontSize="10" fontWeight="600">ChronoKeeper</text>
-  <text x="356" y="372" fill="#9ca3b0" fontSize="7">Hot-tier ingestion via RDMA, real-time</text>
-  <text x="356" y="382" fill="#9ca3b0" fontSize="7">{"record() and playback() with µs latency"}</text>
+  <text x="356" y="372" fill="#9ca3b0" fontSize="7">Event ingestion through RPC</text>
+  <text x="356" y="382" fill="#9ca3b0" fontSize="7">{"log_event() and playback() with µs latency"}</text>
 
   <rect x="255" y="430" width="195" height="68" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="271" cy="448" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="279" y="452" fill="#c3e04d" fontSize="10" fontWeight="600">ChronoGrapher</text>
-  <text x="271" y="468" fill="#9ca3b0" fontSize="7">DAG pipeline: event collection, story</text>
-  <text x="271" y="478" fill="#9ca3b0" fontSize="7">building, merging, flushing to lower tiers</text>
+  <text x="271" y="468" fill="#9ca3b0" fontSize="7">Merges partial story chunks</text>
+  <text x="271" y="478" fill="#9ca3b0" fontSize="7">and writes them to HDF5</text>
 
   <rect x="478" y="430" width="165" height="68" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="494" cy="448" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="502" y="452" fill="#c3e04d" fontSize="10" fontWeight="600">ChronoPlayer</text>
-  <text x="494" y="468" fill="#9ca3b0" fontSize="7">{"Serves replay() across hot, warm,"}</text>
-  <text x="494" y="478" fill="#9ca3b0" fontSize="7">cold tiers into a time-ordered stream</text>
+  <text x="494" y="468" fill="#9ca3b0" fontSize="7">Serves ReplayStory queries</text>
+  <text x="494" y="478" fill="#9ca3b0" fontSize="7">from keepers and the archive</text>
 
   <rect x="60" y="558" width="600" height="38" rx="6" fill="#252b3b" stroke="#3a4050" strokeWidth="0.75"/>
-  <text x="360" y="582" textAnchor="middle" fill="#e4e7ed" fontSize="10">PFS</text>
-
-  <line x1="20" y1="618" x2="700" y2="618" stroke="#9ca3b0" strokeWidth="0.75" strokeDasharray="6,4" strokeOpacity="0.4"/>
-
-  <text x="24" y="636" fill="#9ca3b0" fontSize="7" fontWeight="600">STORAGE PLANE</text>
-  <rect x="140" y="644" width="440" height="40" rx="6" fill="#252b3b" stroke="#3a4050" strokeWidth="0.75"/>
-  <text x="360" y="669" textAnchor="middle" fill="#e4e7ed" fontSize="10">EXTERNAL STORAGE</text>
+  <text x="360" y="582" textAnchor="middle" fill="#e4e7ed" fontSize="10">HDF5 archive on a shared filesystem</text>
 
   <line x1="155" y1="124" x2="155" y2="190" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
   <polygon points="155,192 151,186 159,186" fill="#c3e04d" fillOpacity="0.6"/>
@@ -99,20 +93,21 @@ ChronoLog is a scalable, high-performance distributed shared log store designed 
   <line x1="560" y1="430" x2="560" y2="118" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
   <polygon points="560,116 556,122 564,122" fill="#c3e04d" fillOpacity="0.6"/>
 
-  <line x1="360" y1="598" x2="360" y2="642" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
-  <polygon points="360,644 356,638 364,638" fill="#c3e04d" fillOpacity="0.6"/>
+  <line x1="521" y1="403" x2="521" y2="427" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
+  <polygon points="521,430 517,424 525,424" fill="#c3e04d" fillOpacity="0.6"/>
+  <text x="528" y="419" fill="#9ca3b0" fontSize="6">Recent events</text>
 </svg>
 
 ## Core Features
 
-- **Multi-Tiered Storage:** Leverages multiple storage tiers (e.g., persistent memory, flash storage) to scale log capacity and optimize performance.
-- **Durable Chunk Retention (3.2+):** A ChronoKeeper keeps every sealed chunk until ChronoGrapher confirms it written to the archive, and a replay reads the events not yet archived directly from the keepers, so an event is never held only in one component's memory on its way to storage. See [Durable Chunk Retention](../user-guide/architecture/durable-retention.md).
+- **Multi-Tiered Storage:** Buffers events in keeper and grapher memory and archives them in HDF5 files.
+- **Durable Chunk Retention (3.2+):** A ChronoKeeper keeps every sealed chunk until ChronoGrapher confirms it written to the archive, and a replay reads the events not yet archived directly from the keepers, so keepers retain sealed chunks while they wait for the archive. See [Durable Chunk Retention](../user-guide/architecture/durable-retention.md).
 - **On-Demand In-Memory Tail Reads (3.1+):** High-speed millisecond-scale retrieval of the most recent $N$ events directly from ChronoKeeper RAM (`playback`), bypassing the persistent archive path for real-time monitoring and streaming.
 - **High Concurrency:** Supports multiple writers and multiple readers (MWMR) for efficient concurrent access to the log.
 - **Partial Data Retrieval:** Enables efficient range queries for partial log processing, enhancing data exploration capabilities.
-- **Total Ordering:** Guarantees strict ordering of log entries across distributed environments, eliminating the need for costly synchronization.
-- **Synchronization-Free:** Employs physical time for log ordering, avoiding expensive synchronization operations.
-- **Auto-Tiering:** Automatically and transparently moves log data across storage tiers based on age and access patterns.
+- **Total Ordering:** Orders events within each story by timestamp, client ID and index.
+- **Clock Synchronization:** The client assigns timestamps from the host clock. Keep hosts' clocks in sync.
+- **Auto-Tiering:** Keepers send sealed chunks to the grapher, which merges and archives them.
 - **Elastic I/O:** Adapts to varying I/O workloads, ensuring efficient resource utilization and performance.
 
 ## Applicability
@@ -128,8 +123,8 @@ ChronoLog is designed to address the challenges of modern applications that gene
 
 ## Key Innovations
 
-- **Physical Time-Based Ordering:** A novel approach to achieving total ordering in distributed systems without synchronization overhead.
-- **Two-Phase In-Memory Tail Reading:** Zero-copy scattered sequence gathering across distributed keepers, bounding network payload transfer to exactly $N$ events.
+- **Physical Time-Based Ordering:** Clients timestamp events locally. ChronoLog sorts events in each story without a central sequencer.
+- **Two-Phase In-Memory Tail Reading:** The client gathers event keys from keepers, then requests payloads for up to $N$ selected events.
 - **3D Log Distribution:** A unique model that distributes log data horizontally across nodes and vertically across storage tiers.
 - **Decoupled Server-Pull Architecture:** Separates event ingestion from event persistence for enhanced performance and scalability.
 
