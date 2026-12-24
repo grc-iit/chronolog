@@ -73,7 +73,7 @@ Use flags for a custom setup:
 - `-n` total number of components (ChronoVisor + sum of the rest)
 - `-k` number of ChronoKeepers
 - `-g` number of ChronoGraphers
-- `-p` number of ChronoPlayers
+- `-p` number of ChronoPlayers (match the number of ChronoGraphers)
 
 Example:
 
@@ -93,13 +93,14 @@ docker ps
 
 ## Stopping ChronoLog
 
-Stop all containers:
+Stop the ChronoLog services, then stop the containers:
 
 ```bash
+docker exec chronolog-c1 bash -c 'cd "$CHRONOLOG_HOME" && tools/deploy/deploy_cluster.sh --stop --work-dir "$CHRONOLOG_HOME"'
 docker compose -f dynamic-compose.yaml down
 ```
 
-Remove volumes (required when upgrading to a new ChronoLog image version):
+The shared volume holds the archive and catalog. Before removing it for an image upgrade, back them up as described under [Docker Compose Deployment](../../user-guide/deployment/docker-compose.md#stopping).
 
 ```bash
 docker compose -f dynamic-compose.yaml down -v
