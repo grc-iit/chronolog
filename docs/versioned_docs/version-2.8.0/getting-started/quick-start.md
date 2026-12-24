@@ -46,7 +46,7 @@ cd chronolog-2.8.0
 
 ## Verify Executables
 
-After extracting, the `bin/` directory should contain the following executables:
+After extracting, the installation should contain the following executables:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -55,10 +55,10 @@ After extracting, the `bin/` directory should contain the following executables:
 - `tools/cli/chrono-client-cli` — interactive CLI tool
 - `tools/benchmark/chrono-bench` — scripted runs and performance test
 
-List the contents of the `bin/` directory to confirm:
+Check the binary paths:
 
 ```bash
-ls bin/
+ls bin/ tools/cli/chrono-client-cli tools/benchmark/chrono-bench
 ```
 
 ## Set Up Configuration
@@ -75,10 +75,10 @@ Refer to the [Configuration](/docs/user-guide/configuration/overview) documentat
 
 ## Start ChronoLog
 
-From inside the extracted directory (`chronolog-2.8.0`), run the deployment script:
+From inside the extracted directory (`chronolog-2.8.0`), run the deployment script and point it at the extracted tree:
 
 ```bash
-tools/deploy/deploy_local.sh --start
+tools/deploy/deploy_local.sh --start --work-dir "$PWD"
 ```
 
 ## Verify Deployment
@@ -96,13 +96,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-tools/deploy/deploy_local.sh --stop
+tools/deploy/deploy_local.sh --stop --work-dir "$PWD"
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-tools/deploy/deploy_local.sh --clean
+tools/deploy/deploy_local.sh --clean --work-dir "$PWD"
 ```
 
 ## Next Steps
@@ -139,7 +139,7 @@ sudo yum install ./chronolog-2.8.0-linux-x86_64.rpm
 
 ## Verify Executables
 
-After installation, the ChronoLog executables are available system-wide:
+After installation, the ChronoLog installation is under `/opt/chronolog`:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -151,27 +151,27 @@ After installation, the ChronoLog executables are available system-wide:
 Confirm the installation:
 
 ```bash
-which chrono-visor
+ls /opt/chronolog/bin/chrono-visor
 ```
 
 ## Set Up Configuration
 
-The default configuration file is installed at `/etc/chronolog/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
+The default configuration file is installed at `/opt/chronolog/conf/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
 
 View the default configuration:
 
 ```bash
-cat /etc/chronolog/default-chrono-conf.json
+cat /opt/chronolog/conf/default-chrono-conf.json
 ```
 
 Refer to the [Configuration](/docs/user-guide/configuration/overview) documentation for a full description of all available options.
 
 ## Start ChronoLog
 
-Run the deployment script:
+Run the deployment script with write access to the package installation:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --start
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --start --work-dir /opt/chronolog
 ```
 
 ## Verify Deployment
@@ -189,13 +189,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --stop
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --stop --work-dir /opt/chronolog
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --clean
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --clean --work-dir /opt/chronolog
 ```
 
 ## Next Steps
@@ -228,7 +228,7 @@ sudo apt install ./chronolog-2.8.0-linux-x86_64.deb
 
 ## Verify Executables
 
-After installation, the ChronoLog executables are available system-wide:
+After installation, the ChronoLog installation is under `/opt/chronolog`:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -240,27 +240,27 @@ After installation, the ChronoLog executables are available system-wide:
 Confirm the installation:
 
 ```bash
-which chrono-visor
+ls /opt/chronolog/bin/chrono-visor
 ```
 
 ## Set Up Configuration
 
-The default configuration file is installed at `/etc/chronolog/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
+The default configuration file is installed at `/opt/chronolog/conf/default-chrono-conf.json`. Review and adjust it for your environment before starting ChronoLog.
 
 View the default configuration:
 
 ```bash
-cat /etc/chronolog/default-chrono-conf.json
+cat /opt/chronolog/conf/default-chrono-conf.json
 ```
 
 Refer to the [Configuration](/docs/user-guide/configuration/overview) documentation for a full description of all available options.
 
 ## Start ChronoLog
 
-Run the deployment script:
+Run the deployment script with write access to the package installation:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --start
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --start --work-dir /opt/chronolog
 ```
 
 ## Verify Deployment
@@ -278,13 +278,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --stop
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --stop --work-dir /opt/chronolog
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-/usr/share/chronolog/tools/deploy/deploy_local.sh --clean
+sudo /opt/chronolog/tools/deploy/deploy_local.sh --clean --work-dir /opt/chronolog
 ```
 
 ## Next Steps
@@ -443,7 +443,7 @@ This opens an interactive shell inside the container with ChronoLog pre-installe
 
 ## Verify Executables
 
-After entering the container, the `bin/` directory should contain the following executables:
+After entering the container, the installation should contain the following executables:
 
 - `chrono-visor` — ChronoVisor server
 - `chrono-keeper` — ChronoKeeper server
@@ -452,10 +452,10 @@ After entering the container, the `bin/` directory should contain the following 
 - `tools/cli/chrono-client-cli` — interactive CLI tool
 - `tools/benchmark/chrono-bench` — scripted runs and performance test
 
-List the contents of the `bin/` directory to confirm:
+Check the binary paths:
 
 ```bash
-ls bin/
+ls bin/ tools/cli/chrono-client-cli tools/benchmark/chrono-bench
 ```
 
 ## Set Up Configuration
@@ -475,7 +475,7 @@ Refer to the [Configuration](/docs/user-guide/configuration/overview) documentat
 Inside the container, run the deployment script:
 
 ```bash
-tools/deploy/deploy_local.sh --start
+tools/deploy/deploy_local.sh --start --work-dir "$PWD"
 ```
 
 ## Verify Deployment
@@ -493,13 +493,13 @@ You should see `chrono-visor`, `chrono-keeper`, `chrono-grapher`, and `chrono-pl
 To stop all ChronoLog services:
 
 ```bash
-tools/deploy/deploy_local.sh --stop
+tools/deploy/deploy_local.sh --stop --work-dir "$PWD"
 ```
 
 To also remove generated logs, configuration artifacts and stored data:
 
 ```bash
-tools/deploy/deploy_local.sh --clean
+tools/deploy/deploy_local.sh --clean --work-dir "$PWD"
 ```
 
 ## Next Steps
