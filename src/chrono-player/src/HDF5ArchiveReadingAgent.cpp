@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,61 @@ namespace
 {
 // how much of a manifest log one read takes at most
 constexpr std::size_t kManifestPieceBytes = 4 * 1024 * 1024;
+
+// The records of one read and the memory HDF5 puts their variable-length bytes
+// in. A read that fails partway leaves records that point to buffers HDF5 has
+// already given back, and records that still hold bytes of the file instead of
+// a pointer. So nothing may free what a record points to: giving a buffer back
+// does nothing, and all of them go with this object.
+class ArchiveRecords
+{
+public:
+    explicit ArchiveRecords(std::size_t count)
+        : records(count)
+    {}
+
+    // LogEventHVL frees its buffers, but these belong to the arena.
+    ~ArchiveRecords()
+    {
+        for(auto& record: records)
+        {
+            record.logRecord = {};
+            record.eventFields = {};
+        }
+    }
+
+    ArchiveRecords(ArchiveRecords const&) = delete;
+    ArchiveRecords& operator=(ArchiveRecords const&) = delete;
+
+    void read(H5::DataSet const& dataset, H5::CompType const& memory_type)
+    {
+        H5::DSetMemXferPropList transfer;
+        transfer.setVlenMemManager(allocate, &arena, release, nullptr);
+        dataset.read(records.data(), memory_type, H5::DataSpace::ALL, H5::DataSpace::ALL, transfer);
+    }
+
+    std::vector<LogEventHVL> records;
+
+private:
+    // Called by HDF5, which is C code: no exception may leave it. When it
+    // returns null, HDF5 fails the read.
+    static void* allocate(std::size_t size, void* arena) noexcept
+    {
+        try
+        {
+            // the bytes need no alignment
+            return static_cast<std::pmr::monotonic_buffer_resource*>(arena)->allocate(size, 1);
+        }
+        catch(...)
+        {
+            return nullptr;
+        }
+    }
+
+    static void release(void*, void*) noexcept {}
+
+    std::pmr::monotonic_buffer_resource arena;
+};
 } // namespace
 
 struct ErrorReport
@@ -107,39 +163,11 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
         LOG_DEBUG("[HDF5ArchiveReadingAgent] Reading data from dataset {}", dataset_name);
         // The memory type also lets HDF5 widen legacy client ids to 64 bits.
         H5::CompType const memory_type = StoryChunkWriter::createEventMemoryType(with_fields);
-        std::vector<LogEventHVL> data(dims_out[0]);
-        // HDF5 uses malloc for variable-length data. Return both buffers to
-        // HDF5 and detach them before LogEventHVL can call delete[].
-        struct VlenRecordReclaim
-        {
-            std::vector<LogEventHVL>& records;
-            H5::CompType const& type;
-            H5::DataSpace const& space;
-
-            ~VlenRecordReclaim()
-            {
-                if(records.empty())
-                {
-                    return;
-                }
-                try
-                {
-                    H5::DataSet::vlenReclaim(records.data(), type, space);
-                }
-                catch(H5::Exception const&)
-                {
-                    LOG_ERROR("[HDF5ArchiveReadingAgent] Failed to reclaim variable-length records");
-                }
-                for(auto& record: records)
-                {
-                    record.logRecord = {};
-                    record.eventFields = {};
-                }
-            }
-        } reclaim_records{data, memory_type, dataspace};
+        ArchiveRecords archive_records(dims_out[0]);
+        std::vector<LogEventHVL> const& data = archive_records.records;
         if(!data.empty())
         {
-            dataset.read(data.data(), memory_type);
+            archive_records.read(dataset, memory_type);
         }
 
         LOG_DEBUG("[HDF5ArchiveReadingAgent] Creating StoryChunk {}-{} range {}-{}...",

@@ -8,6 +8,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <list>
 #include <string>
 #include <unistd.h>
@@ -145,6 +147,54 @@ protected:
         published.end = start + NS;
         published.events = count;
         ASSERT_EQ(manifest.append(published), chl::CL_SUCCESS);
+    }
+
+    // A read of the range fails, through the replay and through the bounded
+    // read, and gives no events.
+    void expectUnreadable(uint64_t start, uint64_t end)
+    {
+        chl::HDF5ArchiveReadingAgent agent(archiveDir.string());
+        ASSERT_EQ(agent.initialize(), chl::CL_SUCCESS);
+        EXPECT_EQ(agent.readArchivedStory("chron", "story", start, end, chunks), chl::CL_ERR_UNKNOWN);
+        EXPECT_TRUE(chunks.empty());
+
+        auto const bounded = agent.readArchivedStoryBounded("chron", "story", start, end, chunks, 10);
+        EXPECT_EQ(bounded.status, chl::CL_ERR_UNKNOWN);
+        EXPECT_EQ(bounded.stop_point, start);
+        EXPECT_TRUE(chunks.empty());
+    }
+
+    // Writes a window that reads back whole, inverts one byte in the signature
+    // of its first or last heap block, and reads it again. HDF5 keeps records
+    // and fields blocks in heap blocks and notices the damage when it converts
+    // the first event stored in that one.
+    void damageHeapBlock(uint32_t event_count, bool with_fields, bool last_block)
+    {
+        std::string const fields = with_fields ? encodeFields() : std::string();
+        chl::StoryChunk chunk("chron", "story", kStory, kWindowStart, kWindowEnd);
+        for(uint32_t i = 0; i < event_count; ++i)
+        {
+            chunk.insertEvent(
+                    chl::LogEvent(kStory, kWindowStart + i, 5, i, "record " + std::to_string(i), i % 2 ? "" : fields));
+        }
+        std::string const file_name = chl::test::publishWindow(archiveDir, chunk);
+        ASSERT_FALSE(file_name.empty());
+        readWindow();
+        ASSERT_EQ(chunks.size(), 1u);
+        ASSERT_EQ(chunks.front()->getEventCount(), event_count);
+        delete chunks.front();
+        chunks.clear();
+
+        std::fstream file(file_name, std::ios::in | std::ios::out | std::ios::binary);
+        std::string const bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        std::size_t const signature = last_block ? bytes.rfind("GCOL") : bytes.find("GCOL");
+        ASSERT_NE(signature, std::string::npos);
+        file.seekp(static_cast<std::streamoff>(signature));
+        file.put(static_cast<char>(~bytes[signature]));
+        file.close();
+        ASSERT_TRUE(file.good());
+
+        expectUnreadable(kWindowStart, kWindowEnd);
     }
 
     // the agent logs thallium::thread::self_id(), which needs Argobots
@@ -287,16 +337,39 @@ TEST_F(ArchiveClientId, DamagedBlockIsAnUnreadableFile)
     ASSERT_NE(chl::checkFieldsBlock(damaged), chl::CL_SUCCESS);
     EventRecordWithFields const events[] = {
             {kStory, kWindowStart + 1, 5, 0, archiveBytes(payload), archiveBytes(fields)},
-            {kStory, kWindowStart + 2, 5, 1, archiveBytes(payload), archiveBytes(damaged)}};
-    ASSERT_NO_FATAL_FAILURE(publishFile(kWindowStart, archiveRecordType(false, true), 2, events));
+            {kStory, kWindowStart + 2, 5, 1, archiveBytes(payload), archiveBytes(fields)},
+            {kStory, kWindowStart + 3, 5, 2, archiveBytes(payload), archiveBytes(damaged)},
+            {kStory, kWindowStart + 4, 5, 3, archiveBytes(payload), archiveBytes(fields)}};
+    ASSERT_NO_FATAL_FAILURE(publishFile(kWindowStart, archiveRecordType(false, true), 4, events));
 
-    chl::HDF5ArchiveReadingAgent agent(archiveDir.string());
-    ASSERT_EQ(agent.initialize(), chl::CL_SUCCESS);
-    EXPECT_EQ(agent.readArchivedStory("chron", "story", kWindowStart, kWindowEnd, chunks), chl::CL_ERR_UNKNOWN);
-    EXPECT_TRUE(chunks.empty());
-
-    auto const bounded = agent.readArchivedStoryBounded("chron", "story", kWindowStart, kWindowStart + 2, chunks, 10);
-    EXPECT_EQ(bounded.status, chl::CL_ERR_UNKNOWN);
-    EXPECT_EQ(bounded.stop_point, kWindowStart);
-    EXPECT_TRUE(chunks.empty());
+    {
+        SCOPED_TRACE("the damaged event is in the range");
+        expectUnreadable(kWindowStart, kWindowEnd);
+    }
+    {
+        SCOPED_TRACE("the damaged event is the first one past the range");
+        expectUnreadable(kWindowStart, kWindowStart + 3);
+    }
+    {
+        SCOPED_TRACE("the damaged event is the second one past the range");
+        expectUnreadable(kWindowStart, kWindowStart + 2);
+    }
+    {
+        SCOPED_TRACE("the damaged event is before the range");
+        expectUnreadable(kWindowStart + 4, kWindowEnd);
+    }
 }
+
+// HDF5 fails these reads after it has filled some of the records. It frees
+// buffers of the piece it was converting and leaves their addresses in the
+// records, so a reader that frees what the records point to crashes.
+TEST_F(ArchiveClientId, PlainFileWithADamagedHeapBlock) { damageHeapBlock(3, false, false); }
+
+TEST_F(ArchiveClientId, FileWithFieldsAndADamagedHeapBlock) { damageHeapBlock(3, true, false); }
+
+// HDF5 converts 16384 records at a time. With the damage at the end of 40000
+// events, the buffers of the first two pieces are still allocated when the
+// read fails.
+TEST_F(ArchiveClientId, PlainFileWithALateDamagedHeapBlock) { damageHeapBlock(40000, false, true); }
+
+TEST_F(ArchiveClientId, FileWithFieldsAndALateDamagedHeapBlock) { damageHeapBlock(40000, true, true); }
