@@ -47,6 +47,25 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_event_order_test DESTINATION tests)
 endif()
 
+# Event fields block codec; header-only
+add_executable(chronolog_client_event_fields_test
+    event_fields_test.cpp
+)
+
+target_include_directories(chronolog_client_event_fields_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(chronolog_client_event_fields_test PRIVATE
+    GTest::gtest_main
+)
+
+set_target_properties(chronolog_client_event_fields_test PROPERTIES OUTPUT_NAME chronolog-test-client-event-fields)
+gtest_discover_tests(chronolog_client_event_fields_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_event_fields_test DESTINATION tests)
+endif()
+
 # TailPosition: a resume position in event order. Header-only; cereal comes
 # from thallium. ChronologEvent.h is the only client type the header needs.
 add_executable(chronolog_client_tail_position_test
