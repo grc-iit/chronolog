@@ -5,6 +5,8 @@
 #include <string>
 #include <cstring>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <H5Cpp.h>
 
 
@@ -14,52 +16,46 @@ namespace chronolog
 class LogEventHVL
 {
 public:
-    uint64_t storyId;
+    uint64_t storyId{};
     uint64_t eventTime{};
     uint64_t clientId{};
     uint32_t eventIndex{};
     hvl_t logRecord{};
+    hvl_t eventFields{};
 
-    LogEventHVL()
-        : storyId(0)
-        , eventTime(0)
-        , clientId(0)
-        , eventIndex(0)
-    {
-        logRecord.len = 0;
-        logRecord.p = nullptr;
-    };
+    LogEventHVL() = default;
 
-    LogEventHVL(uint64_t story_id, uint64_t event_time, uint64_t client_id, uint32_t event_index, hvl_t log_record)
+    LogEventHVL(uint64_t story_id,
+                uint64_t event_time,
+                uint64_t client_id,
+                uint32_t event_index,
+                hvl_t log_record,
+                hvl_t event_fields = {})
         : storyId(story_id)
         , eventTime(event_time)
         , clientId(client_id)
         , eventIndex(event_index)
     {
-        logRecord.len = log_record.len;
-        logRecord.p = new uint8_t[log_record.len];
-        std::memcpy(logRecord.p, log_record.p, log_record.len);
-    };
+        auto record = copyBytes(log_record);
+        auto fields = copyBytes(event_fields);
+        logRecord = {log_record.len, record.release()};
+        eventFields = {event_fields.len, fields.release()};
+    }
 
     ~LogEventHVL()
     {
-        if(logRecord.p)
-        {
-            delete[] static_cast<uint8_t*>(logRecord.p);
-            logRecord.p = nullptr;
-        }
+        delete[] static_cast<uint8_t*>(logRecord.p);
+        delete[] static_cast<uint8_t*>(eventFields.p);
     }
 
     LogEventHVL(const LogEventHVL& other)
-        : storyId(other.storyId)
-        , eventTime(other.eventTime)
-        , clientId(other.clientId)
-        , eventIndex(other.eventIndex)
-    {
-        logRecord.len = other.logRecord.len;
-        logRecord.p = new uint8_t[logRecord.len];
-        std::memcpy(logRecord.p, other.logRecord.p, logRecord.len);
-    }
+        : LogEventHVL(other.storyId,
+                      other.eventTime,
+                      other.clientId,
+                      other.eventIndex,
+                      other.logRecord,
+                      other.eventFields)
+    {}
 
     [[nodiscard]] uint64_t const& time() const { return eventTime; }
 
@@ -114,21 +110,28 @@ public:
     {
         if(this != &other)
         {
+            LogEventHVL copy(other);
             storyId = other.storyId;
             eventTime = other.eventTime;
             clientId = other.clientId;
             eventIndex = other.eventIndex;
 
-            if(logRecord.p)
-            {
-                delete[] static_cast<uint8_t*>(logRecord.p);
-            }
-
-            logRecord.len = other.logRecord.len;
-            logRecord.p = new uint8_t[logRecord.len];
-            std::memcpy(logRecord.p, other.logRecord.p, logRecord.len);
+            std::swap(logRecord, copy.logRecord);
+            std::swap(eventFields, copy.eventFields);
         }
         return *this;
+    }
+
+private:
+    static std::unique_ptr<uint8_t[]> copyBytes(hvl_t bytes)
+    {
+        if(bytes.len == 0)
+        {
+            return {};
+        }
+        std::unique_ptr<uint8_t[]> copy(new uint8_t[bytes.len]);
+        std::memcpy(copy.get(), bytes.p, bytes.len);
+        return copy;
     }
 };
 

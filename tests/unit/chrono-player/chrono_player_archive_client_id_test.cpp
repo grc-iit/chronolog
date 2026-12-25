@@ -18,6 +18,7 @@
 #include <ArchiveLayout.h>
 #include <ArchiveManifest.h>
 #include <chrono_monitor.h>
+#include <EventFields.h>
 #include <HDF5ArchiveReadingAgent.h>
 #include <StoryChunk.h>
 #include <StoryChunkWriter.h>
@@ -56,6 +57,43 @@ struct LegacyEventRecord
     hvl_t logRecord;
 };
 
+struct EventRecordWithFields
+{
+    uint64_t storyId;
+    uint64_t eventTime;
+    uint64_t clientId;
+    uint32_t eventIndex;
+    hvl_t logRecord;
+    hvl_t eventFields;
+};
+
+std::string encodeFields()
+{
+    chl::EventFields fields;
+    fields.kind = "failure";
+    fields.actor = "worker";
+    fields.attributes.emplace("error", "out_of_memory");
+    fields.links.push_back({"replaces", {"chron", "story", kWindowStart + 1, 5, 0}});
+    return chl::encodeEventFields(fields);
+}
+
+hvl_t archiveBytes(std::string const& bytes) { return {bytes.size(), const_cast<char*>(bytes.data())}; }
+
+H5::CompType archiveRecordType(bool legacy, bool with_fields = false)
+{
+    H5::CompType type(legacy ? std::size_t{40} : with_fields ? std::size_t{64} : std::size_t{48});
+    type.insertMember("storyId", 0, H5::PredType::NATIVE_UINT64);
+    type.insertMember("eventTime", 8, H5::PredType::NATIVE_UINT64);
+    type.insertMember("clientId", 16, legacy ? H5::PredType::NATIVE_UINT32 : H5::PredType::NATIVE_UINT64);
+    type.insertMember("eventIndex", legacy ? 20 : 24, H5::PredType::NATIVE_UINT32);
+    type.insertMember("logRecord", legacy ? 24 : 32, H5::VarLenType(H5::PredType::NATIVE_UINT8));
+    if(with_fields)
+    {
+        type.insertMember("eventFields", 48, H5::VarLenType(H5::PredType::NATIVE_UINT8));
+    }
+    return type;
+}
+
 class ArchiveClientId: public ::testing::Test
 {
 protected:
@@ -82,6 +120,31 @@ protected:
         agent.initialize();
         agent.readArchivedStory("chron", "story", kWindowStart, kWindowEnd, chunks);
         agent.shutdown();
+    }
+
+    void publishFile(uint64_t start, H5::CompType const& type, hsize_t count, void const* records)
+    {
+        fs::path const file_path = chl::storyArchiveDirectory(archiveDir, "chron", "story") /
+                                   (std::to_string(start / NS) + ".1.1.0.vlen.h5");
+        fs::create_directories(file_path.parent_path());
+        {
+            H5::H5File file(file_path.string(), H5F_ACC_TRUNC);
+            file.createGroup("story_chunks");
+            H5::DataSpace space(1, &count);
+            H5::DataSet dataset = file.createDataSet("/story_chunks/data.vlen_bytes", type, space);
+            dataset.write(records, type);
+        }
+        chl::ArchiveManifestWriter manifest(archiveDir.string(), "1");
+        ASSERT_EQ(manifest.open(), chl::CL_SUCCESS);
+        chl::ArchiveManifestRecord published;
+        published.op = chl::ArchiveManifestRecord::Op::PUBLISH;
+        published.chronicle = "chron";
+        published.story = "story";
+        published.file = file_path.lexically_relative(archiveDir).string();
+        published.start = start;
+        published.end = start + NS;
+        published.events = count;
+        ASSERT_EQ(manifest.append(published), chl::CL_SUCCESS);
     }
 
     // the agent logs thallium::thread::self_id(), which needs Argobots
@@ -142,4 +205,98 @@ TEST_F(ArchiveClientId, FileWithThe32BitLayoutStillReads)
     ASSERT_EQ(chunks.front()->getEventCount(), 1);
     EXPECT_EQ(chunks.front()->begin()->second.clientId, 0x12345678u);
     EXPECT_EQ(chunks.front()->begin()->second.getRecord(), payload);
+}
+
+TEST_F(ArchiveClientId, ChunkWithOneEventWithFields)
+{
+    std::string const payloads[] = {"first", std::string("second\0record", 13), "third"};
+    std::string const fields = encodeFields();
+    chl::StoryChunk chunk("chron", "story", kStory, kWindowStart, kWindowEnd);
+    for(uint32_t i = 0; i < 3; ++i)
+    {
+        chunk.insertEvent(chl::LogEvent(kStory, kWindowStart + 1 + i, 5 + i, i, payloads[i], i == 1 ? fields : ""));
+    }
+    std::string const file_name = chl::test::publishWindow(archiveDir, chunk);
+    ASSERT_FALSE(file_name.empty());
+    {
+        H5::H5File file(file_name, H5F_ACC_RDONLY);
+        H5::CompType const type = file.openDataSet("/story_chunks/data.vlen_bytes").getCompType();
+        EXPECT_EQ(type.getNmembers(), 6);
+        EXPECT_TRUE(type == archiveRecordType(false, true));
+    }
+
+    chl::HDF5ArchiveReadingAgent agent(archiveDir.string());
+    ASSERT_EQ(agent.initialize(), chl::CL_SUCCESS);
+    ASSERT_EQ(agent.readArchivedStory("chron", "story", kWindowStart, kWindowEnd, chunks), chl::CL_SUCCESS);
+    ASSERT_EQ(chunks.size(), 1u);
+    ASSERT_EQ(chunks.front()->getEventCount(), 3);
+    uint32_t i = 0;
+    for(auto const& entry: *chunks.front())
+    {
+        auto const& event = entry.second;
+        EXPECT_EQ(event.getStoryId(), kStory);
+        EXPECT_EQ(event.time(), kWindowStart + 1 + i);
+        EXPECT_EQ(event.getClientId(), 5 + i);
+        EXPECT_EQ(event.index(), i);
+        EXPECT_EQ(event.getRecord(), payloads[i]);
+        EXPECT_EQ(event.fieldsBlock, i == 1 ? fields : "");
+        ++i;
+    }
+}
+
+TEST_F(ArchiveClientId, ReaderTakesAllThreeLayouts)
+{
+    std::string const payloads[] = {"legacy", "plain", "with fields"};
+    std::string const fields = encodeFields();
+    constexpr chl::ClientId wide_id = 0x7F00000012345678ULL;
+    LegacyEventRecord const legacy{kStory, kWindowStart + 1, 5, 0, archiveBytes(payloads[0])};
+    EventRecordWithFields const plain{kStory, kWindowStart + NS + 1, wide_id, 1, archiveBytes(payloads[1]), {}};
+    EventRecordWithFields const with_fields{kStory,
+                                            kWindowStart + 2 * NS + 1,
+                                            wide_id,
+                                            2,
+                                            archiveBytes(payloads[2]),
+                                            archiveBytes(fields)};
+    ASSERT_NO_FATAL_FAILURE(publishFile(kWindowStart, archiveRecordType(true), 1, &legacy));
+    ASSERT_NO_FATAL_FAILURE(publishFile(kWindowStart + NS, archiveRecordType(false), 1, &plain));
+    ASSERT_NO_FATAL_FAILURE(publishFile(kWindowStart + 2 * NS, archiveRecordType(false, true), 1, &with_fields));
+
+    chl::HDF5ArchiveReadingAgent agent(archiveDir.string());
+    ASSERT_EQ(agent.initialize(), chl::CL_SUCCESS);
+    ASSERT_EQ(agent.readArchivedStory("chron", "story", kWindowStart, kWindowStart + 3 * NS, chunks), chl::CL_SUCCESS);
+    ASSERT_EQ(chunks.size(), 3u);
+    uint32_t i = 0;
+    for(auto const* chunk: chunks)
+    {
+        ASSERT_EQ(chunk->getEventCount(), 1);
+        auto const& event = chunk->begin()->second;
+        EXPECT_EQ(event.time(), kWindowStart + i * NS + 1);
+        EXPECT_EQ(event.getClientId(), i == 0 ? 5 : wide_id);
+        EXPECT_EQ(event.index(), i);
+        EXPECT_EQ(event.getRecord(), payloads[i]);
+        EXPECT_EQ(event.fieldsBlock, i == 2 ? fields : "");
+        ++i;
+    }
+}
+
+TEST_F(ArchiveClientId, DamagedBlockIsAnUnreadableFile)
+{
+    std::string const payload = "record";
+    std::string const fields = encodeFields();
+    std::string const damaged = fields.substr(0, fields.size() - 1);
+    ASSERT_NE(chl::checkFieldsBlock(damaged), chl::CL_SUCCESS);
+    EventRecordWithFields const events[] = {
+            {kStory, kWindowStart + 1, 5, 0, archiveBytes(payload), archiveBytes(fields)},
+            {kStory, kWindowStart + 2, 5, 1, archiveBytes(payload), archiveBytes(damaged)}};
+    ASSERT_NO_FATAL_FAILURE(publishFile(kWindowStart, archiveRecordType(false, true), 2, events));
+
+    chl::HDF5ArchiveReadingAgent agent(archiveDir.string());
+    ASSERT_EQ(agent.initialize(), chl::CL_SUCCESS);
+    EXPECT_EQ(agent.readArchivedStory("chron", "story", kWindowStart, kWindowEnd, chunks), chl::CL_ERR_UNKNOWN);
+    EXPECT_TRUE(chunks.empty());
+
+    auto const bounded = agent.readArchivedStoryBounded("chron", "story", kWindowStart, kWindowStart + 2, chunks, 10);
+    EXPECT_EQ(bounded.status, chl::CL_ERR_UNKNOWN);
+    EXPECT_EQ(bounded.stop_point, kWindowStart);
+    EXPECT_TRUE(chunks.empty());
 }
