@@ -427,6 +427,13 @@ if(TARGET py_chronolog_client)
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 
+    add_test(NAME Unit_PyClient_EventFields
+        COMMAND ${Python_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/py_client_event_fields_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_EventFields PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
     # tail_gapfree_reader.py's retry after CL_ERR_RPC_CAPACITY, against a
     # stand-in py_chronolog_client module.
     add_test(NAME Unit_PyClient_TailGapfreeReader

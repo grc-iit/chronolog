@@ -74,6 +74,17 @@ int main(int argc, char** argv)
                 std::cout << "ERR" << std::endl;
             }
         }
+        else if(cmd == "playback_saved")
+        {
+            int enabled = 0;
+            if(!(in >> enabled))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().playbackSaved = enabled != 0;
+            std::cout << "OK" << std::endl;
+        }
         else if(cmd == "replay_enabled")
         {
             int enabled = 0;

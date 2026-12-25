@@ -46,7 +46,12 @@ void BindChronologClientQueryServiceConf(pybind11::module& m)
 };
 
 
+using chronolog::AppendOutcome;
+using chronolog::AppendResult;
 using chronolog::Durability;
+using chronolog::EventFields;
+using chronolog::EventId;
+using chronolog::EventLink;
 using chronolog::LogEventOptions;
 void BindChronologDurability(pybind11::module& m)
 {
@@ -60,6 +65,161 @@ void BindChronologDurability(pybind11::module& m)
             .def_readwrite("timeout_ms", &LogEventOptions::timeout_ms)
             .def_readwrite("attempts", &LogEventOptions::attempts);
 };
+
+void BindAppendResult(pybind11::module& m)
+{
+    pybind11::enum_<AppendOutcome>(m, "AppendOutcome")
+            .value("Acknowledged", AppendOutcome::Acknowledged)
+            .value("NotSubmitted", AppendOutcome::NotSubmitted)
+            .value("Rejected", AppendOutcome::Rejected)
+            .value("Unconfirmed", AppendOutcome::Unconfirmed);
+
+    pybind11::class_<AppendResult>(m, "AppendResult")
+            .def_readonly("status", &AppendResult::status)
+            .def_readonly("outcome", &AppendResult::outcome)
+            .def_readonly("timestamp", &AppendResult::timestamp)
+            .def_readonly("event_index", &AppendResult::event_index);
+}
+
+static std::string encodeFieldText(pybind11::handle value)
+{
+    // Preserve unpaired surrogates so the native UTF-8 check can reject them.
+    auto encoded = pybind11::reinterpret_steal<pybind11::bytes>(
+            PyUnicode_AsEncodedString(value.ptr(), "utf-8", "surrogatepass"));
+    if(!encoded)
+        throw pybind11::error_already_set();
+    return encoded.cast<std::string>();
+}
+
+static pybind11::str decodeFieldText(std::string const& text)
+{
+    auto decoded =
+            pybind11::reinterpret_steal<pybind11::str>(PyUnicode_DecodeUTF8(text.data(), text.size(), "surrogatepass"));
+    if(!decoded)
+        throw pybind11::error_already_set();
+    return decoded;
+}
+
+template <typename T>
+static T eventIdInteger(pybind11::handle value, char const* name)
+{
+    auto integer = pybind11::reinterpret_steal<pybind11::object>(PyNumber_Index(value.ptr()));
+    if(!integer)
+        throw pybind11::error_already_set();
+    try
+    {
+        return integer.cast<T>();
+    }
+    catch(pybind11::cast_error const&)
+    {
+        throw pybind11::type_error(std::string(name) + " is out of range for EventId");
+    }
+}
+
+void BindEventLink(pybind11::module& m)
+{
+    pybind11::class_<EventId>(m, "EventId")
+            .def(pybind11::init(
+                         [](pybind11::str const& chronicle,
+                            pybind11::str const& story,
+                            pybind11::handle time,
+                            pybind11::handle client_id,
+                            pybind11::handle index)
+                         {
+                             return EventId{encodeFieldText(chronicle),
+                                            encodeFieldText(story),
+                                            eventIdInteger<uint64_t>(time, "time"),
+                                            eventIdInteger<chronolog::ClientId>(client_id, "client_id"),
+                                            eventIdInteger<uint32_t>(index, "index")};
+                         }),
+                 pybind11::arg("chronicle").noconvert(),
+                 pybind11::arg("story").noconvert(),
+                 pybind11::arg("time"),
+                 pybind11::arg("client_id"),
+                 pybind11::arg("index"))
+            .def_property_readonly("chronicle", [](EventId const& id) { return decodeFieldText(id.chronicle); })
+            .def_property_readonly("story", [](EventId const& id) { return decodeFieldText(id.story); })
+            .def_readonly("time", &EventId::time)
+            .def_readonly("client_id", &EventId::client_id)
+            .def_readonly("index", &EventId::index)
+            .def(pybind11::self == pybind11::self)
+            .def("__repr__",
+                 [](EventId const& id)
+                 {
+                     return pybind11::str("EventId(chronicle={!r}, story={!r}, time={}, client_id={}, index={})")
+                             .format(decodeFieldText(id.chronicle),
+                                     decodeFieldText(id.story),
+                                     id.time,
+                                     id.client_id,
+                                     id.index);
+                 });
+
+    pybind11::class_<EventLink>(m, "EventLink")
+            .def(pybind11::init([](pybind11::str const& type, EventId const& target)
+                                { return EventLink{encodeFieldText(type), target}; }),
+                 pybind11::arg("type").noconvert(),
+                 pybind11::arg("target"))
+            .def_property_readonly("type", [](EventLink const& link) { return decodeFieldText(link.type); })
+            .def_readonly("target", &EventLink::target)
+            .def(pybind11::self == pybind11::self)
+            .def("__repr__",
+                 [](EventLink const& link) {
+                     return pybind11::str("EventLink(type={!r}, target={!r})")
+                             .format(decodeFieldText(link.type), link.target);
+                 });
+}
+
+static std::string pythonTypeName(pybind11::handle value)
+{
+    return pybind11::type::of(value).attr("__name__").cast<std::string>();
+}
+
+static EventFields
+pythonEventFields(pybind11::handle kind, pybind11::handle actor, pybind11::handle attributes, pybind11::handle links)
+{
+    if(!pybind11::isinstance<pybind11::str>(kind))
+        throw pybind11::type_error("kind must be a str, not " + pythonTypeName(kind));
+    if(!pybind11::isinstance<pybind11::str>(actor))
+        throw pybind11::type_error("actor must be a str, not " + pythonTypeName(actor));
+    EventFields fields{encodeFieldText(kind), encodeFieldText(actor), {}, {}};
+    if(!attributes.is_none())
+    {
+        if(!pybind11::isinstance<pybind11::dict>(attributes))
+            throw pybind11::type_error("attributes must be a dict or None, not " + pythonTypeName(attributes));
+        for(auto const& [key, value]: pybind11::reinterpret_borrow<pybind11::dict>(attributes))
+        {
+            if(!pybind11::isinstance<pybind11::str>(key))
+                throw pybind11::type_error("attribute key " + pybind11::repr(key).cast<std::string>() +
+                                           " must be a str, not " + pythonTypeName(key));
+            if(!pybind11::isinstance<pybind11::str>(value))
+                throw pybind11::type_error("attribute " + pybind11::repr(key).cast<std::string>() +
+                                           " must be a str, not " + pythonTypeName(value));
+            fields.attributes.emplace(encodeFieldText(key), encodeFieldText(value));
+        }
+    }
+    if(!links.is_none())
+    {
+        pybind11::iterator items;
+        try
+        {
+            items = pybind11::iter(links);
+        }
+        catch(pybind11::error_already_set const& error)
+        {
+            if(!error.matches(PyExc_TypeError))
+                throw;
+            throw pybind11::type_error("links must be iterable, got " + pythonTypeName(links));
+        }
+        for(auto item: items)
+        {
+            if(!pybind11::isinstance<EventLink>(item))
+                throw pybind11::type_error("links[" + std::to_string(fields.links.size()) +
+                                           "] must be an EventLink, not " + pythonTypeName(item));
+            fields.links.push_back(item.cast<EventLink>());
+        }
+    }
+    return fields;
+}
 
 // True when a Python override of log_event can be called as
 // log_event(record, options). One written for the one-argument API cannot;
@@ -384,12 +544,11 @@ public:
     using StoryHandle::log_event;
 
     // On a lock timeout each returns what its native call returns when the
-    // budget is gone before anything is sent: log_event(record) gives 0
-    // (StorytellerClient.cpp:96-97, an append that is not Acknowledged),
-    // log_event(record, options) and append_event give
-    // CL_ERR_DEADLINE_EXCEEDED with no event time (StorytellerClient.cpp:140
-    // and :286-287), playback gives CL_ERR_DEADLINE_EXCEEDED from its
-    // reservation (RpcRuntime.cpp:496-497) and leaves `events` alone.
+    // budget is gone before anything is sent. StoryHandleImpl::log_event(record)
+    // returns 0 for an unacknowledged append. The options overload and both
+    // StoryHandleImpl::append_event overloads report CL_ERR_DEADLINE_EXCEEDED.
+    // StoryHandleImpl::playback returns that code from RpcRuntime::reserve
+    // and leaves `events` alone.
     uint64_t log_event(std::string const& record) override
     {
         SharedLifetime lock(handleRegistry().handleLifetime, appendBudget());
@@ -415,6 +574,15 @@ public:
         if(!lock.held())
             return {CL_ERR_DEADLINE_EXCEEDED, chronolog::AppendOutcome::NotSubmitted, 0, 0};
         return live().append_event(payload);
+    }
+
+    AppendResult
+    append_event(std::string const& record, EventFields const& fields, LogEventOptions const& options) override
+    {
+        SharedLifetime lock(handleRegistry().handleLifetime, writeBudget(options));
+        if(!lock.held())
+            return {CL_ERR_DEADLINE_EXCEEDED, AppendOutcome::NotSubmitted, 0, 0};
+        return live().append_event(record, fields, options);
     }
 
     int playback(size_t n, std::vector<chronolog::Event>& events) override
@@ -473,6 +641,37 @@ void BindChronologStoryHandle(pybind11::module& m)
                     },
                     pybind11::arg("log_string"),
                     pybind11::arg("options"))
+            .def(
+                    "append_event",
+                    [](StoryHandle& self,
+                       pybind11::handle record,
+                       pybind11::handle kind,
+                       pybind11::handle actor,
+                       pybind11::handle attributes,
+                       pybind11::handle links,
+                       LogEventOptions const* options)
+                    {
+                        bool const isText = pybind11::isinstance<pybind11::str>(record);
+                        if(!isText && !pybind11::isinstance<pybind11::bytes>(record))
+                            throw pybind11::type_error("record must be a str or bytes, not " + pythonTypeName(record));
+                        auto const payload = isText ? std::string(pybind11::reinterpret_borrow<pybind11::str>(record))
+                                                    : record.cast<std::string>();
+                        auto const fields = pythonEventFields(kind, actor, attributes, links);
+                        auto const nativeOptions = options ? *options : LogEventOptions{};
+                        // The legacy Python log_event callback takes str and decodes UTF-8.
+                        // Acquired handles send the record bytes directly to the keeper.
+                        auto* acquired = dynamic_cast<AcquiredStoryHandle*>(&self);
+                        if(!acquired)
+                            return self.append_event(payload, fields, nativeOptions);
+                        pybind11::gil_scoped_release release;
+                        return acquired->append_event(payload, fields, nativeOptions);
+                    },
+                    pybind11::arg("record"),
+                    pybind11::arg("kind") = "",
+                    pybind11::arg("actor") = "",
+                    pybind11::arg("attributes") = pybind11::none(),
+                    pybind11::arg("links") = pybind11::none(),
+                    pybind11::arg("options") = pybind11::none())
             // The most recent `n` events of this story from the keepers'
             // memory. No resume position and no completeness claim. A
             // resumable read is Client.TailStory and StoryTail. Returns
@@ -537,7 +736,11 @@ void BindChronologEvent(pybind11::module& m)
                  {
                      std::string const& record = event.log_record();
                      return pybind11::bytes(record.data(), record.size());
-                 });
+                 })
+            .def("kind", [](Event const& event) { return event.fields().kind; })
+            .def("actor", [](Event const& event) { return event.fields().actor; })
+            .def("attributes", [](Event const& event) { return event.fields().attributes; })
+            .def("links", [](Event const& event) { return event.fields().links; });
 };
 
 
@@ -611,6 +814,11 @@ void BindChronologClient(pybind11::module& m)
     pybind11::class_<Client, std::shared_ptr<Client>>(m, "Client")
             .def(pybind11::init<const ClientPortalServiceConf&>())
             .def(pybind11::init<const ClientPortalServiceConf&, const ClientQueryServiceConf&>())
+            .def("client_id",
+                 &Client::client_id,
+                 "Return this client's packed ID, the value stored on its events. "
+                 "Returns 0 before the first successful Connect() and after Disconnect() succeeds. "
+                 "Each successful Connect() sets the ID for that connection.")
             // Each call below waits on a visor or player RPC. The GIL is
             // released only around that C++ call. pybind builds the Python
             // return value (status int, name list, or StoryHandle wrapper)
@@ -934,6 +1142,8 @@ PYBIND11_MODULE(py_chronolog_client, m)
     BindChronologClientQueryServiceConf(m);
     // Before StoryHandle, whose log_event(record, options) names LogEventOptions.
     BindChronologDurability(m);
+    BindAppendResult(m);
+    BindEventLink(m);
     // Event, then EventList (bind_vector needs Event registered), then anything
     // whose signature mentions EventList. pybind renders a parameter's type name
     // at .def() time, so a binding registered before EventList exists shows the

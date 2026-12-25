@@ -121,6 +121,7 @@ struct PeerState
         std::size_t size = 0;
         char bytes[256]{};
     } eventFields[16];
+    std::atomic<bool> playbackSaved{false};
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<int>::is_always_lock_free);
