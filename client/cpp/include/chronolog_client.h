@@ -201,6 +201,19 @@ public:
         event_time = log_event(record);
         return (event_time != 0) ? CL_SUCCESS : CL_ERR_UNKNOWN;
     }
+
+    // Uses the write deadlines and retry rules of log_event. The timestamp
+    // and index identify a stamped event even if the outcome is Unconfirmed.
+    // If a durable attempt goes unanswered and a later reply is not CL_SUCCESS,
+    // the result has CL_ERR_DURABILITY_UNKNOWN and outcome Unconfirmed.
+    // Subclasses that cannot send fields can still write plain Accepted events.
+    virtual AppendResult
+    append_event(std::string const& record, EventFields const& fields, LogEventOptions const& options = {})
+    {
+        if(record.empty() || !fields.empty() || options.durability != Durability::Accepted)
+            return {CL_ERR_INVALID_ARG, AppendOutcome::NotSubmitted, 0, 0};
+        return append_event(record);
+    }
 };
 
 // Outcome and coverage metadata of ReplayStory(..., event_series, info).

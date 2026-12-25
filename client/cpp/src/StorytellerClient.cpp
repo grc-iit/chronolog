@@ -70,12 +70,13 @@ public:
                uint64_t timestamp,
                ClientId client,
                chrono_index index,
-               std::string const& record)
+               std::string const& record,
+               std::string&& fields_block)
         : owner_(std::move(owner))
         , entry_(std::move(entry))
         , policy_(std::move(policy))
         , request_(std::move(request))
-        , event_(story, timestamp, client, index, record)
+        , event_(story, timestamp, client, index, record, std::move(fields_block))
     {}
     rpc::RpcResult<int> run(rpc::OperationContext& operation) override
     {
@@ -104,9 +105,27 @@ chronolog::AppendResult chronolog::StoryHandleImpl<KeeperChoicePolicy>::append_e
 }
 
 template <class KeeperChoicePolicy>
+chronolog::AppendResult chronolog::StoryHandleImpl<KeeperChoicePolicy>::append_event(std::string const& record,
+                                                                                     EventFields const& fields,
+                                                                                     LogEventOptions const& options)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    bool const durable = options.durability == Durability::Durable;
+    if(record.empty() || (!durable && options.durability != Durability::Accepted) ||
+       (durable && (options.attempts == 0 || options.timeout_ms == 0)) || checkEventFields(fields) != CL_SUCCESS)
+        return {CL_ERR_INVALID_ARG, AppendOutcome::NotSubmitted, 0, 0};
+
+    auto fields_block = encodeEventFields(fields);
+    if(durable)
+        return logDurable(record, options, started, std::move(fields_block)).append;
+    return appendFromEntry(record, started, std::move(fields_block));
+}
+
+template <class KeeperChoicePolicy>
 chronolog::AppendResult
 chronolog::StoryHandleImpl<KeeperChoicePolicy>::appendFromEntry(std::string const& record,
-                                                                rpc::RpcDeadline::Clock::time_point started)
+                                                                rpc::RpcDeadline::Clock::time_point started,
+                                                                std::string&& fields_block)
 {
     auto entry = tryEnter();
     if(!entry || notHeld())
@@ -120,11 +139,12 @@ chronolog::StoryHandleImpl<KeeperChoicePolicy>::appendFromEntry(std::string cons
     if(!policy)
         return {CL_ERR_RPC_CAPACITY, AppendOutcome::NotSubmitted, 0, 0};
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(policy->policy().append_ms));
-    return append(record, deadline, std::move(*policy), std::move(*entry), std::move(owner));
+    return append(record, std::move(fields_block), deadline, std::move(*policy), std::move(*entry), std::move(owner));
 }
 
 template <class KeeperChoicePolicy>
 chronolog::AppendResult chronolog::StoryHandleImpl<KeeperChoicePolicy>::append(std::string const& record,
+                                                                               std::string&& fields_block,
                                                                                rpc::RpcDeadline const& deadline,
                                                                                RpcPolicyContext::Snapshot policy,
                                                                                EntryLease entry,
@@ -169,7 +189,8 @@ chronolog::AppendResult chronolog::StoryHandleImpl<KeeperChoicePolicy>::append(s
                                              timestamp.timestamp,
                                              theClient.getClientId(),
                                              index,
-                                             record);
+                                             record,
+                                             std::move(fields_block));
     auto reply = runtime->invoke<int>(std::move(reservation), std::move(work));
     result.status = reply.status;
     if(reply.reply)
@@ -192,7 +213,8 @@ chronolog::AppendResult chronolog::StoryHandleImpl<KeeperChoicePolicy>::append(s
 }
 
 template <class KeeperChoicePolicy>
-class chronolog::StoryHandleImpl<KeeperChoicePolicy>::DurableWork final: public rpc::OwnedRpcWork<int>
+class chronolog::StoryHandleImpl<KeeperChoicePolicy>::DurableWork final
+    : public rpc::OwnedRpcWork<KeeperRecordingClient::DurableRequest::Reply>
 {
 public:
     DurableWork(std::shared_ptr<ClientRpcContext> owner,
@@ -212,7 +234,7 @@ public:
         , event_(std::move(event))
         , options_(options)
     {}
-    rpc::RpcResult<int> run(rpc::OperationContext& operation) override
+    rpc::RpcResult<KeeperRecordingClient::DurableRequest::Reply> run(rpc::OperationContext& operation) override
     {
         return request_->send(operation, chronicle_, story_, event_, options_.timeout_ms, options_.attempts);
     }
@@ -241,7 +263,12 @@ int chronolog::StoryHandleImpl<KeeperChoicePolicy>::log_event(std::string const&
         // a durable success false.
         if(options.attempts == 0 || options.timeout_ms == 0 || record.empty())
             return CL_ERR_INVALID_ARG;
-        return logDurable(record, options, event_time, started);
+        auto [result, legacy_refusal] = logDurable(record, options, started);
+        if(legacy_refusal)
+            return *legacy_refusal;
+        if(result.outcome == AppendOutcome::Acknowledged || result.outcome == AppendOutcome::Unconfirmed)
+            event_time = result.timestamp;
+        return result.status;
     }
     if(options.durability != Durability::Accepted)
         return CL_ERR_INVALID_ARG;
@@ -253,25 +280,26 @@ int chronolog::StoryHandleImpl<KeeperChoicePolicy>::log_event(std::string const&
 }
 
 template <class KeeperChoicePolicy>
-int chronolog::StoryHandleImpl<KeeperChoicePolicy>::logDurable(std::string const& record,
-                                                               LogEventOptions const& options,
-                                                               uint64_t& event_time,
-                                                               rpc::RpcDeadline::Clock::time_point started)
+typename chronolog::StoryHandleImpl<KeeperChoicePolicy>::DurableResult
+chronolog::StoryHandleImpl<KeeperChoicePolicy>::logDurable(std::string const& record,
+                                                           LogEventOptions const& options,
+                                                           rpc::RpcDeadline::Clock::time_point started,
+                                                           std::string&& fields_block)
 {
     auto entry = tryEnter();
     if(!entry || notHeld())
-        return CL_ERR_NOT_ACQUIRED;
+        return {{CL_ERR_NOT_ACQUIRED, AppendOutcome::NotSubmitted, 0, 0}};
     auto owner = context_.lock();
     auto native = owner ? owner->acquireNative() : std::optional<ClientRpcContext::NativeLease>{};
     if(!native)
-        return CL_ERR_RPC_CAPACITY;
+        return {{CL_ERR_RPC_CAPACITY, AppendOutcome::NotSubmitted, 0, 0}};
     entry->retainNative(std::move(*native));
     auto policy = theClient.acquirePolicy();
     if(!policy)
-        return CL_ERR_RPC_CAPACITY;
+        return {{CL_ERR_RPC_CAPACITY, AppendOutcome::NotSubmitted, 0, 0}};
     auto runtime = owner->runtime.lock();
     if(!runtime)
-        return CL_ERR_RPC_CAPACITY;
+        return {{CL_ERR_RPC_CAPACITY, AppendOutcome::NotSubmitted, 0, 0}};
     // One budget for the whole write, as replay has its own: attempts *
     // timeout_ms from the call, capped where the clock would overflow.
     constexpr uint64_t maxBudget =
@@ -280,22 +308,28 @@ int chronolog::StoryHandleImpl<KeeperChoicePolicy>::logDurable(std::string const
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(std::min(budget, maxBudget)));
     auto timestamp = theClient.getTimestamp(deadline.expiresAt());
     if(timestamp.status != CL_SUCCESS)
-        return timestamp.status;
+        return {{timestamp.status, AppendOutcome::NotSubmitted, 0, 0}};
     // Built once: every attempt carries the same identity.
-    LogEvent event(storyId, timestamp.timestamp, theClient.getClientId(), theClient.get_event_index(), record);
+    auto index = theClient.get_event_index();
+    LogEvent event(storyId, timestamp.timestamp, theClient.getClientId(), index, record, std::move(fields_block));
+    AppendResult result{CL_ERR_DEADLINE_EXCEEDED, AppendOutcome::NotSubmitted, timestamp.timestamp, index};
     if(deadline.expired())
-        return CL_ERR_DEADLINE_EXCEEDED;
+        return {result};
     auto reservation = runtime->reserve(deadline);
     if(!reservation)
-        return reservation.status();
+    {
+        result.status = reservation.status();
+        return {result};
+    }
+    result.status = CL_ERR_NO_KEEPERS;
     if(storyKeepers.empty())
     {
         LOG_WARNING("[StoryHandleImpl] No keepers for Chronicle: {}, Story: {}", chronicle, story);
-        return CL_ERR_NO_KEEPERS;
+        return {result};
     }
     auto keeper = keeperChoicePolicy->chooseKeeper(storyKeepers, event.time());
     if(!keeper)
-        return CL_ERR_NO_KEEPERS;
+        return {result};
     auto work = std::make_shared<DurableWork>(owner,
                                               std::move(*entry),
                                               std::move(*policy),
@@ -304,24 +338,39 @@ int chronolog::StoryHandleImpl<KeeperChoicePolicy>::logDurable(std::string const
                                               story,
                                               std::move(event),
                                               options);
-    auto reply = runtime->invoke<int>(std::move(reservation), std::move(work));
+    auto reply = runtime->invoke<KeeperRecordingClient::DurableRequest::Reply>(std::move(reservation), std::move(work));
     if(reply.reply)
     {
-        // The keeper answers CL_ERR_DURABILITY_UNKNOWN itself when its WAL
-        // failed while writing the event and could not erase it.
-        if(*reply.reply == CL_SUCCESS || *reply.reply == CL_ERR_DURABILITY_UNKNOWN)
-            event_time = timestamp.timestamp;
-        return *reply.reply;
+        result.status = reply.reply->status;
+        if(result.status == CL_SUCCESS)
+            result.outcome = AppendOutcome::Acknowledged;
+        else if(result.status == CL_ERR_DURABILITY_UNKNOWN)
+            result.outcome = AppendOutcome::Unconfirmed;
+        else if(reply.reply->earlier_attempt_unanswered)
+        {
+            int const refusal = result.status;
+            result.status = CL_ERR_DURABILITY_UNKNOWN;
+            result.outcome = AppendOutcome::Unconfirmed;
+            // log_event reports an unknown outcome for a WAL availability or
+            // capacity refusal after an unanswered attempt.
+            if(refusal != CL_ERR_DURABILITY_UNAVAILABLE && refusal != CL_ERR_DURABILITY_FULL)
+                return {result, refusal};
+        }
+        else
+            result.outcome = AppendOutcome::Rejected;
+        return {result};
     }
     LOG_ERROR("[KeeperRecordingClient] Failed to send durable event to {}: {}",
               to_string(keeper->getRecordingServiceId()),
               reply.may_have_dispatched ? CL_ERR_DURABILITY_UNKNOWN : reply.status);
+    result.status = reply.status;
     if(!reply.may_have_dispatched)
-        return reply.status;
+        return {result};
     // An attempt went unanswered. A new log_event call would give the event a
     // new identity, so the caller gets the timestamp to look for it later.
-    event_time = timestamp.timestamp;
-    return CL_ERR_DURABILITY_UNKNOWN;
+    result.status = CL_ERR_DURABILITY_UNKNOWN;
+    result.outcome = AppendOutcome::Unconfirmed;
+    return {result};
 }
 
 /////////////////////

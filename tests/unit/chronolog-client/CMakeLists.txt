@@ -321,6 +321,14 @@ add_dependencies(durable_deadline_test client_native_peer)
 gtest_discover_tests(durable_deadline_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
 
+add_executable(append_fields_test append_fields_test.cpp)
+target_include_directories(append_fields_test PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(append_fields_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(append_fields_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(append_fields_test client_native_peer)
+gtest_discover_tests(append_fields_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Client handling of keeper ingest-window refusals (-14 / -15) across
 # append_event, log_event(record) and log_event(record, options, event_time).
 add_executable(ingest_window_client_test ingest_window_client_test.cpp)

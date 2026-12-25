@@ -166,6 +166,7 @@ public:
 
     virtual uint64_t log_event(std::string const&) override;
     virtual AppendResult append_event(std::string const&) override;
+    AppendResult append_event(std::string const&, EventFields const&, LogEventOptions const&) override;
 
     // Accepted: the append_event path, returning its status. Durable:
     // record_event_durable as one owned job, resending the identical event
@@ -234,13 +235,23 @@ private:
     friend struct StoryHandleTestAccess;
     class AppendWork;
     AppendResult append(std::string const&,
+                        std::string&& fields_block,
                         rpc::RpcDeadline const&,
                         RpcPolicyContext::Snapshot,
                         EntryLease,
                         std::shared_ptr<ClientRpcContext>);
-    AppendResult appendFromEntry(std::string const&, rpc::RpcDeadline::Clock::time_point);
+    AppendResult
+    appendFromEntry(std::string const&, rpc::RpcDeadline::Clock::time_point, std::string&& fields_block = {});
     class DurableWork;
-    int logDurable(std::string const&, LogEventOptions const&, uint64_t&, rpc::RpcDeadline::Clock::time_point);
+    struct DurableResult
+    {
+        AppendResult append;
+        std::optional<int> legacy_refusal = std::nullopt;
+    };
+    DurableResult logDurable(std::string const&,
+                             LogEventOptions const&,
+                             rpc::RpcDeadline::Clock::time_point,
+                             std::string&& fields_block = {});
     StorytellerClient& theClient;
     std::weak_ptr<ClientRpcContext> context_;
     bool retainedContext_;

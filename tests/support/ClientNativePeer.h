@@ -115,6 +115,12 @@ struct PeerState
     std::atomic<unsigned> gilGateTicks{0};
     std::atomic<unsigned> gilGateTimeoutMs{0};
     std::atomic<unsigned> gilGateTimeouts{0};
+    // Prefix and full size of each saved event's binary fields block.
+    struct
+    {
+        std::size_t size = 0;
+        char bytes[256]{};
+    } eventFields[16];
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<int>::is_always_lock_free);

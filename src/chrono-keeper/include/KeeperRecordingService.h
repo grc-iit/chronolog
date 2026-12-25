@@ -135,7 +135,8 @@ public:
         // story's handle or as an orphan; it is released before the answer.
         // Under Off the check admits every event and the ticket is already
         // released. check() waits only with Argobots yields.
-        int answer = chronolog::CL_SUCCESS;
+        int answer = log_event.fieldsBlock.empty() ? chronolog::CL_SUCCESS : checkFieldsBlock(log_event.fieldsBlock);
+        if(answer == chronolog::CL_SUCCESS)
         {
             Admission classification;
             auto [admission, ticket] = theAdmissionWindow.check(log_event.time(), &classification);
@@ -185,9 +186,13 @@ public:
                   log_event.time(),
                   log_event.getClientId(),
                   log_event.index());
-        if(!theDurableWrite)
+        int const fields_status =
+                log_event.fieldsBlock.empty() ? chronolog::CL_SUCCESS : checkFieldsBlock(log_event.fieldsBlock);
+        if(fields_status != chronolog::CL_SUCCESS || !theDurableWrite)
         {
-            rpc::respond(request, chronolog::CL_ERR_DURABILITY_UNAVAILABLE);
+            int const answer =
+                    fields_status != chronolog::CL_SUCCESS ? fields_status : chronolog::CL_ERR_DURABILITY_UNAVAILABLE;
+            rpc::respond(request, answer);
             return;
         }
         if(owner)

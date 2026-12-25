@@ -233,6 +233,9 @@ int main(int argc, char** argv)
             saved.route = route;
             saved.durable = durable ? 1 : 0;
             std::strncpy(saved.record, event.logRecord.c_str(), sizeof(saved.record) - 1);
+            auto& fields = state->eventFields[index];
+            fields.size = event.fieldsBlock.size();
+            std::memcpy(fields.bytes, event.fieldsBlock.data(), std::min(fields.size, sizeof(fields.bytes)));
             state->eventCount.store(index + 1, std::memory_order_release);
         }
         state->eventWriter.clear(std::memory_order_release);

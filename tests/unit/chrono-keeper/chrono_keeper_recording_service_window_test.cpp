@@ -267,6 +267,18 @@ TEST_P(KeeperRecordingServiceWindow, EventsInsideTheWindowAreQueued)
     EXPECT_EQ(keeper.window.lowestRegistered(), kNoRegistration);
 }
 
+TEST_P(KeeperRecordingServiceWindow, InvalidFieldsBlockIsRefusedBeforeAdmission)
+{
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
+    auto event = eventAt(kStory, kNow, 0);
+    event.fieldsBlock = "\x01"; // version byte without any fields
+
+    EXPECT_EQ(keeper.record(event), chl::CL_ERR_INVALID_ARG);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_TRUE(keeper.registrationsSeenAtEnqueue().empty());
+    EXPECT_EQ(keeper.queue.ingestCounters().counts(kStory).admitted, 0u);
+}
+
 // While the handler is held at the observer, before the event is queued,
 // the admitted event's registration is visible to a seal pass's scan at the
 // floor it checked against. It is released once the event is queued, before
