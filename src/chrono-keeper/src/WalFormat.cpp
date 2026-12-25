@@ -180,7 +180,16 @@ std::size_t wal::EventFrame::size() const { return frame_header.size() + head.si
 
 wal::EventFrame wal::encodeEvent(LogEvent const& event, std::vector<EventExtension> const& extensions)
 {
-    EncodedEventParts parts = encodeLogEvent(event, extensions);
+    EncodedEventParts parts = [&]()
+    {
+        if(event.fieldsBlock.empty())
+        {
+            return encodeLogEvent(event, extensions);
+        }
+        std::vector<EventExtension> event_extensions = extensions;
+        event_extensions.push_back({kEventFieldsExtensionTag, event.fieldsBlock});
+        return encodeLogEvent(event, event_extensions);
+    }();
     std::size_t const body_size = 1 + parts.head.size() + parts.record.size() + parts.tail.size();
     if(body_size > kMaxBodyBytes)
     {

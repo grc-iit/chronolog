@@ -30,6 +30,7 @@
 
 #include <chronolog_errcode.h>
 #include <Crc32c.h>
+#include <EventFields.h>
 #include <WalFileSink.h>
 #include <WalFormat.h>
 #include <WalRecovery.h>
@@ -61,9 +62,9 @@ std::string frameOf(std::string const& body)
     return le(body.size(), 4) + le(chl::crc32c_extend(0, body.data(), body.size()), 4) + body;
 }
 
-std::string frameOf(chl::LogEvent const& event)
+std::string frameOf(chl::LogEvent const& event, std::vector<chl::EventExtension> const& extensions = {})
 {
-    wal::EventFrame const frame = wal::encodeEvent(event);
+    wal::EventFrame const frame = wal::encodeEvent(event, extensions);
     return std::string(frame.frame_header.data(), frame.frame_header.size()) + frame.head + std::string(frame.record) +
            frame.tail;
 }
@@ -449,6 +450,81 @@ TEST_F(WalRecoveryTest, EventsNamesAndCopiesAreRecoveredInLogOrder)
     // nothing torn: nothing written, but every segment is synced, oldest first,
     // then the directory
     EXPECT_EQ(ops(), (Ops{syncOf(1), syncOf(2), "syncdir"}));
+}
+
+TEST_F(WalRecoveryTest, RecoversFieldsBlockFromWrittenSegment)
+{
+    chl::EventFields fields;
+    fields.kind = "failure";
+    fields.actor = "runner";
+    fields.attributes.emplace("exit_code", "137");
+    chl::LogEvent event = eventOf(kStory, 100);
+    event.fieldsBlock = chl::encodeEventFields(fields);
+    ASSERT_FALSE(event.fieldsBlock.empty());
+    std::string const frame = frameOf(event);
+    Segment segment(1);
+    segment.names(kStory, "chronicle", "story");
+    segment.group(wal::kGroupFrameBytes + frame.size());
+    segment.raw(frame);
+    write(segment);
+
+    ASSERT_EQ(recover(), chl::CL_SUCCESS) << error;
+    auto const& recovered = state.stories.at(kStory).events.at(seqOf(event));
+    EXPECT_EQ(recovered.logRecord, event.logRecord);
+    EXPECT_EQ(recovered.fieldsBlock, event.fieldsBlock);
+    EXPECT_EQ(copiesOf(kStory, event), (Copies{{1, frame.size()}}));
+}
+
+TEST_F(WalRecoveryTest, EventWithoutExtensionsRecoversWithEmptyFieldsBlock)
+{
+    // WalFormat.EventWithoutFieldsKeepsItsOriginalBytes checks this exact frame against the base build.
+    chl::LogEvent const event(1, 2, 3, 4, "record");
+    Segment segment(1);
+    segment.names(event.storyId, "chronicle", "story");
+    segment.event(event);
+    write(segment);
+
+    ASSERT_EQ(recover(), chl::CL_SUCCESS) << error;
+    auto const& recovered = state.stories.at(event.storyId).events.at(seqOf(event));
+    EXPECT_EQ(recovered.logRecord, event.logRecord);
+    EXPECT_TRUE(recovered.fieldsBlock.empty());
+}
+
+TEST_F(WalRecoveryTest, SkipsUnknownExtensionBesideFieldsBlock)
+{
+    chl::EventFields fields;
+    fields.kind = "failure";
+    std::string const block = chl::encodeEventFields(fields);
+    ASSERT_FALSE(block.empty());
+    chl::LogEvent const event = eventOf(kStory, 100);
+    Segment segment(1);
+    segment.names(kStory, "chronicle", "story");
+    segment.raw(frameOf(event, {{9, "unknown before"}, {1, block}, {9, "unknown after"}}));
+    write(segment);
+
+    ASSERT_EQ(recover(), chl::CL_SUCCESS) << error;
+    EXPECT_EQ(state.stories.at(kStory).events.at(seqOf(event)).fieldsBlock, block);
+}
+
+TEST_F(WalRecoveryTest, MalformedFieldsBlockRefusesRecovery)
+{
+    std::string const block(1, '\x01'); // A version byte with the rest of the block missing.
+    ASSERT_NE(chl::checkFieldsBlock(block), chl::CL_SUCCESS);
+    chl::LogEvent const event = eventOf(kStory, 100);
+    Segment segment(1);
+    segment.names(kStory, "chronicle", "story");
+    segment.event(eventOf(kStory, 90));
+    std::string const frame = frameOf(event, {{1, block}});
+    segment.group(wal::kGroupFrameBytes + frame.size());
+    uint64_t const offset = segment.raw(frame);
+    write(segment);
+    auto const before = snapshot();
+
+    int const status = recover();
+    EXPECT_EQ(status, chl::CL_ERR_UNKNOWN);
+    EXPECT_NE(error.find("the E record at offset " + std::to_string(offset) + " does not decode"), std::string::npos)
+            << error;
+    expectRefused(before, 1);
 }
 
 TEST_F(WalRecoveryTest, EmptyDirectoryRecoversNothing)

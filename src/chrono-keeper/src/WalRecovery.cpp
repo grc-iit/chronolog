@@ -13,6 +13,7 @@
 
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
+#include <EventFields.h>
 #include <LogEventCodec.h>
 #include <WalFormat.h>
 #include <WalRecovery.h>
@@ -130,8 +131,9 @@ bool applyRecord(wal::ScannedRecord const& record,
         case static_cast<uint8_t>(wal::RecordType::Event):
         {
             LogEvent event;
-            // unknown extension tags are skipped: none is used yet
-            CodecStatus status = decodeLogEvent(record.body.data() + 1, record.body.size() - 1, event);
+            std::vector<EventExtension> extensions;
+            CodecStatus const status =
+                    decodeLogEvent(record.body.data() + 1, record.body.size() - 1, event, &extensions);
             if(status == CodecStatus::UnsupportedVersion)
             {
                 error = where + ": the E record " + offsetText(record.offset) + " has event codec version " +
@@ -144,6 +146,21 @@ bool applyRecord(wal::ScannedRecord const& record,
                 error = where + ": the E record " + offsetText(record.offset) + " does not decode (" +
                         (status == CodecStatus::Truncated ? "cut short" : "a length over the limit") + ")";
                 return false;
+            }
+            for(auto& extension: extensions)
+            {
+                if(extension.tag != kEventFieldsExtensionTag)
+                {
+                    continue;
+                }
+                std::string why;
+                if(checkFieldsBlock(extension.value, &why) != CL_SUCCESS)
+                {
+                    error = where + ": the E record " + offsetText(record.offset) +
+                            " does not decode (invalid event fields: " + why + ")";
+                    return false;
+                }
+                event.fieldsBlock = std::move(extension.value);
             }
             EventSequence const seq{event.time(), event.getClientId(), event.index()};
             RecoveredStory& story = storyOf(state, event.storyId);

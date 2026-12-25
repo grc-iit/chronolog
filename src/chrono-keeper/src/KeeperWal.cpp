@@ -433,9 +433,10 @@ bool KeeperWal::encodeEntry(ChronicleName const& chronicle,
     }
     catch(std::length_error const& error)
     {
-        LOG_ERROR("[KeeperWal] Refusing a durable event of StoryId={} with a {}-byte record: {}",
+        LOG_ERROR("[KeeperWal] Refusing durable event for StoryId={} ({}-byte record, {}-byte fields block): {}",
                   identity.first,
                   event.getRecord().size(),
+                  event.fieldsBlock.size(),
                   error.what());
         return false;
     }
