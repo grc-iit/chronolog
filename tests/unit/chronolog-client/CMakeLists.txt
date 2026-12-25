@@ -50,6 +50,7 @@ endif()
 # Event fields block codec; header-only
 add_executable(chronolog_client_event_fields_test
     event_fields_test.cpp
+    event_copy_test.cpp
 )
 
 target_include_directories(chronolog_client_event_fields_test PRIVATE

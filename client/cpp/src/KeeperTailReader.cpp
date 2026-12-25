@@ -246,7 +246,11 @@ int gather_story_tail(std::vector<KeeperRecordingClient*> const& keepers,
                    }
                    for(auto const& event: result.reply->events)
                    {
-                       Event value(event.time(), event.getClientId(), event.index(), event.getRecord());
+                       Event value(event.time(),
+                                   event.getClientId(),
+                                   event.index(),
+                                   event.getRecord(),
+                                   event.fieldsBlock);
                        assembled[value.sequence()] = std::move(value);
                    }
                }) != CL_SUCCESS)

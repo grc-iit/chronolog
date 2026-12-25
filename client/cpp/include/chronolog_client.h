@@ -34,7 +34,8 @@ namespace chronolog
 // versions are unsupported.
 // Version 7: replay and tail requests and responses carry a reader session
 // identifier to distinguish query numbers reused after a reader restart.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 7;
+// Version 8: LogEvent and Event carry the encoded fields block after the record.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 8;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the

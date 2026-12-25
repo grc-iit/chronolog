@@ -1127,6 +1127,60 @@ chl::StoryChunk chunkWithEvents(int count)
 }
 } // namespace
 
+TEST(StoryChunkSerialization, EventFieldsSurviveTheWire)
+{
+    const auto block = chl::encodeEventFields({"failure", "worker", {{"exit_code", "137"}}, {}});
+    chl::StoryChunk chunk("chronicle", "story", 7, 1000, 2000);
+    ASSERT_EQ(chunk.insertEvent(chl::LogEvent(7, 1001, 3, 0, "record", block)), 1);
+
+    const auto bytes = chl::rpc::serializeBulk(chunk);
+    chl::StoryChunk decoded;
+    ASSERT_TRUE(chl::rpc::deserializeBulk(bytes.data(), bytes.size(), decoded));
+    const auto* event = decoded.findEvent({1001, 3, 0});
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->fieldsBlock, block);
+}
+
+TEST(StoryChunkSerialization, ClientEventFieldsSurviveTheWire)
+{
+    const auto block = chl::encodeEventFields({"failure", "worker", {{"exit_code", "137"}}, {}});
+    chl::Event event(1001, 3, 0, "record", block);
+
+    const auto bytes = chl::rpc::serializeBulk(event);
+    chl::Event decoded;
+    ASSERT_TRUE(chl::rpc::deserializeBulk(bytes.data(), bytes.size(), decoded));
+    EXPECT_EQ(decoded.fields_block(), block);
+
+    chl::Event plain(1001, 3, 0, "record");
+    EXPECT_EQ(bytes.size(), chl::rpc::serializeBulk(plain).size() + block.size());
+}
+
+TEST(StoryChunkEventSeries, CopyKeepsEventFields)
+{
+    const auto block = chl::encodeEventFields({"failure", "worker", {{"exit_code", "137"}}, {}});
+    chl::StoryChunk chunk("chronicle", "story", 7, 1000, 2000);
+    ASSERT_EQ(chunk.insertEvent(chl::LogEvent(7, 1001, 3, 0, "record", block)), 1);
+
+    std::vector<chl::Event> events;
+    chunk.copyToEventSeries(events, 1000, 2000);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().fields_block(), block);
+    EXPECT_EQ(chunk.getEventCount(), 1);
+}
+
+TEST(StoryChunkEventSeries, ExtractionKeepsEventFields)
+{
+    const auto block = chl::encodeEventFields({"failure", "worker", {{"exit_code", "137"}}, {}});
+    chl::StoryChunk chunk("chronicle", "story", 7, 1000, 2000);
+    ASSERT_EQ(chunk.insertEvent(chl::LogEvent(7, 1001, 3, 0, "record", block)), 1);
+
+    std::vector<chl::Event> events;
+    chunk.extractEventSeries(events);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events.front().fields_block(), block);
+    EXPECT_TRUE(chunk.empty());
+}
+
 // While a transfer holds the serialized form, every other transfer of the
 // chunk gets the same bytes rather than a second copy.
 TEST(StoryChunkSerialization, TransfersInProgressShareOneCopy)

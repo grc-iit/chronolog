@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdint>
 #include <tuple>
+#include <utility>
 
 namespace chronolog
 {
@@ -33,12 +34,14 @@ public:
              chrono_time event_time,
              ClientId client_id,
              chrono_index index,
-             std::string const& record)
+             std::string const& record,
+             std::string fields_block = {})
         : storyId(story_id)
         , eventTime(event_time)
         , clientId(client_id)
         , eventIndex(index)
         , logRecord(record)
+        , fieldsBlock(std::move(fields_block))
     {}
 
     StoryId storyId;
@@ -46,6 +49,7 @@ public:
     ClientId clientId;
     uint32_t eventIndex;
     std::string logRecord; //INNA: replace with size_t  length; & void * data; later on
+    std::string fieldsBlock;
 
     StoryId const& getStoryId() const { return storyId; }
 
@@ -61,7 +65,7 @@ public:
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)
     {
-        serT(storyId, eventTime, clientId, eventIndex, logRecord);
+        serT(storyId, eventTime, clientId, eventIndex, logRecord, fieldsBlock);
     }
 
     bool operator==(const LogEvent& other) const

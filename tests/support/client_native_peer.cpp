@@ -2,6 +2,7 @@
 #include <chronolog_client.h>
 #include <ConnectResponseMsg.h>
 #include <AcquireStoryResponseMsg.h>
+#include <EventFields.h>
 #include <RenewAcquisitionsResponseMsg.h>
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
@@ -272,7 +273,9 @@ int main(int argc, char** argv)
                 clock ? 52 : 74));
         calls.push_back(keeper->define(
                 "tail_get_events",
-                [state, mid](thallium::request const& req, StoryId story, std::vector<EventSequence> const& seqs)
+                [state, mid, clock, i](thallium::request const& req,
+                                       StoryId story,
+                                       std::vector<EventSequence> const& seqs)
                 {
                     ++state->payloadCalls;
                     if(auto delay = state->payloadDelayMs.load())
@@ -280,7 +283,17 @@ int main(int argc, char** argv)
                     std::vector<LogEvent> result;
                     if(!state->shortPayloads.load())
                         for(auto const& seq: seqs)
-                            result.emplace_back(story, std::get<0>(seq), std::get<1>(seq), std::get<2>(seq), "tail");
+                        {
+                            auto const time = std::get<0>(seq);
+                            auto block = clock && i != 1 ? encodeEventFields({"", std::to_string(time), {}, {}})
+                                                         : std::string{};
+                            result.emplace_back(story,
+                                                time,
+                                                std::get<1>(seq),
+                                                std::get<2>(seq),
+                                                "tail",
+                                                std::move(block));
+                        }
                     if(!state->dropPayloads.load())
                     {
                         req.respond(result);

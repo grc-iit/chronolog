@@ -3,7 +3,9 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 
+#include "EventFields.h"
 #include "chronolog_types.h"
 
 namespace chronolog
@@ -15,11 +17,13 @@ public:
     Event(chrono_time event_time = 0,
           ClientId client_id = 0,
           chrono_index index = 0,
-          std::string const& record = std::string())
+          std::string const& record = std::string(),
+          std::string fields_block = {})
         : eventTime(event_time)
         , clientId(client_id)
         , eventIndex(index)
         , logRecord(record)
+        , fieldsBlock(std::move(fields_block))
     {}
 
     uint64_t time() const { return eventTime; }
@@ -30,26 +34,17 @@ public:
 
     std::string const& log_record() const { return logRecord; }
 
-    EventSequence sequence() const { return EventSequence{eventTime, clientId, eventIndex}; }
+    std::string const& fields_block() const { return fieldsBlock; }
 
-    Event(Event const& other)
-        : eventTime(other.time())
-        , clientId(other.client_id())
-        , eventIndex(other.index())
-        , logRecord(other.log_record())
-    {}
-
-    Event& operator=(const Event& other)
+    EventFields fields() const
     {
-        if(this != &other)
-        {
-            eventTime = other.time();
-            clientId = other.client_id();
-            eventIndex = other.index();
-            logRecord = other.log_record();
-        }
-        return *this;
+        EventFields decoded;
+        // On failure the decoder leaves the fields empty.
+        decodeEventFields(fieldsBlock, decoded);
+        return decoded;
     }
+
+    EventSequence sequence() const { return EventSequence{eventTime, clientId, eventIndex}; }
 
     bool operator==(const Event& other) const
     {
@@ -81,7 +76,7 @@ public:
     template <typename SerArchiveT>
     void serialize(SerArchiveT& serT)
     {
-        serT(eventTime, clientId, eventIndex, logRecord);
+        serT(eventTime, clientId, eventIndex, logRecord, fieldsBlock);
     }
 
 private:
@@ -89,6 +84,7 @@ private:
     ClientId clientId;
     uint32_t eventIndex;
     std::string logRecord;
+    std::string fieldsBlock;
 };
 
 } // namespace chronolog

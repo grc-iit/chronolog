@@ -512,7 +512,11 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     response->complete_through = coverage.complete_through;
     response->holding_back = std::move(coverage.holding_back);
     for(auto const& event: split.hotEvents)
-        response->events.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
+        response->events.emplace_back(event.eventTime,
+                                      event.clientId,
+                                      event.eventIndex,
+                                      event.logRecord,
+                                      event.fieldsBlock);
     LOG_DEBUG("[PlaybackService] query {} for story_id {} got {} hot events from {} keeper(s)",
               query.id,
               story,
@@ -702,7 +706,7 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     std::vector<Event> hot;
     hot.reserve(split.hotEvents.size());
     for(auto const& event: split.hotEvents)
-        hot.push_back(Event{event.eventTime, event.clientId, event.eventIndex, event.logRecord});
+        hot.emplace_back(event.eventTime, event.clientId, event.eventIndex, event.logRecord, event.fieldsBlock);
     LOG_DEBUG("[PlaybackService] tail query_id {} story_id {} after {} max_events {} keepers {} story_bound {} "
               "hot_boundary {} hot_events {} mode_off {} archive [{}, {}) needed {}",
               query.id,

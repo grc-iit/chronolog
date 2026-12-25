@@ -21,6 +21,7 @@
 #include <thallium.hpp>
 
 #include <chrono_monitor.h>
+#include <EventFields.h>
 #include <HotRangeResponse.h>
 #include <ServiceId.h>
 #include <StoryChunk.h>
@@ -688,6 +689,35 @@ protected:
         return response;
     }
 
+    void addKeeperEvents(std::vector<chl::LogEvent> const& events, uint64_t start, uint64_t end)
+    {
+        auto* chunk = new chl::StoryChunk("chron", "story", kStory, start, end);
+        for(auto const& log_event: events) ASSERT_EQ(chunk->insertEvent(log_event), 1);
+        retentionStore.ingestSealedChunk(kStory, chunk);
+    }
+
+    std::vector<chl::LogEvent> addKeeperEventsWithFields()
+    {
+        std::vector<chl::LogEvent> events{{kStory, 160, 4, 1, "event", chl::encodeEventFields({"first", "", {}, {}})},
+                                          {kStory, 165, 4, 2, "event"},
+                                          {kStory, 166, 5, 0, "event", chl::encodeEventFields({"last", "", {}, {}})}};
+        data->store.addStoryKeepers(kStory, {keeperServiceId(kLiveKeeperProvider)});
+        retentionStore.applyReport(kStory, chl::StoryWatermarkReport{155, 0, 0, {}});
+        addKeeperEvents(events, 155, 170);
+        return events;
+    }
+
+    static void expectKeeperEvents(std::vector<chl::Event> const& actual, std::vector<chl::LogEvent> const& expected)
+    {
+        ASSERT_EQ(actual.size(), expected.size());
+        for(size_t i = 0; i < expected.size(); ++i)
+        {
+            auto const& event = expected[i];
+            EXPECT_EQ(actual[i].sequence(), (chl::EventSequence{event.time(), event.getClientId(), event.index()}));
+            EXPECT_EQ(actual[i].fields_block(), event.fieldsBlock) << "event at " << event.time();
+        }
+    }
+
     std::shared_ptr<Data> data;
     chl::PlaybackService* service = nullptr;
     // end of the archive read the last prepare() queued; 0 for none
@@ -698,6 +728,15 @@ protected:
     std::unique_ptr<HungKeeper> silentKeeper;
     std::unique_ptr<OtherKeeper> otherKeeper;
 };
+
+TEST_P(PlaybackCoverage, ReplayPreservesEachKeeperEventFieldsBlock)
+{
+    auto const expected = addKeeperEventsWithFields();
+    auto const reply = prepare(1, 155, 170);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(archiveRequests, 0u);
+    expectKeeperEvents(reply->events, expected);
+}
 
 TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
 {
@@ -1011,13 +1050,6 @@ protected:
         return agent->takeReady(chl::PlaybackQueryId{query});
     }
 
-    void addKeeperEvents(std::vector<chl::LogEvent> const& events, uint64_t start, uint64_t end)
-    {
-        auto* chunk = new chl::StoryChunk("chron", "story", kStory, start, end);
-        for(auto const& log_event: events) ASSERT_EQ(chunk->insertEvent(log_event), 1);
-        retentionStore.ingestSealedChunk(kStory, chunk);
-    }
-
     static std::vector<std::string> identities(std::vector<chl::Event> const& events)
     {
         std::vector<std::string> out;
@@ -1031,6 +1063,15 @@ protected:
     bool archiveBounded = false;
     std::size_t archiveMax = 0;
 };
+
+TEST_P(PlaybackTail, TailPreservesEachKeeperEventFieldsBlock)
+{
+    auto const expected = addKeeperEventsWithFields();
+    auto const reply = tail(1, chl::TailPosition::FromTime(155), 10);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(archiveRequests, 0u);
+    expectKeeperEvents(reply->events, expected);
+}
 
 // The keeper has a watermark of 170 and an unconfirmed event at 150; the
 // archive holds 120. The archive read is bounded, covers [1, 170) (B), and the
