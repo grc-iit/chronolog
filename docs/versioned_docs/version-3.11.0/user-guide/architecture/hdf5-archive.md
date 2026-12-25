@@ -56,6 +56,24 @@ reader never opens a partial file, and two writes of the same window each get a 
 
 ---
 
+## Events in a file
+
+A file's dataset is an array of compound records with the members `storyId`, `eventTime`,
+`clientId`, `eventIndex` and `logRecord` (variable-length bytes). A file that holds at least one
+event with [fields](../../client/cpp/api.md#event-fields) has a sixth member, `eventFields`, also
+variable-length bytes: the event's encoded fields block, empty for an event without fields. HDF5
+tools such as `h5dump` show the block as bytes.
+
+A file whose events have no fields has the five members and the same record type as before 3.11.0.
+A player of 3.11.0 reads both layouts. A player older than 3.11.0 cannot read a file with
+`eventFields`.
+
+A fields block that does not decode means the file is damaged. The player treats the whole file as
+one it cannot read, and a replay or a tail lists the archive as `archive_unreadable` in
+`holding_back` (see [Limits of a tail](./chronoplayer.md#limits-of-a-tail)).
+
+---
+
 ## Archive manifest
 
 Each grapher appends a record to its log in `%manifest/` for every file it publishes and for every

@@ -53,7 +53,7 @@ This page provides detailed definitions of ChronoLog's core data model concepts.
   <text x="530" y="170" textAnchor="middle" fill="#9ca3b0" fontSize="7">eventIndex</text>
 
   <rect x="150" y="184" width="430" height="22" rx="4" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
-  <text x="365" y="198" textAnchor="middle" fill="#9ca3b0" fontSize="7">logRecord (application payload)</text>
+  <text x="365" y="198" textAnchor="middle" fill="#9ca3b0" fontSize="7">logRecord (application payload) + optional event fields</text>
 
   {/* Archive boxes at bottom of Story */}
   <rect x="100" y="244" width="110" height="30" rx="4" fill="none" stroke="#c3e04d" strokeWidth="0.8" strokeDasharray="5,3" strokeOpacity="0.45"/>
@@ -91,9 +91,9 @@ The ChronoVisor maintains an in-memory representation of each Story that tracks 
 
 ### Event
 
-An Event is the atomic data unit in ChronoLog. Every piece of data stored in the system is represented as an Event. Each event carries five fields: the `storyId` identifying which Story it belongs to, an `eventTime` timestamp, the `clientId` of the application that generated it, an `eventIndex` (per-client counter to disambiguate events with identical timestamps), and a `logRecord` containing the opaque application payload.
+An Event is the atomic data unit in ChronoLog. Every piece of data stored in the system is represented as an Event. Each event carries six members: the `storyId` identifying which Story it belongs to, an `eventTime` timestamp, the `clientId` of the application that generated it, an `eventIndex` (per-client counter to disambiguate events with identical timestamps), a `logRecord` containing the opaque application payload, and an optional block of [event fields](../../client/cpp/api.md#event-fields): a kind, an actor, attributes and links to other events.
 
-Events are ordered within each story by a composite key called `EventSequence`, which is the tuple `(eventTime, clientId, eventIndex)`. This three-part key is essential for distributed uniqueness: because multiple clients on different HPC nodes may generate events at the same timestamp, the `clientId` component distinguishes them. The `eventIndex` further handles the case where the same client produces multiple events within a single timestamp granularity (e.g., from different threads). Equality comparison checks all identifying fields (`storyId`, `eventTime`, `clientId`, `eventIndex`) but deliberately excludes the `logRecord` payload.
+Events are ordered within each story by a composite key called `EventSequence`, which is the tuple `(eventTime, clientId, eventIndex)`. This three-part key is essential for distributed uniqueness: because multiple clients on different HPC nodes may generate events at the same timestamp, the `clientId` component distinguishes them. The `eventIndex` further handles the case where the same client produces multiple events within a single timestamp granularity (e.g., from different threads). Equality comparison checks all identifying fields (`storyId`, `eventTime`, `clientId`, `eventIndex`) but deliberately excludes the `logRecord` payload and the event fields.
 
 ## Service-Internal Concepts
 

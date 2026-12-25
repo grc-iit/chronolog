@@ -12,7 +12,7 @@ ChronoLog's data model organizes time-series log events from distributed HPC app
 Client-oriented:
 - **[Chronicle](./concepts.md#chronicle)** — A named top-level container that groups related Stories. Identified by `CityHash64(chronicleName)`.
 - **[Story](./concepts.md#story)** — A time-series dataset within a Chronicle representing a logical event stream. Attributes for indexing, tiering, and access control are reserved for future use.
-- **[Event](./concepts.md#event)** — The atomic data unit, carrying a timestamp, client ID, event index, and an opaque payload. Ordered within each story by `EventSequence = (eventTime, clientId, eventIndex)`.
+- **[Event](./concepts.md#event)** — The atomic data unit, carrying a timestamp, client ID, event index, an opaque payload, and optionally a kind, an actor, attributes and links. Ordered within each story by `EventSequence = (eventTime, clientId, eventIndex)`.
 
 Internal:
 - **[StoryChunk](./concepts.md#storychunk)** — A time-windowed batch of Events `[startTime, endTime)`. The unit of data movement through the distributed pipeline, merged from partial chunks produced by multiple ChronoKeepers. It is transparent to the users. Keepers buffer events in these chunks, and the grapher writes its merged chunks to the archive.

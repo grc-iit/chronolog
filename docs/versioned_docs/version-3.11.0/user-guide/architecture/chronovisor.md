@@ -249,6 +249,11 @@ rejects an older client at Connect with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixe
 supported. Rebuild applications and install the matching Python client when
 upgrading, and upgrade the visor, keepers, graphers and players together.
 
+Client protocol 8, in 3.11.0, adds each event's
+[fields](../../client/cpp/api.md#event-fields) to the events that clients and servers exchange. A
+3.11.0 visor rejects an older client at Connect. All clients and all servers of a deployment run the
+same version.
+
 ## Pending destroys
 
 A destroy returns `CL_SUCCESS` once all registered graphers confirm and the

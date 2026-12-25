@@ -77,6 +77,10 @@ nothing was stored. `append_event` returns the code with `AppendOutcome::Rejecte
 refused event's timestamp and index. `log_event(record, options, event_time)` returns the code with
 `event_time` 0. `log_event(record)` returns 0, as for any failure.
 
+The [`append_event` overload with fields](./api.md#appending-with-fields) reports either code as
+`Unconfirmed` with `CL_ERR_DURABILITY_UNKNOWN` when an earlier attempt of the same durable write
+went unanswered.
+
 ### Durable retries and the window
 
 For a durable write that was retried, either code means that the answered attempt stored nothing; an
@@ -106,8 +110,10 @@ be admitted and stored. `event_time` is 0 with -15 too.
 ## Durability error codes
 
 Only `StoryHandle::log_event(record, options, event_time)` with `Durability::Durable` returns these
-three codes (see [the API reference](./api.md#storyhandle-class)). Each says whether the event can
-be stored, which decides what the caller does next.
+three codes, and so does a durable [`append_event` with fields](./api.md#appending-with-fields) (see
+[the API reference](./api.md#storyhandle-class)). Each says whether the event can be stored, which
+decides what the caller does next. `append_event` returns -21 as `Unconfirmed`, with the event's
+`timestamp`, and also turns any other keeper refusal that follows an unanswered attempt into -21.
 
 | Code | Was the event stored? | Cause | What to do |
 |------|-----------------------|-------|------------|

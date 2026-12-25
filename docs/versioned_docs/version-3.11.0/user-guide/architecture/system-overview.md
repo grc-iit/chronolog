@@ -185,7 +185,7 @@ ChronoLog uses [Thallium](https://mochi.readthedocs.io/en/latest/thallium.html) 
 | **Chronicle**       | A named collection of Stories. Its attributes (indexing granularity, type) are reserved and not set by the client API.                                                                       |
 | **Story**           | An individual, named log stream within a Chronicle. The unit of data acquisition — clients acquire and release stories.                                                                     |
 | **StoryChunk**      | A time-range-bound container of log events for a single story. Defined by a start time and end time; events within are ordered by timestamp.                                                |
-| **LogEvent**        | A single timestamped record: `{storyId, eventTime, clientId, eventIndex, logRecord}`.                                                                                                       |
+| **LogEvent**        | A single timestamped record: `{storyId, eventTime, clientId, eventIndex, logRecord, fieldsBlock}`. `fieldsBlock` holds the optional event fields and is empty for a plain event.            |
 | **StoryPipeline**   | The processing pipeline inside Keepers, Graphers, and Players that ingests events/chunks, orders them by time, groups them into StoryChunks, and retires completed chunks to the next tier. |
 | **Recording Group** | A set of Keeper + Grapher + Player processes that collectively handle story recording for a subset of the workload.                                                                         |
 

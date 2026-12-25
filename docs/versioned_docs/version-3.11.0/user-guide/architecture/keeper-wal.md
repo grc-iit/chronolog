@@ -29,31 +29,34 @@ Only durable writes go into the WAL: an accepted write, `log_event(record)` or
 The client sends a durable write to the keeper chosen by the event's timestamp, through a separate
 RPC, `record_event_durable`, that also carries the chronicle and story names. The keeper:
 
-1. answers `CL_ERR_DURABILITY_UNAVAILABLE` if its WAL is off or the keeper is shutting down (see
+1. answers `CL_ERR_DURABILITY_UNAVAILABLE` if the keeper is shutting down (see
    [Shutdown](#shutdown));
-2. answers `CL_ERR_INVALID_ARG` if the event's story id does not match the names;
-3. looks up the event's identity, `(time, client id, index)`, in the WAL. If the event is already
+2. answers `CL_ERR_INVALID_ARG` if the event's
+   [fields](../../client/cpp/api.md#event-fields) break their rules;
+3. answers `CL_ERR_DURABILITY_UNAVAILABLE` if its WAL is off;
+4. answers `CL_ERR_INVALID_ARG` if the event's story id does not match the names;
+5. looks up the event's identity, `(time, client id, index)`, in the WAL. If the event is already
    synced and not yet released, it answers `CL_SUCCESS` and stores nothing; if an earlier attempt is
    still waiting for its sync, it waits for that attempt's result. This is how a client's retry gets
-   the first attempt's answer before any later check can refuse it; only the WAL-off, shutdown and
-   story-id checks come first. Deduplication lasts only while the keeper tracks the identity. A
-   released event is no longer found, and a retry of it (normally only with a retry budget over about
+   the first attempt's answer before any later check can refuse it; only the shutdown, fields,
+   WAL-off and story-id checks come first. Deduplication lasts only while the keeper tracks the
+   identity. A released event is no longer found, and a retry of it (normally only with a retry budget over about
    a minute when there is a grapher) is checked as a new write: with `ingest_window_mode` `reject` it
    can get `CL_ERR_EVENT_TOO_LATE`, or, if still inside the window (for example a future-stamped event
    that a keeper without a grapher confirmed when a stopped pipeline retired), be stored again; with
    `off` it is stored again. Reads drop a second copy;
-4. answers `CL_ERR_INVALID_ARG` to an empty record and `CL_ERR_DURABILITY_UNAVAILABLE` if its WAL has
-   failed. Then it checks the [ingest window](./chronokeeper.md#ingest-window) and answers
+6. answers `CL_ERR_INVALID_ARG` to an empty record, and `CL_ERR_DURABILITY_UNAVAILABLE` if its
+   WAL has failed. Then it checks the [ingest window](./chronokeeper.md#ingest-window) and answers
    `CL_ERR_EVENT_TOO_LATE` or `CL_ERR_EVENT_TOO_EARLY`, writing nothing to the WAL. Then it answers
    `CL_ERR_DURABILITY_FULL` if the WAL's file system is below its reserve or the keeper
    holds more than `durable_cap_mb` of chunks the grapher has not confirmed (once over the cap, it
    refuses until those chunks are down to three quarters of it);
-5. starts a pipeline for the story if it has none, as `start_story_recording` would. It retires, no
+7. starts a pipeline for the story if it has none, as `start_story_recording` would. It retires, no
    sooner than one `acceptance_window_secs` later, unless the visor starts the story;
-6. queues the event and waits. A committer on its own thread takes everything queued, up to
+8. queues the event and waits. A committer on its own thread takes everything queued, up to
    `group_commit_max_bytes`, writes it with one `writev` and syncs it with one `fdatasync`, so
    concurrent durable writes share a sync;
-7. after the sync, puts the event into the ingestion queue like any accepted event, and answers
+9. after the sync, puts the event into the ingestion queue like any accepted event, and answers
    `CL_SUCCESS`. From here on the event is sealed, shipped, archived, played back and replayed exactly
    as an accepted event is, except after a keeper restart (see [Recovery](#recovery)). Only the call that queued the event's record ingests it: a retry that
    found the first attempt still on its way to the WAL, and joined it, does not ingest the event a
@@ -113,6 +116,13 @@ Each record is a frame with its length and a CRC32C. The records are a segment h
 format version), a story's names (`N`, once per story per segment), an event (`E`), a story
 dropped (`D`), and a group (`G`), which starts every group the committer writes and holds the
 group's size. An event record holds at most 256 MiB.
+
+An event's [fields](../../client/cpp/api.md#event-fields) are written in its `E` record as an
+extension with tag 1, and count toward that limit. A plain event's record has no extension. The
+WAL's format version is unchanged, and a WAL written before 3.11.0 replays with empty fields. A
+keeper older than 3.11.0 skips the extension, so it would replay the events without their fields;
+going back to an older version is not supported. An `E` record whose fields block does not decode
+stops startup, and the log names the segment and offset.
 
 ---
 
@@ -225,7 +235,7 @@ registers with the visor:
    of the stories it names.
 6. It starts writing in a fresh segment and rebuilds the table of pending events, so a client retry
    of an event synced before the crash gets `CL_SUCCESS` without a second copy while the event is
-   still pending (step 3 of the write path).
+   still pending (step 5 of the write path).
 7. It splits the recovered events into sealed chunks aligned to `story_chunk_duration_secs`, and the
    normal extraction path sends them to the grapher. The grapher usually has no pipeline for those
    stories and adopts the chunks by their chronicle and story names. Its confirmations come back to

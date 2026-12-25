@@ -97,11 +97,13 @@ Client.Connect() -> int
 - In reader mode, returns `-32` (`CL_ERR_QUERY_SERVICE_UNAVAILABLE`) if the query service cannot bind or start. The log names the requested address and the failing Margo call. Writer mode is unaffected.
 
 :::warning
-A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.10.0, and run the visor, keepers, graphers and players at the same version.
+A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.11.0, and run the visor, keepers, graphers and players at the same version.
 
 3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
 3.8.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it. In 3.10.0 the internal keeper range fetch carries an extra field for live replay. Upgrade ChronoPlayers and ChronoKeepers together.
+
+3.11.0 raises the client protocol to 8 for [event fields](#event-fields). A 3.11.0 visor answers the `Connect()` of an older client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
 :::
 
 ```python
@@ -110,6 +112,12 @@ Client.Disconnect() -> int
 
 - Close the active session. Any stories still acquired by this client are auto-released by the Visor as part of disconnect.
 - Returns `0` (`CL_SUCCESS`) on success, error code otherwise.
+
+```python
+Client.client_id() -> int
+```
+
+- This client's packed ID, the value stored on the events it writes. Returns `0` before the first successful `Connect()` and after `Disconnect()` succeeds. Each successful `Connect()` sets the ID for that connection.
 
 ### Chronicle Management
 
@@ -338,7 +346,7 @@ to a file and resumes from it.
 
 `StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story.
 
-The binding releases the Python GIL around blocking client calls, including connect, disconnect, metadata operations, replay, playback and tail reads. Other Python threads can run while those calls wait. After a successful release or disconnect, using the handle raises `StoryReleasedError` (a `RuntimeError`). The handle keeps its `Client` alive, and `DestroyStory` does not end handles. A release or disconnect that returns `CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED` may also end them. If a handle call cannot get the lock within its time budget, `log_event(record)` returns 0, `log_event(record, options)` returns `(CL_ERR_DEADLINE_EXCEEDED, 0)`, and `playback` returns `CL_ERR_DEADLINE_EXCEEDED` without changing its output. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.
+The binding releases the Python GIL around blocking client calls, including connect, disconnect, metadata operations, replay, playback and tail reads. Other Python threads can run while those calls wait. After a successful release or disconnect, using the handle raises `StoryReleasedError` (a `RuntimeError`). The handle keeps its `Client` alive, and `DestroyStory` does not end handles. A release or disconnect that returns `CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED` may also end them. If a handle call cannot get the lock within its time budget, `log_event(record)` returns 0, `log_event(record, options)` returns `(CL_ERR_DEADLINE_EXCEEDED, 0)`, `append_event` returns an `AppendResult` with status `CL_ERR_DEADLINE_EXCEEDED` and outcome `NotSubmitted`, and `playback` returns `CL_ERR_DEADLINE_EXCEEDED` without changing its output. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.
 
 ```python
 StoryHandle.log_event(event_string: str) -> int
@@ -408,6 +416,11 @@ earlier releases, keeps working when the C++ side calls `log_event(record, optio
 (`StoryHandle.log_event(handle, record, options)` does too): the default body sends Accepted writes
 through it and answers Durable ones with `-19`. Calling `handle.log_event(record, options)` on such a
 subclass from Python still reaches its one-argument method directly and raises `TypeError`.
+`append_event` on such a subclass sends a plain Accepted write through the override, which takes a
+`str`, so a `bytes` record that is not valid UTF-8 raises `UnicodeDecodeError`.
+
+To write an event with a kind, actor, attributes or links, use
+[`append_event`](#event-fields).
 
 ```python
 StoryHandle.playback(n: int, events: EventList) -> int
@@ -448,6 +461,84 @@ options = py_chronolog_client.LogEventOptions()
 
 ---
 
+## Event Fields
+
+An event can carry a kind, an actor, attributes and links to other events. The meaning of each
+field and the limits are those of the [C++ API](../cpp/api.md#event-fields). `actor` is what the
+writer says it is; ChronoLog does not check it.
+
+```python
+StoryHandle.append_event(record, kind="", actor="", attributes=None, links=None,
+                         options=None) -> AppendResult
+```
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `record` | `str` or `bytes` | The record; must not be empty |
+| `kind`, `actor` | `str` | |
+| `attributes` | `dict` of `str` to `str`, or `None` | Other value types are not converted |
+| `links` | iterable of `EventLink`, or `None` | |
+| `options` | `LogEventOptions` or `None` | `None` means an Accepted write |
+
+`AppendResult` has the read-only members `status` (an int), `outcome`, `timestamp` and
+`event_index`. `outcome` is `AppendOutcome.Acknowledged`, `NotSubmitted`, `Rejected` or
+`Unconfirmed`, as described for [C++](../cpp/api.md#appending-with-fields).
+
+```python
+EventId(chronicle: str, story: str, time: int, client_id: int, index: int)
+EventLink(type: str, target: EventId)
+```
+
+Their members have the names of the arguments and are read-only. Two values compare with `==`.
+They are not hashable.
+
+### Errors
+
+A write that the keeper or the client refuses returns an `AppendResult`. A field that breaks a
+limit, field text that is not valid UTF-8 and an empty record give status `-2`
+(`CL_ERR_INVALID_ARG`) with `NotSubmitted`, and nothing is sent. The calls raise:
+
+- `UnicodeEncodeError` for a `str` `record` that is not valid UTF-8, for example a lone surrogate.
+  The same text in a field gives status `-2`.
+- `TypeError` for an argument of the wrong type: a `record` that is not `str` or `bytes`, a `kind`
+  or `actor` that is not `str`, `attributes` that is not a `dict`, an attribute key or value that is
+  not `str` (the message names the key), `links` that is not iterable or holds something other than
+  `EventLink`, or `options` that is not `LogEventOptions` or `None`.
+- `TypeError` from `EventId` for an integer out of the range of its member.
+- `StoryReleasedError` when the handle's story was released or the client disconnected.
+
+### Linking to an event just written
+
+```python
+import py_chronolog_client as chronolog
+
+
+def record_failure_and_retry(client, story):
+    """client is connected; story is its handle for chronicle "jobs", story "slurm"."""
+    first = story.append_event(
+        "job 17 was killed",
+        kind="failure",
+        actor="agent-a",
+        attributes={"error": "out_of_memory", "fix": "--mem=64G"},
+    )
+    if first.outcome != chronolog.AppendOutcome.Acknowledged:
+        print("write failed:", first.status)
+        return None
+
+    failed = chronolog.EventId("jobs", "slurm", first.timestamp, client.client_id(), first.event_index)
+
+    options = chronolog.LogEventOptions()
+    options.durability = chronolog.Durability.Durable
+    return story.append_event(
+        "job 18 submitted",
+        kind="submission",
+        links=[chronolog.EventLink("caused_by", failed)],
+        options=options,
+    )
+```
+
+---
+
 ## `Event` Class
 
 `Event` is the smallest data unit in ChronoLog. Events are returned by `Client.ReplayStory` inside an `EventList`.
@@ -466,6 +557,10 @@ Event.client_id()  -> int   # originating client ID
 Event.index()      -> int   # per-client sequence index (uint32_t)
 Event.log_record() -> str   # the log record string
 Event.log_record_bytes() -> bytes  # record bytes, without UTF-8 decoding
+Event.kind()       -> str   # "" if not set
+Event.actor()      -> str   # "" if not set
+Event.attributes() -> dict  # str to str
+Event.links()      -> list  # of EventLink
 ```
 
 `log_record()` decodes the record as UTF-8 and can raise `UnicodeDecodeError`.

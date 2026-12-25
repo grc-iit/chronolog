@@ -20,11 +20,13 @@ static constexpr uint32_t chronolog::CLIENT_PROTOCOL_VERSION;
 The wire-protocol version exchanged on `Connect()`. The Visor returns `CL_ERR_PROTOCOL_VERSION_MISMATCH` if a connecting client's version doesn't match the server's expected version. The constant is bumped whenever the wire format between the client and any ChronoLog server component changes in an incompatible way.
 
 :::warning
-A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.10.0, and run the visor, keepers, graphers and players at the same version.
+A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.11.0, and run the visor, keepers, graphers and players at the same version.
 
 3.7.0 raises `CLIENT_PROTOCOL_VERSION` to 4: the Connect and Acquire replies carry the client's lease. A 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
 3.8.0 raises `CLIENT_PROTOCOL_VERSION` to 7. `ReplayStory` and [`TailStory`](#tailstory) share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults (`FromStart`, 0 and 0). Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers, graphers, players and clients together.
+
+3.11.0 raises `CLIENT_PROTOCOL_VERSION` to 8: every event carries its [fields](#event-fields) after the record. A 3.11.0 visor answers the `Connect()` of an older client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
 :::
 
 ---
@@ -80,7 +82,7 @@ ClientId Client::client_id() const;
 ```
 
 - Returns this client's packed `ClientId` — the same value that appears in `Event::client_id()` and `EventSequence::clientId` for every event produced by this client and surfaced at retrieval.
-- Valid only after a successful `Connect()`; returns `0` before that.
+- Returns `0` before the first successful `Connect()` and after `Disconnect()` succeeds. Each successful `Connect()` sets the ID for that connection. An [`EventId`](#event-fields) for an event this client wrote uses this value.
 
 ### Chronicle Management
 
@@ -519,6 +521,8 @@ AppendResult StoryHandle::append_event(std::string const& event_record);
     look for it later. Never send it again as if the keeper had refused it: a new call creates a
     second event.
 - "Acknowledged" means accepted into the keeper's memory, not written to the archive or a disk.
+- To write an event with a kind, actor, attributes or links, or to get an `AppendResult` for a
+  durable write, use the [overload that takes `EventFields`](#event-fields).
 
 ```cpp
 enum class Durability : uint8_t
@@ -607,8 +611,9 @@ leave a second copy of some events in the HDF5 archive; reads drop it the same w
 - `CL_ERR_NO_KEEPERS` (`-7`): the story has no keepers. Nothing was sent.
 - `CL_ERR_RPC_CAPACITY` (`-24`): no RPC slot was free. Nothing was sent.
 - `CL_ERR_EVENT_TOO_LATE` (`-14`), `CL_ERR_EVENT_TOO_EARLY` (`-15`): the keeper refused the event's
-  timestamp. The client does not retry, and neither code is turned into `CL_ERR_DURABILITY_UNKNOWN`;
-  Accepted writes return them too. See [Ingest window codes](./error-codes.md#ingest-window-codes),
+  timestamp. The client does not retry, and `log_event` does not turn either code into
+  `CL_ERR_DURABILITY_UNKNOWN` (the [`append_event` overload](#appending-with-fields) does after an
+  unanswered attempt). Accepted writes return them too. See [Ingest window codes](./error-codes.md#ingest-window-codes),
   including why either code on a retry does not prove that an earlier attempt stored nothing.
 - `CL_ERR_DURABILITY_UNAVAILABLE` (`-19`), `CL_ERR_DURABILITY_FULL` (`-20`),
   `CL_ERR_DURABILITY_UNKNOWN` (`-21`): see [Durability error codes](./error-codes.md#durability-error-codes).
@@ -619,7 +624,7 @@ Its default implementation sends Accepted through `log_event(record)` and answer
 the two `log_event` overloads adds `using StoryHandle::log_event;` so it does not hide the other.
 The new virtual changes the client library's ABI: code built against an earlier `libchronolog_client`
 that calls `log_event`, including the plugins, needs a rebuild but no source change.
-The durable write did not change `CLIENT_PROTOCOL_VERSION`. 3.8.0 raises it to 7 for the replay and tail protocol; see [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
+The durable write did not change `CLIENT_PROTOCOL_VERSION`. 3.8.0 raises it to 7 for the replay and tail protocol and 3.11.0 raises it to 8 for event fields; see [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
 keeper does not register. The client returns `CL_ERR_DURABILITY_UNAVAILABLE` for the resulting
 `HG_NO_MATCH` only while that keeper has never answered a durable call from this client and still
 answers a playback of no story; otherwise it counts as an unanswered attempt (see [Durability error codes](./error-codes.md#durability-error-codes)).
@@ -675,6 +680,135 @@ int StoryHandle::playback(size_t n, std::vector<Event>& events);
 
 ---
 
+## Event Fields
+
+An event can carry four optional fields next to its record. They are stored with the event and
+returned by `ReplayStory`, `TailStory` and `playback`. The types are declared in `EventFields.h`,
+which `chronolog_client.h` includes.
+
+```cpp
+struct EventId
+{
+    std::string chronicle, story;
+    uint64_t time = 0;
+    ClientId client_id = 0;
+    uint32_t index = 0;
+};
+
+struct EventLink
+{
+    std::string type;
+    EventId target;
+};
+
+struct EventFields
+{
+    std::string kind, actor;
+    std::map<std::string, std::string> attributes;
+    std::vector<EventLink> links;
+};
+```
+
+| Field | Meaning | Limit |
+|-------|---------|-------|
+| `kind` | What sort of event this is | 64 bytes; must not start with `chronolog.`, which is reserved |
+| `actor` | Who the writer says it is. ChronoLog does not check it. | 256 bytes |
+| `attributes` | Named text values | 64 entries; a key has 1 to 256 bytes |
+| `links` | Typed references to other events | 16 links; a type has 1 to 64 bytes and must not start with `chronolog.` |
+
+All fields are optional. All text must be valid UTF-8. A link target needs a chronicle name and a
+story name (1 to 65535 bytes each) and a `time` other than 0. Nobody checks that the target exists.
+The fields are stored as one encoded block of at most 65536 bytes (`kMaxFieldsBlockBytes`), which
+holds the four fields and a few bytes of lengths for each of them.
+
+### Appending with fields
+
+```cpp
+AppendResult StoryHandle::append_event(std::string const& record,
+                                       EventFields const& fields,
+                                       LogEventOptions const& options = {});
+```
+
+This serves Accepted and Durable writes, with the same deadlines and retry rules as
+[`log_event`](#storyhandle-class). The result is the [`AppendResult`](#storyhandle-class) above.
+
+| `outcome` | `status` | Meaning |
+|-----------|----------|---------|
+| `Acknowledged` | `CL_SUCCESS` | The event reached `options.durability`. |
+| `Rejected` | the keeper's code | The keeper refused the event and did not store it. |
+| `NotSubmitted` | why nothing was sent | Nothing was sent. |
+| `Unconfirmed` | `CL_ERR_OUTCOME_UNCONFIRMED` (Accepted), `CL_ERR_DURABILITY_UNKNOWN` (Durable) | The event may be stored. |
+
+`timestamp` and `event_index` identify the event once the client has given it a timestamp, also
+when the write failed. A value in them does not mean the event is stored.
+
+A durable write reports `Unconfirmed` when a keeper refuses it after an earlier attempt went
+unanswered, because that attempt may have stored the event. This includes `CL_ERR_EVENT_TOO_LATE`
+and `CL_ERR_EVENT_TOO_EARLY`.
+
+The call returns `CL_ERR_INVALID_ARG` with `NotSubmitted`, and sends nothing, for an empty record
+(with or without fields), a field that breaks a limit, a `durability` other than the two, or
+`attempts` or `timeout_ms` of 0 on a durable write. The result does not say which rule was broken.
+`checkEventFields` does:
+
+```cpp
+std::string why;
+int status = chronolog::checkEventFields(fields, &why); // CL_SUCCESS or CL_ERR_INVALID_ARG
+```
+
+The keeper checks the fields again. It answers `CL_ERR_INVALID_ARG` to a block that breaks these
+rules and stores nothing. No value is ever truncated.
+
+### Linking to an event just written
+
+The `EventId` of an event you wrote is the chronicle and story names, the result's `timestamp`,
+this client's [`client_id()`](#connection) and the result's `event_index`:
+
+```cpp
+#include <chronolog_client.h>
+
+#include <iostream>
+
+// `client` is connected and `story` is its handle for chronicle "jobs", story "slurm".
+void recordFailureAndRetry(chronolog::Client& client, chronolog::StoryHandle& story)
+{
+    chronolog::EventFields failure;
+    failure.kind = "failure";
+    failure.actor = "agent-a";
+    failure.attributes = {{"error", "out_of_memory"}, {"fix", "--mem=64G"}};
+
+    chronolog::AppendResult first = story.append_event("job 17 was killed", failure);
+    if(first.outcome != chronolog::AppendOutcome::Acknowledged)
+    {
+        std::cerr << chronolog::to_string_client(first.status) << "\n";
+        return;
+    }
+
+    chronolog::EventId failed{"jobs", "slurm", first.timestamp, client.client_id(), first.event_index};
+
+    chronolog::EventFields retry;
+    retry.kind = "submission";
+    retry.links = {{"caused_by", failed}};
+
+    chronolog::LogEventOptions options;
+    options.durability = chronolog::Durability::Durable;
+    chronolog::AppendResult second = story.append_event("job 18 submitted", retry, options);
+    std::cerr << chronolog::to_string_client(second.status) << "\n";
+}
+```
+
+To link to an event you read, take `time()`, `client_id()` and `index()` from the `Event`.
+
+### Subclasses and ABI
+
+The overload is a new virtual of `StoryHandle`, and `Event` has a new member, so code built against
+an earlier `libchronolog_client` has to be rebuilt. The default implementation, for subclasses,
+writes plain Accepted events through `append_event(record)` and answers `CL_ERR_INVALID_ARG` with
+`NotSubmitted` to fields, to a Durable write and to an empty record. A subclass that overrides only
+one `append_event` overload adds `using StoryHandle::append_event;` so it does not hide the other.
+
+---
+
 ## `Event` Class
 
 `Event` is the smallest data unit in ChronoLog. Events are returned by `Client::ReplayStory`.
@@ -685,7 +819,8 @@ int StoryHandle::playback(size_t n, std::vector<Event>& events);
 Event::Event(chrono_time event_time = 0,
              ClientId    client_id  = 0,
              chrono_index index     = 0,
-             std::string const& record = std::string());
+             std::string const& record = std::string(),
+             std::string fields_block = {});
 ```
 
 ### Getters
@@ -696,7 +831,12 @@ ClientId const&    Event::client_id()  const; // originating client ID
 uint32_t           Event::index()      const; // per-client sequence index
 std::string const& Event::log_record() const; // the log record string
 EventSequence      Event::sequence()   const; // {time, client_id, index}
+EventFields        Event::fields()     const; // the event's fields
+std::string const& Event::fields_block() const; // the fields as their encoded block
 ```
+
+`fields()` decodes the block on each call, so keep the result if you read it more than once. A
+plain event has an empty block and returns empty fields.
 
 ### Operators
 

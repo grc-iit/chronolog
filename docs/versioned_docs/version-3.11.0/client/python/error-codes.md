@@ -61,6 +61,9 @@ writes can get these codes. See also the
 The client does not retry these codes and does not take a new timestamp.
 `log_event(record, options)` returns `(status, 0)` with the code; the one-argument `log_event(record)`
 returns 0.
+`append_event` returns an `AppendResult` with the code, outcome `Rejected`, and the refused event's
+`timestamp` and `event_index`. A durable `append_event` reports either code as `Unconfirmed` with
+-21 when an earlier attempt of the same write went unanswered.
 
 An accepted write is never retried, so for it either code means nothing was stored. For a durable write
 that was retried, either code means that the answered attempt stored nothing; an earlier unanswered
@@ -75,7 +78,9 @@ the details.
 
 ## Durability error codes
 
-Only `StoryHandle.log_event(log_string, options)` with `Durability.Durable` returns these codes.
+Only `StoryHandle.log_event(log_string, options)` and [`StoryHandle.append_event`](./api.md#event-fields)
+with `Durability.Durable` return these codes. `append_event` reports -21 as `Unconfirmed`, and also
+turns any other keeper refusal that follows an unanswered attempt into -21.
 
 | Value | Was the event stored? | What to do |
 |------:|-----------------------|------------|
@@ -87,7 +92,7 @@ The [C++ error codes page](../cpp/error-codes.md#durability-error-codes) gives t
 
 ## Deadline and capacity codes
 
-Since 3.6.0 every bounded RPC call has a budget from the client's `RpcPolicy`. A mutation or append returning -22, local -24, -25 or -26 was not sent. A list request can return -22 after dispatch. ChronoPlayer can return -24 without running a replay or tail query. Retry after a short delay on -24. With -23, this request or an earlier one may have taken effect. After an `AcquireStory` or `ReleaseStory` with -23, call it again: ChronoVisor's answer settles it. Any other change to that story or chronicle returns -23 until then (see [Unconfirmed metadata changes](../cpp/error-codes.md#unconfirmed-metadata-changes)). An accepted `log_event` with -23 may have stored the event. The one-argument `log_event(record)` returns 0 for every failure; `log_event(record, options)` with `Durability.Accepted` returns `(status, event_time)` with the code. With -23 its `event_time` is 0: the Python binding has no `append_event`, which in C++ keeps the timestamp of an unconfirmed event. The [C++ page](../cpp/error-codes.md#deadline-and-capacity-codes) explains each one.
+Since 3.6.0 every bounded RPC call has a budget from the client's `RpcPolicy`. A mutation or append returning -22, local -24, -25 or -26 was not sent. A list request can return -22 after dispatch. ChronoPlayer can return -24 without running a replay or tail query. Retry after a short delay on -24. With -23, this request or an earlier one may have taken effect. After an `AcquireStory` or `ReleaseStory` with -23, call it again: ChronoVisor's answer settles it. Any other change to that story or chronicle returns -23 until then (see [Unconfirmed metadata changes](../cpp/error-codes.md#unconfirmed-metadata-changes)). An accepted `log_event` with -23 may have stored the event. The one-argument `log_event(record)` returns 0 for every failure; `log_event(record, options)` with `Durability.Accepted` returns `(status, event_time)` with the code. With -23 its `event_time` is 0. `append_event` returns an `AppendResult` that keeps the timestamp of an unconfirmed event, as in C++. The [C++ page](../cpp/error-codes.md#deadline-and-capacity-codes) explains each one.
 
 ### Service registration
 

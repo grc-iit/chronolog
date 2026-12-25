@@ -402,7 +402,7 @@ budget. It caps `max_events` at 262144, and raises 0 to 1. The reply shares the 
 A tail fills in `next`, `frontier` and `status`. It returns at most `max_events` after `after`
 and within the delivery bound (step 5), each once and in event order.
 
-In protocol 7, the player distinguishes pending replies at the same receiver address by reader
+Since protocol 7, the player distinguishes pending replies at the same receiver address by reader
 session ID and query number. The client checks the session ID before matching a reply to a query.
 A reader that restarts at the same address can therefore reject a delayed reply even if it has
 reused the query number.

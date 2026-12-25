@@ -30,17 +30,17 @@ ChronoLog organizes data in a three-level hierarchy:
   <rect x="52" y="86" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="66" cy="98" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="74" y="102" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="112" y="102" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
+  <text x="112" y="102" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload, optional fields</text>
 
   <rect x="52" y="116" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="66" cy="128" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="74" y="132" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="112" y="132" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
+  <text x="112" y="132" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload, optional fields</text>
 
   <rect x="52" y="146" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="66" cy="158" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="74" y="162" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="112" y="162" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
+  <text x="112" y="162" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload, optional fields</text>
 
   <text x="175" y="196" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">ordered by time</text>
 
@@ -57,24 +57,24 @@ ChronoLog organizes data in a three-level hierarchy:
   <rect x="402" y="86" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="416" cy="98" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="424" y="102" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="462" y="102" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
+  <text x="462" y="102" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload, optional fields</text>
 
   <rect x="402" y="116" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="416" cy="128" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="424" y="132" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="462" y="132" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
+  <text x="462" y="132" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload, optional fields</text>
 
   <rect x="402" y="146" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="416" cy="158" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="424" y="162" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="462" y="162" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
+  <text x="462" y="162" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload, optional fields</text>
 
   <text x="525" y="196" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">ordered by time</text>
 </svg>
 
 - A **Chronicle** is a top-level collection that groups Stories together.
 - A **Story** is a time-ordered sequence of Events — think of it as a single log stream or sensor feed.
-- An **Event** is the smallest unit of data: a timestamped log record attached to a Story.
+- An **Event** is the smallest unit of data: a timestamped log record attached to a Story, optionally with a kind, an actor, attributes and links.
 
 *For field-level details and ordering, see [Event](../user-guide/data-model/concepts.md#event).*
 
