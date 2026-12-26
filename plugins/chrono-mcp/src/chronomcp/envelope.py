@@ -143,6 +143,16 @@ def _content_fields(content: bytes | str) -> tuple[str, str]:
     return "base64", base64.b64encode(raw).decode("ascii")
 
 
+def attribute_text(value: object) -> str:
+    """Return an attribute's text or encode it as compact JSON."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError) as error:
+        raise EnvelopeError(f"attribute value must be valid JSON: {error}") from error
+
+
 def _serialize(memory: Memory, *, include_op: bool) -> str:
     fields = {
         "chronolog_mcp": _VERSION,

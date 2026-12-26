@@ -317,12 +317,12 @@ def test_a_stall_near_the_deadline_lasts_at_most_timeout_plus_attempt(tmp_path, 
     starts: list[float] = []
     original = cluster.tail
 
-    def stalled(client_id, chronicle, story, after, max_events):
+    def stalled(client_id, chronicle, story, after, max_events, predicate):
         starts.append(clock.now)
         if clock.now >= 0.75:
             entered.set()
             assert release.wait(2)
-        return original(client_id, chronicle, story, after, max_events)
+        return original(client_id, chronicle, story, after, max_events, predicate)
 
     cluster.tail = stalled
 
@@ -700,11 +700,11 @@ def test_capacity_on_one_story_retries_and_keeps_the_other_page(tmp_path, monkey
     calls = {"other": 0}
     original = cluster.tail
 
-    def capacity_on_other(client_id, chronicle, story, after, max_events):
+    def capacity_on_other(client_id, chronicle, story, after, max_events, predicate):
         if story == "other":
             calls["other"] += 1
             return TailResult(CL_ERR_RPC_CAPACITY, [], after, 0, [])
-        return original(client_id, chronicle, story, after, max_events)
+        return original(client_id, chronicle, story, after, max_events, predicate)
 
     cluster.tail = capacity_on_other
     try:
@@ -764,12 +764,12 @@ def test_follow_cutoff_stops_native_dispatch(tmp_path, monkeypatch, queued):
         clock.now = 0.15
         return dispatch(*args, **kwargs)
 
-    def tail_with_capacity(client_id, chronicle, story, after, max_events):
+    def tail_with_capacity(client_id, chronicle, story, after, max_events, predicate):
         starts.append(clock())
         if not queued and len(starts) == 1:
             clock.now = 0.15
             return TailResult(CL_ERR_RPC_CAPACITY, [], after, 0, [])
-        return tail(client_id, chronicle, story, after, max_events)
+        return tail(client_id, chronicle, story, after, max_events, predicate)
 
     monkeypatch.setattr(cluster, "tail", tail_with_capacity)
     if queued:
@@ -799,14 +799,14 @@ def test_unavailable_now_start_keeps_other_events_and_can_be_retried(tmp_path, m
     release = threading.Event()
     beta_starts = []
 
-    def probe_problem(client_id, chronicle, story, after, max_events):
+    def probe_problem(client_id, chronicle, story, after, max_events, predicate):
         if story == "alpha":
             if refusal is not None:
                 return TailResult(refusal, [], after, 0, [])
             assert release.wait(2)
         else:
             beta_starts.append(clock())
-        return tail(client_id, chronicle, story, after, max_events)
+        return tail(client_id, chronicle, story, after, max_events, predicate)
 
     async def first_follow():
         try:
@@ -885,7 +885,7 @@ def test_follow_records_mode_off_during_overrun(tmp_path, monkeypatch):
     handle = _run(_open(app))
     assert _loads(_run(app.context_status()))["ingest_window_mode"] == "available"
 
-    def mode_off_after_cutoff(client_id, chronicle, story, after, max_events):
+    def mode_off_after_cutoff(client_id, chronicle, story, after, max_events, _predicate):
         clock.now = 0.15
         return TailResult(CL_ERR_FRONTIER_UNAVAILABLE, [], after, 0, [("keeper-1", "mode_off")])
 

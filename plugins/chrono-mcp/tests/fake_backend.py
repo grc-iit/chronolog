@@ -17,6 +17,8 @@ What it models, and where the rule comes from (paths in the ChronoLog tree):
   Any other scripted status stores nothing. An event that will land holds the frontier below its time
   until it lands: no keeper admits an event below its frontier, and a keeper replaying its WAL reports no
   claim until it is done (design 6.2).
+- Writes and filtered reads check the client limits before consuming scripted replies. A refused write
+  gets no stamp. Replay and tail apply predicates before counting events against read limits or cuts.
 - The frontier: per story `clock - lag_s`, never decreasing; a keeper frozen by `freeze_keeper` keeps the
   value it had. Keeper bounds and the story bound follow ReplayCoverage.h: a keeper that does not claim
   (no_answer, restart_gate, mode_off) has bound 0 (keeperBound, :76-90), a truncated reply is bounded at its
@@ -42,7 +44,9 @@ What it models, and where the rule comes from (paths in the ChronoLog tree):
   The archive read covers [max(after.time, 1), min(B, story bound end))
   file by file, each whole, and stops once max_events events after `after` are read, its stop point X
   being the start of the first file not read, or the read's end when all were read (TailCut.h:51-75
-  planTailArchiveRead; HDF5ArchiveReadingAgent.h:86-96 readArchivedStoryBounded);
+  planTailArchiveRead; HDF5ArchiveReadingAgent.cpp readArchivedStoryBounded).
+  A filtered tail also stops between file start times at `archive_scan_limit` scanned events. An empty
+  page can advance the cursor to the next file start.
   `archive_unreadable` fails that read (X = after.time). The cut ports cutTail (TailCut.h:128-193).
 - playback(n): the newest n events in the memory of the keepers that answer (open chunks above a keeper's
   frontier only with `live_tail_read`, KeeperChunkRetentionStore.h:621-628), within `playback_window_s`
@@ -55,9 +59,10 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import itertools
+from operator import index
 import threading
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from chronomcp.backend import (
     CL_ERR_CHRONICLE_EXISTS,
@@ -75,6 +80,11 @@ from chronomcp.backend import (
     CL_SUCCESS,
     Backend,
     Event,
+    EventKey,
+    Fields,
+    FoundLink,
+    Link,
+    LinksResult,
     PlaybackResult,
     Position,
     ReplayResult,
@@ -91,6 +101,146 @@ KEEPER_STATES = frozenset({"claim", "no_answer", "restart_gate", "mode_off"})
 UNCERTAIN_WRITES = frozenset({CL_ERR_DURABILITY_UNKNOWN, CL_ERR_OUTCOME_UNCONFIRMED})
 
 Key = tuple[int, int, int, int]
+
+
+def _text(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} requires str values")
+    return value
+
+
+def _attributes(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise TypeError("attributes must be a dict")
+    return {_text(key, "attributes"): _text(text, "attributes") for key, text in value.items()}
+
+
+def _identity(parts: tuple, name: str) -> tuple[int, int, int]:
+    if not isinstance(parts, tuple) or len(parts) != 3:
+        raise TypeError(f"{name} requires (time, client_id, index) tuples")
+    time, client_id, event_index = map(index, parts)
+    if not (0 <= time < 1 << 64 and 0 <= client_id < 1 << 64 and 0 <= event_index < 1 << 32):
+        raise TypeError(f"{name} has an integer out of range")
+    return time, client_id, event_index
+
+
+def _event_key(value: Any) -> EventKey:
+    chronicle, story, time, client_id, event_index = EventKey(*value)
+    return EventKey(_text(chronicle, "chronicle"), _text(story, "story"),
+                    *_identity((time, client_id, event_index), "EventId"))
+
+
+class _InvalidField(ValueError):
+    pass
+
+
+def _text_size(text: str, maximum: int, *, required: bool = False, reserved: bool = False) -> int:
+    size = len(text.encode("utf-8"))
+    if size > maximum or (required and size == 0) or (reserved and text.startswith("chronolog.")):
+        raise _InvalidField
+    return size
+
+
+def _target_size(target: EventKey) -> int:
+    if target.time == 0:
+        raise _InvalidField
+    return _text_size(target.chronicle, 65535, required=True) + _text_size(target.story, 65535, required=True)
+
+
+def _checked_fields(fields: Fields | None) -> Fields | None:
+    """Return normalized fields, or None if the client rejects their values."""
+    if fields is None:
+        return Fields()
+    kind = _text(fields.kind, "kind")
+    actor = _text(fields.actor, "actor")
+    attributes = {} if fields.attributes is None else _attributes(fields.attributes)
+    links = []
+    for link in fields.links:
+        if not isinstance(link, Link):
+            raise TypeError("fields.links requires Link items")
+        links.append(Link(_text(link.type, "link type"), _event_key(link.target)))
+    if len(attributes) > 64 or len(links) > 16:
+        return None
+    try:
+        # Header, attribute lengths, and link lengths and identity in EventFields.h.
+        size = 7 + _text_size(kind, 64, reserved=True) + _text_size(actor, 256)
+        size += sum(6 + _text_size(key, 256, required=True) + _text_size(value, 65536)
+                    for key, value in attributes.items())
+        size += sum(25 + _text_size(link.type, 64, required=True, reserved=True) + _target_size(link.target)
+                    for link in links)
+    except (_InvalidField, UnicodeEncodeError):
+        return None
+    return Fields(kind, actor, attributes, tuple(links)) if size <= 65536 else None
+
+
+def _predicate_items(value: Any, name: str) -> Iterable[Any]:
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"{name} requires an iterable of items")
+    return iter(value)
+
+
+def _predicate_link(value: Link | str) -> Link:
+    if isinstance(value, str):
+        return Link(value, None)
+    if not isinstance(value, Link):
+        raise TypeError("link_to requires Link or str items")
+    return Link(_text(value.type, "link type"), None if value.target is None else _event_key(value.target))
+
+
+def _checked_predicate(predicate: dict | None) -> dict | None:
+    """Fix the read's terms before scanning. None signals CL_ERR_INVALID_ARG."""
+    if predicate is None:
+        return {}
+    if not isinstance(predicate, dict):
+        raise TypeError("predicate must be a dict or None")
+    terms = {}
+    for key, value in tuple(predicate.items()):
+        if key in ("kinds", "actors"):
+            items = (value,) if key == "actors" and isinstance(value, str) else _predicate_items(value, key)
+            terms[key] = tuple(_text(item, key) for item in items)
+        elif key == "attributes":
+            terms[key] = _attributes(value)
+        elif key == "link_to":
+            terms[key] = tuple(_predicate_link(item) for item in _predicate_items(value, key))
+        elif key == "event_ids":
+            terms[key] = tuple(_identity(item, key) for item in _predicate_items(value, key))
+        else:
+            raise ValueError(f"unknown predicate key {key!r}")
+    if sum(map(len, terms.values())) > 256 or any(time == 0 for time, _, _ in terms.get("event_ids", ())):
+        return None
+    try:
+        for kind in terms.get("kinds", ()):
+            _text_size(kind, 64, required=True, reserved=True)
+        for actor in terms.get("actors", ()):
+            _text_size(actor, 256, required=True)
+        size = sum(_text_size(key, 256, required=True) + _text_size(value, 65536)
+                   for key, value in terms.get("attributes", {}).items())
+        for link in terms.get("link_to", ()):
+            size += _text_size(link.type, 64, required=link.target is None, reserved=True)
+            if link.target is not None:
+                size += _target_size(link.target)
+    except (_InvalidField, UnicodeEncodeError):
+        return None
+    return terms if size <= 65536 else None
+
+
+def _matches(event: Event, predicate: dict | None) -> bool:
+    if not predicate:
+        return True
+    fields = event.fields
+    kinds = predicate.get("kinds")
+    actors = predicate.get("actors")
+    ids = predicate.get("event_ids")
+    return (
+        (not kinds or bool(fields.kind) and fields.kind in kinds)
+        and (not actors or bool(fields.actor) and fields.actor in actors)
+        and all(key in fields.attributes and fields.attributes[key] == value
+                for key, value in predicate.get("attributes", {}).items())
+        and all(any((term.type == "" or term.type == link.type)
+                    and (term.target is None or term.target == link.target) for link in fields.links)
+                for term in predicate.get("link_to", ()))
+        and (not ids or (event.time, event.client_id, event.index) in ids)
+    )
 
 
 class FakeClock:
@@ -189,6 +339,7 @@ class FakeCluster:
         self.portal_up = portal_up
         self.archive_file_s = archive_file_s
         self.replay_max_events = replay_max_events
+        self.archive_scan_limit = TAIL_MAX_EVENTS
         self.archive_unreadable = False
         self.playback_window_s: float | None = None
         self.metadata_delay_s = 0.0
@@ -487,19 +638,23 @@ class FakeCluster:
                 return scripted
             return CL_SUCCESS if held else CL_ERR_NOT_ACQUIRED
 
-    def write(self, process: "FakeBackend", chronicle: str, story: str, record: bytes, durability: str) -> WriteResult:
+    def write(self, process: "FakeBackend", chronicle: str, story: str, record: bytes, durability: str,
+              fields: Fields | None = None) -> WriteResult:
+        fields = _checked_fields(fields)
+        if fields is None or not record:
+            return WriteResult(CL_ERR_INVALID_ARG, 0)
         with self._lock:
             self.writes_waiting += 1
         self._write_gate.wait()
         with self._lock:
             self.writes_waiting -= 1
             self.write_calls += 1
-            result = self._write(process, chronicle, story, record, durability)
+            result = self._write(process, chronicle, story, record, durability, fields)
             self.log.append(("write", result.status))
             return result
 
     def _write(self, process: "FakeBackend", chronicle: str, story: str, record: bytes,
-               durability: str) -> WriteResult:
+               durability: str, fields: Fields) -> WriteResult:
         self._settle()
         found = self._held_by(chronicle, story, process.client_id)
         if isinstance(found, int):
@@ -509,7 +664,7 @@ class FakeCluster:
             return WriteResult(CL_ERR_DURABILITY_UNAVAILABLE, 0)
         if scripted is not None and scripted.status != CL_SUCCESS and scripted.status not in UNCERTAIN_WRITES:
             return WriteResult(scripted.status, 0)
-        event = Event(process.stamp(), process.client_id, process.next_index(), record)
+        event = Event(process.stamp(), process.client_id, process.next_index(), record, fields)
         now = self.clock.now_ns()
         if not self._modeoff_anywhere() and event.time < found.natural:
             return WriteResult(CL_ERR_EVENT_TOO_LATE, 0)
@@ -520,17 +675,22 @@ class FakeCluster:
             if scripted.lands_after_s is not None:
                 found.pending.append(_Pending(event, keeper, now + int(scripted.lands_after_s * NS)))
                 self._settle()
-            return WriteResult(scripted.status,
-                               event.time if scripted.status == CL_ERR_DURABILITY_UNKNOWN else 0)
+            if scripted.status == CL_ERR_OUTCOME_UNCONFIRMED:
+                return WriteResult(scripted.status, 0)
+            return WriteResult(scripted.status, event.time, event.client_id, event.index)
         self._store(found, event, keeper)
-        return WriteResult(CL_SUCCESS, event.time)
+        return WriteResult(CL_SUCCESS, event.time, event.client_id, event.index)
 
     def _scripted_read(self, kind: str) -> int | None:
         self.read_calls[kind] += 1
         queue = self.read_statuses[kind]
         return queue.popleft() if queue else None
 
-    def replay(self, client_id: int, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
+    def replay(self, client_id: int, chronicle: str, story: str, start: int, end: int,
+               predicate: dict | None = None) -> ReplayResult:
+        predicate = _checked_predicate(predicate)
+        if predicate is None:
+            return ReplayResult(CL_ERR_INVALID_ARG, [], 0, [])
         with self._lock:
             scripted = self._scripted_read("replay")
             if scripted is not None:
@@ -549,13 +709,14 @@ class FakeCluster:
             complete = found.no_roster or len(answering) == len(self.keepers)
             truncations = {}
             events = [] if archive_failed else [
-                found.events[k] for k in found.archived if start <= k[0] < end
+                found.events[k] for k in found.archived if start <= k[0] < end and _matches(found.events[k], predicate)
             ]
             for keeper in answering:
                 sealed_below = self._sealed_below(found, keeper)
                 mine = [
                     event for event in found.in_memory(keeper)
                     if start <= event.time < end and (self.live_tail_read or event.time < sealed_below)
+                    and _matches(event, predicate)
                 ]
                 if len(mine) > self.replay_max_events:
                     mine = mine[:self.replay_max_events]
@@ -579,7 +740,29 @@ class FakeCluster:
                 holding = [*holding, ("", "archive_unreadable")]
             return ReplayResult(status, events, complete_through, holding)
 
-    def tail(self, client_id: int, chronicle: str, story: str, after: Position, max_events: int) -> TailResult:
+    def find_links_to(self, client_id: int, chronicle: str, story: str, targets: tuple[EventKey, ...],
+                      link_type: str, start: int, end: int) -> LinksResult:
+        if _checked_predicate({"link_to": [Link(link_type, None)]}) is None:
+            return LinksResult(CL_ERR_INVALID_ARG, [], 0, [])
+        wanted = {_event_key(target) for target in targets}
+        if not wanted:
+            return LinksResult(CL_SUCCESS, [], 0, [])
+        if any(_checked_fields(Fields(links=(Link(link_type, target),))) is None for target in wanted):
+            return LinksResult(CL_ERR_INVALID_ARG, [], 0, [])
+        term = Link(link_type, next(iter(wanted)) if len(wanted) == 1 else None)
+        result = self.replay(client_id, chronicle, story, start, end, {"link_to": [term]})
+        links = [
+            FoundLink(EventKey(chronicle, story, event.time, event.client_id, event.index), link.type, link.target)
+            for event in result.events for link in event.fields.links
+            if link.type == link_type and link.target in wanted
+        ]
+        return LinksResult(result.status, links, result.complete_through, result.holding_back)
+
+    def tail(self, client_id: int, chronicle: str, story: str, after: Position, max_events: int,
+             predicate: dict | None = None) -> TailResult:
+        predicate = _checked_predicate(predicate)
+        if predicate is None:
+            return TailResult(CL_ERR_INVALID_ARG, [], after, 0, [])
         with self._lock:
             scripted = self._scripted_read("tail")
             if scripted is not None:
@@ -599,7 +782,8 @@ class FakeCluster:
                 claim = self._claim(found, keeper)
                 if claim is None:
                     continue
-                mine = [e for e in found.in_memory(keeper) if e.key() > after.key() and e.time < claim]
+                mine = [e for e in found.in_memory(keeper)
+                        if e.key() > after.key() and e.time < claim and _matches(e, predicate)]
                 hot.extend(mine[:limit])
                 if len(mine) > limit:
                     truncations[keeper] = mine[limit - 1].key()
@@ -618,22 +802,27 @@ class FakeCluster:
                         archive_stop = after.time
                         holding.append(("", "archive_unreadable"))
                     else:
-                        archive_stop, archived = self._read_archive(found, after, read_start, read_end, limit)
+                        archive_stop, archived = self._read_archive(found, after, read_start, read_end, limit,
+                                                                    predicate)
             return _cut_tail(after, limit, story_bound, archive_stop, hot, archived, holding)
 
-    def _read_archive(self, story: _Story, after: Position, start: int, end: int, limit: int):
-        """Tail design 5.4 step 4: files in start order, each read whole, stopping once the events after
-        `after` reach `limit`. Returns (X, events): X is the start of the first file not read, `end` when
-        every file was read."""
-        events, count = [], 0
+    def _read_archive(self, story: _Story, after: Position, start: int, end: int, limit: int, predicate: dict | None):
+        """Read files with the same start together so the next page can resume at the next start."""
+        events, count, scanned = [], 0, 0
+        scan_limited = predicate is not None and any(predicate.values())
+        previous_start = None
         for file_start, file_end in story.files:
             if file_end <= start or file_start >= end:
                 continue
-            if count >= limit:
+            if (file_start > start and file_start != previous_start
+                    and (count >= limit or scan_limited and scanned >= self.archive_scan_limit)):
                 return file_start, events
+            previous_start = file_start
             in_file = [story.events[k] for k in story.archived if file_start <= k[0] < file_end]
-            events.extend(in_file)
-            count += sum(1 for e in in_file if e.key() > after.key())
+            scanned += len(in_file)
+            matches = [e for e in in_file if start <= e.time < end and _matches(e, predicate)]
+            events.extend(matches)
+            count += sum(1 for e in matches if e.key() > after.key())
         return end, events
 
     def playback(self, client_id: int, chronicle: str, story: str, n: int) -> PlaybackResult:
@@ -742,15 +931,20 @@ class FakeBackend(Backend):
         return self.cluster.release(chronicle, story, self.client_id)
 
     def _native_write(self, handle: Any, record: str | bytes, durability: str, timeout_ms: int,
-                      attempts: int) -> WriteResult:
+                      attempts: int, fields: Fields | None) -> WriteResult:
         data = record.encode("utf-8") if isinstance(record, str) else bytes(record)
-        return self.cluster.write(self, handle[0], handle[1], data, durability)
+        return self.cluster.write(self, handle[0], handle[1], data, durability, fields)
 
-    def _native_replay(self, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
-        return self.cluster.replay(self.client_id, chronicle, story, start, end)
+    def _native_replay(self, chronicle: str, story: str, start: int, end: int, predicate: dict | None) -> ReplayResult:
+        return self.cluster.replay(self.client_id, chronicle, story, start, end, predicate)
 
-    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int) -> TailResult:
-        return self.cluster.tail(self.client_id, chronicle, story, position, max_events)
+    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int,
+                     predicate: dict | None) -> TailResult:
+        return self.cluster.tail(self.client_id, chronicle, story, position, max_events, predicate)
+
+    def _native_find_links_to(self, chronicle: str, story: str, targets: tuple[EventKey, ...], type: str,
+                              start: int, end: int) -> LinksResult:
+        return self.cluster.find_links_to(self.client_id, chronicle, story, targets, type, start, end)
 
     def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
         return self.cluster.playback(self.client_id, handle[0], handle[1], n)

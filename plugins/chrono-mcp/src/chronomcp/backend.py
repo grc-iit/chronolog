@@ -16,8 +16,9 @@ The client admits two queries at a time, and `CL_ERR_RPC_CAPACITY` beyond that i
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 import enum
+from functools import cache
 import json
 import os
 import pathlib
@@ -189,13 +190,42 @@ def _require_uint(value: Any, high: int, name: str) -> int:
     return value
 
 
-class Event(NamedTuple):
-    """One event as both backends return it. `record` is the raw logRecord."""
+class EventKey(NamedTuple):
+    chronicle: str
+    story: str
+    time: int
+    client_id: int
+    index: int
 
+
+class Link(NamedTuple):
+    type: str
+    target: EventKey | None
+
+
+@dataclass(frozen=True)
+class Fields:
+    kind: str = ""
+    actor: str = ""
+    attributes: dict[str, str] = dataclass_field(default_factory=dict)
+    links: tuple[Link, ...] = ()
+
+
+class _Event(NamedTuple):
     time: int
     client_id: int
     index: int
     record: bytes
+    fields: Fields
+
+
+class Event(_Event):
+    """One event as both backends return it. `record` is the raw logRecord."""
+
+    __slots__ = ()
+
+    def __new__(cls, time: int, client_id: int, index: int, record: bytes, fields: Fields | None = None):
+        return super().__new__(cls, time, client_id, index, record, Fields() if fields is None else fields)
 
     def key(self) -> tuple[int, int, int, int]:
         return (self.time, 1, self.client_id, self.index)
@@ -244,6 +274,8 @@ class AcquireResult(NamedTuple):
 class WriteResult(NamedTuple):
     status: int
     event_time: int
+    client_id: int = 0
+    index: int = 0
 
 
 class ListResult(NamedTuple):
@@ -254,6 +286,19 @@ class ListResult(NamedTuple):
 class ReplayResult(NamedTuple):
     status: int
     events: list[Event]
+    complete_through: int
+    holding_back: list[tuple[str, str]]
+
+
+class FoundLink(NamedTuple):
+    source: EventKey
+    type: str
+    target: EventKey
+
+
+class LinksResult(NamedTuple):
+    status: int
+    links: list[FoundLink]
     complete_through: int
     holding_back: list[tuple[str, str]]
 
@@ -1061,9 +1106,9 @@ class Backend:
 
     async def write(self, chronicle: str, story: str, record: str | bytes, *, durability: str = "durable",
                     timeout_ms: int = DEFAULT_WRITE_TIMEOUT_MS, attempts: int = DEFAULT_WRITE_ATTEMPTS,
-                    deadline: float | None = None, hold_token: int | None = None) -> WriteResult:
-        """`log_event(record, options, event_time)`: (status, event_time). event_time is set with CL_SUCCESS
-        and CL_ERR_DURABILITY_UNKNOWN only. `timeout_ms` and `attempts` apply to durable writes."""
+                    deadline: float | None = None, hold_token: int | None = None,
+                    fields: Fields | None = None) -> WriteResult:
+        """Append a record. The identity is set on success and when durability is unknown."""
         if durability not in DURABILITIES:
             raise ValueError(f"durability must be one of {sorted(DURABILITIES)}")
         _require_uint(timeout_ms, _U32_MAX, "timeout_ms")
@@ -1075,37 +1120,58 @@ class Backend:
         if acquisition_token is None:
             return WriteResult(CL_ERR_NOT_ACQUIRED, 0)
         return await self._attempts(
-            lambda handle: self._native_write(handle, record, durability, timeout_ms, attempts),
+            lambda handle: self._native_write(handle, record, durability, timeout_ms, attempts, fields),
             WRITE_RETRY_STATUSES, deadline, WriteResult(CL_ERR_DEADLINE_EXCEEDED, 0),
             handle_key=(chronicle, story), acquisition_token=acquisition_token,
             hold_token=hold_token, not_acquired=WriteResult(CL_ERR_NOT_ACQUIRED, 0))
 
     async def replay(self, chronicle: str, story: str, start: int, end: int, *,
-                     deadline: float | None = None, hold_token: int | None = None) -> ReplayResult:
+                     deadline: float | None = None, hold_token: int | None = None,
+                     predicate: dict | None = None) -> ReplayResult:
         """`ReplayStoryInfo` over [start, end): (status, events, complete_through, holding_back)."""
         _require_uint(start, _U64_MAX, "start")
         _require_uint(end, _U64_MAX, "end")
         if hold_token is not None:
             _require_positive_token(hold_token)
         await self.connect()
-        return await self._attempts(lambda: self._native_replay(chronicle, story, start, end), READ_RETRY_STATUSES,
+        get_predicate = _predicate_for_attempts(predicate, deadline)
+        return await self._attempts(lambda: self._native_replay(chronicle, story, start, end, get_predicate()),
+                                    READ_RETRY_STATUSES,
                                     deadline, ReplayResult(CL_ERR_DEADLINE_EXCEEDED, [], 0, []),
                                     hold_key=(chronicle, story), hold_token=hold_token,
                                     not_acquired=ReplayResult(CL_ERR_NOT_ACQUIRED, [], 0, []))
 
     async def tail(self, chronicle: str, story: str, position: Position, max_events: int, *,
-                   deadline: float | None = None, hold_token: int | None = None) -> TailResult:
+                   deadline: float | None = None, hold_token: int | None = None,
+                   predicate: dict | None = None) -> TailResult:
         """`TailStory` after `position`: (status, events, next, frontier, holding_back)."""
         position = Position(*position).checked()
         _require_uint(max_events, _U64_MAX, "max_events")
         if hold_token is not None:
             _require_positive_token(hold_token)
         await self.connect()
-        return await self._attempts(lambda: self._native_tail(chronicle, story, position, max_events),
+        get_predicate = _predicate_for_attempts(predicate, deadline)
+        return await self._attempts(lambda: self._native_tail(chronicle, story, position, max_events, get_predicate()),
                                     READ_RETRY_STATUSES, deadline,
                                     TailResult(CL_ERR_DEADLINE_EXCEEDED, [], position, 0, []),
                                     hold_key=(chronicle, story), hold_token=hold_token,
                                     not_acquired=TailResult(CL_ERR_NOT_ACQUIRED, [], position, 0, []))
+
+    async def find_links_to(self, chronicle: str, story: str, targets: Iterable[EventKey], type: str,
+                            start: int, end: int, *, deadline: float | None = None,
+                            hold_token: int | None = None) -> LinksResult:
+        """Find links carried by events in [start, end)."""
+        _require_uint(start, _U64_MAX, "start")
+        _require_uint(end, _U64_MAX, "end")
+        if hold_token is not None:
+            _require_positive_token(hold_token)
+        await self.connect()
+        targets = tuple(targets)
+        return await self._attempts(
+            lambda: self._native_find_links_to(chronicle, story, targets, type, start, end),
+            READ_RETRY_STATUSES, deadline, LinksResult(CL_ERR_DEADLINE_EXCEEDED, [], 0, []),
+            hold_key=(chronicle, story), hold_token=hold_token,
+            not_acquired=LinksResult(CL_ERR_NOT_ACQUIRED, [], 0, []))
 
     async def playback(self, chronicle: str, story: str, n: int, *, deadline: float | None = None,
                        hold_token: int | None = None) -> PlaybackResult:
@@ -1147,13 +1213,18 @@ class Backend:
         raise NotImplementedError
 
     def _native_write(self, handle: Any, record: str | bytes, durability: str, timeout_ms: int,
-                      attempts: int) -> WriteResult:
+                      attempts: int, fields: Fields | None) -> WriteResult:
         raise NotImplementedError
 
-    def _native_replay(self, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
+    def _native_replay(self, chronicle: str, story: str, start: int, end: int, predicate: dict | None) -> ReplayResult:
         raise NotImplementedError
 
-    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int) -> TailResult:
+    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int,
+                     predicate: dict | None) -> TailResult:
+        raise NotImplementedError
+
+    def _native_find_links_to(self, chronicle: str, story: str, targets: tuple[EventKey, ...], type: str,
+                              start: int, end: int) -> LinksResult:
         raise NotImplementedError
 
     def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
@@ -1170,6 +1241,31 @@ def _require_positive_token(token: Any) -> int:
     if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
         raise ValueError("hold token must be a positive integer")
     return token
+
+
+def _link_terms(predicate: dict | None) -> Iterable[Any] | None:
+    if not isinstance(predicate, dict):
+        return None
+    terms = predicate.get("link_to")
+    if terms is None or isinstance(terms, (str, bytes)):
+        return None
+    try:
+        return iter(terms)
+    except TypeError:
+        return None
+
+
+def _predicate_for_attempts(predicate: dict | None, deadline: float | None) -> Callable[[], dict | None]:
+    if deadline is None or not isinstance(predicate, dict) or "link_to" not in predicate:
+        return lambda: predicate
+
+    # A retry must see the same link terms even if the caller supplied a generator.
+    @cache
+    def get_predicate() -> dict | None:
+        terms = _link_terms(predicate)
+        return {**predicate, "link_to": tuple(terms)} if terms is not None else predicate
+
+    return get_predicate
 
 
 # The real backend
@@ -1236,31 +1332,65 @@ class ChronologBackend(Backend):
         return int(self._client.ReleaseStory(chronicle, story))
 
     def _native_write(self, handle: Any, record: str | bytes, durability: str, timeout_ms: int,
-                      attempts: int) -> WriteResult:
+                      attempts: int, fields: Fields | None) -> WriteResult:
         module = self._module
         options = module.LogEventOptions()
         options.durability = module.Durability.Durable if durability == "durable" else module.Durability.Accepted
         options.timeout_ms = timeout_ms
         options.attempts = attempts
+        fields = Fields() if fields is None else fields
+        links = [module.EventLink(link.type, module.EventId(*link.target)) for link in fields.links]
+        # Disconnect clears the client's ID, so read it before appending.
+        client_id = int(self._client.client_id())
         try:
-            status, event_time = handle.log_event(record, options)
+            result = handle.append_event(record, kind=fields.kind, actor=fields.actor,
+                                         attributes=fields.attributes, links=links, options=options)
         except module.StoryReleasedError:
             return WriteResult(CL_ERR_NOT_ACQUIRED, 0)
-        return WriteResult(int(status), int(event_time))
+        status = int(result.status)
+        if status in (CL_SUCCESS, CL_ERR_DURABILITY_UNKNOWN):
+            return WriteResult(status, int(result.timestamp), client_id, int(result.event_index))
+        return WriteResult(status, 0)
 
-    def _native_replay(self, chronicle: str, story: str, start: int, end: int) -> ReplayResult:
-        status, events, complete_through, holding_back = self._client.ReplayStoryInfo(chronicle, story, start, end)
+    def _native_predicate(self, predicate: dict | None) -> dict | None:
+        links = _link_terms(predicate)
+        if links is None:
+            return predicate
+        terms = []
+        for link in links:
+            if not isinstance(link, Link):
+                terms.append(link)
+            elif link.target is None:
+                terms.append(link.type)
+            else:
+                target = self._module.EventId(*link.target)
+                terms.append(self._module.EventLink(link.type, target) if link.type != "" else target)
+        return {**predicate, "link_to": terms}
+
+    def _native_replay(self, chronicle: str, story: str, start: int, end: int, predicate: dict | None) -> ReplayResult:
+        status, events, complete_through, holding_back = self._client.ReplayStoryInfo(
+            chronicle, story, start, end, predicate=self._native_predicate(predicate))
         return ReplayResult(int(status), _events(events), int(complete_through), holding_back_pairs(holding_back))
 
-    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int) -> TailResult:
+    def _native_tail(self, chronicle: str, story: str, position: Position, max_events: int,
+                     predicate: dict | None) -> TailResult:
         after = self._module.TailPosition()
         after.time, after.has_id, after.client_id, after.index = position
-        status, events, info = self._client.TailStory(chronicle, story, after, max_events)
+        status, events, info = self._client.TailStory(
+            chronicle, story, after, max_events, predicate=self._native_predicate(predicate))
         following = info.next
         return TailResult(int(status), _events(events),
                           Position(int(following.time), bool(following.has_id), int(following.client_id),
                                    int(following.index)),
                           int(info.frontier), holding_back_pairs(info.holding_back))
+
+    def _native_find_links_to(self, chronicle: str, story: str, targets: tuple[EventKey, ...], type: str,
+                              start: int, end: int) -> LinksResult:
+        status, links, complete_through, holding_back = self._client.FindLinksTo(
+            chronicle, story, [self._module.EventId(*target) for target in targets], type, start, end)
+        return LinksResult(int(status),
+                           [FoundLink(_event_key(link.source), link.type, _event_key(link.target)) for link in links],
+                           int(complete_through), holding_back_pairs(holding_back))
 
     def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
         module = self._module
@@ -1272,5 +1402,14 @@ class ChronologBackend(Backend):
         return PlaybackResult(status, _events(events) if status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT) else [])
 
 
+def _event_key(native: Any) -> EventKey:
+    return EventKey(native.chronicle, native.story, int(native.time), int(native.client_id), int(native.index))
+
+
 def _events(native: Iterable[Any]) -> list[Event]:
-    return [Event(int(e.time()), int(e.client_id()), int(e.index()), bytes(e.log_record_bytes())) for e in native]
+    return [
+        Event(int(e.time()), int(e.client_id()), int(e.index()), bytes(e.log_record_bytes()),
+              Fields(e.kind(), e.actor(), e.attributes(),
+                     tuple(Link(link.type, _event_key(link.target)) for link in e.links())))
+        for e in native
+    ]

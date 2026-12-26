@@ -428,13 +428,13 @@ def test_timeout_stops_before_a_second_read(tmp_path):
     release = threading.Event()
     finished = threading.Event()
 
-    def slow(client_id, chronicle, story, after, max_events):
+    def slow(client_id, chronicle, story, after, max_events, predicate):
         calls["n"] += 1
         if calls["n"] == 1:
             entered.set()
             assert release.wait(5)
             finished.set()
-        return original(client_id, chronicle, story, after, max_events)
+        return original(client_id, chronicle, story, after, max_events, predicate)
 
     cluster.tail = slow
 
@@ -468,10 +468,10 @@ def test_cancelled_recall_keeps_the_acquisition(tmp_path):
     release = threading.Event()
     original = cluster.tail
 
-    def blocked(client_id, chronicle, story, after, max_events):
+    def blocked(client_id, chronicle, story, after, max_events, predicate):
         entered.set()
         assert release.wait(5)
-        return original(client_id, chronicle, story, after, max_events)
+        return original(client_id, chronicle, story, after, max_events, predicate)
 
     cluster.tail = blocked
 
@@ -618,8 +618,8 @@ def test_recall_is_not_complete_while_replay_rows_remain(tmp_path):
     until = last + 1
     original = cluster.tail
 
-    def advance_after(client_id, chronicle, story, after, max_events):
-        result = original(client_id, chronicle, story, after, max_events)
+    def advance_after(client_id, chronicle, story, after, max_events, predicate):
+        result = original(client_id, chronicle, story, after, max_events, predicate)
         cluster.clock.advance(cluster.lag_s + 30)
         return result
 
@@ -1930,11 +1930,11 @@ def test_latest_chain_of_truncated_narrowings_keeps_accepted_bounded(tmp_path):
     live_before_replay: list[int] = []
     window_starts: list[int] = []
 
-    def tracking_replay(client_id, chronicle, story, start, stop):
+    def tracking_replay(client_id, chronicle, story, start, stop, predicate):
         gc.collect()
         live_before_replay.append(live[0])
         window_starts.append(start)
-        reply = original_replay(client_id, chronicle, story, start, stop)
+        reply = original_replay(client_id, chronicle, story, start, stop, predicate)
         wrapped = [
             Event(event.time, event.client_id, event.index, _TrackedRecord(event.record))
             for event in reply.events

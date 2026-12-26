@@ -285,7 +285,7 @@ def test_write_failures_other_than_capacity_are_returned_at_once():
     backend, now, pauses = _backend_with_fake_time(cluster)
     run(_open(backend))
     result = run(backend.write("c", "s", "x", durability="durable", deadline=now[0] + 5))
-    assert result == (CL_ERR_DURABILITY_UNAVAILABLE, 0)
+    assert result == (CL_ERR_DURABILITY_UNAVAILABLE, 0, 0, 0)
     assert pauses.pauses == []
     assert run(backend.write("c", "s", "x", durability="accepted")).status == CL_SUCCESS
 
@@ -433,7 +433,7 @@ def test_no_attempt_starts_after_the_deadline():
     backend, now, _ = _backend_with_fake_time(cluster)
     run(_open(backend))
     past = now[0] - 1
-    assert run(backend.write("c", "s", "x", deadline=past)) == (CL_ERR_DEADLINE_EXCEEDED, 0)
+    assert run(backend.write("c", "s", "x", deadline=past)) == (CL_ERR_DEADLINE_EXCEEDED, 0, 0, 0)
     assert run(backend.replay("c", "s", 0, 10, deadline=past)) == (CL_ERR_DEADLINE_EXCEEDED, [], 0, [])
     assert run(backend.tail("c", "s", Position(5), 10, deadline=past)) == (
         CL_ERR_DEADLINE_EXCEEDED, [], Position(5), 0, [])
@@ -453,7 +453,7 @@ def test_retry_whose_pause_ends_after_the_deadline_is_not_sent():
     run(_open(backend))
     cluster.script_write(status=CL_ERR_RPC_CAPACITY)
     result = run(backend.write("c", "s", "once", deadline=now[0] + 5))
-    assert result == (CL_ERR_RPC_CAPACITY, 0)
+    assert result == (CL_ERR_RPC_CAPACITY, 0, 0, 0)
     assert cluster.write_calls == 1
     assert cluster.stored("c", "s") == []
 
@@ -1411,7 +1411,7 @@ def test_write_retry_after_release_returns_not_acquired():
     run(_open(backend))
     cluster.script_write(status=CL_ERR_RPC_CAPACITY)
     result = run(backend.write("c", "s", "x", deadline=now[0] + 5))
-    assert result == (CL_ERR_NOT_ACQUIRED, 0)
+    assert result == (CL_ERR_NOT_ACQUIRED, 0, 0, 0)
     assert cluster.write_calls == 1
 
 
@@ -1430,7 +1430,7 @@ def test_write_retry_does_not_move_to_replacement_acquisition():
     run(_open(backend))
     cluster.script_write(status=CL_ERR_RPC_CAPACITY)
     result = run(backend.write("c", "s", "stale-write", deadline=now[0] + 5))
-    assert result == (CL_ERR_NOT_ACQUIRED, 0)
+    assert result == (CL_ERR_NOT_ACQUIRED, 0, 0, 0)
     assert cluster.write_calls == 1
     assert cluster.stored("c", "s") == []
     # A new write started on the replacement acquisition succeeds normally.

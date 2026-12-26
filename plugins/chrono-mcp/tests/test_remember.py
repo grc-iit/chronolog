@@ -691,9 +691,9 @@ _CRASH_CHILD = textwrap.dedent(
         h = opened["session_handle"]
         real_write = backend._native_write
 
-        def crash_on_write(handle, record, durability, timeout_ms, attempts):
+        def crash_on_write(handle, record, durability, timeout_ms, attempts, fields):
             if should_land == "1":
-                real_write(handle, record, durability, timeout_ms, attempts)
+                real_write(handle, record, durability, timeout_ms, attempts, fields)
             stored = [
                 {"time": e.time, "client_id": e.client_id, "index": e.index, "record": e.record.decode("utf-8")}
                 for e in cluster.stored("chronolog", "notes")
@@ -777,11 +777,11 @@ def test_d18_host_clock_step_backward_by_one_hour_between_step2_and_stamp_still_
         h = opened["session_handle"]
         real_write = backend._native_write
 
-        def step_clock_back_and_write(handle, record, durability, timeout_ms, attempts):
+        def step_clock_back_and_write(handle, record, durability, timeout_ms, attempts, fields):
             # Step host wall clock back by 1 hour between step 2 and stamping!
             wall.now_ns -= 3600 * NS
             cluster.script_write(CL_ERR_OUTCOME_UNCONFIRMED, lands_after_s=0)
-            return real_write(handle, record, durability, timeout_ms, attempts)
+            return real_write(handle, record, durability, timeout_ms, attempts, fields)
 
         backend._native_write = step_clock_back_and_write
         rem = _loads(await app.context_remember(
@@ -1694,10 +1694,10 @@ def test_cancelled_writable_open_during_frontier_seed_cleans_up_session_and_hold
         release_tail = threading.Event()
         real_tail = backend._native_tail
 
-        def blocked_tail(chronicle, story, position, max_events):
+        def blocked_tail(chronicle, story, position, max_events, predicate):
             tail_entered.set()
             release_tail.wait(timeout=5.0)
-            return real_tail(chronicle, story, position, max_events)
+            return real_tail(chronicle, story, position, max_events, predicate)
 
         backend._native_tail = blocked_tail
         task = asyncio.create_task(app.context_open(name="notes", create=True, access="read_write"))
@@ -1740,10 +1740,10 @@ def test_reconcile_replay_timeout_bounds_wait_and_releases_slot(tmp_path):
         release_replay = threading.Event()
         real_replay = backend._native_replay
 
-        def blocked_replay(chronicle, story, start, end):
+        def blocked_replay(chronicle, story, start, end, predicate):
             replay_entered.set()
             release_replay.wait(timeout=5.0)
-            return real_replay(chronicle, story, start, end)
+            return real_replay(chronicle, story, start, end, predicate)
 
         backend._native_replay = blocked_replay
         try:
@@ -1781,10 +1781,10 @@ def test_reconcile_untimed_tail_timeout_bounds_wait_and_releases_slot(tmp_path):
         release_tail = threading.Event()
         real_tail = backend._native_tail
 
-        def blocked_tail(chronicle, story, position, max_events):
+        def blocked_tail(chronicle, story, position, max_events, predicate):
             tail_entered.set()
             release_tail.wait(timeout=5.0)
-            return real_tail(chronicle, story, position, max_events)
+            return real_tail(chronicle, story, position, max_events, predicate)
 
         backend._native_tail = blocked_tail
         try:
@@ -1817,9 +1817,9 @@ def test_open_seed_and_remember_frontier_refresh_respect_timeout(tmp_path):
         release_tail = threading.Event()
         real_tail = backend._native_tail
 
-        def blocked_tail(chronicle, story, position, max_events):
+        def blocked_tail(chronicle, story, position, max_events, predicate):
             release_tail.wait(timeout=5.0)
-            return real_tail(chronicle, story, position, max_events)
+            return real_tail(chronicle, story, position, max_events, predicate)
 
         backend._native_tail = blocked_tail
         try:
@@ -2325,11 +2325,11 @@ def test_query_timeout_after_truncated_page_keeps_the_cursor(tmp_path):
         real_tail = cluster.tail
         calls = [0]
 
-        def timeout_every_second(client_id, chronicle, story, after, max_events):
+        def timeout_every_second(client_id, chronicle, story, after, max_events, predicate):
             calls[0] += 1
             if calls[0] % 2 == 0:
                 return TailResult(CL_ERR_QUERY_TIMED_OUT, [], after, 0, [])
-            return real_tail(client_id, chronicle, story, after, max_events)
+            return real_tail(client_id, chronicle, story, after, max_events, predicate)
 
         cluster.tail = timeout_every_second
         first = _loads(await app.context_reconcile(session_handle=h, operation_ids=["op-needle"]))
@@ -2709,7 +2709,7 @@ async def _scan_setup(app, backend, pages, *, floor=100 * NS):
     cursors: list[int] = []
     served = iter(pages)
 
-    def scripted(_chronicle, _story, position, _max_events):
+    def scripted(_chronicle, _story, position, _max_events, _predicate):
         cursors.append(position.time // NS)
         page = next(served)
         if callable(page):
