@@ -264,6 +264,19 @@ public:
         return true;
     }
 
+    template <typename Length>
+    bool readText(std::string_view& text)
+    {
+        Length length = 0;
+        if(!readNumber(length) || length > remaining.size())
+        {
+            return false;
+        }
+        text = remaining.substr(0, length);
+        remaining.remove_prefix(length);
+        return true;
+    }
+
 private:
     std::string_view remaining;
 };
