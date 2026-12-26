@@ -4,10 +4,9 @@
 # with until 1 ns past the last receipt as an RFC 3339 string, and retries until answer_complete or the
 # keeper chunk, late bound, and 5 seconds have passed; a session already started
 # keeps its normal timeout. The checker requires three
-# durable receipts and one complete recall of the same facts. A receipt is the 3.x id
-# {story, time, client_id, index}. Live receipts leave client_id and index null;
-# those two fields must match only when the receipt names them. The recalled id
-# must name all four.
+# durable receipts and one complete recall of the same facts. A 3.11.0 receipt
+# carries the full {story, time, client_id, index} id. The receipt and recall
+# must name the same event.
 #
 #   CLIO_PROVIDER_URL   OpenAI-compatible model server. Required. No default.
 #   CLIO_MODEL          Model id on that server. Required. No default.

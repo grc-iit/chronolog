@@ -11,8 +11,15 @@ from pathlib import Path
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+
+if sys.version_info < (3, 11):
+    # AnyIO uses this backport for MCP's stdio task group on Python 3.10.
+    from exceptiongroup import BaseExceptionGroup
+else:
+    from builtins import BaseExceptionGroup
 
 
 DECISIONS = [
@@ -162,8 +169,11 @@ async def session(work_dir, client_conf, state_home):
         async with ClientSession(reader, writer) as client:
             await asyncio.wait_for(client.initialize(), CALL_TIMEOUT_S)
             tools = await asyncio.wait_for(client.list_tools(), CALL_TIMEOUT_S)
-            show("MCP tools", names=[tool.name for tool in tools.tools])
-            require(len(tools.tools) == 12 and tools.nextCursor is None, "expected exactly twelve MCP tools")
+            names = [tool.name for tool in tools.tools]
+            show("MCP tools", names=names)
+            require(tools.nextCursor is None, "expected no nextCursor in the MCP tool list")
+            missing = {"context_open", "context_close", "context_remember", "context_recall"}.difference(names)
+            require(not missing, f"required MCP tools missing: {', '.join(sorted(missing))}")
             yield client
 
 
@@ -216,7 +226,7 @@ async def complete_recall(client, handle, until, budget, label):
             try:
                 page = await call(client, "context_recall", timeout=min(remaining, CALL_TIMEOUT_S),
                                   session_handle=handle, until=until)
-            except TimeoutError as exc:
+            except asyncio.TimeoutError as exc:
                 raise DemoFailure(f"{label}: recall timed out") from exc
             require("answer_complete" in page, f"{label}: missing field 'answer_complete'")
             if page["answer_complete"]:
@@ -317,10 +327,15 @@ async def exercise(deployment, client_conf, state_home):
         await close_context(client, handle)
 
 
-def failure_reason(error):
+def failure_reason(error, interrupted=None):
     if isinstance(error, BaseExceptionGroup):
-        return " / ".join(failure_reason(child) for child in error.exceptions)
-    return " ".join(str(error).split()) or type(error).__name__
+        reasons = (failure_reason(child, interrupted) for child in error.exceptions)
+        return " / ".join(filter(None, reasons))
+    reason = " ".join(str(error).split()) or type(error).__name__
+    if interrupted and (isinstance(error, asyncio.CancelledError) or reason == interrupted):
+        # The caller reports the signal once, even when cancellation is in a group.
+        return ""
+    return reason
 
 
 def copy_install_files(source, destination):
@@ -434,14 +449,18 @@ def main():
         with tempfile.TemporaryDirectory(prefix="agent-memory-", dir=work_dir) as state_home:
             asyncio.run(run(state_home))
     except (Exception, asyncio.CancelledError, BaseExceptionGroup) as exc:
-        failure = failure_reason(exc)
+        signal_at_failure = interrupted
+        reason = failure_reason(exc, signal_at_failure)
+        failure = " / ".join(filter(None, (signal_at_failure, reason)))
     finally:
+        # A signal of the run also goes before a cleanup error when the run raised nothing.
+        signal_of_run = interrupted
         if deployment is not None and deployment.needs_cleanup:
             try:
                 deployment.stop("final stop")
             except Exception as exc:
                 show("cleanup", error=failure_reason(exc))
-                failure = failure or f"cleanup: {failure_reason(exc)}"
+                failure = failure or " / ".join(filter(None, (signal_of_run, f"cleanup: {failure_reason(exc)}")))
                 try:
                     deployment.force_cleanup()
                 except Exception as cleanup:
@@ -457,7 +476,8 @@ def main():
         try:
             shutil.rmtree(scratch_work_dir)
         except OSError as exc:
-            failure = failure or f"work directory cleanup: {failure_reason(exc)}"
+            error = f"work directory cleanup: {failure_reason(exc)}"
+            failure = failure or " / ".join(filter(None, (signal_of_run, error)))
             show("work directory cleanup failed", work_dir=str(scratch_work_dir), error=failure_reason(exc))
     failure = failure or interrupted
     print(f"FAIL {failure}" if failure else "PASS agent-memory", flush=True)

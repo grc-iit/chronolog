@@ -10,8 +10,15 @@ import pathlib
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
+from anyio import BrokenResourceError
 import pytest
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import BaseExceptionGroup
+else:
+    from builtins import BaseExceptionGroup
 
 
 DEMO = pathlib.Path(__file__).resolve().parents[1] / "demo" / "agent_memory.py"
@@ -19,6 +26,50 @@ SPEC = importlib.util.spec_from_file_location("agent_memory_demo", DEMO)
 assert SPEC and SPEC.loader
 demo = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(demo)
+
+
+@pytest.mark.parametrize(
+    ("missing", "cursor", "error"),
+    [(None, None, None), ("context_recall", None, "context_recall"), (None, "next", "nextCursor")],
+)
+async def test_session_checks_required_tools_by_name(monkeypatch, tmp_path, missing, cursor, error):
+    import mcp
+    from mcp.client import stdio
+
+    names = [
+        "context_open", "context_close", "context_remember", "context_recall",
+        "context_latest", "context_follow", "context_checkpoint", "context_reconcile",
+        "context_list", "context_status", "context_search", "instance_list", "instance_control",
+    ]
+
+    class FakeClient:
+        async def initialize(self):
+            pass
+
+        async def list_tools(self):
+            return SimpleNamespace(
+                tools=[SimpleNamespace(name=name) for name in names if name != missing],
+                nextCursor=cursor,
+            )
+
+    @demo.asynccontextmanager
+    async def fake_stdio(_params):
+        yield None, None
+
+    @demo.asynccontextmanager
+    async def fake_session(_reader, _writer):
+        yield FakeClient()
+
+    monkeypatch.setattr(stdio, "stdio_client", fake_stdio)
+    monkeypatch.setattr(mcp, "ClientSession", fake_session)
+
+    if error is None:
+        async with demo.session(tmp_path, tmp_path / "client.json", tmp_path) as client:
+            assert isinstance(client, FakeClient)
+    else:
+        with pytest.raises(demo.DemoFailure, match=error):
+            async with demo.session(tmp_path, tmp_path / "client.json", tmp_path):
+                pytest.fail("session accepted an incomplete tool list")
 
 
 @pytest.fixture
@@ -51,6 +102,15 @@ def test_complete_recall_names_missing_crash_read_field(monkeypatch, reply, miss
             await demo.complete_recall(object(), "handle", 1, 0.01, "keeper crash recall")
 
     asyncio.run(check())
+
+
+async def test_complete_recall_names_a_timed_out_tool_call():
+    class FakeClient:
+        async def call_tool(self, tool, args):
+            await asyncio.Future()
+
+    with pytest.raises(demo.DemoFailure, match=r"^observer recall: recall timed out$"):
+        await demo.complete_recall(FakeClient(), "handle", 1, 0.3, "observer recall")
 
 
 def test_exception_group_failure_reason():
@@ -152,6 +212,118 @@ def test_main_reports_exception_group_from_run(monkeypatch, tmp_path, capsys, pi
     output = capsys.readouterr()
     assert not output.err
     assert output.out.rstrip().endswith("FAIL SIGINT / CancelledError")
+
+
+def test_main_reports_the_signal_that_cancelled_the_demo(monkeypatch, tmp_path, capsys, pidfd_support):
+    class FakeDeployment:
+        needs_cleanup = False
+
+        def __init__(self, _work_dir):
+            pass
+
+    handlers = {}
+
+    async def interrupt_run(*_args):
+        handlers[demo.signal.SIGTERM](demo.signal.SIGTERM, None)
+        await asyncio.Future()
+
+    monkeypatch.setattr(demo.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(demo, "Deployment", FakeDeployment)
+    monkeypatch.setattr(demo, "exercise", interrupt_run)
+    monkeypatch.setattr(demo, "daemon_pids", lambda: [])
+    monkeypatch.setattr(sys, "argv", [str(DEMO), "--work-dir", str(tmp_path), "--daemon-lock", ""])
+
+    assert demo.main() == 1
+    output = capsys.readouterr()
+    assert not output.err
+    assert output.out.splitlines()[-1] == "FAIL SIGTERM"
+
+
+@pytest.mark.parametrize(("when", "failure"), [
+    ("after", "SIGINT / BrokenResourceError"),
+    ("grouped", "SIGINT / BrokenResourceError"),
+    ("before", "tool failed before interruption"),
+])
+def test_main_reports_signal_and_stdio_failure(monkeypatch, tmp_path, capsys, pidfd_support, when, failure):
+    handlers = {}
+
+    def interrupt():
+        handlers[demo.signal.SIGINT](demo.signal.SIGINT, None)
+
+    class FakeDeployment:
+        needs_cleanup = when == "before"
+
+        def __init__(self, _work_dir):
+            pass
+
+        def stop(self, _label):
+            interrupt()
+
+    async def fail_run(*_args):
+        if when == "before":
+            raise RuntimeError("tool failed before interruption")
+        interrupt()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as cancelled:
+            if when == "grouped":
+                raise BaseExceptionGroup("stdio", [BrokenResourceError(), cancelled])
+            raise BrokenResourceError()
+
+    monkeypatch.setattr(demo.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(demo.signal, "getsignal", handlers.get)
+    monkeypatch.setattr(demo, "Deployment", FakeDeployment)
+    monkeypatch.setattr(demo, "exercise", fail_run)
+    monkeypatch.setattr(demo, "daemon_pids", lambda: [])
+    monkeypatch.setattr(sys, "argv", [str(DEMO), "--work-dir", str(tmp_path), "--daemon-lock", ""])
+
+    assert demo.main() == 1
+    output = capsys.readouterr()
+    assert not output.err
+    assert output.out.splitlines()[-1] == f"FAIL {failure}"
+
+
+@pytest.mark.parametrize("failing", ["stop", "remove"])
+def test_main_names_a_signal_of_the_run_before_a_cleanup_error(monkeypatch, tmp_path, capsys, pidfd_support, failing):
+    handlers = {}
+    remove = demo.shutil.rmtree
+
+    class FakeDeployment:
+        needs_cleanup = True
+
+        def __init__(self, _work_dir):
+            pass
+
+        def stop(self, _label):
+            if failing == "stop":
+                raise RuntimeError("stop failed")
+
+        def force_cleanup(self):
+            pass
+
+    async def finish_despite_signal(*_args):
+        # The run returns before the cancellation reaches it, so nothing is raised.
+        handlers[demo.signal.SIGINT](demo.signal.SIGINT, None)
+
+    def fail_work_dir_removal(path, *args, **kwargs):
+        if failing == "remove" and pathlib.Path(path).parent == tmp_path / "scratch":
+            raise OSError("remove failed")
+        remove(path, *args, **kwargs)
+
+    (tmp_path / "chronolog-install/chronolog").mkdir(parents=True)
+    monkeypatch.setattr(demo.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "scratch"))
+    monkeypatch.setattr(demo.shutil, "rmtree", fail_work_dir_removal)
+    monkeypatch.setattr(demo.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(demo.signal, "getsignal", handlers.get)
+    monkeypatch.setattr(demo, "Deployment", FakeDeployment)
+    monkeypatch.setattr(demo, "exercise", finish_despite_signal)
+    monkeypatch.setattr(demo, "daemon_pids", lambda: [])
+    monkeypatch.setattr(sys, "argv", [str(DEMO), "--daemon-lock", ""])
+
+    assert demo.main() == 1
+    error = "cleanup: stop failed" if failing == "stop" else "work directory cleanup: remove failed"
+    assert capsys.readouterr().out.splitlines()[-1] == f"FAIL SIGINT / {error}"
 
 
 def test_missing_default_install_prints_fail_line(monkeypatch, tmp_path, capsys):
