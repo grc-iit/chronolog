@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -82,19 +83,50 @@ public:
     }
 };
 
+// The owner stops the callers that push before it stops the readers. A request
+// pushed after that is deleted with the queue and gets no reply.
 class ArchiveReadingRequestQueue
 {
 public:
     ArchiveReadingRequestQueue() {}
 
-    ~ArchiveReadingRequestQueue() {}
-
-    bool empty() const { return readingRequestQueue.empty(); }
+    ~ArchiveReadingRequestQueue() { clear(); }
 
     void pushReadingRequest(ArchiveReadingRequest* a_request)
     {
-        std::lock_guard<std::mutex> lock(readingRequestQueueMutex);
-        readingRequestQueue.push_back(a_request);
+        {
+            std::lock_guard<std::mutex> lock(readingRequestQueueMutex);
+            readingRequestQueue.push_back(a_request);
+        }
+        requestOrStop.notify_one();
+    }
+
+    // Blocks the calling thread until there is a request to take or stop()
+    // is true, and returns null for the latter. It blocks the OS thread, not
+    // only the Argobots thread, so only a reader on its own execution streams
+    // may call it. Whoever makes stop() true calls wakeReaders() afterwards.
+    template <typename Stop>
+    ArchiveReadingRequest* waitReadingRequest(Stop const& stop)
+    {
+        std::unique_lock<std::mutex> lock(readingRequestQueueMutex);
+        requestOrStop.wait(lock, [&] { return stop() || !readingRequestQueue.empty(); });
+        if(stop())
+        {
+            return nullptr;
+        }
+        ArchiveReadingRequest* a_request = readingRequestQueue.front();
+        readingRequestQueue.pop_front();
+        return a_request;
+    }
+
+    void wakeReaders()
+    {
+        // With the mutex taken once, a reader has either yet to test stop()
+        // or is already waiting, so it cannot sleep through this.
+        {
+            std::lock_guard<std::mutex> lock(readingRequestQueueMutex);
+        }
+        requestOrStop.notify_all();
     }
 
     ArchiveReadingRequest* popReadingRequest()
@@ -129,6 +161,7 @@ private:
     ArchiveReadingRequestQueue& operator=(ArchiveReadingRequestQueue const&) = delete;
 
     std::mutex readingRequestQueueMutex;
+    std::condition_variable requestOrStop;
     std::deque<ArchiveReadingRequest*> readingRequestQueue;
 };
 
