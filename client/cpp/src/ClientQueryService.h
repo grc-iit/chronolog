@@ -144,6 +144,7 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     EventPredicate const&,
                      std::vector<Event>&,
                      rpc::RpcDeadline const&,
                      std::shared_ptr<ReplayEntry>);
@@ -151,6 +152,7 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     EventPredicate const&,
                      std::vector<Event>&,
                      ReplayInfo&,
                      rpc::RpcDeadline const&,
@@ -159,6 +161,7 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     EventPredicate const&,
                      Client::EventCallback,
                      rpc::RpcDeadline const&,
                      std::shared_ptr<ReplayEntry>);
@@ -166,6 +169,7 @@ public:
                    StoryName const&,
                    TailPosition const&,
                    uint32_t maxEvents,
+                   EventPredicate const&,
                    std::vector<Event>&,
                    TailInfo&,
                    rpc::RpcDeadline const&,
@@ -187,6 +191,7 @@ private:
                StoryName const&,
                uint64_t,
                uint64_t,
+               EventPredicate const&,
                std::vector<Event>*,
                Client::EventCallback,
                ReplayInfo*,
@@ -196,6 +201,7 @@ private:
     int dispatch_query(std::shared_ptr<PlaybackQuery> const&,
                        std::shared_ptr<PlaybackQueryRpcClient> const&,
                        std::shared_ptr<ClientRpcContext> const&,
+                       EventPredicate const&,
                        rpc::RpcDeadline const&,
                        uint64_t);
     void registerProcedures(std::function<void(ClientQueryService&, bool)> const& observer);

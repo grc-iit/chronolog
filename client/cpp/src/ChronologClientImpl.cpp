@@ -475,11 +475,14 @@ int ChronologClientImpl::replay_story_vector(ChronicleName const& c,
                                              StoryName const& s,
                                              uint64_t begin,
                                              uint64_t end,
+                                             EventPredicate const& predicate,
                                              std::vector<Event>& events,
                                              ReplayInfo* info,
                                              Clock::time_point started)
 {
     resetReplayInfo(info);
+    if(predicate.validate() != CL_SUCCESS)
+        return finishReplay(info, CL_ERR_INVALID_ARG);
     int const status = withReaderCall(
             started,
             false,
@@ -487,8 +490,8 @@ int ChronologClientImpl::replay_story_vector(ChronicleName const& c,
             [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry)
             {
                 if(info)
-                    return service.replay_story(c, s, begin, end, events, *info, deadline, std::move(entry));
-                return service.replay_story(c, s, begin, end, events, deadline, std::move(entry));
+                    return service.replay_story(c, s, begin, end, predicate, events, *info, deadline, std::move(entry));
+                return service.replay_story(c, s, begin, end, predicate, events, deadline, std::move(entry));
             });
     return finishReplay(info, status);
 }
@@ -496,39 +499,47 @@ int ChronologClientImpl::replay_story(ChronicleName const& c,
                                       StoryName const& s,
                                       uint64_t begin,
                                       uint64_t end,
+                                      EventPredicate const& predicate,
                                       std::vector<Event>& events,
                                       Clock::time_point started)
 {
-    return replay_story_vector(c, s, begin, end, events, nullptr, started);
+    return replay_story_vector(c, s, begin, end, predicate, events, nullptr, started);
 }
 int ChronologClientImpl::replay_story(ChronicleName const& c,
                                       StoryName const& s,
                                       uint64_t begin,
                                       uint64_t end,
+                                      EventPredicate const& predicate,
                                       std::vector<Event>& events,
                                       ReplayInfo& info,
                                       Clock::time_point started)
 {
-    return replay_story_vector(c, s, begin, end, events, &info, started);
+    return replay_story_vector(c, s, begin, end, predicate, events, &info, started);
 }
 int ChronologClientImpl::replay_story(ChronicleName const& c,
                                       StoryName const& s,
                                       uint64_t begin,
                                       uint64_t end,
+                                      EventPredicate const& predicate,
                                       Client::EventCallback callback,
                                       Clock::time_point started)
 {
+    if(predicate.validate() != CL_SUCCESS)
+        return CL_ERR_INVALID_ARG;
     return withReaderCall(
             started,
             true,
             &callback,
-            [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry)
-            { return service.replay_story(c, s, begin, end, std::move(callback), deadline, std::move(entry)); });
+            [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry) {
+                return service
+                        .replay_story(c, s, begin, end, predicate, std::move(callback), deadline, std::move(entry));
+            });
 }
 int ChronologClientImpl::tail_story(ChronicleName const& c,
                                     StoryName const& s,
                                     TailPosition const& after,
                                     std::size_t max_events,
+                                    EventPredicate const& predicate,
                                     std::vector<Event>& events,
                                     TailInfo& info,
                                     Clock::time_point started)
@@ -542,6 +553,11 @@ int ChronologClientImpl::tail_story(ChronicleName const& c,
         info.status = CL_ERR_INVALID_ARG;
         return CL_ERR_INVALID_ARG;
     }
+    if(predicate.validate() != CL_SUCCESS)
+    {
+        info.status = CL_ERR_INVALID_ARG;
+        return CL_ERR_INVALID_ARG;
+    }
     uint32_t const wireMax = max_events > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
                                                                                : static_cast<uint32_t>(max_events);
     int const status = withReaderCall(
@@ -549,7 +565,7 @@ int ChronologClientImpl::tail_story(ChronicleName const& c,
             false,
             nullptr,
             [&](ClientQueryService& service, rpc::RpcDeadline const& deadline, std::shared_ptr<ReplayEntry> entry)
-            { return service.tail_story(c, s, after, wireMax, events, info, deadline, std::move(entry)); });
+            { return service.tail_story(c, s, after, wireMax, predicate, events, info, deadline, std::move(entry)); });
     info.status = status;
     return status;
 }

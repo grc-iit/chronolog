@@ -10,6 +10,11 @@
 #include "ClientQueryService.h"
 #include "ChronologClientImpl.h"
 #include "StoryTail.h"
+#include <EventPredicate.h>
+#include <cereal/types/string.hpp>
+#include <cereal/types/tuple.hpp>
+#include <cereal/types/vector.hpp>
+#include <private/RpcBulkSerialization.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -18,8 +23,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <limits>
+#include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -176,6 +182,13 @@ protected:
         ASSERT_NE(nullptr, acquired.second);
     }
 
+    int readWhenAdmitted(std::function<int()> const& read)
+    {
+        int status = CL_ERR_RPC_CAPACITY;
+        EXPECT_TRUE(test::until([&] { return (status = read()) != CL_ERR_RPC_CAPACITY; }));
+        return status;
+    }
+
     test::PeerState& state() { return peer->state(); }
 
     std::unique_ptr<test::NativePeer> peer;
@@ -262,7 +275,8 @@ TEST_P(TailStoryClient, DeadlineAfterClaimLeavesCallerOutputUntouched)
     auto deadline = rpc::detail::RpcDeadlineTestAccess::expireWhenClaimed(*context->reader);
     std::vector<Event> events{Event(1, 1, 1, "stale")};
     TailInfo info = staleInfo();
-    int const status = context->reader->tail_story("chron", "a", after, 64, events, info, deadline, std::move(entry));
+    int const status =
+            context->reader->tail_story("chron", "a", after, 64, {}, events, info, deadline, std::move(entry));
     rpc::detail::RpcDeadlineTestAccess::reader = nullptr;
 
     EXPECT_TRUE(rpc::detail::RpcDeadlineTestAccess::expiredAfterClaim);
@@ -1052,3 +1066,83 @@ TEST(StoryTail, ZeroPollIsRaisedSoAStallDoesNotBusyLoop)
 }
 
 } // namespace
+
+TEST_P(TailStoryClient, FilteredTailAndStoryTailSendEveryPredicateMember)
+{
+    createReaderClient();
+    connectAndAcquire();
+    state().captureReadPredicates = true;
+    state().tailEventCount = 1;
+    state().tailFrontier = 500;
+    auto const start = TailPosition::FromTime(100);
+    auto const next = TailPosition::After(Event(150, 1, 0));
+    setTailNext(state(), next);
+
+    EventPredicate predicate{{"failure"},
+                             {"worker"},
+                             {{"app", "test"}},
+                             {{"replaces", EventId{"chron", "a", 17, 2, 3}}},
+                             {{150, 1, 0}}};
+    auto const wire = rpc::serializeBulk(predicate);
+    std::vector<Event> events;
+    TailInfo info;
+    ASSERT_EQ(readWhenAdmitted([&] { return client->TailStory("chron", "a", start, 16, predicate, events, info); }),
+              CL_SUCCESS);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(state().tailPredicate.snapshot(), wire);
+    EXPECT_EQ(info.next, next);
+    EXPECT_EQ(info.frontier, 500u);
+
+    ASSERT_EQ(readWhenAdmitted([&] { return client->TailStory("chron", "a", start, 16, events, info); }), CL_SUCCESS);
+    EXPECT_EQ(state().tailPredicate.snapshot(), rpc::serializeBulk(EventPredicate{}));
+
+    state().tailEmptyReplies = 1;
+    state().tailEmptyNextTime = 120;
+    StoryTail tail(*client, "chron", "a", start, 16, std::chrono::seconds(10), predicate);
+    predicate.kinds.clear();
+    ASSERT_EQ(readWhenAdmitted([&] { return tail.next(events, std::chrono::seconds(2)); }), CL_SUCCESS);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].log_record(), "ev-0");
+    EXPECT_EQ(tail.position(), next);
+    EXPECT_EQ(state().tailCalls.load(), 4u);
+    EXPECT_EQ(state().tailAfterTime.load(), 120u);
+    EXPECT_EQ(state().tailPredicate.snapshot(), wire);
+}
+
+TEST_P(TailStoryClient, InvalidPredicatePreservesRefusedTailInfo)
+{
+    createReaderClient();
+    auto const after = TailPosition::After(Event(100, 2, 3));
+    EventPredicate invalid;
+    invalid.links.emplace_back();
+    std::vector<Event> const original{Event(1, 1, 1, "stale")};
+    auto events = original;
+    TailInfo info = staleInfo();
+    EXPECT_EQ(client->TailStory("chron", "a", after, 16, invalid, events, info), CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.status, CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.next, after);
+    EXPECT_EQ(info.frontier, 0u);
+    EXPECT_TRUE(info.holding_back.empty());
+    EXPECT_EQ(events, original);
+    EXPECT_EQ(state().tailCalls.load(), 0u);
+
+    connectAndAcquire();
+    info = staleInfo();
+    EXPECT_EQ(client->TailStory("chron", "a", after, 16, invalid, events, info), CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.status, CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.next, after);
+    EXPECT_EQ(info.frontier, 0u);
+    EXPECT_TRUE(info.holding_back.empty());
+    EXPECT_EQ(events, original);
+    EXPECT_EQ(state().tailCalls.load(), 0u);
+
+    state().refuseReadPredicate = true;
+    info = staleInfo();
+    EXPECT_EQ(client->TailStory("chron", "a", after, 16, EventPredicate{}, events, info), CL_ERR_INVALID_ARG);
+    EXPECT_EQ(state().tailCalls.load(), 1u);
+    EXPECT_EQ(info.status, CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.next, after);
+    EXPECT_EQ(info.frontier, 0u);
+    EXPECT_TRUE(info.holding_back.empty());
+    EXPECT_EQ(events, original);
+}

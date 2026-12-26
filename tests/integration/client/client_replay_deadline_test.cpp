@@ -333,7 +333,7 @@ int main(int argc, char** argv)
                                   : nullptr;
         auto& target = lateOutput ? *lateOutput : output;
         if(scenario == "original")
-            status = facade->replay_story("chron", "story", 100, 200, output, started - 65ms);
+            status = facade->replay_story("chron", "story", 100, 200, {}, output, started - 65ms);
         else
             status = client->ReplayStory("chron", "story", 100, 200, target);
         auto elapsed = Clock::now() - started;

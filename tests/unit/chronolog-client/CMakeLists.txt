@@ -464,3 +464,13 @@ if(TARGET py_chronolog_client)
         SKIP_RETURN_CODE 77
         TIMEOUT 120)
 endif()
+
+add_executable(find_links_test find_links_test.cpp)
+target_include_directories(find_links_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(find_links_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(find_links_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(find_links_test client_native_peer)
+gtest_discover_tests(find_links_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")

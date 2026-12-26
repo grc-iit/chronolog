@@ -9,11 +9,16 @@
 #include "ChronologClientImpl.h"
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
+#include <EventPredicate.h>
+#include <cereal/types/string.hpp>
+#include <cereal/types/tuple.hpp>
+#include <cereal/types/vector.hpp>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -198,6 +203,13 @@ protected:
         ASSERT_NE(nullptr, acquired.second);
     }
 
+    int readWhenAdmitted(std::function<int()> const& read)
+    {
+        int status = CL_ERR_RPC_CAPACITY;
+        EXPECT_TRUE(test::until([&] { return (status = read()) != CL_ERR_RPC_CAPACITY; }));
+        return status;
+    }
+
     test::PeerState& state() { return peer->state(); }
 
     std::unique_ptr<test::NativePeer> peer;
@@ -266,7 +278,8 @@ TEST_P(ReplayInfoClient, FillsReplayInfoFromPartialReplyAndOldOverloadsMatch)
 
     std::vector<Event> info_events;
     ReplayInfo info = staleInfo();
-    int const info_status = client->ReplayStory("chron", "a", 100, 1000, info_events, info);
+    int const info_status =
+            readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, info_events, info); });
     EXPECT_EQ(info_status, CL_ERR_PARTIAL_RESULT);
     EXPECT_EQ(info.status, CL_ERR_PARTIAL_RESULT);
     EXPECT_EQ(info.complete_through, 350u);
@@ -282,13 +295,13 @@ TEST_P(ReplayInfoClient, FillsReplayInfoFromPartialReplyAndOldOverloadsMatch)
 
     // Old vector overload returns the same status and events.
     std::vector<Event> vec_events;
-    EXPECT_EQ(client->ReplayStory("chron", "a", 100, 1000, vec_events), info_status);
+    EXPECT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, vec_events); }), info_status);
     EXPECT_EQ(vec_events, info_events);
 
     // Old callback overload returns the same status and events.
     std::vector<Event> cb_events;
-    EXPECT_EQ(client->ReplayStory("chron", "a", 100, 1000, [&](Event const& ev) { cb_events.push_back(ev); }),
-              info_status);
+    auto const callback = [&](Event const& ev) { cb_events.push_back(ev); };
+    EXPECT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, callback); }), info_status);
     EXPECT_EQ(cb_events, info_events);
 }
 
@@ -374,3 +387,91 @@ TEST_P(ReplayInfoClient, WriterOnlyClientSetsNotReaderModeAndEmptyInfo)
 }
 
 INSTANTIATE_TEST_SUITE_P(Transports, ReplayInfoClient, ::testing::Values("ofi+sockets", "ofi+tcp"));
+
+TEST_P(ReplayInfoClient, FilteredReplayFormsSendEveryPredicateMember)
+{
+    createReaderClient();
+    connectAndAcquire();
+    state().captureReadPredicates = true;
+    state().replayEventCount = 1;
+    state().replayCompleteThrough = 800;
+    EventPredicate const predicate{{"failure"},
+                                   {"worker"},
+                                   {{"app", "test"}},
+                                   {{"replaces", EventId{"chron", "a", 17, 2, 3}}},
+                                   {{150, 1, 0}}};
+    auto const wire = rpc::serializeBulk(predicate);
+
+    std::vector<Event> events;
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, predicate, events); }),
+              CL_SUCCESS);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(state().replayPredicate.snapshot(), wire);
+
+    ReplayInfo info = staleInfo();
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, predicate, events, info); }),
+              CL_SUCCESS);
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(info.complete_through, 800u);
+    EXPECT_EQ(state().replayPredicate.snapshot(), wire);
+
+    std::vector<Event> delivered;
+    auto const callback = [&](Event const& event) { delivered.push_back(event); };
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, predicate, callback); }),
+              CL_SUCCESS);
+    ASSERT_EQ(delivered.size(), 1u);
+    EXPECT_EQ(delivered[0].log_record(), "ev-0");
+    EXPECT_EQ(state().replayPredicate.snapshot(), wire);
+    EXPECT_EQ(state().replayCalls.load(), 3u);
+
+    auto const empty = rpc::serializeBulk(EventPredicate{});
+    state().replayPredicate.size = 0;
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, {}, events); }), CL_SUCCESS);
+    EXPECT_EQ(state().replayPredicate.snapshot(), empty);
+    state().replayPredicate.size = 0;
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, events); }), CL_SUCCESS);
+    EXPECT_EQ(state().replayPredicate.snapshot(), empty);
+    state().replayPredicate.size = 0;
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, events, info); }), CL_SUCCESS);
+    EXPECT_EQ(state().replayPredicate.snapshot(), empty);
+    state().replayPredicate.size = 0;
+    ASSERT_EQ(readWhenAdmitted([&] { return client->ReplayStory("chron", "a", 100, 1000, [](Event const&) {}); }),
+              CL_SUCCESS);
+    EXPECT_EQ(state().replayPredicate.snapshot(), empty);
+}
+
+TEST_P(ReplayInfoClient, InvalidPredicateIsRefusedBeforeAdmissionOrSend)
+{
+    createReaderClient();
+    EventPredicate invalid;
+    invalid.kinds = {"chronolog.reserved"};
+    std::vector<Event> const original{Event(1, 1, 1, "stale")};
+    auto events = original;
+    ReplayInfo info = staleInfo();
+    EXPECT_EQ(client->ReplayStory("chron", "a", 100, 1000, invalid, events, info), CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.status, CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.complete_through, 0u);
+    EXPECT_TRUE(info.holding_back.empty());
+    EXPECT_EQ(events, original);
+
+    connectAndAcquire();
+    EXPECT_EQ(client->ReplayStory("chron", "a", 100, 1000, invalid, events), CL_ERR_INVALID_ARG);
+    EXPECT_EQ(events, original);
+    EXPECT_EQ(client->ReplayStory("chron",
+                                  "a",
+                                  100,
+                                  1000,
+                                  invalid,
+                                  [](Event const&) { ADD_FAILURE() << "unexpected event"; }),
+              CL_ERR_INVALID_ARG);
+    EXPECT_EQ(state().replayCalls.load(), 0u);
+
+    state().refuseReadPredicate = true;
+    info = staleInfo();
+    ASSERT_EQ(client->ReplayStory("chron", "a", 100, 1000, EventPredicate{}, events, info), CL_ERR_INVALID_ARG);
+    EXPECT_EQ(state().replayCalls.load(), 1u);
+    EXPECT_EQ(info.status, CL_ERR_INVALID_ARG);
+    EXPECT_EQ(info.complete_through, 0u);
+    EXPECT_TRUE(info.holding_back.empty());
+    EXPECT_EQ(events, original);
+}

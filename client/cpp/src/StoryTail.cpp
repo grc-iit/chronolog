@@ -12,13 +12,15 @@ StoryTail::StoryTail(Client& client,
                      std::string story,
                      TailPosition position,
                      std::size_t max_events,
-                     std::chrono::milliseconds poll_interval)
+                     std::chrono::milliseconds poll_interval,
+                     EventPredicate predicate)
     : theClient(&client)
     , theChronicle(std::move(chronicle))
     , theStory(std::move(story))
     , thePosition(position)
     , theMaxEvents(max_events)
     , thePollInterval(poll_interval.count() < 1 ? std::chrono::milliseconds(1) : poll_interval)
+    , thePredicate(std::move(predicate))
 {}
 
 StoryTail::StoryTail(TailCall call,
@@ -71,9 +73,14 @@ int StoryTail::next(std::vector<Event>& events, std::chrono::milliseconds max_wa
         TailPosition const called_with = thePosition;
         std::vector<Event> batch;
         TailInfo info;
-        int const status =
-                theCall ? theCall(called_with, theMaxEvents, batch, info)
-                        : theClient->TailStory(theChronicle, theStory, called_with, theMaxEvents, batch, info);
+        int const status = theCall ? theCall(called_with, theMaxEvents, batch, info)
+                                   : theClient->TailStory(theChronicle,
+                                                          theStory,
+                                                          called_with,
+                                                          theMaxEvents,
+                                                          thePredicate,
+                                                          batch,
+                                                          info);
         if(status == CL_ERR_RPC_CAPACITY)
         {
             if(!waitForPoll(deadline))

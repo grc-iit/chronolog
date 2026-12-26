@@ -13,6 +13,7 @@
 
 #include "ChronologEvent.h"
 #include "ClientConfiguration.h"
+#include "EventPredicate.h"
 #include "HoldingBack.h"
 #include "TailPosition.h"
 #include "chronolog_types.h"
@@ -224,6 +225,13 @@ struct ReplayInfo
     std::vector<HoldingBack> holding_back;
 };
 
+struct FoundLink
+{
+    EventId source; // The event carrying the link.
+    std::string type;
+    EventId target;
+};
+
 // Outcome of TailStory. status is the call's return value. next is where the
 // next call resumes. frontier is the story bound's time. holding_back names
 // who holds that bound where it is. A reply's complete and complete_through
@@ -334,6 +342,18 @@ public:
                     uint64_t end,
                     std::vector<Event>& event_series);
 
+    // The player returns only events matching the predicate. An empty
+    // predicate matches all events. A filtered replay of a long history can
+    // run out of its budget. Split the range or use a tail.
+    // An invalid predicate returns CL_ERR_INVALID_ARG without sending a
+    // request and leaves event_series unchanged.
+    int ReplayStory(std::string const& chronicle,
+                    std::string const& story,
+                    uint64_t start,
+                    uint64_t end,
+                    EventPredicate const& predicate,
+                    std::vector<Event>& event_series);
+
     // Like the vector overload above, and fills `info` with the reply's
     // completeness metadata. Returns the same status as the vector overload
     // for the same reply, with `info.status` equal to it.
@@ -364,6 +384,17 @@ public:
                     std::vector<Event>& event_series,
                     ReplayInfo& info);
 
+    // complete_through still marks the time below which the reply covers
+    // every readable event that matches the predicate. Invalid predicates
+    // are refused as in the filtered vector overload above.
+    int ReplayStory(std::string const& chronicle,
+                    std::string const& story,
+                    uint64_t start,
+                    uint64_t end,
+                    EventPredicate const& predicate,
+                    std::vector<Event>& event_series,
+                    ReplayInfo& info);
+
     // Streaming overload: invoke `callback` once per event in the requested
     // [start, end) range, with no client-side std::vector<Event> materialization.
     //
@@ -389,6 +420,16 @@ public:
                     uint64_t end,
                     EventCallback callback);
 
+    // Calls back once for each matching event returned by the player.
+    // An invalid predicate returns CL_ERR_INVALID_ARG without sending a
+    // request or invoking the callback.
+    int ReplayStory(std::string const& chronicle,
+                    std::string const& story,
+                    uint64_t start,
+                    uint64_t end,
+                    EventPredicate const& predicate,
+                    EventCallback callback);
+
     // Events of one story after `after` and below the story frontier, in event
     // order, and where the next call resumes. Reader mode, with the same
     // admission, acquire and release path as ReplayStory.
@@ -405,7 +446,9 @@ public:
     // are ignored, so a reply the player marks incomplete is still
     // CL_SUCCESS when its status is. A status other than CL_SUCCESS returns
     // no events. A stall is CL_SUCCESS, no events, next equal to `after`,
-    // and a non-empty holding_back.
+    // and a non-empty holding_back. A successful empty reply with next past
+    // after means there are no events to return from the part just read.
+    // Resume at next.
     //
     // When no reply arrives (not reader mode, not connected, not acquired,
     // capacity, a bad acknowledgement, timeout, and the other client-side
@@ -417,6 +460,34 @@ public:
                   std::size_t max_events,
                   std::vector<Event>& event_series,
                   TailInfo& info);
+
+    // max_events counts matching events. The predicate leaves the story
+    // frontier unchanged. An invalid predicate returns CL_ERR_INVALID_ARG
+    // without sending a request and leaves event_series unchanged.
+    int TailStory(std::string const& chronicle,
+                  std::string const& story,
+                  TailPosition const& after,
+                  std::size_t max_events,
+                  EventPredicate const& predicate,
+                  std::vector<Event>& event_series,
+                  TailInfo& info);
+
+    // Replays this acquired story once and returns links of type to the
+    // requested targets in event and link order. start and end bound the time
+    // of the events carrying the links.
+    // Always replaces found, including with links from a CL_ERR_PARTIAL_RESULT
+    // reply, and reports status and coverage in info.
+    // An empty or invalid type or an invalid target returns CL_ERR_INVALID_ARG
+    // without sending a request. With a valid type and no targets, returns
+    // CL_SUCCESS with complete_through 0 and sends no request.
+    int FindLinksTo(std::string const& chronicle,
+                    std::string const& story,
+                    std::vector<EventId> const& targets,
+                    std::string const& type,
+                    uint64_t start,
+                    uint64_t end,
+                    std::vector<FoundLink>& found,
+                    ReplayInfo& info);
 
 private:
     std::shared_ptr<ChronologClientImpl> chronologClientImpl;

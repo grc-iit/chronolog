@@ -7,12 +7,16 @@
 #include <RenewAcquisitionsResponseMsg.h>
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
+#include <private/PlaybackSubmitAck.h>
 #include <margo.h>
 #include <thallium.hpp>
 #include <thallium/serialization/stl/string.hpp>
 #include <thallium/serialization/stl/tuple.hpp>
 #include <thallium/serialization/stl/vector.hpp>
 #include <thallium/serialization/stl/pair.hpp>
+#include <cereal/types/string.hpp>
+#include <cereal/types/tuple.hpp>
+#include <cereal/types/vector.hpp>
 #include <algorithm>
 #include <array>
 #include <sys/prctl.h>
@@ -21,6 +25,18 @@
 using namespace chronolog;
 namespace
 {
+void capturePredicate(test::PeerPredicate& captured, EventPredicate const& predicate)
+{
+    auto const bytes = rpc::serializeBulk(predicate);
+    if(bytes.size() > sizeof(captured.bytes))
+    {
+        captured.size = 0;
+        return;
+    }
+    std::memcpy(captured.bytes, bytes.data(), bytes.size());
+    captured.size = bytes.size();
+}
+
 EventSequence sequenceOf(test::PeerEvent const& saved) { return {saved.time, saved.clientId, saved.eventIndex}; }
 
 std::vector<EventSequence> savedSequences(test::PeerState const& state, unsigned route, StoryId story, uint64_t n)
@@ -431,9 +447,16 @@ int main(int argc, char** argv)
                                                          std::string const&,
                                                          uint64_t,
                                                          uint64_t,
-                                                         EventPredicate const&)
+                                                         EventPredicate const& predicate)
             {
                 ++state->replayCalls;
+                if(state->captureReadPredicates)
+                    capturePredicate(state->replayPredicate, predicate);
+                if(state->refuseReadPredicate)
+                {
+                    req.respond(kPlaybackInvalidArgument);
+                    return;
+                }
                 if(!gilGateOpen(state, mid))
                 {
                     req.respond(query.id + 1);
@@ -454,7 +477,13 @@ int main(int argc, char** argv)
                 response.complete_through = state->replayCompleteThrough.load();
                 unsigned const eventCount = std::min(state->replayEventCount.load(), 16u);
                 for(unsigned i = 0; i < eventCount; ++i)
-                    response.events.emplace_back(150 + i, 1, i, "ev-" + std::to_string(i));
+                    response.events.emplace_back(
+                            150 + i,
+                            1,
+                            i,
+                            "ev-" + std::to_string(i),
+                            std::string(state->replayFields[i].bytes,
+                                        std::min(state->replayFields[i].size, sizeof(state->replayFields[i].bytes))));
                 unsigned const hbCount = std::min(state->replayHoldingBackCount.load(), 8u);
                 for(unsigned i = 0; i < hbCount; ++i)
                 {
@@ -486,9 +515,16 @@ int main(int argc, char** argv)
                                                          std::string const&,
                                                          TailPosition const& after,
                                                          uint32_t const& maxEvents,
-                                                         EventPredicate const&)
+                                                         EventPredicate const& predicate)
             {
                 ++state->tailCalls;
+                if(state->captureReadPredicates)
+                    capturePredicate(state->tailPredicate, predicate);
+                if(state->refuseReadPredicate)
+                {
+                    req.respond(kPlaybackInvalidArgument);
+                    return;
+                }
                 state->tailMaxEvents = maxEvents;
                 state->tailAfterTime = after.time;
                 state->tailAfterClient = after.client_id;

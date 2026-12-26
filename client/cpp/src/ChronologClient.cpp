@@ -1,5 +1,7 @@
 #include "ChronologClientImpl.h"
 
+#include <set>
+
 chronolog::Client::Client(chronolog::ClientPortalServiceConf const& visorClientPortalServiceConf)
 {
     chronologClientImpl =
@@ -75,8 +77,19 @@ int chronolog::Client::ReplayStory(std::string const& chronicle_name,
                                    uint64_t end_time,
                                    std::vector<chronolog::Event>& event_series)
 {
+    return ReplayStory(chronicle_name, story_name, start_time, end_time, {}, event_series);
+}
+
+int chronolog::Client::ReplayStory(std::string const& chronicle_name,
+                                   std::string const& story_name,
+                                   uint64_t start_time,
+                                   uint64_t end_time,
+                                   chronolog::EventPredicate const& predicate,
+                                   std::vector<chronolog::Event>& event_series)
+{
     auto started = chronolog::rpc::RpcDeadline::Clock::now();
-    return chronologClientImpl->replay_story(chronicle_name, story_name, start_time, end_time, event_series, started);
+    return chronologClientImpl
+            ->replay_story(chronicle_name, story_name, start_time, end_time, predicate, event_series, started);
 }
 
 int chronolog::Client::ReplayStory(std::string const& chronicle_name,
@@ -86,9 +99,20 @@ int chronolog::Client::ReplayStory(std::string const& chronicle_name,
                                    std::vector<chronolog::Event>& event_series,
                                    chronolog::ReplayInfo& info)
 {
+    return ReplayStory(chronicle_name, story_name, start_time, end_time, {}, event_series, info);
+}
+
+int chronolog::Client::ReplayStory(std::string const& chronicle_name,
+                                   std::string const& story_name,
+                                   uint64_t start_time,
+                                   uint64_t end_time,
+                                   chronolog::EventPredicate const& predicate,
+                                   std::vector<chronolog::Event>& event_series,
+                                   chronolog::ReplayInfo& info)
+{
     auto started = chronolog::rpc::RpcDeadline::Clock::now();
     return chronologClientImpl
-            ->replay_story(chronicle_name, story_name, start_time, end_time, event_series, info, started);
+            ->replay_story(chronicle_name, story_name, start_time, end_time, predicate, event_series, info, started);
 }
 
 int chronolog::Client::ReplayStory(std::string const& chronicle_name,
@@ -97,9 +121,19 @@ int chronolog::Client::ReplayStory(std::string const& chronicle_name,
                                    uint64_t end_time,
                                    chronolog::Client::EventCallback callback)
 {
+    return ReplayStory(chronicle_name, story_name, start_time, end_time, {}, std::move(callback));
+}
+
+int chronolog::Client::ReplayStory(std::string const& chronicle_name,
+                                   std::string const& story_name,
+                                   uint64_t start_time,
+                                   uint64_t end_time,
+                                   chronolog::EventPredicate const& predicate,
+                                   chronolog::Client::EventCallback callback)
+{
     auto started = chronolog::rpc::RpcDeadline::Clock::now();
     return chronologClientImpl
-            ->replay_story(chronicle_name, story_name, start_time, end_time, std::move(callback), started);
+            ->replay_story(chronicle_name, story_name, start_time, end_time, predicate, std::move(callback), started);
 }
 
 int chronolog::Client::TailStory(std::string const& chronicle_name,
@@ -109,6 +143,74 @@ int chronolog::Client::TailStory(std::string const& chronicle_name,
                                  std::vector<chronolog::Event>& event_series,
                                  chronolog::TailInfo& info)
 {
+    return TailStory(chronicle_name, story_name, after, max_events, {}, event_series, info);
+}
+
+int chronolog::Client::TailStory(std::string const& chronicle_name,
+                                 std::string const& story_name,
+                                 chronolog::TailPosition const& after,
+                                 std::size_t max_events,
+                                 chronolog::EventPredicate const& predicate,
+                                 std::vector<chronolog::Event>& event_series,
+                                 chronolog::TailInfo& info)
+{
     auto started = chronolog::rpc::RpcDeadline::Clock::now();
-    return chronologClientImpl->tail_story(chronicle_name, story_name, after, max_events, event_series, info, started);
+    return chronologClientImpl
+            ->tail_story(chronicle_name, story_name, after, max_events, predicate, event_series, info, started);
+}
+
+int chronolog::Client::FindLinksTo(std::string const& chronicle,
+                                   std::string const& story,
+                                   std::vector<EventId> const& targets,
+                                   std::string const& type,
+                                   uint64_t start,
+                                   uint64_t end,
+                                   std::vector<FoundLink>& found,
+                                   ReplayInfo& info)
+{
+    std::vector<FoundLink> matches;
+    ReplayInfo replayInfo;
+    // The input names can refer to either output from a previous call.
+    auto finish = [&](int status)
+    {
+        replayInfo.status = status;
+        found = std::move(matches);
+        info = std::move(replayInfo);
+        return status;
+    };
+
+    EventPredicate predicate;
+    predicate.links.push_back({type, std::nullopt});
+    if(predicate.validate() != CL_SUCCESS)
+        return finish(CL_ERR_INVALID_ARG);
+
+    if(targets.empty())
+        return finish(CL_SUCCESS);
+
+    EventFields fields;
+    fields.links.push_back({type, {}});
+    for(auto const& target: targets)
+    {
+        fields.links.front().target = target;
+        if(checkEventFields(fields) != CL_SUCCESS)
+            return finish(CL_ERR_INVALID_ARG);
+    }
+
+    std::set<EventId> const wanted(targets.begin(), targets.end());
+    if(wanted.size() == 1)
+        predicate.links.front().target = *wanted.begin();
+
+    std::vector<Event> events;
+    int const status = ReplayStory(chronicle, story, start, end, predicate, events, replayInfo);
+    for(auto& stored: events)
+    {
+        auto const event = std::move(stored);
+        for(auto const& link: event.fields().links)
+        {
+            if(link.type == type && wanted.count(link.target))
+                matches.push_back(
+                        {{chronicle, story, event.time(), event.client_id(), event.index()}, link.type, link.target});
+        }
+    }
+    return finish(status);
 }

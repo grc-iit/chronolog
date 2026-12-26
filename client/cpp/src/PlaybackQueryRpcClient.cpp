@@ -54,6 +54,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_playback_request(Cli
                                                                              rpc::RpcCallState& native,
                                                                              ServiceId const& receiver,
                                                                              PlaybackQuery const& query,
+                                                                             EventPredicate const& predicate,
                                                                              uint64_t attemptMs) const
 {
     return sendRequest(owner,
@@ -65,7 +66,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_playback_request(Cli
                        attemptMs,
                        query.startTime,
                        query.endTime,
-                       EventPredicate{});
+                       predicate);
 }
 
 rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientRpcContext& owner,
@@ -75,6 +76,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientR
                                                                          PlaybackQuery const& query,
                                                                          TailPosition const& after,
                                                                          uint32_t maxEvents,
+                                                                         EventPredicate const& predicate,
                                                                          uint64_t attemptMs) const
 {
     return sendRequest(owner,
@@ -86,6 +88,6 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientR
                        attemptMs,
                        after,
                        maxEvents,
-                       EventPredicate{});
+                       predicate);
 }
 } // namespace chronolog
