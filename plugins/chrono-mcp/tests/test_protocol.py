@@ -262,7 +262,7 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path):
         else:
             assert since_prop is None
     digest = hashlib.sha256(json.dumps(blob, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert digest == "2fbe24c5ae6b2a1b6f4f3a04e27f28e8d4fe10f4a6397986b789d14fda31d9ee", digest
+    assert digest == "913cd7f22f988b6a32459345272d0b78ecb87c4f97d8eb345a0c2f1f37aa47c0", digest
 
 
 def test_argument_checks_return_structured_errors(tmp_path):
@@ -599,6 +599,150 @@ def test_remember_then_recall_and_latest(tmp_path):
             assert "selection_complete" in latest
 
     _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "extra, invalid",
+    [({"app": "x"}, {}), ({"app": "x", "partition": "gpu"}, {}), ({"app": "x"}, {"attributes": []})],
+    ids=["one", "several", "with-invalid-known"],
+)
+async def test_remember_refuses_unknown_arguments(tmp_path, extra, invalid):
+    async with _open_session(tmp_path) as session:
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        body = _body(await session.call("context_remember", {
+            "session_handle": opened["session_handle"], "operation_id": "op", "content": "text",
+            **extra, **invalid,
+        }))
+
+        assert (body["verdict"], body["answer_complete"], body["session_handle"]) == (
+            "invalid_argument", True, None,
+        )
+        for name in extra:
+            assert repr(name) in body["message"]
+        _, _, arguments = body["message"].partition("context_remember has ")
+        known = arguments.split(";", 1)[0].split(".", 1)[0]
+        assert set(known.split(", ")) == _PROPERTIES["context_remember"]
+        assert "extra facts in attributes" in body["message"]
+        for name in invalid:
+            assert f"{name}: does not match the tool schema" in body["message"]
+        assert session.cluster.write_calls == 0
+
+
+async def test_remember_shortens_a_long_unknown_name(tmp_path):
+    async with _open_session(tmp_path) as session:
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        name = "a" * 100_000
+        body = _body(await session.call("context_remember", {
+            "session_handle": opened["session_handle"], "operation_id": "op", "content": "text", name: 1,
+        }))
+
+        assert body["verdict"] == "invalid_argument", body["message"][:200]
+        assert f"{name[:64]!r}..." in body["message"]
+        assert len(body["message"]) < 1000
+        assert session.cluster.write_calls == 0
+
+
+async def test_remember_can_reuse_an_operation_id_after_refusing_unknown_arguments(tmp_path):
+    async with _open_session(tmp_path) as session:
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        handle = opened["session_handle"]
+        arguments = {"session_handle": handle, "operation_id": "op", "content": "text"}
+        refused = _body(await session.call("context_remember", {**arguments, "app": "x"}))
+        stored = _body(await session.call("context_remember", {**arguments, "attributes": {"app": "x"}}))
+        _seal(session.cluster)
+        recalled = _body(await session.call("context_recall", {"session_handle": handle, "view": "full"}))
+
+        assert stored["stored"] == "durable", (refused, stored)
+        assert refused["verdict"] == "invalid_argument", refused
+        assert stored["operation_id"] == "op"
+        assert session.cluster.write_calls == 1
+        assert _texts(recalled) == ["text"]
+        assert recalled["events"][0]["attributes"] == {"app": "x"}
+
+
+async def test_remember_accepts_every_argument_in_its_closed_schema(tmp_path):
+    async with _open_session(tmp_path) as session:
+        listed = await session.client.list_tools()
+        schemas = {tool.name: tool.inputSchema for tool in listed.tools}
+        remember_schema = schemas["context_remember"]
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        arguments = {
+            "session_handle": opened["session_handle"], "operation_id": "op", "content": "text",
+            "content_type": "text/plain", "attributes": {"app": "x"}, "kind": "failure", "links": [],
+            "durability": "durable", "trace_id": "trace", "span_id": "span", "resend_after_absent": False,
+        }
+        assert set(arguments) == set(remember_schema["properties"])
+        stored = _body(await session.call("context_remember", arguments))
+
+        assert stored["stored"] == "durable", stored
+        assert stored["receipt"]["story"] == "notes"
+        assert session.cluster.write_calls == 1
+        assert remember_schema.get("additionalProperties") is schemas["context_search"]["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("wait", [True, False])
+async def test_remember_ignores_wait_for_previous(tmp_path, wait):
+    async with _open_session(tmp_path) as session:
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        handle = opened["session_handle"]
+        arguments = {"session_handle": handle, "operation_id": "op", "content": "text"}
+        stored = _body(await session.call("context_remember", {**arguments, "wait_for_previous": wait}))
+        # The same operation without it: the argument is not part of the operation.
+        retried = _body(await session.call("context_remember", arguments))
+        _seal(session.cluster)
+        recalled = _body(await session.call("context_recall", {"session_handle": handle, "view": "full"}))
+
+        assert stored["stored"] == "durable", stored
+        assert (retried["stored"], retried["receipt"]) == ("durable", stored["receipt"]), retried
+        assert session.cluster.write_calls == 1
+        assert _texts(recalled) == ["text"]
+        assert "wait_for_previous" not in json.dumps(recalled)
+
+
+@pytest.mark.parametrize("wait", [True, False])
+async def test_search_ignores_wait_for_previous(tmp_path, wait):
+    async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+        session.app._wall_ns = session.cluster.clock.now_ns
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        _body(await session.call("context_remember", {
+            "session_handle": opened["session_handle"], "operation_id": "op", "content": "oom", "kind": "failure",
+        }))
+        session.cluster.clock.advance(1)
+        arguments = {"kinds": ["failure"], "since": "0"}
+        found = _body(await session.call("context_search", {**arguments, "wait_for_previous": wait}))
+        plain = _body(await session.call("context_search", arguments))
+
+        assert [event["content"]["data"] for event in found["events"]] == ["oom"], found
+        assert found == plain
+
+
+@pytest.mark.parametrize("tool", ["context_remember", "context_search"])
+@pytest.mark.parametrize(
+    "extra, named",
+    [
+        ({"wait_for_previous": True, "app": "x"}, ["app"]),
+        ({"wait_for_previous": "true"}, ["wait_for_previous"]),
+        ({"wait_for_previous": 1}, ["wait_for_previous"]),
+        ({"wait_for_previous": None}, ["wait_for_previous"]),
+    ],
+    ids=["beside-unknown", "string", "integer", "null"],
+)
+async def test_only_a_boolean_wait_for_previous_is_ignored(tmp_path, tool, extra, named):
+    async with _open_session(tmp_path) as session:
+        opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+        arguments = {
+            "context_remember": {
+                "session_handle": opened["session_handle"], "operation_id": "op", "content": "text",
+            },
+            "context_search": {"kinds": ["failure"]},
+        }[tool]
+        body = _body(await session.call(tool, {**arguments, **extra}))
+
+        assert body["verdict"] == "invalid_argument", body
+        unknown, _, known = body["message"].partition(f"; {tool} has ")
+        assert unknown == f"unknown arguments: {', '.join(map(repr, named))}"
+        assert "wait_for_previous" not in known
+        assert session.cluster.write_calls == 0
 
 
 def test_follow_token_is_reused_across_a_server_restart(tmp_path):

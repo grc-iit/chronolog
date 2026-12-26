@@ -2321,6 +2321,11 @@ def _runtime_parameters(schema: dict) -> dict:
     return runtime
 
 
+# Gemini CLI adds this boolean to the schema of every tool it offers its model and sends it on to the MCP server:
+# it asks the client to finish the earlier calls of the turn first. It means nothing to the server.
+_CLIENT_ORDERING_ARGUMENT = "wait_for_previous"
+
+
 def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
     """Validate raw arguments against the published schema before binding the call."""
     from jsonschema import Draft202012Validator
@@ -2328,13 +2333,21 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
 
     metadata = tool.fn_metadata
     search_tool = tool.name == "context_search"
-    if search_tool:
-        # A misspelled filter that is dropped would broaden the search and still read as complete.
+    remember_tool = tool.name == "context_remember"
+    reject_unknown = search_tool or remember_tool
+    if reject_unknown:
+        # Dropping an argument can broaden a search or lose a fact from a write.
         tool.parameters["additionalProperties"] = False
     known = list(tool.parameters.get("properties") or {})
     validator = Draft202012Validator(_runtime_parameters(tool.parameters))
 
     async def call(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
+        # Only a boolean is the client's argument; any other value is refused like any unknown argument.
+        if reject_unknown and isinstance(arguments_to_validate.get(_CLIENT_ORDERING_ARGUMENT), bool):
+            arguments_to_validate = {
+                name: value for name, value in arguments_to_validate.items() if name != _CLIENT_ORDERING_ARGUMENT
+            }
+
         def fail(message):
             if search_tool:
                 limit = arguments_to_validate.get("max_json_bytes")
@@ -2342,12 +2355,12 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
                     # The integer schema accepts 1024.0, and binding makes it 1024.
                     limit = int(limit)
                 return app._search_fail("invalid_argument", message, limit)
-            return app._fail("invalid_argument", message)
+            return app._fail("invalid_argument", message(short_repr) if callable(message) else message)
 
         errors = []
         unknown = []
         for error in validator.iter_errors(arguments_to_validate):
-            if search_tool and error.validator == "additionalProperties" and not error.absolute_path:
+            if reject_unknown and error.validator == "additionalProperties" and not error.absolute_path:
                 unknown = [name for name in arguments_to_validate if name not in known]
             elif error.validator == "required":
                 errors.append(error.message)
@@ -2356,8 +2369,11 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
                 errors.append(f"{field}: does not match the tool schema")
         if unknown:
             def message(show):
-                named = f"unknown arguments: {', '.join(map(show, unknown))}; context_search has {', '.join(known)}"
-                return "; ".join([named, *errors])
+                named = f"unknown arguments: {', '.join(map(show, unknown))}; {tool.name} has {', '.join(known)}"
+                details = "; ".join([named, *errors])
+                if remember_tool:
+                    return f"{details}. Put extra facts in attributes."
+                return details
 
             return fail(message)
         if errors:
@@ -2417,19 +2433,20 @@ def build_mcp(app: ChronologApp):
                              event_ids: list[dict[str, Any]] | None = None, since: _TimeArg = None,
                              until: _UntilArg = None, max_results: int = 20, max_json_bytes: int | None = None,
                              view: str = "compact") -> str:
-        """Search all agents' records, newest first, before trying a job or a fix.
+        """Search all agents' records, newest first, before trying a job or a fix. Give at least one filter.
 
-        Give at least one filter. Values match exactly; attributes are text (137 finds "137").
+        Exact matches. Attributes are text (137 finds "137").
+        actors takes the whole actor value from a result.
+        link_to is [{type, event_id}], either part optional.
         Verdict "complete": no matching record in the requested range is missing.
         "complete through <time>": only records at or after <time> may be missing.
-        Otherwise partial: no events proves nothing.
+        An empty incomplete result proves nothing. Check not_covered.
         A nonempty replaced_by marks old advice (listed last); read the replacement.
         replacements_checked_through null: checking for replacements failed.
         If has_more, continue with until=searched_from.
-        3.10.0 records match only event_ids (fields are in their text).
+        3.10.0 records match only event_ids.
 
-        since: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339.
-        until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
+        since and until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now" (until only).
         """
         return await app.context_search(
             chronicle, stories, kinds, actors, attributes, link_to, event_ids, since, until, max_results,
@@ -2502,6 +2519,7 @@ def build_mcp(app: ChronologApp):
         that is not text is stored as its JSON text. A link is {type, event_id}; its event_id is
         {story, time, client_id, index} and may name a chronicle, by default the session's. trace_id and
         span_id are stored as the searchable attributes of these names.
+        Use kind "failure" for failures and a link of type "replaces" to mark an outdated record.
 
         receipt is the event id. An unknown outcome has one when the event's identity is known,
         which does not mean that the event is stored. client_id and index are null only for an
