@@ -45,7 +45,7 @@ def _run(coro):
 def _record(text: str) -> str:
     return encode(Memory(
         op="", kind="note", actor="self", content_type="text/plain", content=text, attributes={}, links=[],
-    ))
+    ))[0]
 
 
 def _bind(cluster, tmp_path, *, identity="writer-a"):

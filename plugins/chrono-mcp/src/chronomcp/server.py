@@ -1406,11 +1406,7 @@ class ChronologApp:
                                kind: str | None = None, links: list[dict[str, Any]] | None = None,
                                durability: str = "durable", trace_id: str | None = None,
                                span_id: str | None = None, resend_after_absent: bool = False) -> str:
-        """Store one memory with two-point state fsync and per-(agent, story) serialization.
-
-        Live write receipts carry ``story`` and ``time`` with nullable ``client_id`` and ``index``
-        (``None`` on live writes).
-        """
+        """Store one memory with two-point state fsync and per-(agent, story) serialization."""
         return await self._remember.context_remember(
             session_handle, operation_id, content, content_type, attributes, kind, links,
             durability, trace_id, span_id, resend_after_absent,
@@ -2299,8 +2295,14 @@ def build_mcp(app: ChronologApp):
         Ids are retained for up to 10,000 operations per agent and story. Unresolved records are
         always kept; an id no longer retained is treated as new.
 
-        Live receipts include story and time; client_id and index are nullable (null on live
-        writes) and are populated when read back or reported LANDED by context_reconcile.
+        kind (at most 64 bytes), attributes (at most 64, keys of 1 to 256 bytes) and links (at most
+        16, types of 1 to 64 bytes) are stored as event fields, 64 KiB together. An attribute value
+        that is not text is stored as its JSON text. A link is {type, event_id}; its event_id is
+        {story, time, client_id, index} and may name a chronicle, by default the session's.
+
+        receipt is the event id. An unknown outcome has one when the event's identity is known,
+        which does not mean that the event is stored. client_id and index are null only for an
+        operation recorded by 3.10.0.
         """
         return await app.context_remember(
             session_handle, operation_id, content, content_type, attributes, kind, links,
@@ -2310,7 +2312,11 @@ def build_mcp(app: ChronologApp):
     @mcp.tool()
     async def context_reconcile(session_handle: str, operation_ids: list[str] | None = None,
                                 max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
-        """Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN."""
+        """Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN.
+
+        event_id is the write's event id when it is known, also for UNKNOWN. at and landed are set
+        only with the full id of a LANDED write.
+        """
         return await app.context_reconcile(session_handle, operation_ids, max_read_calls)
 
     # Instance tools

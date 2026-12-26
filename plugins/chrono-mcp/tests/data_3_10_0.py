@@ -176,6 +176,42 @@ STATE = (
     r'"checkpoints":{}}'
 )
 
+# Writes of the same server that were left unknown and whose content is stored as base64:
+# (operation id, content argument, record, recorded digest).
+BASE64 = [
+    ("escaped", "\udcc3\udca9", (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{},'
+        r'"body":"w6k=","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"base64",'
+        r'"kind":null,"links":[],"op":"escaped","span":"","trace":""}'
+    ), "8efd6387f4d31e6b93ba697e493842a719e629a16f7e2597f034af85682b8ad2"),
+    ("bytes", {"encoding": "base64", "data": "/wBh"}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{},'
+        r'"body":"/wBh","chronolog_mcp":1,"ct":"application/octet-stream","enc":"base64",'
+        r'"kind":null,"links":[],"op":"bytes","span":"","trace":""}'
+    ), "6d22ca6ab5e3f4e849e3a28b3a6cfaf61745b1975dd057f0e5b5383d9f9af38b"),
+    ("nul", "a\x00b", (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{},'
+        r'"body":"YQBi","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"base64",'
+        r'"kind":null,"links":[],"op":"nul","span":"","trace":""}'
+    ), "507ea3f8aaab1ae4a45a01a80e10abf19ac1dbf190bc7df1f272809ee203cf22"),
+]
+
+# The same by the server of LONG_IDENTITY, whose actor of 257 bytes is over today's limit:
+# (operation id, kind argument, record, recorded digest). The content argument is "srun failed".
+LONG_IDENTITY = "i" * 229
+LONG_ACTOR = [
+    ("null", None, (
+        r'{"actor":"agent-context/v1:[\"' + LONG_IDENTITY + r'\",\"self\"]","attrs":{},'
+        r'"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8",'
+        r'"kind":null,"links":[],"op":"null","span":"","trace":""}'
+    ), "5c9ca36216f88cc9c5014381f04591b92a048c2ff14172d1cb2d7e968ae3bf6e"),
+    ("empty", "", (
+        r'{"actor":"agent-context/v1:[\"' + LONG_IDENTITY + r'\",\"self\"]","attrs":{},'
+        r'"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8",'
+        r'"kind":"","links":[],"op":"empty","span":"","trace":""}'
+    ), "5c7084fdb421dd37a5b38b7ae1af4c8b4da5e9d97a96fd672e29c0de0dc107ae"),
+]
+
 # What context_recall of 3.10.0 shows for the first three records with view full. The compact view
 # leaves out attributes, trace_id, span_id, operation_id and follow_token.
 RECALLED = [

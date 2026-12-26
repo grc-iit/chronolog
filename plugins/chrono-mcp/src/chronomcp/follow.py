@@ -284,7 +284,7 @@ async def follow(backend: Any, subs: list[Sub], *, timeout_s: float, max_events:
 
 def _rows(sub: Sub, view: str) -> list[dict[str, Any]]:
     return [
-        format_event(sub.story, event.time, event.client_id, event.index, decode(event.record), view,
+        format_event(sub.story, event.time, event.client_id, event.index, decode(event), view,
                      token_story=sub.context)
         for event in sub.events
     ]

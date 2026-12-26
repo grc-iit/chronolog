@@ -53,7 +53,7 @@ def _make(tmp_path, *, identity="writer-a", portal_up=True, **cluster_kwargs):
 def _record(text: str) -> str:
     return encode(Memory(
         op="", kind="note", actor="self", content_type="text/plain", content=text, attributes={}, links=[],
-    ))
+    ))[0]
 
 
 def _texts(body: dict) -> list[str]:
@@ -1597,7 +1597,7 @@ def test_latest_with_live_tail_read_off_does_not_claim_as_of_now_complete(tmp_pa
 
     # Fake playback itself must omit open chunks when live_tail_read is false.
     played = _run(backend.playback("chronolog", "notes", 1))
-    assert [reads.decode(e.record).data for e in played.events] == ["sealed"]
+    assert [reads.decode(e).data for e in played.events] == ["sealed"]
 
     one_read = _loads(_run(app.context_latest(handle, n=1, until=str(now), max_read_calls=1)))
     assert _texts(one_read) == ["sealed"]

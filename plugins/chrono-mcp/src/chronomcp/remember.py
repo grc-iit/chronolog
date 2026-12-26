@@ -22,12 +22,13 @@ from chronomcp.backend import (
     DEFAULT_WRITE_TIMEOUT_MS,
     DURABILITIES,
     Event,
+    Fields,
     Position,
     TailResult,
     describe,
     verdict_of,
 )
-from chronomcp.envelope import Decoded, EnvelopeError, Memory, decode, digest, encode
+from chronomcp.envelope import Decoded, EnvelopeError, Memory, decode, digest, digest_v1, encode, stored_memory
 from chronomcp.results import bound, event_id_json, finalize_result, format_holding_back, result
 from chronomcp.state import FOREIGN_OPERATION, StateError
 from chronomcp.tokens import compact, context_id, encode_at, encode_follow
@@ -136,44 +137,44 @@ def _parse_content(content: Any, content_type: Any) -> tuple[bytes | str, str]:
     raise ValueError("content must be text or {encoding: utf8|base64, data: string}")
 
 
-def _receipt(story: str, event_time: int | None, client_id: int | None, index: int | None) -> dict[str, Any] | None:
-    """Build a ``context_remember`` receipt dict.
-
-    ``client_id`` and ``index`` are nullable: live ``StoryHandle.log_event`` returns only
-    ``(status, event_time)``, so live receipts carry ``story`` and ``time`` with ``client_id`` and
-    ``index`` set to ``None``. Callers needing full event identity can read the event back or use
-    ``context_reconcile``'s ``event_id`` on a ``LANDED`` report.
-    """
-    if event_time is None:
+def _event_id(story: str, recorded: dict[str, Any]) -> dict[str, str] | None:
+    """The full event id of an operation, or None when part of it is not known."""
+    if recorded["time"] is None or recorded["client_id"] is None or recorded["index"] is None:
         return None
-    return {
-        "story": story,
-        "time": str(event_time),
-        "client_id": None if client_id is None else str(client_id),
-        "index": None if index is None else str(index),
+    return event_id_json(story, recorded["time"], recorded["client_id"], recorded["index"])
+
+
+def _receipt(story: str, recorded: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``context_remember`` receipt of an acknowledged write.
+
+    It is the event id. For an operation of 3.10.0 only the time was recorded, and ``client_id`` and
+    ``index`` are None.
+    """
+    if recorded["time"] is None:
+        return None
+    return _event_id(story, recorded) or {
+        "story": story, "time": str(recorded["time"]), "client_id": None, "index": None,
     }
 
 
-def _decoded_digest(decoded: Decoded) -> str | None:
-    if decoded.opaque or decoded.op is None or decoded.actor is None:
-        return None
+def _event_digests(decoded: Decoded, chronicle: str) -> set[str]:
+    """The digests an operation can be recorded with when it wrote this event.
+
+    A version 1 event was written by an operation of 3.10.0. Its record has that server's digest, or this
+    server's when it was sent again after it was reported absent.
+    """
+    memory = stored_memory(decoded, chronicle)
+    digests = set()
+    if decoded.version == 1:
+        old = digest_v1(memory)
+        if old is not None:
+            digests.add(old)
     try:
-        raw: bytes | str = (
-            base64.b64decode(decoded.data, validate=True) if decoded.encoding == "base64" else decoded.data
-        )
-        return digest(Memory(
-            op=decoded.op,
-            kind=decoded.kind,
-            actor=decoded.actor,
-            content_type=decoded.content_type,
-            content=raw,
-            attributes=decoded.attributes,
-            links=decoded.links,
-            trace_id=decoded.trace_id,
-            span_id=decoded.span_id,
-        ))
-    except (EnvelopeError, ValueError):
-        return None
+        digests.add(digest(memory))
+    except EnvelopeError:
+        # Values of version 1 that are refused today were never sent again.
+        pass
+    return digests
 
 
 def _visible_holding_back(items: Iterable[tuple[str, str]]) -> list[dict[str, str | None]]:
@@ -237,6 +238,27 @@ def _recorded_report(operation_id: str, outcome: str) -> dict[str, Any] | None:
     if outcome in ("absent", "rejected"):
         return _op_report(operation_id, "ABSENT", absence_provable=True)
     return None
+
+
+def _add_recorded_ids(
+    reports: Iterable[dict[str, Any]], operations: Iterable[dict[str, Any]], chronicle: str, story: str,
+) -> None:
+    """Give each report the event id the state file has for its operation.
+
+    A report made from the event itself has one already. An ABSENT operation has no event. An operation
+    recorded absent and reported UNKNOWN is being sent again, and the recorded id is the earlier event's.
+    """
+    by_op = {item["op"]: item for item in operations}
+    context = context_id(chronicle, story)
+    for report in reports:
+        recorded = by_op.get(report["operation_id"])
+        if recorded is None or recorded["outcome"] == "absent" or report["event_id"] is not None:
+            continue
+        report["event_id"] = _event_id(story, recorded)
+        if report["event_id"] is not None and report["outcome"] == "LANDED":
+            time_ns, client_id, index = recorded["time"], recorded["client_id"], recorded["index"]
+            report["at"] = encode_at(context, time_ns, client_id, index)
+            report["landed"] = encode_follow(context, time_ns, has_id=True, client_id=client_id, index=index)
 
 
 def split_unresolved(operations: Iterable[dict[str, Any]]) -> tuple[list[str], list[str]]:
@@ -616,13 +638,66 @@ class RememberService:
             stored=stored,
             outcome=outcome,
             receipt=receipt,
-            original_ack_received=receipt is not None,
+            # A receipt can also name an event that no keeper has acknowledged.
+            original_ack_received=outcome in ("DURABLE", "RAM_ONLY_MAY_VANISH"),
             blocking_operation_id=blocking_operation_id,
             permanently_unknown=permanently_unknown,
         )
         if message:
             payload["message"] = message
         return finalize_result(payload, self._app.max_json_bytes)
+
+    def _recorded_json(self, operation_id: str, story: str, recorded: dict[str, Any]) -> str:
+        """The answer to a retry: what the state file has for the operation. Nothing is sent."""
+        outcome = recorded["outcome"]
+        if outcome == "durable":
+            return self._remember_json(
+                "durable", True, operation_id, "durable", "DURABLE", _receipt(story, recorded),
+            )
+        if outcome == "ram_only_may_vanish":
+            return self._remember_json(
+                "ram_only_may_vanish", True, operation_id, "ram_only_may_vanish", "RAM_ONLY_MAY_VANISH",
+                _receipt(story, recorded),
+            )
+        if outcome == "landed":
+            # A read proves only that at least one keeper held the event, never durable
+            # replication; a retry must never promote LANDED to stored="durable".
+            return self._remember_json(
+                "landed", True, operation_id, "ram_only_may_vanish", "LANDED", _event_id(story, recorded),
+            )
+        if outcome == "rejected":
+            return self._remember_json("rejected", True, operation_id, "rejected", "REJECTED", None)
+        if outcome == "absent":
+            return self._remember_json(
+                "absent; pass resend_after_absent=true to send again",
+                True, operation_id, "rejected", "ABSENT", None,
+                message="operation was proved absent; pass resend_after_absent=true to send again",
+            )
+        return self._remember_json(
+            "unknown; call context_reconcile", False, operation_id, "unknown", "UNKNOWN", _event_id(story, recorded),
+            permanently_unknown=(outcome == "permanently_unknown"),
+        )
+
+    async def _refused_json(
+        self, state: Any, agent: str, chronicle: str, story: str, memory: Memory, resend_after_absent: bool,
+        refusal: str,
+    ) -> str:
+        """The answer for a memory that breaks a limit. Nothing is sent and nothing is recorded.
+
+        3.10.0 accepted some of these values. If it recorded this operation, "rejected" would be wrong for
+        a record that is stored, so a retry gets the recorded outcome. Only a new write is refused.
+        """
+        try:
+            recorded = await asyncio.to_thread(
+                state.operation, agent, self._recovery_story(chronicle, story), memory.op)
+        except StateError as exc:
+            return self._remember_json(
+                exc.verdict, True, memory.op, "rejected", "REJECTED", None, message=exc.verdict,
+            )
+        if recorded is not None and recorded["digest"] == digest_v1(memory):
+            if recorded["outcome"] != "absent" or not resend_after_absent:
+                return self._recorded_json(memory.op, story, recorded)
+        return self._remember_json("rejected", True, memory.op, "rejected", "REJECTED", None, message=refusal)
 
     def _reconcile_json(
         self,
@@ -684,9 +759,8 @@ class RememberService:
     ) -> str:
         """Store one memory with two-point state fsync and per-(agent, story) serialization.
 
-        Live write receipts include ``story`` and ``time`` with ``client_id`` and ``index`` set to
-        ``None`` (nullable for callers because ``StoryHandle.log_event`` returns only
-        ``(status, event_time)``).
+        Every limit on the memory is checked before the state file records the operation. The receipt is
+        the event id, and an unknown outcome has it too when the backend returned the event's identity.
         """
         op_str = operation_id if isinstance(operation_id, str) else ""
         try:
@@ -744,12 +818,18 @@ class RememberService:
                 links=[] if links is None else links,
                 trace_id="" if trace_id is None else trace_id,
                 span_id="" if span_id is None else span_id,
+                chronicle=session.chronicle,
             )
-            encoded_record = encode(memory)
-            op_digest = digest(memory)
-        except (EnvelopeError, ValueError) as exc:
+        except ValueError as exc:
             return self._remember_json(
                 "rejected", True, operation_id, "rejected", "REJECTED", None, message=str(exc),
+            )
+        try:
+            encoded_record, fields = encode(memory)
+            op_digest = digest(memory)
+        except EnvelopeError as exc:
+            return await self._refused_json(
+                state, session.agent, session.chronicle, session.story, memory, resend_after_absent, str(exc),
             )
 
         timeout_s = self._app.timeout_s
@@ -814,47 +894,19 @@ class RememberService:
                 )
 
             is_resend = False
+            old_digest = None
             if existing is not None:
                 if existing["digest"] != op_digest:
-                    return self._remember_json(
-                        "rejected", True, operation_id, "rejected", "REJECTED", None,
-                        message="operation_id reused with other content",
-                    )
-                recorded_outcome = existing["outcome"]
-                if recorded_outcome == "durable":
-                    return self._remember_json(
-                        "durable", True, operation_id, "durable", "DURABLE",
-                        _receipt(story, existing["time"], existing["client_id"], None),
-                    )
-                if recorded_outcome == "ram_only_may_vanish":
-                    return self._remember_json(
-                        "ram_only_may_vanish", True, operation_id, "ram_only_may_vanish", "RAM_ONLY_MAY_VANISH",
-                        _receipt(story, existing["time"], existing["client_id"], None),
-                    )
-                if recorded_outcome == "landed":
-                    # A read proves only that at least one keeper held the event, never durable
-                    # replication; a retry must never promote LANDED to stored="durable".
-                    return self._remember_json(
-                        "landed", True, operation_id, "ram_only_may_vanish", "LANDED", None,
-                    )
-                if recorded_outcome == "rejected":
-                    return self._remember_json(
-                        "rejected", True, operation_id, "rejected", "REJECTED", None,
-                    )
-                if recorded_outcome in _UNRESOLVED:
-                    return self._remember_json(
-                        "unknown; call context_reconcile", False, operation_id, "unknown", "UNKNOWN", None,
-                        permanently_unknown=(recorded_outcome == "permanently_unknown"),
-                    )
-                if recorded_outcome == "absent":
-                    if not resend_after_absent:
+                    old_digest = digest_v1(memory)
+                    if existing["digest"] != old_digest:
                         return self._remember_json(
-                            "absent; pass resend_after_absent=true to send again",
-                            True, operation_id, "rejected", "ABSENT", None,
-                            message="operation was proved absent; pass resend_after_absent=true to send again",
+                            "rejected", True, operation_id, "rejected", "REJECTED", None,
+                            message="operation_id reused with other content",
                         )
-                    is_resend = True
-                    self._clear_scan(agent, chronicle, story, operation_id)
+                if existing["outcome"] != "absent" or not resend_after_absent:
+                    return self._recorded_json(operation_id, story, existing)
+                is_resend = True
+                self._clear_scan(agent, chronicle, story, operation_id)
 
             # Refresh frontier cache if stale (> 60 s) before Step 2.
             rem = tool_deadline - time.monotonic()
@@ -894,7 +946,7 @@ class RememberService:
             # Step 2: write op as unknown with no time and with floor, fsync.
             try:
                 await asyncio.to_thread(
-                    state.record_unknown, agent, story_key, operation_id, op_digest, floor, is_resend,
+                    state.record_unknown, agent, story_key, operation_id, op_digest, floor, is_resend, old_digest,
                 )
             except StateError as exc:
                 return self._remember_json(
@@ -924,7 +976,7 @@ class RememberService:
             if live_session is None:
                 assert err_v is not None and err_m is not None
                 await self._record_step3_best_effort(
-                    state, agent, story_key, operation_id, "rejected", None, None,
+                    state, agent, story_key, operation_id, "rejected",
                     after_commit=lambda: self._drop_slot(slot_key, slot),
                 )
                 return self._remember_json(err_v, True, operation_id, "rejected", "REJECTED", None, message=err_m)
@@ -949,6 +1001,7 @@ class RememberService:
                         story_key=story_key,
                         operation_id=operation_id,
                         encoded_record=encoded_record,
+                        fields=fields,
                         durability=durability,
                         backend_deadline=backend_deadline,
                         hold_token=live_session.hold_token,
@@ -1008,15 +1061,12 @@ class RememberService:
         story_key: str,
         operation_id: str,
         outcome: str,
-        event_time: int | None,
-        client_id: int | None,
         *,
         after_commit: Callable[[], None] | None = None,
     ) -> None:
         try:
             await asyncio.to_thread(
-                state.record_outcome, agent, story_key, operation_id, outcome, event_time, client_id,
-                after_commit=after_commit,
+                state.record_outcome, agent, story_key, operation_id, outcome, after_commit=after_commit,
             )
         except (StateError, OSError):
             pass
@@ -1031,6 +1081,7 @@ class RememberService:
         story_key: str,
         operation_id: str,
         encoded_record: str,
+        fields: Fields,
         durability: str,
         backend_deadline: float,
         hold_token: int,
@@ -1052,13 +1103,14 @@ class RememberService:
                     attempts=self.write_attempts,
                     deadline=backend_deadline,
                     hold_token=hold_token,
+                    fields=fields,
                 )
             except BackendUnbound as exc:
                 if not backend_done.done():
                     backend_done.set_result(None)
                 # Backend._dispatch_handle raises BackendUnbound before calling _native_write.
                 await self._record_step3_best_effort(
-                    state, agent, story_key, operation_id, "rejected", None, None,
+                    state, agent, story_key, operation_id, "rejected",
                     after_commit=lambda: self._drop_slot(slot_key, slot),
                 )
                 response = self._remember_json(
@@ -1077,36 +1129,37 @@ class RememberService:
             if not backend_done.done():
                 backend_done.set_result(None)
 
-            status, event_time = wres.status, wres.event_time
+            status = wres.status
+            # The event's identity as the state file keeps it. A client id of 0 means the backend has none.
+            written: dict[str, int | None] = {"time": None, "client_id": None, "index": None}
+            if status == CL_SUCCESS or (status == CL_ERR_DURABILITY_UNKNOWN and wres.event_time > 0):
+                written["time"] = wres.event_time
+                if wres.client_id > 0:
+                    written["client_id"], written["index"] = wres.client_id, wres.index
             if status == CL_SUCCESS:
                 target_outcome = "durable" if durability == "durable" else "ram_only_may_vanish"
-                rec_time: int | None = event_time
-            elif status == CL_ERR_DURABILITY_UNKNOWN:
+            elif status in (CL_ERR_DURABILITY_UNKNOWN, CL_ERR_OUTCOME_UNCONFIRMED):
                 target_outcome = "unknown"
-                rec_time = event_time if event_time > 0 else None
-            elif status == CL_ERR_OUTCOME_UNCONFIRMED:
-                target_outcome = "unknown"
-                rec_time = None
             else:
                 target_outcome = "rejected"
-                rec_time = None
 
             # Step 3: update state file and fsync BEFORE returning durable/accepted/unknown/rejected.
             try:
                 await asyncio.to_thread(
-                    state.record_outcome, agent, story_key, operation_id, target_outcome, rec_time, None,
+                    state.record_outcome, agent, story_key, operation_id, target_outcome, **written,
                     after_commit=lambda: self._drop_slot(slot_key, slot),
                 )
             except (StateError, OSError) as exc:
                 detail = exc.verdict if isinstance(exc, StateError) else (exc.strerror or str(exc))
                 response = self._remember_json(
-                    "unknown; call context_reconcile", False, operation_id, "unknown", "UNKNOWN", None,
+                    "unknown; call context_reconcile", False, operation_id, "unknown", "UNKNOWN",
+                    _event_id(story, written),
                     message=f"state file update failed after write ({describe(status)}): {detail}",
                 )
                 return response
 
             if status == CL_SUCCESS:
-                receipt = _receipt(story, event_time, None, None)
+                receipt = _receipt(story, written)
                 if durability == "durable":
                     response = self._remember_json("durable", True, operation_id, "durable", "DURABLE", receipt)
                 else:
@@ -1116,7 +1169,8 @@ class RememberService:
                     )
             elif status in (CL_ERR_DURABILITY_UNKNOWN, CL_ERR_OUTCOME_UNCONFIRMED):
                 response = self._remember_json(
-                    "unknown; call context_reconcile", False, operation_id, "unknown", "UNKNOWN", None,
+                    "unknown; call context_reconcile", False, operation_id, "unknown", "UNKNOWN",
+                    _event_id(story, written),
                     message=describe(status),
                 )
             else:
@@ -1236,6 +1290,7 @@ class RememberService:
                     )
                     for oid in target_ids
                 ]
+                _add_recorded_ids(reports, all_ops, chronicle, story)
                 return self._reconcile_json(
                     f"unknown; blocked behind {holder_op}",
                     False,
@@ -1264,6 +1319,7 @@ class RememberService:
                 )
                 for oid in target_ids
             ]
+            _add_recorded_ids(reports, all_ops, chronicle, story)
             has_unknown = any(item["outcome"] == "UNKNOWN" for item in reports)
             if state_ok and not has_unknown:
                 return self._reconcile_json(
@@ -1411,12 +1467,14 @@ class RememberService:
                     op_reports.append(report)
             except BackendUnbound as exc:
                 unresolved_ids, perm_ids = split_unresolved(all_ops)
+                _add_recorded_ids(op_reports, all_ops, chronicle, story)
                 return self._reconcile_json(
                     "unbound", False, False, op_reports, holding_back,
                     unresolved_ids, perm_ids, reads_used, message=str(exc),
                 )
 
             unresolved_ids, perm_ids = split_unresolved(all_ops)
+            _add_recorded_ids(op_reports, all_ops, chronicle, story)
             answer_complete = all(item["outcome"] in ("LANDED", "ABSENT") for item in op_reports)
             has_more = hit_read_limit and any(item["outcome"] == "UNKNOWN" for item in op_reports)
             if answer_complete:
@@ -1445,20 +1503,18 @@ class RememberService:
         target_digest: str,
         pending_digests: dict[str, str],
         found_events: dict[str, Event],
+        chronicle: str,
     ) -> Event | None:
         matched: Event | None = None
         for ev in events:
-            dec = decode(ev.record)
+            dec = decode(ev)
             if dec.opaque or dec.op is None:
                 continue
             want = pending_digests.get(dec.op)
-            if want is None:
-                continue
-            ev_digest = _decoded_digest(dec)
-            if ev_digest != want:
+            if want is None or want not in _event_digests(dec, chronicle):
                 continue
             found_events.setdefault(dec.op, ev)
-            if dec.op == target_op and ev_digest == target_digest and matched is None:
+            if dec.op == target_op and want == target_digest and matched is None:
                 matched = ev
         return matched
 
@@ -1475,7 +1531,7 @@ class RememberService:
         op_id = rec["op"]
         try:
             await asyncio.to_thread(
-                state.record_outcome, agent, story_key, op_id, "landed", ev.time, ev.client_id,
+                state.record_outcome, agent, story_key, op_id, "landed", ev.time, ev.client_id, ev.index,
             )
         except (StateError, OSError) as exc:
             detail = exc.verdict if isinstance(exc, StateError) else (exc.strerror or str(exc))
@@ -1500,7 +1556,8 @@ class RememberService:
         op_id = rec["op"]
         try:
             await asyncio.to_thread(
-                state.record_outcome, agent, story_key, op_id, "absent", rec["time"], rec["client_id"],
+                state.record_outcome, agent, story_key, op_id, "absent",
+                rec["time"], rec["client_id"], rec["index"],
             )
         except (StateError, OSError) as exc:
             detail = exc.verdict if isinstance(exc, StateError) else (exc.strerror or str(exc))
@@ -1525,7 +1582,8 @@ class RememberService:
             return target_outcome == "permanently_unknown", None
         try:
             await asyncio.to_thread(
-                state.record_outcome, agent, story_key, rec["op"], target_outcome, rec["time"], rec["client_id"],
+                state.record_outcome, agent, story_key, rec["op"], target_outcome,
+                rec["time"], rec["client_id"], rec["index"],
             )
         except (StateError, OSError) as exc:
             detail = exc.verdict if isinstance(exc, StateError) else (exc.strerror or str(exc))
@@ -1596,7 +1654,8 @@ class RememberService:
         _merge_holding_back(holding_back, holding_seen, rep.holding_back)
 
         if rep.status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT):
-            matched = self._scan_events(rep.events, op_id, rec["digest"], pending_digests, found_events)
+            matched = self._scan_events(
+                rep.events, op_id, rec["digest"], pending_digests, found_events, chronicle)
             if matched is not None:
                 report = await self._persist_landed(state, agent, chronicle, story, story_key, rec, matched)
                 return report, reads_used, False
@@ -1698,7 +1757,8 @@ class RememberService:
         )
         _merge_holding_back(holding_back, holding_seen, rep.holding_back)
         if rep.status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT):
-            matched = self._scan_events(rep.events, op_id, scan.digest, pending_digests, found_events)
+            matched = self._scan_events(
+                rep.events, op_id, scan.digest, pending_digests, found_events, chronicle)
             if matched is not None:
                 report = await self._persist_landed(
                     state, agent, chronicle, story, story_key, rec, matched,
@@ -1864,7 +1924,8 @@ class RememberService:
                 stopped = True
                 break
 
-            matched = self._scan_events(tail.events, op_id, op_digest, pending_digests, found_events)
+            matched = self._scan_events(
+                tail.events, op_id, op_digest, pending_digests, found_events, chronicle)
             if matched is not None:
                 report = await self._persist_landed(state, agent, chronicle, story, story_key, rec, matched)
                 return report, reads_used, False

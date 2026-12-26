@@ -639,8 +639,9 @@ def test_a_version_2_file_keeps_the_deployment_of_each_record(tmp_path):
 
 
 @pytest.mark.parametrize(("version", "change"), [
-    (3, {"index": "1"}), (3, {"index": -1}), (3, {"index": 1 << 32}), (3, None), (2, {"index": 1}),
-], ids=["text", "negative", "over uint32", "missing", "not in version 2"])
+    (3, {"index": "1"}), (3, {"index": True}), (3, {"index": -1}), (3, {"index": 1 << 32}), (3, None),
+    (2, {"index": 1}),
+], ids=["text", "bool", "negative", "over uint32", "missing", "not in version 2"])
 def test_a_bad_index_is_a_corrupt_file(tmp_path, version, change):
     operation = _op("turn-1")
     del operation["index"]

@@ -116,10 +116,12 @@ def event_id_json(story: str, time: int, client_id: int, index: int) -> dict[str
 
 
 def _link_json(link: dict[str, Any]) -> dict[str, Any]:
+    """Format a link. Its event_id has a chronicle unless a record of 3.10.0 stored it without one."""
     eid = link["event_id"]
+    chronicle = {"chronicle": eid["chronicle"]} if "chronicle" in eid else {}
     return {
         "type": link["type"],
-        "event_id": event_id_json(eid["story"], eid["time"], eid["client_id"], eid["index"]),
+        "event_id": {**chronicle, **event_id_json(eid["story"], eid["time"], eid["client_id"], eid["index"])},
     }
 
 
@@ -133,7 +135,7 @@ def format_event(
     *,
     token_story: str | None = None,
 ) -> dict[str, Any]:
-    """Format a decoded envelope record as compact or full event JSON.
+    """Format a decoded event as compact or full event JSON.
 
     `decoded` is duck-typed to `envelope.decode` output:
     version, op, kind, actor, content_type, encoding, data, attributes,

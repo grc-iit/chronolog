@@ -30,6 +30,7 @@ from chronomcp.backend import (
     CL_ERR_RPC_CAPACITY,
     CL_SUCCESS,
     Event,
+    Fields,
     Position,
     TailResult,
 )
@@ -208,14 +209,14 @@ def test_remember_durable_and_accepted_fsyncs_at_both_points_and_retries_without
 
     stored = cluster.stored("chronolog", "notes")
     assert len(stored) == 2
-    dec0 = decode(stored[0].record)
+    dec0 = decode(stored[0])
     assert dec0.op == "op-1"
     assert dec0.kind == "observation"
     assert dec0.actor == 'agent-context/v1:["team/planner","self"]'
     assert dec0.attributes == {"k": "v"}
     assert dec0.trace_id == "t1"
     assert dec0.span_id == "s1"
-    dec1 = decode(stored[1].record)
+    dec1 = decode(stored[1])
     assert dec1.op == "op-2"
     assert dec1.encoding == "base64"
     assert base64.b64decode(dec1.data) == b"\xff\x00"
@@ -248,7 +249,11 @@ def test_remember_never_returns_durable_when_step3_fsync_fails(tmp_path, monkeyp
     assert res["stored"] == "unknown"
     assert res["outcome"] == "UNKNOWN"
     assert res["answer_complete"] is False
-    assert res["receipt"] is None
+    # The receipt names the event. It does not say that the write was acknowledged.
+    written = cluster.stored("chronolog", "notes")[0]
+    assert res["receipt"] == {
+        "story": "notes", "time": str(written.time), "client_id": str(written.client_id), "index": str(written.index)}
+    assert res["original_ack_received"] is False
     assert "disk full" in res["message"]
     assert len(cluster.stored("chronolog", "notes")) == 1
     assert rec["operations"][0]["outcome"] == "LANDED"
@@ -361,7 +366,8 @@ def test_remember_rejects_oversize_record_before_sending(tmp_path, monkeypatch):
     res = _run(scenario())
     assert res["stored"] == "rejected"
     assert cluster.write_calls == 0
-    assert MAX_RECORD_BYTES == (256 << 20) - 36
+    # What the WAL leaves for the record next to the largest fields block.
+    assert MAX_RECORD_BYTES == (256 << 20) - 36 - 6 - 65536
 
 
 # 2. Per-(agent, story) serialization and cancellation / timeout
@@ -433,7 +439,7 @@ def test_one_operation_in_flight_per_agent_story_and_second_returns_blocked_behi
     assert other_res["stored"] in ("durable", "unknown")
     assert retried_op1["stored"] == "durable"
     assert after_op2["stored"] == "durable"
-    assert [decode(e.record).op for e in cluster.stored("chronolog", "notes")].count("op-1") == 1
+    assert [decode(e).op for e in cluster.stored("chronolog", "notes")].count("op-1") == 1
 
 
 def test_cancelled_remember_completes_step3_and_releases_slot(tmp_path):
@@ -537,7 +543,8 @@ def test_durability_unknown_reconciles_to_landed_and_retry_does_not_resend(tmp_p
     assert first["stored"] == "unknown"
     assert first["outcome"] == "UNKNOWN"
     assert first["verdict"] == "unknown; call context_reconcile"
-    assert first["receipt"] is None
+    assert first["receipt"] is not None and first["original_ack_received"] is False
+    assert before["receipt"] == first["receipt"] and before["original_ack_received"] is False
     assert before["stored"] == "unknown"
     assert before["verdict"] == "unknown; call context_reconcile"
     assert cluster.write_calls == 1
@@ -548,13 +555,13 @@ def test_durability_unknown_reconciles_to_landed_and_retry_does_not_resend(tmp_p
     assert landed["answer_complete"] is True
     op_entry = landed["operations"][0]
     assert op_entry["outcome"] == "LANDED"
-    assert op_entry["event_id"]["story"] == "notes"
+    assert op_entry["event_id"] == first["receipt"]
     assert decode_at(op_entry["at"], expected_story="chronolog/notes")
     assert decode_follow(op_entry["landed"], expected_story="chronolog/notes")
 
     assert after["stored"] == "ram_only_may_vanish"
     assert after["outcome"] == "LANDED"
-    assert after["receipt"] is None
+    assert after["receipt"] == first["receipt"]
     assert after["original_ack_received"] is False
     assert cluster.write_calls == 1
 
@@ -695,7 +702,8 @@ _CRASH_CHILD = textwrap.dedent(
             if should_land == "1":
                 real_write(handle, record, durability, timeout_ms, attempts, fields)
             stored = [
-                {"time": e.time, "client_id": e.client_id, "index": e.index, "record": e.record.decode("utf-8")}
+                {"time": e.time, "client_id": e.client_id, "index": e.index, "record": e.record.decode("utf-8"),
+                 "actor": e.fields.actor}
                 for e in cluster.stored("chronolog", "notes")
             ]
             with open(dump_path, "w", encoding="utf-8") as f:
@@ -743,7 +751,8 @@ def test_crash_after_step2_sigkill_then_reconcile_from_floor(tmp_path, should_la
         # Restore any events that landed in the cluster before the crash.
         story_obj = cluster._chronicles["chronolog"]["notes"]
         for item in snapshot["stored"]:
-            ev = Event(item["time"], item["client_id"], item["index"], item["record"].encode("utf-8"))
+            ev = Event(item["time"], item["client_id"], item["index"], item["record"].encode("utf-8"),
+                       Fields(actor=item["actor"]))
             cluster._store(story_obj, ev, cluster.keepers[0])
 
         h = opened["session_handle"]
@@ -933,7 +942,8 @@ def test_d18_truncated_first_page_does_not_lock_premature_target_frontier(tmp_pa
         app.state.record_unknown("self", "chronolog/notes", "op-late", digest(mem), floor=0)
         # Land op-late at current clock (not yet sealed until +16s).
         story_obj = cluster._chronicles["chronolog"]["notes"]
-        ev = Event(cluster.clock.now_ns(), 9999, 0, encode(mem).encode("utf-8"))
+        record, fields = encode(mem)
+        ev = Event(cluster.clock.now_ns(), 9999, 0, record.encode("utf-8"), fields)
         cluster._store(story_obj, ev, cluster.keepers[0])
 
         mono.now = 40.0
@@ -1647,7 +1657,9 @@ def test_retry_after_reconcile_landed_never_promotes_accepted_to_durable(tmp_pat
     assert rec["operations"][0]["outcome"] == "LANDED"
     assert retried["outcome"] == "LANDED"
     assert retried["stored"] == "ram_only_may_vanish"
-    assert retried["receipt"] is None
+    # The first answer could not name the event. The reconcile read it.
+    assert first["receipt"] is None
+    assert retried["receipt"] == rec["operations"][0]["event_id"]
     assert retried["original_ack_received"] is False
     assert cluster.write_calls == 1
 
@@ -2742,8 +2754,8 @@ def test_scan_keeps_the_cursor_over_every_unfinished_page(tmp_path, interruption
         for step in (110, 120, 130):
             pages += [_page(step * NS, step * NS, _TRUNCATED, has_id=True), interruption]
         reconcile, cursors, memory = await _scan_setup(app, backend, pages)
-        pages.append(_page(140 * NS, 140 * NS,
-                           events=[Event(135 * NS, 1, 0, encode(memory).encode("utf-8"))]))
+        record, fields = encode(memory)
+        pages.append(_page(140 * NS, 140 * NS, events=[Event(135 * NS, 1, 0, record.encode("utf-8"), fields)]))
         reports = [await reconcile() for _ in range(4)]
         return reports, cursors
 
@@ -3138,6 +3150,7 @@ def test_blocked_reconcile_reports_blocker_completed_before_snapshot(tmp_path, o
         assert [item["outcome"] for item in body["operations"]] == ["LANDED"]
         assert body["operations"][0]["operation_id"] == "op-slow"
         assert body["operations"][0]["absence_provable"] is True
+        assert body["operations"][0]["event_id"]["time"] == str(cluster.stored("chronolog", "notes")[0].time)
     else:
         assert body["operations"] == []
     assert body["unresolved_operation_ids"] == []
@@ -3265,6 +3278,8 @@ def test_blocked_reconcile_reports_active_resend_as_unknown_not_absent(tmp_path,
         ("op-resend", "UNKNOWN"),
     ]
     assert rec_body["operations"][0]["absence_provable"] is False
+    # The recorded id is the lost event's, not the one being sent.
+    assert rec_body["operations"][0]["event_id"] is None
     assert rec_body["verdict"] == "unknown; blocked behind op-resend"
     assert rec_body["answer_complete"] is False
     assert rec_body["blocking_operation_id"] == "op-resend"
@@ -3384,5 +3399,5 @@ def test_an_operation_id_older_than_the_cap_is_treated_as_new(tmp_path, monkeypa
     assert "operation_id reused with other content" in kept["message"]
     # op-c pushed op-a out of the two remembered ids, so op-a is a new write.
     assert dropped["stored"] == "durable"
-    ops = [decode(event.record).op for event in cluster.stored("chronolog", "notes")]
+    ops = [decode(event).op for event in cluster.stored("chronolog", "notes")]
     assert ops == ["op-a", "op-b", "op-c", "op-a"]
