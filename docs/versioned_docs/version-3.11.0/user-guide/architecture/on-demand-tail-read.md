@@ -102,7 +102,9 @@ even when the bound has not reached their ends (see
 
 ## 1. Motivation & Architecture Overview
 
-Historically, retrieving logged events required querying the **ChronoPlayer** via `Client::ReplayStory`. `ReplayStory` returns a whole time range — reading what is already archived from HDF5 and the rest from the keepers — but it incurs indexing, disk I/O, and cross-tier network latencies (~1–2 seconds per query).
+`Client::ReplayStory` asks the **ChronoPlayer** for a time range. The player reads archived events from
+HDF5 and fetches the events that are not archived yet from the keepers. In a Release build on one
+host with an idle player, an archive replay took about 5 to 50 ms for up to 10,000 events.
 
 Many real-time use cases — such as live dashboards, monitoring alerts, stream processing, and rapid failover recovery — only need the **last $N$ events** produced by a story. 
 
@@ -115,7 +117,7 @@ On-Demand Playback provides:
 :::tip Trying it without writing code
 The interactive CLI exposes this path as `-p <num_events>`, which plays back the Story you currently hold:
 
-```
+```text
 -a -s my_chronicle my_story
 -p 10
 ```
@@ -373,7 +375,36 @@ To prevent data loss when stories are released, retired, or unhooked:
 
 | Metric | Replay (`ReplayStory`) | Playback (`playback`) | Live Keeper Reads (`live_tail_read = true`) |
 |---|---|---|---|
-| **Query Latency** | ~1000–2500 ms (disk / HDF5) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
+| **Query Latency** | About 5 to 50 ms for up to 10,000 archived events (Release build, one host, idle player) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) | **~0.4 ms median, 1–5 ms p90–p99** (keeper RAM) |
 | **Visibility Delay** | After chunk seal by default. When `live_tail_read` is on, replay can read open events after the next keeper collection pass (up to about 1 s after acknowledgment). | After chunk seal by default | **~0.5 s mean, ~1 s max** (one keeper collection pass) |
 | **Network Overhead** | Full range transfer via Player | At most $N$ payloads | Depends on reads; playback sends at most $N$ payloads |
 | **Consistency** | Archive and sealed events are final; open keeper events are provisional | Strictly ordered / final by default; open events are provisional when enabled | Provisional until the chunk seals |
+
+## Filtered read limits
+
+These limits apply to `ReplayStory`, `TailStory`, `StoryTail` and `FindLinksTo`. `playback` takes no filter.
+
+For replay and link lookup, an empty result means no match in the requested range only when
+the status is `CL_SUCCESS` and `complete_through` has reached `end`.
+
+- Comparisons are byte for byte. A condition for `oom` matches only `oom`. There is no case
+  folding or Unicode normalization.
+- A filter saves network traffic and client work. ChronoPlayer still reads the archive files
+  needed for the range it scans, including files with no matches.
+- The writer supplies `actor`. ChronoLog accepts it without verifying the writer's identity.
+- The reading client must acquire each story before reading it.
+- All servers and clients in a deployment must run the same version.
+- The keeper cap for replay is 262,144 matches. For tail, `max_events` counts matches and is
+  clamped to 1 through 262,144. A filtered tail can also stop once the player has scanned
+  262,144 archive records. It finishes all files with the same start time before stopping.
+  The next position can advance to the next file start even if the page is empty. Resume
+  from the returned position.
+- The default fetch budget is 5 s for all keepers of the story, fetched two at a time.
+  For a scan of records with 64 attributes and a 256-term attribute filter, the measured rate
+  puts a full 5 s budget at about 230,000 events after the tail position. With three or more
+  keepers, later waves have less time and can hit the deadline with fewer events.
+  A keeper that misses the deadline is listed as `NO_ANSWER` in `holding_back`.
+  Replay returns a partial result. The tail stalls at the same position with `CL_SUCCESS`
+  if no keeper reports `mode_off`.
+  If the scan times out, use fewer filter values or read without a filter and check the
+  events in the client. For replay, you can also read a shorter range.

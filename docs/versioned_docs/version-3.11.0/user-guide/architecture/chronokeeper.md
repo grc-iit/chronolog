@@ -497,3 +497,13 @@ In ChronoLog 3.1+, ChronoKeeper directly serves playback queries from client app
 
 `playback` returns the last $N$ events in keeper memory, with no resume position and no completeness claim. A reader that follows a story as it grows uses the story tail through ChronoPlayer instead; see [Tail reads](./chronoplayer.md#tail-reads). For full architectural details on zero-copy indexing, capacity bounds, and live unsealed reads, see [On-Demand Playback Architecture](./on-demand-tail-read.md). How sealed chunks are kept until they are persisted is described in [Durable Chunk Retention](./durable-retention.md).
 
+### Filtered reads
+
+The keeper checks the predicate while scanning retained events and, for replay when enabled,
+events in open chunks. It checks each event before copying it into the reply, so the fetch cap
+counts matches. The scan runs in slices and releases its locks between slices. It pauses before
+taking the locks again so writers can use them. The reply also says how far the archive had
+confirmed the story and the oldest event time the keeper still held when the scan ended.
+
+See [Filtered read limits](./on-demand-tail-read.md#filtered-read-limits) for the fetch budget
+and the effect on archive reads.

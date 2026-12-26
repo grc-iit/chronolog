@@ -145,7 +145,7 @@ int main(int argc, char** argv)
 
 ### Expected Console Output
 
-```
+```text
 [ClientExample] No config file provided. Using defaults.
 ...
 [ClientExample] Connect: CL_SUCCESS
@@ -239,3 +239,102 @@ int main(int argc, char** argv)
 }
 ```
 
+
+## Filter replay and tail
+
+This example uses the default local portal and a reader on an available port.
+For replay and `FindLinksTo`, the example checks the end of the range.
+An empty result means no match in the requested range only when the status is
+`CL_SUCCESS` and `complete_through` has reached `end`.
+A filtered tail can return an empty page before it has caught up. Resume from `info.next`.
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+
+#include <chronolog_client.h>
+
+int main()
+{
+    using namespace chronolog;
+    Client client(ClientPortalServiceConf{}, ClientQueryServiceConf{});
+    auto check = [](int status)
+    {
+        if(status != CL_SUCCESS)
+            throw std::runtime_error(to_string_client(status));
+    };
+
+    check(client.Connect());
+    std::string const chronicle = "filter-demo";
+    std::string const story = "jobs";
+    int status = client.CreateChronicle(chronicle);
+    if(status != CL_ERR_CHRONICLE_EXISTS)
+        check(status);
+    auto [acquired, handle] = client.AcquireStory(chronicle, story);
+    check(acquired);
+
+    auto write = [&](std::string const& record, EventFields const& fields)
+    {
+        auto result = handle->append_event(record, fields);
+        check(result.status);
+        return result;
+    };
+    auto first = write("Try 32 GB", {"failure", "worker", {{"job", "17"}}, {}});
+    EventId original{chronicle, story, first.timestamp, client.client_id(), first.event_index};
+    auto middle = write("Job restarted", {"progress", "worker", {{"job", "17"}}, {}});
+    auto last = write("Use 64 GB", {"failure", "worker", {{"job", "17"}}, {{"replaces", original}}});
+    auto start = std::min({first.timestamp, middle.timestamp, last.timestamp});
+    auto end = std::max({first.timestamp, middle.timestamp, last.timestamp}) + 1;
+
+    EventPredicate filter;
+    filter.kinds = {"failure"};
+    filter.attributes = {{"job", "17"}};
+    std::vector<Event> events;
+    ReplayInfo replay;
+    for(int poll = 0; poll < 60; ++poll)
+    {
+        status = client.ReplayStory(chronicle, story, start, end, filter, events, replay);
+        if(status == CL_SUCCESS && replay.complete_through >= end)
+            break;
+        if(status != CL_ERR_PARTIAL_RESULT)
+            check(status);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    if(status != CL_SUCCESS || replay.complete_through < end)
+        throw std::runtime_error("Replay did not cover the example range");
+    std::cout << "Replay matches " << events.size() << ", checked through " << replay.complete_through << '\n';
+
+    auto position = TailPosition::FromTime(start);
+    for(int poll = 0; position.time < end && poll < 60; ++poll)
+    {
+        TailInfo info;
+        check(client.TailStory(chronicle, story, position, 64, filter, events, info));
+        for(auto const& event: events)
+            if(event.time() < end)
+                std::cout << event.log_record() << '\n';
+        bool stalled = info.next == position;
+        position = info.next; // Advance even when the page is empty.
+        if(stalled)
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    if(position.time < end)
+        throw std::runtime_error("Tail stalled before the end of the example range");
+
+    std::vector<FoundLink> links;
+    status = client.FindLinksTo(chronicle, story, {original}, "replaces", start, end, links, replay);
+    if(status != CL_ERR_PARTIAL_RESULT)
+        check(status);
+    for(auto const& link: links) std::cout << "Replacement at " << link.source.time << '\n';
+    std::cout << "Links checked through " << replay.complete_through << '\n';
+    if(status == CL_SUCCESS && replay.complete_through >= end && links.empty())
+        std::cout << "No replacement in the range\n";
+    if(status != CL_SUCCESS || replay.complete_through < end)
+        std::cout << "Replacement lookup did not cover the full range\n";
+
+    check(client.ReleaseStory(chronicle, story));
+    check(client.Disconnect());
+}
+```

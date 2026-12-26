@@ -341,7 +341,8 @@ has timestamp 0 and the archive request treats 0 as no range, so the cap is 1. T
 
 The archive split is [Replay](./durable-retention.md#replay). One change from 3.7.0: when every
 keeper answered and one reports `known_W` 0, the player reads the archive over the whole nonempty
-range, and `complete` stays true. A keeper keeps its watermark in memory only, so after a restart
+range. The wire flag `complete` stays true if no keeper reply was truncated and the archive read
+succeeded. A keeper keeps its watermark in memory only, so after a restart
 it reports 0 until the grapher's next report, and it may have freed archived events above the
 boundary the other keepers give. The older `ReplayStory` overloads return those archived events
 too. Before this they could miss them and still return `CL_SUCCESS`. An empty range is not read:
@@ -352,6 +353,21 @@ answered keeper reports a watermark above 0, the read still stops at the highest
 watermarks.
 
 `StoryHandle::playback` is unchanged. It does not report `complete_through`. A read that follows a story as it grows is a [tail](#tail-reads).
+
+### Filtered reads
+
+ChronoPlayer passes the predicate to each keeper. It also applies the predicate to archive
+records as it reads each file, before putting matching records into a chunk for the reply.
+It derives coverage from the same bounds as an unfiltered read. When a keeper reaches its
+cap and has more matches, the last served match bounds its coverage.
+
+An empty result means no match in the requested range only when the status is
+`CL_SUCCESS` and `complete_through` has reached `end`.
+`holding_back` says what kept `complete_through` below `end`. The list can also contain keepers
+when the range is covered.
+
+See [Filtered read limits](./on-demand-tail-read.md#filtered-read-limits) for archive I/O
+and the extra scan limit for a filtered tail.
 
 ## Limits of a range read
 
@@ -410,9 +426,9 @@ reused the query number.
 The player builds the reply this way:
 
 1. It fetches every keeper of the roster union, as a replay does, from `after` on: each keeper
-   serves only the events strictly after `after`, at most `max_events`. A keeper never spends its
-   `max_events` on events the reader already has, so a call that has an event to deliver delivers
-   at least one.
+   serves up to `max_events` matching events strictly after `after`. Without a filter, a call
+   that has an event to deliver delivers at least one. With a filter, the archive scan limit in
+   step 4 can end the call before the next match, and the page is empty. Resume from `next`.
 2. It computes each keeper bound and the story bound as in [Range reads](#range-reads). If an
    answered keeper reports `frontier_state` `mode_off`, the reply is `CL_ERR_FRONTIER_UNAVAILABLE`
    (-31), with no events, `next` equal to `after`, `frontier` 0, and the keeper listed in
@@ -424,10 +440,9 @@ The player builds the reply this way:
    bound instead of B.
 4. The archive read is bounded. It finds the same files as a replay, with the same look-back before
    the start, and reads them in start-time order, each file whole and the files that share a start
-   time together. It copies the paths to read in batches. It stops once it has read `max_events`
-   events after `after` and has read every file that starts at or before the read's start.
-   It returns the
-   stop point X: the start of the first file it did not read, or the end of the read when it read
+   time together. It copies the paths to read in batches. It stops when it has read every file
+   that starts at or before the read's start and has reached either `max_events` matching events
+   after `after` or, with a filter, 262,144 archive records scanned. It returns the stop point X: the start of the first file it did not read, or the end of the read when it read
    them all. The archive bound is X as a time with no identity.
 5. The delivery bound is the lower, in event order, of the story bound and the archive bound. It is
    a time with no identity, which delivers every event below that time, or a truncated keeper's
@@ -519,6 +534,7 @@ The tail has the limits of a range read, as a tail sees them:
   refusal gets `CL_ERR_RPC_CAPACITY`, or `CL_ERR_NO_PLAYERS` if the player is closing, and a
   client that never receives it gets `CL_ERR_QUERY_TIMED_OUT`. See
   [Network and RPC](../configuration/network-and-rpc.md) for the exact limits.
-- A tail behind the keepers' hot range reads the archive at about one call, of up to `max_events`
-  events, per second. The player's archive reader checks its queue once a second when it is idle,
-  and each tail call that needs the archive waits for it.
+- A tail behind the keepers' hot range reads the archive in calls of up to `max_events` events.
+  The player has one archive reader thread, which takes the requests one after the other, each as
+  soon as it is queued and the thread is free. A tail or replay that needs the archive waits for the
+  reads queued before its own.

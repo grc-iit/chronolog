@@ -200,6 +200,18 @@ ChronoVisor itself settles a story whose start or stop it could not confirm on t
 
 `CL_ERR_NOT_REGISTERED` (-113) is a reply to a daemon's stats request. The visor has no registration for that process, so the daemon registers again.
 
+## Filtered reads
+
+- `CL_ERR_INVALID_ARG` (-2) means the [predicate](./api.md#eventpredicate) breaks a value or size rule, or
+  [`FindLinksTo`](./api.md#findlinksto) received an invalid link type or target.
+- `CL_ERR_PARTIAL_RESULT` (-18) on replay or `FindLinksTo` can mean a keeper's reply hit its match cap
+  or the keeper scan missed the fetch deadline.
+- For replay and link lookup, an empty result means no match in the requested range only
+  when the status is `CL_SUCCESS` and `complete_through` has reached `end`.
+- [`TailStory`](./api.md#tailstory) reports a keeper fetch that missed its deadline as
+  `NO_ANSWER` in `holding_back`. If no keeper reports `mode_off`, the stalled tail still returns
+  `CL_SUCCESS`. It leaves the position where it was. Wait before retrying.
+
 ## Error Handling
 
 Use `to_string_client(int)` to get the error name as a string for logging:

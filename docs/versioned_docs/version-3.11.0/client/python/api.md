@@ -180,11 +180,12 @@ Client.ShowStories(chronicle_name: str) -> tuple[int, list[str]]
 ### Event Replay
 
 ```python
-Client.ReplayStory(chronicle_name: str,
-                   story_name: str,
+Client.ReplayStory(chronicle: str,
+                   story: str,
                    start: int,
                    end: int,
-                   event_series: EventList) -> int
+                   event_series: EventList,
+                   predicate=None) -> int
 ```
 
 - Retrieve events available for replay whose timestamps fall within the half-open range `[start, end)`.
@@ -200,10 +201,21 @@ Client.ReplayStory(chronicle_name: str,
 Client.ReplayStoryInfo(chronicle: str,
                        story: str,
                        start: int,
-                       end: int) -> tuple[int, EventList, int, list[tuple[str, HoldingBackReason]]]
+                       end: int,
+                       predicate=None) -> tuple[int, EventList, int, list[tuple[str, HoldingBackReason]]]
 ```
 
 Range read with coverage. Returns `(status, events, complete_through, holding_back)`.
+Both replay calls accept an [event predicate](#event-predicate). The range and event order stay
+the same. With a filter, `complete_through` means every matching event below that time in the
+requested range is in the reply, subject to the [range read limits](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read).
+An empty result means no match in the requested range only when the status is
+`0` (`CL_SUCCESS`) and `complete_through` has reached `end`.
+`holding_back` says what kept `complete_through` below `end`. The list can also contain keepers
+when the range is covered. `ReplayStory` returns the status only. Use `ReplayStoryInfo` to check
+whether an empty result covers the requested range.
+Filtered replay uses the same replay budget, 180 s by default. If it times out, split the range
+into smaller ranges or use a tail.
 
 The story must be acquired by this client with `AcquireStory`; otherwise the call returns
 `CL_ERR_NOT_ACQUIRED` and sends no request. With keeper `live_tail_read` enabled, replay
@@ -215,7 +227,7 @@ See [ReplayInfo](../cpp/api.md#replayinfo) and [Story Tail](#story-tail).
 
 - `status` is the status `ReplayStory` returns for the same reply, including `CL_ERR_QUERY_SERVICE_UNAVAILABLE` (`-32`) if the reader query service failed to start during `Connect()`.
 - `events` is a new `EventList`. The caller does not pass one in.
-- `complete_through` is the time below which every event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release).
+- `complete_through` is the time below which every matching event of `[start, complete_through)` that will ever be readable is in `events`. It is clamped to `end`, and 0 when the player can claim no bound or the call got no reply. The guarantee and its limits are the C++ [`ReplayInfo`](../cpp/api.md#replayinfo) fields. With the template it trails the keepers' clocks by about 5 to 16 seconds. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release).
 - `holding_back` is a list of `(keeper, reason)`. `keeper` is `ServiceId{protocol:ip:port:provider}`, or `""` for the archive and for no roster. A call that gets no reply returns an empty list, and `status` says why (not reader mode, not connected, not acquired, no capacity, a failed submission, or a timeout).
 - The call can block for the replay budget. The binding releases the GIL around it.
 
@@ -272,7 +284,8 @@ TailPosition.After(event: Event) -> TailPosition
 Client.TailStory(chronicle: str,
                  story: str,
                  position: TailPosition,
-                 max_events: int) -> tuple[int, EventList, TailInfo]
+                 max_events: int,
+                 predicate=None) -> tuple[int, EventList, TailInfo]
 ```
 
 - Returns `(status, events, info)`. `events` is a new `EventList` with the events after `position`
@@ -294,12 +307,17 @@ Client.TailStory(chronicle: str,
   `info.holding_back` empty.
 - The call can block for the replay budget. The binding releases the GIL around it.
 
+With an [event predicate](#event-predicate), `max_events` counts matches. The keepers' sealed
+frontiers stay the same. An empty page can have `info.next` ahead of `position` when the part just read had no
+matches. Continue from `info.next` even when no events came back. If the position stays the same,
+check `info.holding_back` and wait before polling again.
+
 #### `TailInfo`
 
 | Field | Meaning |
 |---|---|
 | `status` | The returned status. |
-| `next` | The `TailPosition` the next call resumes from. Never before `position`. It is `position` on a stall (the delivery bound is at or before `position`), the last returned event when the cut at `max_events` left out an eligible event, and otherwise the delivery bound. |
+| `next` | The `TailPosition` the next call resumes from. Never before `position`. It is `position` on a stall (the delivery bound is at or before `position`), the last returned event when the cut at `max_events` left out an eligible event, and otherwise the delivery bound, including when exactly `max_events` events were eligible. A filtered scan can stop at its scan limit and set that bound to the next archive file start. |
 | `frontier` | The time of the story bound. `StoryTail` retries a reply with no events at once only when `info.next` moved past `position` and `info.next.time < info.frontier`, and otherwise waits a poll interval. This is a polling rule for empty replies, not a test of whether another call can return events: with `max_events` 1 and two events at time 60 from one keeper, a reply can have `next.time == frontier == 60` and the next call returns the second event. `next.time < frontier` alone is not the rule either: a failed archive read leaves `next` at `position` with `frontier` at the keepers' bound. |
 | `holding_back` | A list of `(keeper, HoldingBackReason)`, as `ReplayStoryInfo` returns. `keeper` is `""` for the archive and for no roster. |
 
@@ -311,14 +329,19 @@ StoryTail(client: Client,
           story: str,
           position: TailPosition = TailPosition.FromStart(),
           max_events: int = 4096,
-          poll_interval_ms: int = 1000)
+          poll_interval_ms: int = 1000,
+          predicate=None)
 
 StoryTail.next(max_wait_ms: int) -> tuple[int, EventList]
 StoryTail.position() -> TailPosition
 ```
 
-- `next` polls `TailStory` from `position()`. It returns `(0, events)` as soon as a call returns
-  events and moves `position()` to that reply's `next`. With no events it calls again at once only
+An empty `next()` with a filter does not mean the tail has caught up.
+Continue calling `next()` to follow the story.
+
+- `next` polls `TailStory` from `position()` with the predicate supplied to the constructor. It returns
+  `(0, events)` as soon as a call returns events and moves `position()` to that reply's `next`.
+  With no events it calls again at once only
   when the reply moved past the position it was called with and `next.time` is below `frontier`;
   otherwise it waits one poll interval. `-24` (`CL_ERR_RPC_CAPACITY`) waits one poll interval and
   tries again.
@@ -541,6 +564,62 @@ def record_failure_and_retry(client, story):
 ```
 
 ---
+
+## Event predicate
+
+`ReplayStory`, `ReplayStoryInfo`, `TailStory` and `StoryTail` accept a dict as `predicate`.
+Every supplied condition must hold. Empty iterables and an empty attribute dict add no condition.
+`None` and `{}` match every event.
+
+| Key | Value | Match rule |
+|---|---|---|
+| `kinds` | Iterable of `str` | Any listed kind matches. |
+| `actors` | One `str` or an iterable of `str` | Any listed actor matches. |
+| `attributes` | Dict of `str` to `str` | Every key and value must match a stored attribute. |
+| `link_to` | Iterable of `str`, `EventId` or `EventLink` | Every item must match a stored link. A string gives its type, an `EventId` gives its target, and an `EventLink` gives both on the same link. |
+| `event_ids` | Iterable of `(time, client_id, index)` tuples | Any listed identity matches an event in the story being read. |
+
+An event with a missing field cannot match a condition on that field. An event without fields can
+still match an `event_ids` condition. See [Filtered read limits](../../user-guide/architecture/on-demand-tail-read.md#filtered-read-limits).
+The [C++ predicate limits](../cpp/api.md#eventpredicate) also apply in Python. For example, at most
+256 entries across all keys and at most 65,536 UTF-8 bytes across attribute keys and values,
+link types and link target names are allowed.
+
+A single `str` for `kinds` raises `TypeError`. Pass an iterable such as `["failure"]`.
+An unknown key raises `ValueError`. A wrong argument type or shape raises `TypeError`, including
+an integer in `event_ids` outside the unsigned range for its field. A dict that can be converted
+but breaks a predicate rule returns `-2` (`CL_ERR_INVALID_ARG`) without sending a request.
+`StoryTail` converts the dict at construction and returns this status from `next()`.
+
+### `FindLinksTo`
+
+```python
+Client.FindLinksTo(chronicle: str,
+                   story: str,
+                   targets: Iterable[EventId],
+                   type: str,
+                   start: int,
+                   end: int) -> tuple[int, list[FoundLink], int, list[tuple[str, HoldingBackReason]]]
+```
+
+Pass `type="replaces"` to find records that directly replace any of the supplied `targets`.
+Both the original and replacement events remain readable. Each `FoundLink` has read-only
+`source` (the event carrying the link), `type` and `target`.
+The call reads the acquired source story once, in the range `[start, end)`, and returns links
+in event and link order. Target times can fall outside the range. To look in more than one
+story, acquire and read each source story.
+
+The result is `(status, links, complete_through, holding_back)`. The checked-through time is
+`complete_through`. A positive value covers source events from `start` up to that time,
+exclusive, under the same conditions as [`ReplayStoryInfo`](#event-replay).
+An empty result means no match in the requested range only when the status is
+`0` (`CL_SUCCESS`) and `complete_through` has reached `end`.
+A value of 0 means nothing is claimed. `-18` (`CL_ERR_PARTIAL_RESULT`) can still carry links and a
+coverage bound. Other error statuses return an empty list.
+
+A wrong argument type raises `TypeError`. An empty or invalid link type or a target that breaks
+the [event field rules](#event-fields) returns `-2` (`CL_ERR_INVALID_ARG`). A valid type with an
+empty target list returns status 0, no links and a checked-through time of 0 without reading.
 
 ## `Event` Class
 

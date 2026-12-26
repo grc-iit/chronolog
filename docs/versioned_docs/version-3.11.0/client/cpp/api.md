@@ -178,7 +178,7 @@ Same call as the vector overload above, and fills `info` from the reply. The ret
 
 If the reader query service failed to bind or start during `Connect()`, this overload returns `CL_ERR_QUERY_SERVICE_UNAVAILABLE` (`-32`) and sets `info.status` to the same code.
 
-`info.complete_through` is a time. Every event of `[start, complete_through)` that will ever be readable is in `event_series`: every event a keeper admitted and still holds, or that the archive has, and no keeper will admit another below it. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release). The value is clamped to `end`. It is 0 when the player can claim no bound. With the template it trails the keepers' clocks by about 5 to 16 seconds. The guarantee has the limits in [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). A keeper's own claim, including a truncated reply and `frontier_state`, is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier).
+`info.complete_through` is a time. Without a predicate, every event of `[start, complete_through)` that will ever be readable is in `event_series`: every event a keeper admitted and still holds, or that the archive has, and no keeper will admit another below it. A write with a new event identity below that time gets `CL_ERR_EVENT_TOO_LATE`. A durable retry gets `CL_SUCCESS` without storing a second event while the keeper's WAL still holds the event (synced and not yet released). See [WAL release](../../user-guide/architecture/keeper-wal.md#release). The value is clamped to `end`. It is 0 when the player can claim no bound. With the template it trails the keepers' clocks by about 5 to 16 seconds. The guarantee has the limits in [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). A keeper's own claim, including a truncated reply and `frontier_state`, is [Sealed Frontier](../../user-guide/architecture/chronokeeper.md#sealed-frontier).
 
 With keeper `live_tail_read` enabled, replay can also return events from open, unsealed keeper chunks.
 Replay can miss an acknowledged event for up to about 1 s until the keeper's
@@ -192,6 +192,43 @@ When the archive read fails, the player caps `complete_through` at the replay's 
 
 A status that comes back with no player reply leaves `complete_through` at 0 and `holding_back` empty, and `info.status` says why. That covers not reader mode (`CL_ERR_NOT_READER_MODE`), not connected and a failed submission (`CL_ERR_NO_PLAYERS`), reader admission (`CL_ERR_DEADLINE_EXCEEDED` or `CL_ERR_RPC_CAPACITY`), the story not acquired (`CL_ERR_NOT_ACQUIRED`), and a timeout (`CL_ERR_QUERY_TIMED_OUT`).
 
+#### Replay with a predicate
+
+```cpp
+int Client::ReplayStory(std::string const& chronicle,
+                        std::string const& story,
+                        uint64_t start,
+                        uint64_t end,
+                        EventPredicate const& predicate,
+                        std::vector<Event>& event_series);
+
+int Client::ReplayStory(std::string const& chronicle,
+                        std::string const& story,
+                        uint64_t start,
+                        uint64_t end,
+                        EventPredicate const& predicate,
+                        std::vector<Event>& event_series,
+                        ReplayInfo& info);
+
+int Client::ReplayStory(std::string const& chronicle,
+                        std::string const& story,
+                        uint64_t start,
+                        uint64_t end,
+                        EventPredicate const& predicate,
+                        EventCallback callback);
+```
+
+Use an [`EventPredicate`](#eventpredicate) to return only matching events. The range and event
+order stay the same. With a filter, `complete_through` means every matching event below that time
+in the requested range is in the reply, subject to the [range read limits](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read).
+An empty result means no match in the requested range only when the status is
+`CL_SUCCESS` and `complete_through` has reached `end`. Use the overload that fills `ReplayInfo`.
+`holding_back` says what kept `complete_through` below `end`. The list can also contain keepers
+when the range is covered.
+
+A filtered replay uses the same replay budget, 180 s by default. Split a long range into smaller
+ranges or use a tail if it times out.
+
 ### `ReplayInfo`
 
 ```cpp
@@ -203,7 +240,8 @@ struct ReplayInfo
 };
 ```
 
-Defined in `chronolog_client.h`. Filled only by the overload above.
+Defined in `chronolog_client.h`. It is filled by the `ReplayStory` overloads that take a `ReplayInfo&`
+and by [`FindLinksTo`](#findlinksto).
 
 ### `HoldingBack`
 
@@ -339,6 +377,25 @@ for a story with no events yet, or a stall.
   that did not run the query),
   `CL_ERR_NOT_ACQUIRED`, `CL_ERR_QUERY_TIMED_OUT` and `CL_ERR_QUERY_SERVICE_UNAVAILABLE`.
 
+The overload with an [`EventPredicate`](#eventpredicate) takes the filter before the output
+arguments.
+
+```cpp
+int Client::TailStory(std::string const& chronicle,
+                      std::string const& story,
+                      TailPosition const& after,
+                      std::size_t max_events,
+                      EventPredicate const& predicate,
+                      std::vector<Event>& event_series,
+                      TailInfo& info);
+```
+
+`max_events` counts matches. The filter does not change how far the keepers have sealed the story.
+If a keeper has more than `max_events` matches, the reply can end at the last match it sent.
+An empty page can have `info.next` ahead of `after` when the part just read had no matches. Continue
+from `info.next` even when no events came back. If the position stays the same, check
+`info.holding_back` and wait before polling again.
+
 #### `TailInfo`
 
 ```cpp
@@ -361,7 +418,8 @@ Defined in `chronolog_client.h`.
     event returned.
   - Otherwise, including when exactly `max_events` events were eligible, `next` is the delivery
     bound: a time with no identity, or a keeper's last served event when a truncated keeper reply
-    set the bound.
+    set the bound. When a filtered scan reaches its scan limit, the time is the start of the next
+    archive file.
 - `frontier` is the time of the story bound: how far the story is complete now. An event at that
   time can be in the reply when a truncated keeper's last served event sets the bound.
 - `StoryTail` retries a reply with no events at once only when `next` moved past `after` and
@@ -385,16 +443,21 @@ StoryTail(Client& client,
           std::string story,
           TailPosition position = TailPosition::FromStart(),
           std::size_t max_events = 4096,
-          std::chrono::milliseconds poll_interval = std::chrono::seconds(1));
+          std::chrono::milliseconds poll_interval = std::chrono::seconds(1),
+          EventPredicate predicate = {});
 
 int StoryTail::next(std::vector<Event>& events, std::chrono::milliseconds max_wait);
 TailPosition StoryTail::position() const;
 ```
 
-Polls `TailStory` for one story and keeps the resume position. `StoryTail.h` is not included by
+Polls `TailStory` for one story with the supplied predicate and keeps the resume position.
+`StoryTail.h` is not included by
 `chronolog_client.h`. A `StoryTail` keeps a pointer to the `Client`, which must outlive it. It is
 neither copyable nor movable, and one `StoryTail` must not be used from two threads. A poll interval
 below 1 ms is raised to 1 ms.
+
+An empty `next()` with a filter does not mean the tail has caught up.
+Continue calling `next()` to follow the story.
 
 `next()` calls `TailStory` from `position()`:
 
@@ -816,6 +879,69 @@ chronolog::AppendResult (chronolog::StoryHandle::*append)(std::string const&) =
 ```
 
 ---
+
+## `EventPredicate`
+
+Pass a predicate to [replay](#replay-with-a-predicate) or [tail](#tailstory). Every supplied condition
+must hold. Empty vectors add no condition, so an empty predicate matches every event.
+
+| Member | Type | Match rule |
+|---|---|---|
+| `kinds` | `std::vector<std::string>` | The event's kind matches any listed kind. |
+| `actors` | `std::vector<std::string>` | The event's actor matches any listed actor. |
+| `attributes` | `std::vector<EventPredicate::Attribute>` | Every `{key, value}` pair must match a stored attribute. |
+| `links` | `std::vector<EventPredicate::LinkTerm>` | Every `{type, target}` term must match a stored link. An empty `type` or a `std::nullopt` target leaves that part open. Supply at least one part. When both are supplied, they must match the same link. |
+| `event_ids` | `std::vector<EventSequence>` | Any listed `(time, client_id, index)` matches the event in the story being read. |
+
+An event with a missing field cannot match a condition on that field. An event without fields can
+still match an `event_ids` condition. See [Filtered read limits](../../user-guide/architecture/on-demand-tail-read.md#filtered-read-limits).
+
+All predicate text must be valid UTF-8. Limits are in bytes.
+
+- Kinds and link types, when supplied, take 1 to 64 bytes. The prefix `chronolog.` is reserved.
+  Actors take 1 to 256 bytes.
+- Attribute keys take 1 to 256 bytes. Attribute values may be empty.
+- A link target is a full `EventId`. Its chronicle and story names take 1 to 65,535 bytes each.
+  Its time must be nonzero, as must the time in each `event_ids` tuple.
+- There may be at most 256 entries across the five vectors combined. Attribute keys and values,
+  link types and link target names together may use at most 65,536 bytes.
+
+The client returns `CL_ERR_INVALID_ARG` before sending a request for a predicate that breaks
+these rules. The event vector stays unchanged and a replay callback is never called. ChronoPlayer also
+rejects an invalid predicate with `CL_ERR_INVALID_ARG`. `predicate.validate(&why)` returns the
+code and describes the broken rule in the string `why`.
+
+### `FindLinksTo`
+
+```cpp
+int Client::FindLinksTo(std::string const& chronicle,
+                        std::string const& story,
+                        std::vector<EventId> const& targets,
+                        std::string const& type,
+                        uint64_t start,
+                        uint64_t end,
+                        std::vector<FoundLink>& found,
+                        ReplayInfo& info);
+```
+
+Pass `"replaces"` to find records that directly replace any of the supplied `targets`. Both the original and replacement events remain readable.
+Each `FoundLink` has `source` (the event carrying the link), `type` and `target`. The call reads the
+acquired source story once, in the range `[start, end)`, and returns links in event and link order.
+Target times can fall outside the range. With one distinct target the server filter checks both
+type and target. With several, the server checks the type and the client selects the target links.
+To look in more than one story, acquire and read each source story.
+
+The call replaces `found` and fills `info` on every return. The checked-through time is
+`info.complete_through`. A positive value covers source events from `start` up to that time,
+exclusive, under the same conditions as [`ReplayInfo`](#replayinfo).
+An empty result means no match in the requested range only when the status is
+`CL_SUCCESS` and `complete_through` has reached `end`.
+A value of 0 means nothing is claimed. `CL_ERR_PARTIAL_RESULT` can still carry links and a
+coverage bound. Other errors leave `found` empty.
+
+An empty or invalid link type or a target that breaks the [event field rules](#event-fields)
+returns `CL_ERR_INVALID_ARG`. A valid type with an empty target list returns `CL_SUCCESS`,
+no links and a checked-through time of 0 without reading.
 
 ## `Event` Class
 
