@@ -13,6 +13,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import traceback
@@ -30,7 +31,12 @@ POLL = 0.2
 
 
 def say(message):
-    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+    try:
+        print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+    except (OSError, ValueError):
+        # Discard a failed output buffer so interpreter shutdown cannot retry it.
+        with contextlib.suppress(OSError, ValueError):
+            sys.stdout.close()
 
 
 def require(condition, message):
@@ -47,7 +53,8 @@ def cleanup_on_exit(cleanup):
             cleanup()
         except Exception as error:
             say(f"cleanup also failed: {error}")
-            traceback.print_exc(chain=False)
+            with contextlib.suppress(OSError, ValueError):
+                traceback.print_exc(chain=False)
         raise
     else:
         cleanup()
@@ -352,25 +359,50 @@ class Stack:
             yield server
 
     def clean(self):
-        self.hold.unlink(missing_ok=True)
-        for server in self.servers:
+        first_error = None
+
+        def attempt(action, *args, **kwargs):
+            nonlocal first_error
+            try:
+                return action(*args, **kwargs)
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+
+        def retire_server(server):
             if server.proc.poll() is None:
                 stop_process(server.proc)
+
+        attempt(self.hold.unlink, missing_ok=True)
+        for server in self.servers:
+            attempt(retire_server, server)
 
         def retire_helpers(_):
             helpers = self.processes(helpers=True)
             for pid in helpers:
-                self.signal_owned(pid, signal.SIGKILL, helpers=True)
+                attempt(self.signal_owned, pid, signal.SIGKILL, helpers=True)
             return not helpers
 
-        if self.processes(helpers=True):
-            wait_for("private instance and deploy helpers to exit", MARGIN, retire_helpers)
-        pids = self.pids()
-        if pids:
-            say(f"cleanup: SIGKILL to private daemon PIDs {', '.join(map(str, pids))}")
+        def clean_helpers():
+            if self.processes(helpers=True):
+                wait_for("private instance and deploy helpers to exit", MARGIN, retire_helpers)
+
+        def retire_daemons(_):
+            pids = self.pids()
             for pid in pids:
-                self.signal_owned(pid, signal.SIGKILL)
-            wait_for("private daemon PIDs to exit", MARGIN, lambda _: not self.pids())
+                attempt(self.signal_owned, pid, signal.SIGKILL)
+            return not pids
+
+        def clean_daemons():
+            pids = self.pids()
+            if pids:
+                say(f"cleanup: SIGKILL to private daemon PIDs {', '.join(map(str, pids))}")
+                wait_for("private daemon PIDs to exit", MARGIN, retire_daemons)
+
+        attempt(clean_helpers)
+        attempt(clean_daemons)
+        if first_error is not None:
+            raise first_error
 
 
 def opened(server, story, *, access="read_write", create=False):
