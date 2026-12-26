@@ -6,6 +6,8 @@ import json
 import math
 from dataclasses import dataclass
 
+from .backend import EventKey
+
 # The WAL's 256 MiB body includes a 1-byte tag, a 33-byte LogEvent header,
 # and a 2-byte extension count (WalFormat.cpp and LogEventCodec.cpp).
 MAX_RECORD_BYTES = (256 << 20) - 36
@@ -68,19 +70,46 @@ def _validate_attributes(value: object) -> None:
         raise EnvelopeError("attributes must contain only finite numbers")
 
 
-def _validate_event_id(event_id: object) -> None:
+def _validate_event_id(event_id: object, *, label: str = "link event_id") -> None:
     if not isinstance(event_id, dict) or set(event_id) != _EVENT_ID_FIELDS:
-        raise EnvelopeError("each link event_id must contain story, time, client_id and index")
+        entry = f"each {label}" if label == "link event_id" else label
+        raise EnvelopeError(f"{entry} must contain story, time, client_id and index")
     if not isinstance(event_id["story"], str):
-        raise EnvelopeError("link event_id story must be a string")
+        raise EnvelopeError(f"{label} story must be a string")
     _utf8_size(event_id["story"])
     for name, limit in _NUMERIC_ID_LIMITS.items():
         value = event_id[name]
         if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
-            raise EnvelopeError(f"link event_id {name} must be a decimal digit string")
+            raise EnvelopeError(f"{label} {name} must be a decimal digit string")
         digits = value.lstrip("0") or "0"
         if len(digits) > len(str(limit)) or int(digits) > limit:
-            raise EnvelopeError(f"link event_id {name} must be at most {limit}")
+            raise EnvelopeError(f"{label} {name} must be at most {limit}")
+
+
+def event_key(value: object, default_chronicle: str) -> EventKey:
+    """Read a JSON event id, filling in its chronicle when omitted."""
+    if not isinstance(value, dict):
+        raise EnvelopeError("event_id must be an object")
+    chronicle = value.get("chronicle", default_chronicle)
+    if not isinstance(chronicle, str) or not chronicle:
+        raise EnvelopeError("event_id chronicle must be a non-empty string")
+    try:
+        _utf8_size(chronicle)
+    except UnicodeEncodeError as error:
+        raise EnvelopeError("event_id chronicle must be valid UTF-8") from error
+
+    event_id = {name: part for name, part in value.items() if name != "chronicle"}
+    try:
+        _validate_event_id(event_id, label="event_id")
+    except UnicodeEncodeError as error:
+        raise EnvelopeError("event_id story must be valid UTF-8") from error
+    if not event_id["story"]:
+        raise EnvelopeError("event_id story must be a non-empty string")
+    # Strip leading zeros before int() applies its digit limit.
+    time, client_id, index = (int(event_id[name].lstrip("0") or "0") for name in ("time", "client_id", "index"))
+    if time == 0:
+        raise EnvelopeError("event_id time must be greater than zero")
+    return EventKey(chronicle, event_id["story"], time, client_id, index)
 
 
 def _validate_fields(fields: dict) -> None:
