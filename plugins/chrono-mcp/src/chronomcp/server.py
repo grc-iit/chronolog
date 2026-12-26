@@ -2500,7 +2500,8 @@ def build_mcp(app: ChronologApp):
         kind (at most 64 bytes), attributes (at most 64, keys of 1 to 256 bytes) and links (at most
         16, types of 1 to 64 bytes) are stored as event fields, 64 KiB together. An attribute value
         that is not text is stored as its JSON text. A link is {type, event_id}; its event_id is
-        {story, time, client_id, index} and may name a chronicle, by default the session's.
+        {story, time, client_id, index} and may name a chronicle, by default the session's. trace_id and
+        span_id are stored as the searchable attributes of these names.
 
         receipt is the event id. An unknown outcome has one when the event's identity is known,
         which does not mean that the event is stored. client_id and index are null only for an

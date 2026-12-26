@@ -582,7 +582,8 @@ def test_every_field_is_stored_read_and_found(tmp_path):
         "kind": "échec",
         "actor": ACTOR,
         "links": [{"type": "replaces", "event_id": {"chronicle": "chronolog", **cause["receipt"]}}, other],
-        "attributes": {"exit_code": "137", "app": "漢字", "nested": '{"a":null,"b":1}'},
+        "attributes": {"exit_code": "137", "app": "漢字", "nested": '{"a":null,"b":1}', "trace_id": "t",
+                       "span_id": "s"},
         "trace_id": "t",
         "span_id": "s",
         "operation_id": "op",
@@ -595,7 +596,7 @@ def test_every_field_is_stored_read_and_found(tmp_path):
 
 
 V1 = json.loads(old.RECORDS[0][2])
-V2 = {"chronolog_mcp": 2, "op": "o", "ct": "t", "enc": "utf8", "body": "b", "trace": "", "span": ""}
+V2 = {"chronolog_mcp": 2, "op": "o", "ct": "t", "enc": "utf8", "body": "b"}
 FOREIGN = {
     "text": b"sacct: OUT_OF_MEMORY",
     "not utf-8": b"\xff\xfe\x00core",
@@ -645,3 +646,172 @@ def test_records_of_3_10_0_are_recalled_as_before(tmp_path):
     assert views["full"][:3] == old.RECALLED
     assert views["compact"][:3] == [
         {key: value for key, value in event.items() if key not in COMPACT_OMITTED} for event in old.RECALLED]
+
+
+# 5. Trace and span are event attributes
+
+TRACE = {"trace_id": "t-1", "span_id": "s-1"}
+# The three ways to give them. An empty argument is not given.
+GIVEN = {
+    "arguments": TRACE,
+    "attributes": {"attributes": TRACE},
+    "both": {**TRACE, "attributes": TRACE},
+    "attributes and empty arguments": {"trace_id": "", "span_id": None, "attributes": TRACE},
+}
+
+
+async def _found(app, **filters):
+    body = _loads(await app.context_search(**filters))
+    return [(item["content"]["data"], item["attributes"]) for item in body["events"]]
+
+
+@pytest.mark.parametrize("given", GIVEN.values(), ids=GIVEN)
+def test_trace_and_span_are_attributes_that_search_finds(tmp_path, given):
+    cluster = FakeCluster()
+    _cluster, _backend, app = _make(tmp_path, cluster=cluster)
+    writer = FakeBackend(cluster)
+
+    async def scenario():
+        h = await _open(app)
+        first = await _remember(app, h, "op", "memory", **given)
+        # The same operation, given the other ways.
+        retries = [await _remember(app, h, "op", "memory", **other) for other in GIVEN.values()]
+        assert await writer.acquire(*STORY) == CL_SUCCESS
+        await writer.write(*STORY, b"program", fields=Fields(attributes={"trace_id": "t-1"}))
+        await _remember(app, h, "untraced", "untraced")
+        cluster.clock.advance(20)
+        views = {view: (await _read_all(app, h, view))[0] for view in ("full", "compact")}
+        return first, retries, views, await _found(app, attributes={"trace_id": "t-1"})
+
+    first, retries, views, found = _run(scenario())
+    assert [retry["receipt"] for retry in retries] == [first["receipt"]] * len(GIVEN)
+    event = cluster.stored(*STORY)[0]
+    assert event.fields.attributes == TRACE
+    assert set(json.loads(event.record)) == {"chronolog_mcp", "op", "ct", "enc", "body"}
+    assert {name: views["full"][name] for name in TRACE} == TRACE
+    assert views["full"]["attributes"] == TRACE
+    assert not set(views["compact"]) & {"attributes", *TRACE}
+    # context_search shows attributes in its compact view too.
+    assert sorted(found) == [("memory", TRACE), ("program", {"trace_id": "t-1"})]
+
+
+@pytest.mark.parametrize("name", ["trace_id", "span_id"])
+@pytest.mark.parametrize("value", ["other", 137])
+def test_a_trace_argument_and_attribute_that_differ_are_refused(tmp_path, name, value):
+    cluster, backend, app = _make(tmp_path)
+    sent, native_write = [], backend._native_write
+    backend._native_write = lambda *args: sent.append(args) or native_write(*args)
+
+    async def scenario():
+        h = await _open(app)
+        before = app.state.path.read_bytes()
+        refused = await _remember(app, h, "op", attributes={name: value}, **{name: "138"})
+        assert not sent and app.state.path.read_bytes() == before
+        return refused, await _remember(app, h, "op", attributes={name: 137}, **{name: "137"})
+
+    refused, equal = _run(scenario())
+    assert (refused["verdict"], refused["stored"], refused["outcome"]) == ("invalid_argument", "rejected", "REJECTED")
+    assert f"{name} and attributes['{name}'] differ" in refused["message"] and refused["receipt"] is None
+    assert equal["stored"] == "durable"
+    assert cluster.stored(*STORY)[0].fields.attributes == {name: "137"}
+
+
+def test_64_attributes_and_a_trace_id(tmp_path):
+    cluster, _backend, app = _make(tmp_path)
+    full = {str(i): "" for i in range(63)}
+
+    async def scenario():
+        h = await _open(app)
+        over = await _remember(app, h, "over", attributes={**full, "63": ""}, trace_id="t")
+        fits = await _remember(app, h, "fits", attributes=full, trace_id="t")
+        named = await _remember(app, h, "named", attributes={**full, "trace_id": "t"}, trace_id="t")
+        return over, fits, named
+
+    over, fits, named = _run(scenario())
+    assert over["verdict"] == "rejected"
+    assert "at most 64 attributes are allowed, trace_id and span_id included" in over["message"]
+    assert fits["stored"] == named["stored"] == "durable"
+    assert [len(event.fields.attributes) for event in cluster.stored(*STORY)] == [64, 64]
+
+
+TRACED = {item[0]: item[1:] for item in old.TRACED}
+
+
+def _refused_now(name):
+    """A call of 3.10.0 whose trace argument and attribute differ."""
+    return name.endswith("-differ")
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["timed", "untimed"])
+@pytest.mark.parametrize("name", TRACED)
+def test_a_traced_operation_of_3_10_0_is_recognised(tmp_path, name, timed):
+    """By a retry and by a reconcile. One that a write refuses now is never answered "rejected"."""
+    cluster, _backend, app = _make(tmp_path)
+    changes, record, digest = TRACED[name]
+    call = {**old.FAILURE, **changes}
+
+    async def scenario():
+        h = await _open(app)
+        _left_by_3_10_0(cluster, app, name, digest, record, timed=timed)
+        before = await _remember(app, h, name, **call)
+        cluster.clock.advance(20)
+        report, = await _reconcile(app, h, name)
+        return before, report, await _remember(app, h, name, **call)
+
+    before, report, after = _run(scenario())
+    assert (before["outcome"], after["outcome"]) == ("UNKNOWN", "LANDED")
+    assert report["outcome"] == "LANDED" and report["event_id"] == after["receipt"]
+    assert cluster.write_calls == 0
+
+
+@pytest.mark.parametrize("name", TRACED)
+def test_a_traced_operation_of_3_10_0_after_absence(tmp_path, name):
+    """Sent again, unconfirmed, and the event that lands late is the one of 3.10.0: it has the trace of the
+    new call, also when that one gives it as attributes only. A call refused now is not sent."""
+    cluster, _backend, app = _make(tmp_path)
+    changes, record, digest = TRACED[name]
+    call = {**old.FAILURE, **changes}
+    given = {key: value for key, value in changes.items() if key != "attributes"}
+    as_attributes = {**old.FAILURE, "attributes": {**call["attributes"], **given}}
+
+    async def scenario():
+        h = await _open(app)
+        app.state.record_unknown("self", "chronolog/notes", name, digest, floor=0)
+        app.state.record_outcome("self", "chronolog/notes", name, "absent")
+        retry = await _remember(app, h, name, **call)
+        cluster.script_write(CL_ERR_OUTCOME_UNCONFIRMED, None)
+        sent = await _remember(app, h, name, resend_after_absent=True, **call)
+        if _refused_now(name):
+            return retry, sent, None
+        assert _recorded(app, name)["digest"] != digest
+        cluster._store(cluster._chronicles["chronolog"]["notes"],
+                       Event(cluster.clock.now_ns(), old.CLIENT_ID, 0, record.encode()), "keeper-1")
+        cluster.clock.advance(20)
+        report, = await _reconcile(app, h, name)
+        return retry, sent, (report, await _remember(app, h, name, **as_attributes))
+
+    retry, sent, landed = _run(scenario())
+    assert retry["outcome"] == "ABSENT"
+    if _refused_now(name):
+        assert (sent["verdict"], sent["outcome"]) == ("invalid_argument", "REJECTED")
+        assert cluster.write_calls == 0 and _recorded(app, name)["outcome"] == "absent"
+        return
+    report, again = landed
+    event, = cluster.stored(*STORY)
+    assert sent["outcome"] == "UNKNOWN" and cluster.write_calls == 1
+    assert report["outcome"] == again["outcome"] == "LANDED"
+    assert report["event_id"] == again["receipt"] == _id(event)
+
+
+def test_a_mismatch_is_named_among_64_attributes(tmp_path):
+    """With span_id they are also one over the count."""
+    _cluster, _backend, app = _make(tmp_path)
+    attributes = {**{str(i): "" for i in range(63)}, "trace_id": "attribute"}
+
+    async def scenario():
+        h = await _open(app)
+        return await _remember(app, h, "op", attributes=attributes, trace_id="argument", span_id="s")
+
+    refused = _run(scenario())
+    assert refused["verdict"] == "invalid_argument"
+    assert "trace_id and attributes['trace_id'] differ" in refused["message"]

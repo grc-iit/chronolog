@@ -263,3 +263,83 @@ RECALLED = [
         "follow_token": "f1.WyJjaHJvbm9sb2cvbm90ZXMiLCIxNzAwMDAwMDAwMDAwMDAwMDAyIix0cnVlLCIxMDAxIiwiMiJd",
     },
 ]
+
+# Operations of the same server with a trace or a span: (operation id, changes to FAILURE, record, recorded
+# digest). Both come from encode() and digest() of chronomcp/envelope.py at 187e1bc44, run from a scratch
+# copy of that commit, with the Memory that its context_remember built from FAILURE and the changes.
+TRACED = [
+    ("trace-argument", {"trace_id": "trace-7"}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137},"body":"srun faile'
+        r'd","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failure","links":[{"event'
+        r'_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by"}],"op":"trace-arg'
+        r'ument","span":"","trace":"trace-7"}'
+    ), "6b33fb240063e47ba80d7d5a728ed0230f3e9f9668c1b72ebb9f4ba86cd08544"),
+    ("trace-attribute", {"attributes": {"exit_code": 137, "trace_id": "trace-7"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"trace_id":"trace-7'
+        r'"},"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"fail'
+        r'ure","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_'
+        r'by"}],"op":"trace-attribute","span":"","trace":""}'
+    ), "0d6ded1f2afeedb057c954b4a31dc47a6594d050bc5b7a4f4f2edff2adbcdd09"),
+    ("trace-equal", {"trace_id": "trace-7", "attributes": {"exit_code": 137, "trace_id": "trace-7"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"trace_id":"trace-7'
+        r'"},"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"fail'
+        r'ure","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_'
+        r'by"}],"op":"trace-equal","span":"","trace":"trace-7"}'
+    ), "f568857424e47eb78e8d1b049f1fe5c15274e25ec414243375fceb7af1a8c0bd"),
+    ("trace-differ", {"trace_id": "trace-7", "attributes": {"exit_code": 137, "trace_id": "other"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"trace_id":"other"}'
+        r',"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failur'
+        r'e","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by'
+        r'"}],"op":"trace-differ","span":"","trace":"trace-7"}'
+    ), "4e5386fbd3bbb8931cea9bee36703c3d46dc035bbb98aa756e01c2419ccc5c69"),
+    ("span-argument", {"span_id": "span-7"}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137},"body":"srun faile'
+        r'd","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failure","links":[{"event'
+        r'_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by"}],"op":"span-argu'
+        r'ment","span":"span-7","trace":""}'
+    ), "d90c07dc9c6a616b1122afa94165e55a65c49e51244a2e850630c8afa5c67d3c"),
+    ("span-attribute", {"attributes": {"exit_code": 137, "span_id": "span-7"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"span_id":"span-7"}'
+        r',"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failur'
+        r'e","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by'
+        r'"}],"op":"span-attribute","span":"","trace":""}'
+    ), "b83244e28bf752246506f644cc8c1762adf7e0f1ea80c3d8b7ae4452342ed44c"),
+    ("span-equal", {"span_id": "span-7", "attributes": {"exit_code": 137, "span_id": "span-7"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"span_id":"span-7"}'
+        r',"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failur'
+        r'e","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by'
+        r'"}],"op":"span-equal","span":"span-7","trace":""}'
+    ), "42354b7def51f014a976c99f04393433b97e4cad63b95acbd431b679abc95a1a"),
+    ("span-differ", {"span_id": "span-7", "attributes": {"exit_code": 137, "span_id": "other"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"span_id":"other"},'
+        r'"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failure'
+        r'","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by"'
+        r'}],"op":"span-differ","span":"span-7","trace":""}'
+    ), "4153148cd2c1b2c729fcfeb0e44ab45a0c194a9bd70a79d8fe9b0033b47ccf92"),
+    ("both-argument", {"trace_id": "trace-7", "span_id": "span-7"}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137},"body":"srun faile'
+        r'd","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"utf8","kind":"failure","links":[{"event'
+        r'_id":{"client_id":"18","index":"19","story":"runs","time":"17"},"type":"caused_by"}],"op":"both-argu'
+        r'ment","span":"span-7","trace":"trace-7"}'
+    ), "2f8ab5317d03665907114a4cd9de8984066f89b828075c464049cc3b1713701a"),
+    ("both-attribute", {"attributes": {"exit_code": 137, "trace_id": "trace-7", "span_id": "span-7"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"span_id":"span-7",'
+        r'"trace_id":"trace-7"},"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":'
+        r'"utf8","kind":"failure","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"1'
+        r'7"},"type":"caused_by"}],"op":"both-attribute","span":"","trace":""}'
+    ), "473b341961b04ab122b84fa860f2feaede5d1cb7d92e75ec273b0345c361316e"),
+    ("both-equal", {"trace_id": "trace-7", "span_id": "span-7",
+                    "attributes": {"exit_code": 137, "trace_id": "trace-7", "span_id": "span-7"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"span_id":"span-7",'
+        r'"trace_id":"trace-7"},"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":'
+        r'"utf8","kind":"failure","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"1'
+        r'7"},"type":"caused_by"}],"op":"both-equal","span":"span-7","trace":"trace-7"}'
+    ), "b0bf4fb7698312b8703b748645e4042f5ac9bfd8772d73798ac313faf03e5bc6"),
+    ("both-differ", {"trace_id": "trace-7", "span_id": "span-7",
+                    "attributes": {"exit_code": 137, "trace_id": "other", "span_id": "other"}}, (
+        r'{"actor":"agent-context/v1:[\"team/planner\",\"self\"]","attrs":{"exit_code":137,"span_id":"other","'
+        r'trace_id":"other"},"body":"srun failed","chronolog_mcp":1,"ct":"text/plain; charset=utf-8","enc":"ut'
+        r'f8","kind":"failure","links":[{"event_id":{"client_id":"18","index":"19","story":"runs","time":"17"}'
+        r',"type":"caused_by"}],"op":"both-differ","span":"span-7","trace":"trace-7"}'
+    ), "2bc88b94ce5260f16934ac6c21d2856b907e7784d18962603b7837c2fb70ce95"),
+]

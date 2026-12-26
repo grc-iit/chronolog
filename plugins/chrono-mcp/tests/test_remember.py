@@ -213,7 +213,7 @@ def test_remember_durable_and_accepted_fsyncs_at_both_points_and_retries_without
     assert dec0.op == "op-1"
     assert dec0.kind == "observation"
     assert dec0.actor == 'agent-context/v1:["team/planner","self"]'
-    assert dec0.attributes == {"k": "v"}
+    assert dec0.attributes == {"k": "v", "trace_id": "t1", "span_id": "s1"}
     assert dec0.trace_id == "t1"
     assert dec0.span_id == "s1"
     dec1 = decode(stored[1])

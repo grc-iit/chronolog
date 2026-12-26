@@ -28,7 +28,8 @@ from chronomcp.backend import (
     describe,
     verdict_of,
 )
-from chronomcp.envelope import Decoded, EnvelopeError, Memory, decode, digest, digest_v1, encode, stored_memory
+from chronomcp.envelope import (AttributeMismatch, Decoded, EnvelopeError, Memory, decode, digest, digest_v1,
+                                 encode, stored_memory)
 from chronomcp.results import bound, event_id_json, finalize_result, format_holding_back, result
 from chronomcp.state import FOREIGN_OPERATION, StateError
 from chronomcp.tokens import compact, context_id, encode_at, encode_follow
@@ -680,7 +681,7 @@ class RememberService:
 
     async def _refused_json(
         self, state: Any, agent: str, chronicle: str, story: str, memory: Memory, resend_after_absent: bool,
-        refusal: str,
+        refusal: EnvelopeError,
     ) -> str:
         """The answer for a memory that breaks a limit. Nothing is sent and nothing is recorded.
 
@@ -697,7 +698,8 @@ class RememberService:
         if recorded is not None and recorded["digest"] == digest_v1(memory):
             if recorded["outcome"] != "absent" or not resend_after_absent:
                 return self._recorded_json(memory.op, story, recorded)
-        return self._remember_json("rejected", True, memory.op, "rejected", "REJECTED", None, message=refusal)
+        verdict = "invalid_argument" if isinstance(refusal, AttributeMismatch) else "rejected"
+        return self._remember_json(verdict, True, memory.op, "rejected", "REJECTED", None, message=str(refusal))
 
     def _reconcile_json(
         self,
@@ -829,7 +831,7 @@ class RememberService:
             op_digest = digest(memory)
         except EnvelopeError as exc:
             return await self._refused_json(
-                state, session.agent, session.chronicle, session.story, memory, resend_after_absent, str(exc),
+                state, session.agent, session.chronicle, session.story, memory, resend_after_absent, exc,
             )
 
         timeout_s = self._app.timeout_s

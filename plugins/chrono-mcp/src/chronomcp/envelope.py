@@ -1,7 +1,8 @@
 """Encode and decode memory records stored by ChronoLog MCP.
 
-A memory is written as version 2: kind, actor, attributes and links are the fields of the event, and
-the record is a JSON envelope with the operation id, content type, encoding, body, trace and span.
+A memory is written as version 2: kind, actor, attributes and links are the fields of the event, with the
+trace and span id as the attributes ``trace_id`` and ``span_id``, and the record is a JSON envelope with
+the operation id, content type, encoding and body.
 Servers up to 3.10.0 wrote version 1, with every value in the envelope. Its records are still read, and
 ``digest_v1`` still identifies the operations those servers recorded.
 """
@@ -35,13 +36,19 @@ _VERSION = 2
 _V1_MAX_RECORD_BYTES = (256 << 20) - 36
 _V1_TEXT_FIELDS = ("op", "actor", "ct", "trace", "span")
 # Text values of the version 2 envelope and the context_remember argument each comes from.
-_ENVELOPE_TEXT = {"op": "operation_id", "ct": "content_type", "trace": "trace_id", "span": "span_id"}
+_ENVELOPE_TEXT = {"op": "operation_id", "ct": "content_type"}
+# The arguments of context_remember that are stored as the attributes of these names.
+_TRACE_ATTRIBUTES = ("trace_id", "span_id")
 _NUMERIC_ID_LIMITS = {"time": (1 << 64) - 1, "client_id": (1 << 64) - 1, "index": (1 << 32) - 1}
 _EVENT_ID_FIELDS = {"story", *_NUMERIC_ID_LIMITS}
 
 
 class EnvelopeError(ValueError):
     """A memory cannot be encoded as a ChronoLog MCP record."""
+
+
+class AttributeMismatch(EnvelopeError):
+    """trace_id or span_id is given as an argument and as an attribute, and the two differ."""
 
 
 @dataclass
@@ -231,8 +238,30 @@ def _shown_key(key: str) -> str:
     return repr(key) if len(key) <= 64 else f"{key[:64]!r}..."
 
 
+def _trace(memory: Memory) -> dict:
+    """The trace_id and span_id arguments that are given; an empty one is not.
+
+    One that differs from the attribute of its name raises AttributeMismatch. This is checked before any
+    limit, so that a call which also breaks one is still told about the two values."""
+    trace = {name: value for name in _TRACE_ATTRIBUTES if (value := getattr(memory, name)) != ""}
+    attributes = memory.attributes if isinstance(memory.attributes, dict) else {}
+    for name, value in trace.items():
+        if name not in attributes:
+            continue
+        try:
+            text = attribute_text(attributes[name])
+            _utf8_size(text)
+        except (EnvelopeError, UnicodeEncodeError):
+            # Attribute validation reports values that cannot be stored as text.
+            continue
+        if text != value:
+            raise AttributeMismatch(f"{name} and attributes['{name}'] differ; give one of them, or the same value")
+    return trace
+
+
 def _event_fields(memory: Memory) -> Fields:
     """The event fields of a memory, or an EnvelopeError for a value the client would refuse."""
+    trace = _trace(memory)
     kind = "" if memory.kind is None else memory.kind
     # (bytes, name) of each value in the block. The other 7 bytes are its version, lengths and counts.
     # Two values can have one name, because a name shows only the beginning of a long key.
@@ -243,8 +272,11 @@ def _event_fields(memory: Memory) -> Fields:
 
     if not isinstance(memory.attributes, dict):
         raise EnvelopeError("attributes must be an object")
-    if len(memory.attributes) > _MAX_ATTRIBUTES:
-        raise EnvelopeError(f"at most {_MAX_ATTRIBUTES} attributes are allowed")
+    for name, value in trace.items():
+        _check_text(value, name)
+    if len(memory.attributes.keys() | trace.keys()) > _MAX_ATTRIBUTES:
+        included = ", trace_id and span_id included" if trace else ""
+        raise EnvelopeError(f"at most {_MAX_ATTRIBUTES} attributes are allowed{included}")
     attributes = {}
     for key, value in memory.attributes.items():
         if not isinstance(key, str):
@@ -259,6 +291,10 @@ def _event_fields(memory: Memory) -> Fields:
         except (EnvelopeError, RecursionError) as error:
             raise EnvelopeError(f"{name}: {error}") from error
         sizes.append((6 + key_size + _check_text(attributes[key], name), name))
+    for key, value in trace.items():
+        if key not in attributes:
+            attributes[key] = value
+            sizes.append((6 + len(key) + _utf8_size(value), key))
 
     if not isinstance(memory.links, list):
         raise EnvelopeError("links must be a list")
@@ -293,8 +329,6 @@ def _envelope(memory: Memory) -> dict:
         "chronolog_mcp": _VERSION,
         "op": memory.op,
         "ct": memory.content_type,
-        "trace": memory.trace_id,
-        "span": memory.span_id,
     }
     for key, name in _ENVELOPE_TEXT.items():
         _check_text(envelope[key], name)
@@ -436,8 +470,8 @@ def _decode_record(record: str | bytes) -> Decoded:
         data=data,
         attributes=envelope["attrs"] if version == 1 else {},
         links=envelope["links"] if version == 1 else [],
-        trace_id=envelope["trace"],
-        span_id=envelope["span"],
+        trace_id=envelope["trace"] if version == 1 else "",
+        span_id=envelope["span"] if version == 1 else "",
         opaque=False,
     )
 
@@ -452,10 +486,13 @@ def decode(event: Event) -> Decoded:
     """Read an event: a memory of version 1 or 2, or another writer's event as opaque content.
 
     A version 1 memory has everything in its record, and fields on its event are ignored. For any other
-    event kind, actor, attributes and links are the event's own, with None for an empty kind or actor."""
+    event kind, actor, attributes and links are the event's own, with None for an empty kind or actor. A
+    version 2 memory's trace and span are read from these attributes."""
     decoded = _decode_record(event.record)
     if decoded.version == 1:
         return decoded
     fields = event.fields
+    if decoded.version == _VERSION and not decoded.opaque:
+        decoded = replace(decoded, **{name: fields.attributes.get(name, "") for name in _TRACE_ATTRIBUTES})
     return replace(decoded, kind=fields.kind or None, actor=fields.actor or None, attributes=dict(fields.attributes),
                    links=[_link_dict(link) for link in fields.links])

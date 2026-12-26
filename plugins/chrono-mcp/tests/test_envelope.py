@@ -10,6 +10,7 @@ import pytest
 from chronomcp import envelope
 from chronomcp.backend import Event, EventKey, Fields, Link
 from chronomcp.envelope import (
+    AttributeMismatch,
     Decoded,
     EnvelopeError,
     Memory,
@@ -85,7 +86,7 @@ def test_round_trip(memory, content, encoding, data):
         content_type=memory.content_type,
         encoding=encoding,
         data=data,
-        attributes={"status": "new", "details": '{"level":2}'},
+        attributes={"status": "new", "details": '{"level":2}', "trace_id": "trace", "span_id": "span"},
         links=[{"type": "refers_to", "event_id": {
             "chronicle": "chronolog", "story": "1", "time": "2", "client_id": "3", "index": "4"}}],
         trace_id=memory.trace_id,
@@ -95,18 +96,18 @@ def test_round_trip(memory, content, encoding, data):
 
 
 def test_the_stored_form(memory):
-    """The envelope keeps the content and the trace. The other values are event fields."""
+    """The envelope keeps the content. The other values are event fields, trace and span as attributes."""
     record, fields = encode(memory)
-    assert record == ('{"body":"café\\nnotes","chronolog_mcp":2,"ct":"text/plain","enc":"utf8","op":"turn-1",'
-                      '"span":"span","trace":"trace"}')
+    assert record == '{"body":"café\\nnotes","chronolog_mcp":2,"ct":"text/plain","enc":"utf8","op":"turn-1"}'
     assert fields == Fields(
-        "observation", 'agent-context/v1:["team/planner","self"]', {"status": "new", "details": '{"level":2}'},
+        "observation", 'agent-context/v1:["team/planner","self"]',
+        {"status": "new", "details": '{"level":2}', "trace_id": "trace", "span_id": "span"},
         (Link("refers_to", EventKey("chronolog", "1", 2, 3, 4)),))
 
 
 def test_attributes_are_stored_as_text(memory):
     values = {"exit_code": 137, "ok": True, "none": None, "list": [1, 2], "object": {"b": 1, "a": "ß"}, "text": "137"}
-    fields = encode(replace(memory, attributes=values))[1]
+    fields = encode(replace(memory, attributes=values, trace_id="", span_id=""))[1]
     assert fields.attributes == {
         "exit_code": "137", "ok": "true", "none": "null", "list": "[1,2]", "object": '{"a":"ß","b":1}', "text": "137",
     }
@@ -238,6 +239,9 @@ REFUSED = {
     "content type": ({"content_type": "\ud800"}, "content_type must be valid UTF-8"),
     "trace": ({"trace_id": "\ud800"}, "trace_id must be valid UTF-8"),
     "span": ({"span_id": "\ud800"}, "span_id must be valid UTF-8"),
+    "trace and span count": ({"attributes": {str(i): "" for i in range(63)}, "trace_id": "t", "span_id": "s"},
+                             "at most 64 attributes are allowed, trace_id and span_id included"),
+    "trace total": ({"trace_id": "t" * 65536}, "over the limit of 65536; the largest is trace_id"),
 }
 
 
@@ -261,7 +265,7 @@ def test_a_value_over_a_limit_is_refused_by_name(memory, changes, message, seria
     {"links": [_link(time=str((1 << 64) - 1), client_id="0", index=str((1 << 32) - 1))]},
 ])
 def test_a_value_at_a_limit_is_stored_and_read(memory, changes):
-    memory = replace(memory, **changes)
+    memory = replace(memory, **{"trace_id": "", "span_id": "", **changes})
     decoded = _read(memory)
     assert decoded.kind == memory.kind and decoded.actor == memory.actor
     assert decoded.attributes == {key: attribute_text(value) for key, value in memory.attributes.items()}
@@ -272,7 +276,8 @@ def test_a_value_at_a_limit_is_stored_and_read(memory, changes):
 def test_the_fields_block_is_counted_whole(memory):
     """65536 bytes: 7, the kind and actor, 6 per attribute with its key and value, 25 per link with its texts."""
     size = 7 + 1 + 1 + (6 + 1) + (25 + 1 + 1 + 1)
-    memory = replace(memory, kind="k", actor="a", chronicle="c", links=[_link(type="t", story="s")])
+    memory = replace(memory, kind="k", actor="a", chronicle="c", links=[_link(type="t", story="s")],
+                     trace_id="", span_id="")
     room = 65536 - size
     assert len(encode(replace(memory, attributes={"v": "x" * room}))[1].attributes["v"]) == room
     with pytest.raises(EnvelopeError, match="take 65537 bytes, over the limit of 65536"):
@@ -281,7 +286,7 @@ def test_the_fields_block_is_counted_whole(memory):
 
 def test_long_keys_with_the_same_beginning_are_counted_each(memory):
     size = 7 + 1 + 1 + 2 * (6 + 65)
-    memory = replace(memory, kind="k", actor="a", links=[])
+    memory = replace(memory, kind="k", actor="a", links=[], trace_id="", span_id="")
     values = ["x" * 30000, "x" * (65536 - size - 30000)]
     assert list(encode(replace(memory, attributes=dict(zip(_LONG_KEYS, values))))[1].attributes) == _LONG_KEYS
     with pytest.raises(EnvelopeError, match="take 65537 bytes, over the limit of 65536"):
@@ -473,6 +478,7 @@ def test_digest_is_over_the_stored_form_without_op(memory):
     record, fields = encode(memory)
     stored = json.loads(record)
     del stored["op"]
+    assert fields.attributes["trace_id"] == "trace"
     stored.update(kind=fields.kind, actor=fields.actor, attrs=fields.attributes, links=fields.links)
     canonical = json.dumps(stored, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     expected = hashlib.sha256(canonical).hexdigest()
@@ -499,6 +505,53 @@ def test_digest_covers_every_stored_value(memory, changes):
     assert digest(replace(memory, **changes)) != digest(memory)
 
 
+def test_digest_is_equal_for_a_trace_given_as_argument_attribute_or_both(memory):
+    as_attributes = {**memory.attributes, "trace_id": "trace", "span_id": "span"}
+    both = replace(memory, attributes=as_attributes)
+    alone = replace(both, trace_id="", span_id="")
+    assert encode(both) == encode(alone) == encode(memory)
+    assert digest(both) == digest(alone) == digest(memory)
+    # The arguments stay as given: digest_v1 covers them.
+    assert memory.attributes == {"status": "new", "details": {"level": 2}}
+
+
+@pytest.mark.parametrize("name", ["trace_id", "span_id"])
+@pytest.mark.parametrize("value", ["other", "", 137])
+def test_a_trace_argument_that_differs_from_its_attribute_is_refused(memory, name, value):
+    memory = replace(memory, attributes={name: value})
+    for serialize in (encode, digest):
+        with pytest.raises(AttributeMismatch, match=rf"{name} and attributes\['{name}'\] differ"):
+            serialize(memory)
+
+
+@pytest.mark.parametrize("name", ["trace_id", "span_id"])
+def test_a_trace_attribute_with_invalid_utf8_is_reported(memory, name):
+    memory = replace(memory, attributes={name: "\ud800"}, **{name: "t"})
+    for serialize in (encode, digest):
+        with pytest.raises(EnvelopeError, match=rf"^attributes value for '{name}' must be valid UTF-8$"):
+            serialize(memory)
+
+
+# Every other limit, but those of the trace itself and those that leave no attributes to compare.
+BROKEN_BESIDE = {
+    name: changes for name, (changes, _message) in REFUSED.items()
+    if isinstance(changes.get("attributes", {}), dict) and not {"trace_id", "span_id"} & set(changes)
+}
+
+
+@pytest.mark.parametrize("name", ["trace_id", "span_id"])
+@pytest.mark.parametrize("changes", BROKEN_BESIDE.values(), ids=BROKEN_BESIDE)
+def test_a_mismatch_is_named_when_another_limit_is_broken_too(memory, changes, name):
+    attributes = {**changes.get("attributes", {}), name: "other"}
+    with pytest.raises(AttributeMismatch, match=rf"{name} and attributes\['{name}'\] differ"):
+        encode(replace(memory, **{**changes, "attributes": attributes}))
+
+
+def test_a_trace_attribute_that_is_not_text_is_compared_as_stored(memory):
+    fields = encode(replace(memory, attributes={"trace_id": 137}, trace_id="137", span_id=""))[1]
+    assert fields.attributes == {"trace_id": "137"}
+
+
 def test_digest_covers_the_order_of_links(memory):
     links = [_link(type="a"), _link(type="b")]
     assert digest(replace(memory, links=links)) != digest(replace(memory, links=links[::-1]))
@@ -517,7 +570,7 @@ def test_digest_distinguishes_text_from_base64(memory):
 
 
 PLAIN_FIELDS = Fields("failure", "slurm", {"error": "out_of_memory"}, (Link("replaces", EventKey("c", "s", 1, 2, 3)),))
-V2_RECORD = {"chronolog_mcp": 2, "op": "o", "ct": "t", "enc": "utf8", "body": "b", "trace": "", "span": ""}
+V2_RECORD = {"chronolog_mcp": 2, "op": "o", "ct": "t", "enc": "utf8", "body": "b"}
 
 
 @pytest.mark.parametrize("fields", [None, PLAIN_FIELDS], ids=["no fields", "fields"])
@@ -558,6 +611,7 @@ def test_a_foreign_record_that_is_not_utf8(fields):
 
 def test_a_version_2_event_without_fields(memory):
     decoded = decode(_event(encode(memory)[0]))
+    assert (decoded.trace_id, decoded.span_id) == ("", "")
     assert (decoded.version, decoded.op, decoded.opaque) == (2, "turn-1", False)
     assert (decoded.kind, decoded.actor, decoded.attributes, decoded.links) == (None, None, {}, [])
 
@@ -676,8 +730,6 @@ def test_malformed_v1_is_opaque(changes):
     {"enc": "ascii"},
     {"op": None},
     {"ct": 5},
-    {"trace": None},
-    {"span": "\ud800"},
     {"chronolog_mcp": 2.0},
 ])
 def test_malformed_v2_is_a_foreign_event(changes):
