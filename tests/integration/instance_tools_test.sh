@@ -169,7 +169,8 @@ holds_lock() { # $1 = work directory, $2 = pid
 is_lifecycle_helper() { # $1 = work directory, $2 = pid
     local work="$1" pid="$2" arg="" seen_script=0 seen_workdir=0 resolved
     [ -r "/proc/$pid/cmdline" ] || return 1
-    while IFS= read -r -d '' arg || [ -n "$arg" ]; do
+    # Empty arg before each read so a failed read cannot reuse the previous argument.
+    while arg=""; IFS= read -r -d '' arg || [ -n "$arg" ]; do
         if [ "$seen_workdir" -eq 1 ]; then
             if [ "$arg" = "$work" ]; then
                 seen_workdir=2

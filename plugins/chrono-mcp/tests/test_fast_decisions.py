@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import shutil
+import shlex
 import signal
 import subprocess
 import threading
@@ -1253,3 +1254,66 @@ cleanup
             done.kill()
             done.wait(timeout=5)
     assert subprocess.run(["flock", "-n", str(daemon_lock), "true"], timeout=2).returncode == 0
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_lifecycle_helper_stops_when_cmdline_read_fails_after_an_argument(tmp_path):
+    functions = _bash_functions().replace('"/proc/$pid/cmdline"', '"$3"')
+
+    def invoke(cmdline, *, fail_after=None):
+        source = tmp_path / "cmdline"
+        source.write_bytes(cmdline)
+        read_stub = ""
+        if fail_after is not None:
+            read_stub = f"""
+read_count=0
+read() {{
+    read_count=$((read_count + 1))
+    if [ "$read_count" -gt {fail_after} ]; then return 1; fi
+    builtin read "$@"
+}}
+"""
+        command = (
+            "set -u\n"
+            + functions
+            + "\n"
+            + read_stub
+            + f"\nis_lifecycle_helper {shlex.quote(str(tmp_path))} 999 {shlex.quote(str(source))}\n"
+        )
+        process = subprocess.Popen(
+            ["bash", "-c", command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=2)
+        if timed_out:
+            stdout, stderr = process.communicate(timeout=2)
+        return process.returncode, stdout, stderr, timed_out
+
+    # The first argument is read; the next read fails without changing arg.
+    code, _out, err, timed_out = invoke(b"deployment_lifecycle.py\0", fail_after=1)
+    assert not timed_out, f"read loop did not stop after failure: {err}"
+    assert code == 1
+
+    code, _out, err, timed_out = invoke(b"deployment_lifecycle.py\0--work-dir\0" + str(tmp_path).encode())
+    assert not timed_out, err
+    assert code == 0  # An unterminated final argument is still read.
+
+    code, _out, err, timed_out = invoke(
+        b"deployment_lifecycle.py\0\0--work-dir\0" + str(tmp_path).encode() + b"\0"
+    )
+    assert not timed_out, err
+    assert code == 0  # An empty argument does not stop the scan.
