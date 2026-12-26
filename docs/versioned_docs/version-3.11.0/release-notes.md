@@ -39,6 +39,11 @@ An empty tail page can advance. Always resume from the returned position. See [C
 A replay or tail that needs the archive no longer waits up to a second for its read to start (median
 0.2 ms from queueing to the start of the read on an idle player, Debug build).
 
+## MCP writes
+
+`context_remember` now refuses a call with unknown arguments: the verdict is `invalid_argument` and nothing is
+stored. 3.10.0 stored the record without them. Put extra facts in `attributes`.
+
 ## Upgrade
 
 3.11.0 uses client protocol 9 for event fields and for filters in replay and tail requests. The visor
