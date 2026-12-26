@@ -2,6 +2,7 @@
 // unit tests can run py_chronolog_client against a real fake keeper without
 // sharing C++ struct layouts across languages.
 #include "ClientNativePeer.h"
+#include "EventFields.h"
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -128,6 +129,55 @@ int main(int argc, char** argv)
             }
             peer.state().replayEventCount = count;
             std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "capture_predicates")
+        {
+            peer.state().captureReadPredicates = true;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "replay_links")
+        {
+            unsigned enabled = 0;
+            if(!(in >> enabled) || enabled > 1)
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            using namespace chronolog;
+            auto store = [&](unsigned index, std::vector<EventLink> links)
+            {
+                EventFields fields;
+                fields.links = std::move(links);
+                auto const encoded = encodeEventFields(fields);
+                auto& slot = peer.state().replayFields[index];
+                std::memcpy(slot.bytes, encoded.data(), encoded.size());
+                slot.size = encoded.size();
+            };
+            EventId const first{"chron", "old", 10, 3, 1}, second{"other", "old", 20, 4, 2};
+            if(enabled)
+            {
+                store(0, {{"replaces", second}, {"references", first}, {"replaces", first}});
+                store(1, {{"replaces", first}});
+            }
+            else
+            {
+                store(0, {});
+                store(1, {});
+            }
+            peer.state().replayEventCount = enabled ? 2 : 0;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "replay_predicate" || cmd == "tail_predicate")
+        {
+            auto const& state = peer.state();
+            bool const replay = cmd == "replay_predicate";
+            auto const bytes = (replay ? state.replayPredicate : state.tailPredicate).snapshot();
+            std::cout << (replay ? state.replayCalls.load() : state.tailCalls.load()) << " ";
+            if(bytes.empty())
+                std::cout << "-";
+            static constexpr char hex[] = "0123456789abcdef";
+            for(unsigned char byte: bytes) std::cout << hex[byte >> 4] << hex[byte & 15];
+            std::cout << std::endl;
         }
         else if(cmd == "holding_back_clear")
         {
