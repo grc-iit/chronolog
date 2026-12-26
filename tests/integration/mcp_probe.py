@@ -34,7 +34,9 @@ def say(message):
     try:
         print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
     except (OSError, ValueError):
-        # Discard a failed output buffer so interpreter shutdown cannot retry it.
+        # A lost progress stream does not fail the checks. The shell runners
+        # can exit successfully if their checks pass. Discard the failed buffer
+        # so interpreter shutdown cannot retry it.
         with contextlib.suppress(OSError, ValueError):
             sys.stdout.close()
 
