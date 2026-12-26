@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ import traceback
 CHRONICLE = "McpTools"
 DAEMONS = ("visor", "grapher", "player", "keeper")
 INTERRUPTS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# Not every Python names the Linux lease commands.
+F_SETLEASE = getattr(fcntl, "F_SETLEASE", 1024)
+F_GETLEASE = getattr(fcntl, "F_GETLEASE", 1025)
 NS = 1_000_000_000
 MARGIN = 5
 POLL = 0.2
@@ -643,30 +647,108 @@ def archive_present(stack, story):
             and any(story in path.read_text(errors="replace") for path in (output / "%manifest").glob("*.log")))
 
 
+def now_ms():
+    """Local time in the form of the daemons' log timestamps."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+@contextlib.contextmanager
+def held_opens(paths):
+    """Block every other process's open() of these files until release() or exit.
+
+    Uses a Linux write lease, so the files must be this user's, on a file
+    system with leases, and fs.leases-enable must be 1; a refused lease fails
+    the check. The kernel lets a waiting opener in by itself after
+    fs.lease-break-time seconds, and F_GETLEASE does not show that, so
+    held_for() and release() require that the leases were held for less than
+    half of it. They are dropped if this process dies.
+    """
+    limit = int(Path("/proc/sys/fs/lease-break-time").read_text()) / 2
+    # The kernel announces a waiting opener with SIGIO, whose default kills.
+    previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    held = []
+    taken = None
+
+    def waiting():
+        return any(fcntl.fcntl(fd, F_GETLEASE) != fcntl.F_WRLCK for fd in held)
+
+    def drop():
+        if not held:
+            return
+        while held:
+            os.close(held.pop())
+        if taken is not None:
+            say(f"released the file leases at {now_ms()}")
+
+    def held_for():
+        elapsed = time.monotonic() - taken
+        require(elapsed < limit, f"file leases held for {elapsed:.1f}s, too close to fs.lease-break-time")
+        return elapsed
+
+    def release():
+        held_for()
+        drop()
+
+    try:
+        for path in paths:
+            try:
+                held.append(os.open(path, os.O_RDONLY))
+                fcntl.fcntl(held[-1], F_SETLEASE, fcntl.F_WRLCK)
+            except OSError as error:
+                raise AssertionError(
+                    f"no write lease on {path}: {error}. The #768 check holds the player's archive read with one: "
+                    "it needs fs.leases-enable=1, a file system with leases, files owned by this user and no other "
+                    "process holding them open") from error
+        taken = time.monotonic()
+        say(f"took write leases on {len(held)} archive file(s) at {now_ms()}")
+        yield waiting, held_for, release
+    finally:
+        drop()
+        signal.signal(signal.SIGIO, previous)
+
+
 def kill_archive_reader(stack, story, label, marker, before_kill=lambda: None):
+    """Kill a follower while the player still owes it its archive read and reply.
+
+    The player's archive reader starts a read as soon as it is queued, so the
+    read is held in open(): the story's files are leased from before the query
+    until after the kill.
+    """
     player_log = stack.work / "monitor/chrono-player-1.log"
     pattern = re.compile(rf"\[PlaybackService\] tail query_id (\d+) story_id \d+ after 0 max_events {marker} "
                          rf"keepers 2 .* archive \[(\d+), (\d+)\) needed 1$")
+    files = sorted((stack.work / "output" / CHRONICLE / story).glob("*.vlen.h5"))
+    require(files, f"no archive files for {story}")
     with stack.server(label) as victim, player_log.open() as log:
         handle = opened(victim, story, access="read_only")["session_handle"]
-        log.seek(0, os.SEEK_END)
-        request = victim.begin("context_follow", **follow_args(handle, "beginning", max_events=marker, seconds=5))
+        with held_opens(files) as (reader_waiting, held_for, release):
+            log.seek(0, os.SEEK_END)
+            request = victim.begin("context_follow",
+                                   **follow_args(handle, "beginning", max_events=marker, seconds=5))
 
-        def planned(_):
-            for line in log:
-                match = pattern.search(line)
-                if match:
-                    say(f"{label} request {request}: {line.strip()}")
-                    return match.groups()
-            return None
+            def planned(_):
+                for line in log:
+                    match = pattern.search(line)
+                    if match:
+                        say(f"{label} request {request}: {line.strip()}")
+                        return match.groups()
+                return None
 
-        query, start, end = wait_for(f"{label}'s player query with an archive part (#768)",
-                                     stack.attempt, planned, 0.005)
-        pending = before_kill()
-        require(not select.select([victim.proc.stdout], [], [], 0)[0],
-                f"{label} follow request {request} already replied before SIGKILL")
-        require(victim.signal_exit(signal.SIGKILL) == -signal.SIGKILL, f"{label} did not die by SIGKILL")
-        killed_at = time.monotonic()
+            query, start, end = wait_for(f"{label}'s player query with an archive part (#768)",
+                                         stack.attempt, planned, 0.005)
+            wait_for(f"the player's archive reader to wait in open() for {label}'s read", stack.attempt,
+                     lambda _: reader_waiting(), 0.005)
+            say(f"the player ran into a lease for {label}'s read by {now_ms()}")
+            pending = before_kill()
+            require(not select.select([victim.proc.stdout], [], [], 0)[0],
+                    f"{label} follow request {request} already replied before SIGKILL")
+            require(victim.signal_exit(signal.SIGKILL) == -signal.SIGKILL, f"{label} did not die by SIGKILL")
+            killed_at, killed = time.monotonic(), now_ms()
+            # Within the break time, the open() that ran into a lease has not been let in.
+            elapsed = held_for()
+            say(f"{label} died at {killed}, {elapsed:.2f}s after the leases were taken, before the kernel "
+                f"lets a blocked open() in; releasing the files")
+            release()
 
         # The archive agent can open files whose events fall outside the
         # archive part of this query. That still exercises the archive read
@@ -693,6 +775,8 @@ def kill_archive_reader(stack, story, label, marker, before_kill=lambda: None):
 
         line = wait_for(f"player to read the archive for dead reader {label}", stack.attempt, read_archive, 0.02)
         say(line.strip())
+        # The player replies once the read is done, so the reply follows too.
+        require(line[1:24] >= killed, f"the archive read for {label} ended before its death at {killed}: {line}")
         return killed_at, pending
 
 
@@ -762,13 +846,29 @@ def dead_readers(stack, stamps):
             def next_page(server, handle, position, limit=50):
                 return finish_page(server, handle, start_page(server, handle, position, limit))
 
+            def start_behind_victim():
+                # A replay from the beginning always has an archive part; a
+                # follow from a later token may be answered from hot events.
+                queued = re.compile(r"\[PlaybackService\] tail query_id \d+ story_id \d+ after 0 max_events 1 "
+                                    r"keepers 2 .* needed 1$")
+                with (stack.work / "monitor/chrono-player-1.log").open() as log:
+                    log.seek(0, os.SEEK_END)
+                    pending = start_page(survivor, handle, "beginning", 1)
+                    line = wait_for("the survivor's query to queue behind the victim's (#768)", stack.attempt,
+                                    lambda _: next((line for line in log if queued.search(line.rstrip())), None),
+                                    0.005)
+                    say(line.strip())
+                return pending
+
             first = next_page(survivor, handle, "beginning", 1)
             require(contents(first["events"]) == expected[:1], f"survivor's first page: {first}")
             _, pending = kill_archive_reader(
                 stack, story, "archive-victim-1", 27,
-                before_kill=lambda: start_page(survivor, handle, first["next_follow_token"], 1),
+                before_kill=start_behind_victim,
             )
-            second = finish_page(survivor, handle, pending)
+            behind = finish_page(survivor, handle, pending)
+            require(ids(behind["events"]) == ids(first["events"]), f"survivor's page behind the victim: {behind}")
+            second = next_page(survivor, handle, first["next_follow_token"], 1)
             third = next_page(survivor, handle, second["next_follow_token"])
             delivered = first["events"] + second["events"] + third["events"]
             require(contents(delivered) == expected and len(set(ids(delivered))) == len(expected)

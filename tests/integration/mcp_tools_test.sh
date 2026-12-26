@@ -5,6 +5,9 @@
 # Usage: WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
 #        tests/integration/mcp_tools_test.sh
 # Set RUN_ROOT to keep the per-run directories somewhere other than TMPDIR.
+# The #768 check holds the player's archive read with a Linux file lease. It
+# needs fs.leases-enable=1 and a run directory on a file system with leases;
+# without them that check fails.
 # Set DAEMONS_LOCK= if the caller already holds the daemon lock. Lock timeout exits 75.
 set -euo pipefail
 
