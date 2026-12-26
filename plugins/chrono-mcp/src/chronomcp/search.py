@@ -13,6 +13,8 @@ A claim can limit coverage of the newest seconds. Any other holding
 reason or refusal leaves the story out of coverage and makes all its
 rows tentative. In covered stories a row is final below its reply's
 frontier. A story with no applicable predicate is covered without a read.
+A requested story that is not in the chronicle is not covered, whether or
+not it has a predicate, so that a wrong name is noticed.
 Each chosen story is considered once.
 
 Coverage extends from the start of the searched range to its first gap
@@ -265,8 +267,7 @@ class _Search:
                       deadline: float, upper: int) -> SearchAnswer:
         lower = query.since if query.since is not None else 0
         predicates = {story: query.predicate_for(story) for story in chosen}
-        failures = {story: {"not_found"} for story, predicate in predicates.items()
-                    if predicate is not None and story not in catalog}
+        failures = {story: {"not_found"} for story in chosen if story not in catalog}
         active = [story for story, predicate in predicates.items() if predicate is not None and story not in failures]
         gaps: dict[str, list[tuple[int, int]]] = {}
         rows: list[SearchResult] = []

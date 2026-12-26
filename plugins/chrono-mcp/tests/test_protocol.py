@@ -14,7 +14,8 @@ from datetime import timedelta
 
 import pytest
 
-from chronomcp.backend import CL_ERR_DURABILITY_UNKNOWN
+from chronomcp.backend import CL_ERR_DURABILITY_UNKNOWN, Event
+from tests import data_3_10_0 as old
 from tests.fake_backend import FakeBackend, FakeCluster
 
 pytestmark = pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
@@ -33,6 +34,7 @@ _REQUIRED = {
     "context_checkpoint": set(),
     "context_remember": {"session_handle", "operation_id", "content"},
     "context_reconcile": {"session_handle"},
+    "context_search": set(),
     "instance_list": set(),
     "instance_control": {"action"},
 }
@@ -54,6 +56,10 @@ _PROPERTIES = {
         "durability", "trace_id", "span_id", "resend_after_absent",
     },
     "context_reconcile": {"session_handle", "operation_ids", "max_read_calls"},
+    "context_search": {
+        "chronicle", "stories", "kinds", "actors", "attributes", "link_to", "event_ids", "since", "until",
+        "max_results", "max_json_bytes", "view",
+    },
     "instance_list": {"probe"},
     "instance_control": {
         "action", "name", "create", "keepers", "groups", "wal", "live_tail", "keeper", "force",
@@ -198,7 +204,7 @@ def _open_session(tmp_path, **kwargs):
     return _Session(tmp_path, **kwargs)
 
 
-def test_list_tools_returns_the_twelve_schemas(tmp_path):
+def test_list_tools_returns_the_thirteen_schemas(tmp_path):
     async def scenario():
         async with _open_session(tmp_path, portal_up=False) as session:
             listed = await session.client.list_tools()
@@ -224,7 +230,15 @@ def test_list_tools_returns_the_twelve_schemas(tmp_path):
     assert "string" in _types(tools["instance_control"].inputSchema["properties"]["action"])
     assert "integer" in _types(tools["context_recall"].inputSchema["properties"]["max_events"])
     assert "number" in _types(tools["context_follow"].inputSchema["properties"]["timeout_s"])
-    for name, field in (("context_recall", "since"), ("context_recall", "until"), ("context_latest", "until")):
+    assert len(tools["context_search"].description.split()) <= 120, tools["context_search"].description
+    assert tools["context_search"].inputSchema["properties"]["max_results"]["default"] == 20
+    words = " ".join(tools["context_search"].description.split())
+    for said in ("no matching record in the requested range is missing", "A nonempty replaced_by",
+                 "only records at or after <time> may be missing",
+                 "replacements_checked_through null: checking for replacements failed"):
+        assert said in words, said
+    for name, field in (("context_recall", "since"), ("context_recall", "until"), ("context_latest", "until"),
+                        ("context_search", "since"), ("context_search", "until")):
         types = _types(tools[name].inputSchema["properties"][field])
         assert "string" in types, (name, field, types)
         assert "integer" not in types, (name, field, types)
@@ -237,18 +251,18 @@ def test_list_tools_returns_the_twelve_schemas(tmp_path):
     forms = "pass as a string: a decimal string of int64 nanoseconds, or RFC 3339"
     # recall and latest accept the string "now" only on until (reads._recall_start, _latest_upper).
     until_forms = forms + ', or "now"'
-    for name in ("context_recall", "context_latest"):
+    for name in ("context_recall", "context_latest", "context_search"):
         tool = tools[name]
         assert until_forms in tool.description, tool.description
         until_prop = tool.inputSchema["properties"]["until"]
         assert until_prop.get("description") == until_forms, (name, until_prop)
         since_prop = tool.inputSchema["properties"].get("since")
-        if name == "context_recall":
+        if name != "context_latest":
             assert since_prop.get("description") == forms, since_prop
         else:
             assert since_prop is None
     digest = hashlib.sha256(json.dumps(blob, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert digest == "612e34364dda8316a614eb182505a12d12acf572d612f5321ebfb4bbc41d843d", digest
+    assert digest == "2fbe24c5ae6b2a1b6f4f3a04e27f28e8d4fe10f4a6397986b789d14fda31d9ee", digest
 
 
 def test_argument_checks_return_structured_errors(tmp_path):
@@ -808,3 +822,111 @@ def test_unbound_context_tool_reaches_instance_tools(tmp_path):
             assert again["verdict"] == "invalid_argument", again
 
     _run(scenario())
+
+
+def test_search_through_the_protocol(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+            session.app._wall_ns = session.cluster.clock.now_ns
+            opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
+            _body(await session.call("context_remember", {
+                "session_handle": opened["session_handle"], "operation_id": "op", "content": "oom",
+                "kind": "failure", "attributes": {"exit_code": 137},
+            }))
+            session.cluster.clock.advance(1)
+            found = _body(await session.call("context_search", {
+                "attributes": {"exit_code": 137}, "since": 0, "max_results": 5}))
+            refused = _body(await session.call("context_search", {"kinds": "failure"}))
+            return found, refused
+
+    found, refused = _run(scenario())
+    assert [event["content"]["data"] for event in found["events"]] == ["oom"]
+    assert refused["verdict"] == "invalid_argument" and "kinds" in refused["message"]
+    # Refused by the schema, before the tool ran: still not a complete search.
+    assert refused["answer_complete"] is False
+
+
+def test_search_refuses_an_argument_it_does_not_have(tmp_path):
+    misspelled = {"story": "notes", "attribute": {"exit_code": 137}, "limit": 1}
+
+    async def scenario():
+        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+            listed = await session.client.list_tools()
+            schema = next(tool for tool in listed.tools if tool.name == "context_search").inputSchema
+            refused = {
+                name: _body(await session.call("context_search", {"kinds": ["failure"], name: value}))
+                for name, value in misspelled.items()
+            }
+            long_name = _body(await session.call("context_search", {"x" * 1400: 1, "max_json_bytes": 1024}))
+            many = _body(await session.call(
+                "context_search", {**{f"unknown{i:03}": i for i in range(200)}, "max_json_bytes": 1024}))
+            return schema, refused, long_name, many
+
+    schema, refused, long_name, many = _run(scenario())
+    assert schema["additionalProperties"] is False
+    for name, body in refused.items():
+        assert (body["verdict"], body["answer_complete"]) == ("invalid_argument", False), body
+        assert repr(name) in body["message"]
+        for known in _PROPERTIES["context_search"]:
+            assert known in body["message"]
+    assert long_name["json_bytes"] <= 1024 and "json_overrun" not in long_name
+    assert "x" * 64 in long_name["message"]
+    assert many["json_overrun"] == "metadata exceeds max_json_bytes"
+
+
+def test_search_accepts_every_argument_it_publishes(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+            session.app._wall_ns = session.cluster.clock.now_ns
+            event = {"story": "notes", "time": "1", "client_id": "1", "index": "0"}
+            arguments = {
+                "chronicle": "chronolog", "stories": ["notes"], "kinds": ["failure"], "actors": ["a"],
+                "attributes": {"k": "v"}, "link_to": [{"type": "replaces"}], "event_ids": [event], "since": "0",
+                "until": "now", "max_results": 1, "max_json_bytes": 4096, "view": "full",
+            }
+            assert set(arguments) == _PROPERTIES["context_search"]
+            return _body(await session.call("context_search", arguments))
+
+    assert _run(scenario())["verdict"] not in ("invalid_argument", "unbound")
+
+
+def test_search_finds_a_3_10_0_record_by_its_id_only_as_described(tmp_path):
+    async def scenario():
+        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+            cluster = session.cluster
+            session.app._wall_ns = cluster.clock.now_ns
+            _body(await session.call("context_open", {"name": "notes", "create": True}))
+            time, index, record = old.RECORDS[3]
+            cluster._store(cluster._chronicles["chronolog"]["notes"],
+                           Event(time, old.CLIENT_ID, index, record.encode()), "keeper-1")
+            cluster.clock.set_ns(old.CLOCK_NS + 60_000_000_000)
+            event = {"story": "notes", "time": str(time), "client_id": str(old.CLIENT_ID), "index": str(index)}
+            by_id = _body(await session.call("context_search", {"event_ids": [event]}))
+            by_kind = _body(await session.call("context_search", {"kinds": ["failure"]}))
+            listed = await session.client.list_tools()
+            tool = next(tool for tool in listed.tools if tool.name == "context_search")
+            return by_id, by_kind, tool.description
+
+    by_id, by_kind, description = _run(scenario())
+    assert [event["kind"] for event in by_id["events"]] == ["failure"]
+    assert by_kind["events"] == []
+    assert "3.10.0 records match only event_ids" in description
+    assert "Records written by 3.10.0 are not found" not in description
+
+
+def test_search_refusal_before_binding_reads_the_byte_limit_as_a_call_does(tmp_path):
+    name = "x" * 1400
+
+    async def scenario():
+        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+            async def refused(limit):
+                return _body(await session.call("context_search", {name: 1, "max_json_bytes": limit}))
+
+            whole_float = await refused(1024.0)
+            others = [await refused(limit) for limit in (True, "1024", 1024.5, 512.0, 1e300)]
+            return whole_float, others
+
+    whole_float, others = _run(scenario())
+    assert whole_float["json_bytes"] <= 1024 and "json_overrun" not in whole_float
+    for body in others:
+        assert name in body["message"] and "json_overrun" not in body, body

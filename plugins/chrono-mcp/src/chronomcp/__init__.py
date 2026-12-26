@@ -5,7 +5,7 @@ import the MCP SDK: ``chronomcp.server`` does that when the process starts. The 
 without a running ChronoLog stack. Its tools are ``context_open``, ``context_close``,
 ``context_list``, ``context_status``, ``context_recall``, ``context_latest``,
 ``context_follow``, ``context_checkpoint``, ``context_remember``, ``context_reconcile``,
-``instance_list``, and ``instance_control``.
+``context_search``, ``instance_list``, and ``instance_control``.
 
 Version: 3.10.0
 Author: IoWarp Team - Gnosis Research Center

@@ -94,7 +94,8 @@ def _stories(value: Any) -> tuple[str, ...] | None:
     return tuple(dict.fromkeys(value))
 
 
-def _attribute_key_repr(key: str) -> str:
+def short_repr(key: str) -> str:
+    """A name as a message shows it when it may be long: at most 64 characters of it."""
     if len(key) <= 64:
         return repr(key)
     return f"{key[:64]!r}..."
@@ -112,11 +113,11 @@ def _attributes(value: Any) -> tuple[tuple[str, str], ...] | None:
             text = attribute_text(item)
         except EnvelopeError as error:
             detail = str(error).removeprefix("attribute value must be valid JSON: ")
-            raise ValueError(f"attributes value for {_attribute_key_repr(key)} is invalid: {detail}") from error
+            raise ValueError(f"attributes value for {short_repr(key)} is invalid: {detail}") from error
         try:
             _text_size(text, "attributes value")
         except ValueError as error:
-            raise ValueError(f"attributes value for {_attribute_key_repr(key)} must be valid UTF-8") from error
+            raise ValueError(f"attributes value for {short_repr(key)} must be valid UTF-8") from error
         attributes.append((key, text))
     return tuple(attributes)
 
