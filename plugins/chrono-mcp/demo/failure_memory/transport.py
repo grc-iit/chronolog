@@ -21,13 +21,13 @@ async def _reap(launch):
     await process.communicate()
 
 
-async def command(argv, timeout, *, payload=None, capture=False):
+async def command(argv, timeout, *, payload=None, capture=False, cwd=None, env=None, stdout=None):
     """Wait for the command, or reap it and its process group on timeout."""
     pipe = asyncio.subprocess.PIPE
     launch = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv, start_new_session=True,
         stdin=pipe if payload is not None else asyncio.subprocess.DEVNULL,
-        stdout=pipe if capture else None, stderr=pipe if capture else None,
+        stdout=pipe if capture and stdout is None else stdout, stderr=pipe if capture else None, cwd=cwd, env=env,
     ))
     try:
         # Keep the process handle if cancellation arrives during launch.

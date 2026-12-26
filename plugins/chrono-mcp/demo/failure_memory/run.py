@@ -136,6 +136,7 @@ class Agent:
     last_job_completed_turn: int | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_input_tokens: int | None = None
     end_reason: str = ""
     error: str | None = None
 
@@ -179,6 +180,7 @@ class Agent:
             "turns": self.turns, "cut_replies": self.cut_replies,
             "last_job_completed_turn": self.last_job_completed_turn,
             "input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
+            **({"cached_input_tokens": self.cached_input_tokens} if self.cached_input_tokens is not None else {}),
             "tool_result_bytes": sum(len(call.get("result", "").encode("utf-8", errors="replace"))
                                      for call in self.calls),
             "wrong_tool_calls": sum(call.get("wrong", False) for call in self.calls),
@@ -349,10 +351,12 @@ async def _dispatch(name, arguments, schema, agent, client, args, log):
     return text, body, body.get("verdict") == "invalid_argument" or reply.isError
 
 
-async def _tool_call(detail, argument_error, agent, client, schemas, args, log):
+async def _tool_call(detail, argument_error, agent, client, schemas, args, log, *, started=None):
     # Add timing before dispatch. A timed-out call has no result and may still have reached the server.
     detail["started_at_ns"] = time.time_ns()
     agent.calls.append(detail)
+    if started is not None:
+        started()
     name = detail["name"]
     try:
         if name not in schemas:
@@ -481,7 +485,14 @@ async def _run(args, session_factory, stop):
         return _stdio(args, identity, stop)
 
     factory = session_factory or stdio_factory
-    agents = [await _run_agent(agent("A"), factory, args, log, stop)]
+    async def run_one(label):
+        if args.cli_program:
+            from .agent_cli import run_agent
+
+            return await run_agent(agent(label), args, log, stop, prefix)
+        return await _run_agent(agent(label), factory, args, log, stop)
+
+    agents = [await run_one("A")]
     stop.check()
     between = None
     if args.between:
@@ -496,7 +507,7 @@ async def _run(args, session_factory, stop):
     stop.check()
     if between is None or "error" not in between:
         peers = await asyncio.gather(*(
-            _run_agent(agent(label), factory, args, log, stop) for label in ("B", "C")
+            run_one(label) for label in ("B", "C")
         ), return_exceptions=True)
         stop.check()
         for peer in peers:
@@ -549,7 +560,9 @@ def _endpoint(base):
 def main(argv=None, *, session_factory=None, stop=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", choices=("search", "no-search"), required=True)
-    parser.add_argument("--model-url", type=_endpoint, required=True)
+    model_source = parser.add_mutually_exclusive_group(required=True)
+    model_source.add_argument("--model-url", type=_endpoint)
+    model_source.add_argument("--cli-program", choices=("claude", "codex"), help=argparse.SUPPRESS)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model", default="Qwen4-35B-A3B")
     parser.add_argument("--temperature", type=float, default=0.6)
@@ -567,11 +580,13 @@ def main(argv=None, *, session_factory=None, stop=None):
     parser.add_argument("--between", type=shlex.split, help="command to run after A and before B and C")
     parser.add_argument("--between-timeout", type=_seconds, default=300)
     args = parser.parse_args(argv)
+    if args.cli_program:
+        args.temperature = None
     if args.token_limit <= 0:
         parser.error("--token-limit must be positive")
     if args.max_tokens <= 0:
         parser.error("--max-tokens must be positive")
-    if not math.isfinite(args.temperature) or args.temperature < 0:
+    if args.temperature is not None and (not math.isfinite(args.temperature) or args.temperature < 0):
         parser.error("--temperature must be finite and non-negative")
     if not any("{identity}" in part for part in args.server_command):
         parser.error("--server-command must contain {identity}")

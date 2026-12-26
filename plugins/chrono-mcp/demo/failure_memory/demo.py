@@ -193,11 +193,15 @@ def format_table(lines, *, seeds=None, model=None, temperature=None, scripted=Fa
         return "| " + " | ".join(map(cell, values)) + " |"
 
     models = ", ".join(sorted({row["model"] for row in rows if "model" in row}))
-    temperatures = ", ".join(map(str, sorted({row["temperature"] for row in rows if "temperature" in row})))
+    temperatures = {row["temperature"] for row in rows if "temperature" in row}
+    settings = list(map(str, sorted(temperatures - {None})))
+    if None in temperatures:
+        settings.append("set by the program")
+    setting = ", ".join(settings) or temperature
     finished = f"{len(rows)} finished run{'s' if len(rows) != 1 else ''}"
     output = [
         "Failure memory demo with a simulated scheduler and simulated records.",
-        f"Model {models or model or 'unspecified'}, temperature {temperatures or temperature}. "
+        f"Model {models or model or 'unspecified'}, temperature {setting}. "
         f"{len(seeds)} planned runs per arm, {finished}.",
         "",
         "Per-run median [min–max] for each arm.",
@@ -416,8 +420,10 @@ def run_command(command, env, label, timeout):
 
 def runner_command(args, python, url, arm, seed, chronicle, server, loader, log, out):
     """The command of one run. loader is the loader's command up to its last argument, the phase."""
+    cli = getattr(args, "agent_cli", None)
+    source = ["--cli-program", cli] if cli else ["--model-url", url]
     return [
-        str(python), "-m", "failure_memory.run", "--arm", arm, "--model-url", url,
+        str(python), "-m", "failure_memory.run", "--arm", arm, *source,
         "--model", name_of_model(args), "--seed", str(seed), "--temperature", str(args.temperature),
         "--model-timeout", str(args.model_timeout), "--token-limit", str(args.token_limit),
         "--max-tokens", str(args.max_tokens), "--chronicle", chronicle,
@@ -511,7 +517,7 @@ def deployment(install, work):
 
 
 def is_scripted(args):
-    return not (args.serve or args.model_url)
+    return not (args.serve or args.model_url or getattr(args, "agent_cli", None))
 
 
 def name_of_model(args):
@@ -577,6 +583,9 @@ def started_model(args, work, keep):
     Save the log of a model server in keep after it stopped, also when it failed to start. A log that cannot be saved
     does not hide the error that ended the runs.
     """
+    if getattr(args, "agent_cli", None):
+        yield None
+        return
     if args.serve:
         model = model_server(args.llama_server, args.serve, work, extra=args.llama_args, timeout=args.load_timeout)
     elif args.model_url:
@@ -726,6 +735,7 @@ def add_run_options(parser):
     model.add_argument("--model-url")
     parser.add_argument("--llama-server", default=os.environ.get("LLAMA_SERVER", "llama-server"))
     parser.add_argument("--llama-args", type=shlex.split, default=[], help="additional llama-server arguments")
+    return model
 
 
 def check_run_options(parser, args):
@@ -739,11 +749,14 @@ def check_run_options(parser, args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    add_run_options(parser)
+    model = add_run_options(parser)
+    model.add_argument("--agent-cli", choices=("claude", "codex"), default=argparse.SUPPRESS)
     parser.add_argument("--keep", type=Path, metavar="DIR",
                         help="save run lines, transcripts and the model server's log in DIR")
     args = parser.parse_args(argv)
     check_run_options(parser, args)
+    if getattr(args, "agent_cli", None) and not args.model:
+        parser.error("--model is required with --agent-cli")
     if not os.environ.get("WORK_DIR"):
         parser.error("set WORK_DIR to a ChronoLog installation made with --with-mcp")
     try:
