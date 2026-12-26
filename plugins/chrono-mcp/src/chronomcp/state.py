@@ -7,15 +7,15 @@ and the identity directory are created at mode 0700, and an existing ``mcp/``
 or identity directory is tightened to 0700. Missing ancestors above the home
 are created with default permissions; existing ones are left alone.
 
-Version 2::
+Version 3::
 
     {
-      "version": 2,
+      "version": 3,
       "contexts": {
         "<agent>": {
           "<story>": {
             "operations": [
-              {"op", "digest", "outcome", "time", "client_id", "floor", "deployment"}
+              {"op", "digest", "outcome", "time", "client_id", "index", "floor", "deployment"}
             ],
             "processed": null,
             "deployment": null
@@ -28,8 +28,10 @@ Version 2::
 
 ``deployment`` names the ChronoLog deployment a record was made against (the server's
 deployment key), or is null. A context's ``deployment`` belongs to its ``processed`` position.
-A version 1 file has no ``deployment`` fields. It loads as version 2 with every ``deployment``
-null and is written back as version 2.
+A version 1 file has no ``deployment`` fields, and neither version 1 nor version 2 (3.10.0) has an
+``index``. Both load as version 3 with the missing values null and are written back as version 3 by the
+first writable open. 3.10.0 refuses a version 3 file with a message that names the version, so going back
+to it needs another identity or ``CHRONOLOG_HOME``.
 
 ``bind`` sets the key of the deployment this process is connected to. Operation reads and
 frontier, processed and checkpoint reads see only records made under that key; ``foreign_operation``
@@ -39,15 +41,18 @@ no saved record matches, a null one included. A null record never matches a boun
 ``outcome`` is ``durable``, ``ram_only_may_vanish``, ``rejected``, ``unknown``,
 ``permanently_unknown``, ``landed`` or ``absent``. ``unknown`` and
 ``permanently_unknown`` are unresolved. ``floor``, ``time``,
-``client_id`` and frontier fields are uint64 values (or null for ``time`` and
-``client_id``). The frontier cache stores the newest value seen. A lower
+``client_id`` and frontier fields are uint64 values and ``index`` is a uint32
+(``time``, ``client_id`` and ``index`` are null while they are not known).
+The frontier cache stores the newest value seen. A lower
 value, including 0 once a positive value is stored, does not move it.
 ``seen_at`` is remembered in memory on every observation, never moves backward,
 and is written on the next fsync.
 
 ``record_unknown`` is the fsync before the write is sent. Passing
 ``resend_after_absent=True`` replaces an ``absent`` operation that has the
-same digest with a fresh ``unknown`` record and the new floor.
+same digest with a fresh ``unknown`` record and the new floor. ``old_digest``
+is the digest 3.10.0 gave the same operation: a record that has it is replaced
+too, and the new record gets the new digest.
 ``record_outcome`` is the fsync after the library returns, and it accepts
 only an operation that is still ``unknown``. ``landed`` and ``absent`` are
 final, as are the other resolved outcomes. A checkpoint id is supplied by
@@ -81,10 +86,9 @@ import time
 from typing import Any, Callable, Iterable
 import weakref
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 _OP_FIELDS = frozenset({"op", "digest", "outcome", "time", "client_id", "floor"})
 MAX_OPERATIONS = 10000
-_UINT64_MAX = (1 << 64) - 1
 
 OUTCOMES = frozenset({
     "durable",
@@ -187,21 +191,21 @@ def _require_name(value, label: str) -> str:
     return value
 
 
-def _require_uint(value, label: str, allow_none: bool = False):
+def _require_uint(value, label: str, allow_none: bool = False, bits: int = 64):
     if allow_none and value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):
         raise StateError(f"{label} must be an integer")
-    if value < 0 or value > _UINT64_MAX:
-        raise StateError(f"{label} is outside uint64")
+    if not 0 <= value < 1 << bits:
+        raise StateError(f"{label} is outside uint{bits}")
     return value
 
 
-def _loaded_uint(value, label: str, allow_none: bool = False) -> None:
+def _loaded_uint(value, label: str, allow_none: bool = False, bits: int = 64) -> None:
     if allow_none and value is None:
         return
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > _UINT64_MAX:
-        raise _corrupt(f"{label} is outside uint64")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 1 << bits:
+        raise _corrupt(f"{label} is outside uint{bits}")
 
 
 def _json_copy(value, label: str):
@@ -218,22 +222,22 @@ def _loaded_key(value, label: str) -> None:
 
 
 def _upgrade(document: dict) -> dict:
-    """A version 1 document as version 2, every record from an unknown deployment."""
-    contexts = {}
-    for agent, stories in document["contexts"].items():
-        contexts[agent] = {
-            story: {
-                "operations": [dict(item, deployment=None) for item in context["operations"]],
-                "processed": context["processed"],
-                "deployment": None,
-            }
+    """A version 1 or 2 document as version 3. No index is known, and version 1 names no deployment."""
+    def tagged(item: dict) -> dict:
+        return dict(item, deployment=item.get("deployment"))
+
+    contexts = {
+        agent: {
+            story: tagged(dict(context, operations=[tagged(dict(item, index=None)) for item in context["operations"]]))
             for story, context in stories.items()
         }
+        for agent, stories in document["contexts"].items()
+    }
     return {
         "version": STATE_VERSION,
         "contexts": contexts,
-        "frontiers": {story: dict(item, deployment=None) for story, item in document["frontiers"].items()},
-        "checkpoints": {key: dict(body, deployment=None) for key, body in document["checkpoints"].items()},
+        "frontiers": {story: tagged(item) for story, item in document["frontiers"].items()},
+        "checkpoints": {key: tagged(body) for key, body in document["checkpoints"].items()},
     }
 
 
@@ -244,6 +248,7 @@ def _public_op(item: dict) -> dict:
         "outcome": item["outcome"],
         "time": item["time"],
         "client_id": item["client_id"],
+        "index": item["index"],
         "floor": item["floor"],
     }
 
@@ -255,7 +260,11 @@ def _corrupt(detail: str) -> StateError:
 def _validate_op(item, seen: set[str], version: int) -> None:
     if not isinstance(item, dict):
         raise _corrupt("operation is not an object")
-    expected = _OP_FIELDS if version == 1 else _OP_FIELDS | {"deployment"}
+    expected = set(_OP_FIELDS)
+    if version >= 2:
+        expected.add("deployment")
+    if version >= 3:
+        expected.add("index")
     if set(item) != expected:
         raise _corrupt("operation fields do not match the schema")
     if version != 1:
@@ -271,6 +280,8 @@ def _validate_op(item, seen: set[str], version: int) -> None:
         raise _corrupt(f"outcome {item['outcome']!r} is unknown")
     _loaded_uint(item["time"], "time", allow_none=True)
     _loaded_uint(item["client_id"], "client_id", allow_none=True)
+    if version >= 3:
+        _loaded_uint(item["index"], "index", allow_none=True, bits=32)
     _loaded_uint(item["floor"], "floor")
 
 
@@ -374,10 +385,10 @@ def _load_existing(path: pathlib.Path) -> dict | None:
         raise StateError(
             f"state file version {version} is newer than this server ({STATE_VERSION}); refusing to read or write it"
         )
-    if version not in (1, STATE_VERSION):
+    if version < 1:
         raise StateError(f"state file version {version} is not supported")
     _validate(document, version)
-    return _upgrade(document) if version == 1 else document
+    return document if version == STATE_VERSION else _upgrade(document)
 
 
 def _ensure_dir(path: pathlib.Path, chmod_existing: bool) -> None:
@@ -857,12 +868,13 @@ class State:
         return public
 
     def record_unknown(self, agent: str, story: str, op: str, digest: str, floor: int,
-                       resend_after_absent: bool = False) -> dict:
+                       resend_after_absent: bool = False, old_digest: str | None = None) -> dict:
         """Record ``op`` as ``unknown`` with no time and with ``floor``, then fsync.
 
         ``resend_after_absent`` replaces an existing ``absent`` operation when
-        the digest matches. The old entry is removed before the size cap is
-        applied, then the fresh ``unknown`` record is appended.
+        its digest is ``digest`` or ``old_digest``. The old entry is removed
+        before the size cap is applied, then the fresh ``unknown`` record is
+        appended with ``digest``.
         """
         agent = _require_name(agent, "agent")
         story = _require_name(story, "story")
@@ -875,6 +887,7 @@ class State:
             "outcome": "unknown",
             "time": None,
             "client_id": None,
+            "index": None,
             "floor": floor,
             "deployment": None,
         }
@@ -887,9 +900,9 @@ class State:
                 raise StateError(FOREIGN_OPERATION)
             if match is not None:
                 current = context["operations"][match]
-                if not resend_after_absent or current["outcome"] != "absent" or current["digest"] != digest:
-                    if current["digest"] != digest:
-                        raise StateError("operation already recorded with a different digest")
+                if current["digest"] not in (digest, old_digest):
+                    raise StateError("operation already recorded with a different digest")
+                if not resend_after_absent or current["outcome"] != "absent":
                     raise StateError("operation already recorded")
                 del context["operations"][match]
             elif resend_after_absent:
@@ -907,6 +920,7 @@ class State:
         outcome: str,
         time: int | None = None,
         client_id: int | None = None,
+        index: int | None = None,
         *,
         after_commit: Callable[[], None] | None = None,
     ) -> dict:
@@ -918,10 +932,11 @@ class State:
             raise StateError(f"outcome {outcome!r} is not a recovery outcome")
         time = _require_uint(time, "time", allow_none=True)
         client_id = _require_uint(client_id, "client_id", allow_none=True)
+        index = _require_uint(index, "index", allow_none=True, bits=32)
         with self._mutex:
             self._require_writable()
             context = _context_copy(_lookup(self._doc, agent, story))
-            for index, item in enumerate(context["operations"]):
+            for position, item in enumerate(context["operations"]):
                 if item["op"] != op or not self._mine(item):
                     continue
                 if item["outcome"] not in _UNRESOLVED_OUTCOMES:
@@ -931,11 +946,14 @@ class State:
                         raise StateError("recorded time cannot change while the outcome is unknown")
                     if item["client_id"] is not None and client_id != item["client_id"]:
                         raise StateError("recorded client_id cannot change while the outcome is unknown")
+                    if item["index"] is not None and index != item["index"]:
+                        raise StateError("recorded index cannot change while the outcome is unknown")
                 updated = dict(item)
                 updated["outcome"] = outcome
                 updated["time"] = time
                 updated["client_id"] = client_id
-                context["operations"][index] = updated
+                updated["index"] = index
+                context["operations"][position] = updated
                 self._persist(_put_context(self._doc, agent, story, context))
                 if after_commit is not None:
                     after_commit()

@@ -228,9 +228,9 @@ def test_a_version_1_state_file_is_from_an_unknown_deployment(tmp_path):
     assert app.state.frontier("chronolog/notes")["value"] != 9
     _stop(app)
     written = json.loads(path.read_text())
-    assert written["version"] == 2
+    assert written["version"] == 3
     kept = written["contexts"]["self"]["chronolog/notes"]["operations"][0]
-    assert kept == dict(durable, deployment=None)
+    assert kept == dict(durable, index=None, deployment=None)
     assert written["checkpoints"]["k-old"]["deployment"] is None
     assert written["frontiers"]["chronolog/notes"]["deployment"] == "portal:ofi+tcp://fake:5555/55"
 
