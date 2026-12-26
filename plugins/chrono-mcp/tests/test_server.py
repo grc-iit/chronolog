@@ -18,6 +18,7 @@ from random import Random
 
 import pytest
 
+from chronomcp import backend as backend_module
 from chronomcp.backend import (
     CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_RPC_CAPACITY,
@@ -430,7 +431,8 @@ def test_idle_close_zero_disables_expiry(tmp_path):
     assert backend.held()[("chronolog", "notes")] == 1
 
 
-def test_close_reports_a_refused_release_and_a_later_close_settles(tmp_path):
+def test_close_reports_a_refused_release_and_a_later_close_settles(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -576,6 +578,56 @@ def test_status_rejects_an_invalid_agent_filter(tmp_path):
     assert empty["verdict"] == "invalid_argument"
     assert good["verdict"] == "ok"
     assert [item["agent"] for item in good["sessions"]] == ["self"]
+
+
+@pytest.mark.parametrize("count", [1, 10])
+async def test_persistent_release_refusal_bounds_context_close(tmp_path, count):
+    cluster, backend, app = _make(tmp_path)
+    handles = [
+        _loads(await app.context_open(name=f"story-{i}", create=True))["session_handle"] for i in range(count)
+    ]
+    cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 1000)
+    try:
+        started = time.monotonic()
+        for handle in handles:
+            assert _loads(await app.context_close(session_handle=handle))["verdict"] == "unavailable"
+        assert time.monotonic() - started < 0.25 * count + 0.5
+        assert cluster.releases >= 3 * count
+        assert all(backend.story_state("chronolog", f"story-{i}") == "uncertain" for i in range(count))
+    finally:
+        await app.shutdown(budget_s=0)
+
+
+@pytest.mark.parametrize("count", [1, 10])
+async def test_shutdown_owns_retries_when_all_releases_are_refused(tmp_path, monkeypatch, count):
+    cluster, backend, app = _make(tmp_path)
+    stories = [f"story-{i}" for i in range(count)]
+    for story in stories:
+        assert _loads(await app.context_open(name=story, create=True))["verdict"] == "open"
+
+    releases = []
+    attempts = []
+    release_hold = backend.release_hold_sync
+
+    def track(chronicle, story, token, **kwargs):
+        status = release_hold(chronicle, story, token, **kwargs)
+        if status is not None:
+            attempts.append(story)
+        return status
+
+    def refuse(chronicle, story):
+        releases.append(story)
+        return CL_ERR_RPC_CAPACITY
+
+    monkeypatch.setattr(backend, "release_hold_sync", track)
+    monkeypatch.setattr(backend, "_native_release", refuse)
+    app.shutdown_retry_pause_s = 0.01
+    await asyncio.wait_for(app.shutdown(budget_s=0.4), timeout=1.0)
+    assert releases == attempts
+    assert releases[:count] == stories
+    assert len(releases) > count
+    assert backend.state == "closed"
+    assert all(not _holders(cluster, "chronolog", story) for story in stories)
 
 
 def test_shutdown_releases_every_session_and_flushes_state(tmp_path):
@@ -980,7 +1032,8 @@ def test_http_stop_closes_sessions_and_flushes_state(tmp_path, mode):
     assert body["unresolved"] == ["op-1"]
 
 
-def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path):
+def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -1012,7 +1065,8 @@ def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path):
     assert _holders(cluster, "chronolog", "notes") == set()
 
 
-def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path):
+def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -1037,7 +1091,8 @@ def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path):
     assert _holders(cluster, "chronolog", "notes") == set()
 
 
-def test_reopening_same_context_after_refused_close_does_not_reuse_unsettled_session(tmp_path):
+def test_reopening_same_context_after_refused_close_does_not_reuse_unsettled_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -2137,6 +2192,7 @@ def test_context_search_leaves_a_session_on_the_same_story_working(tmp_path):
 
 
 def test_context_search_keeps_an_unsettled_release_as_an_orphan(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     app = _server(tmp_path, cluster, "writer-a")
     callbacks = []

@@ -155,6 +155,125 @@ def test_close_before_connect_sends_nothing_and_closes():
 # Stories and acquisitions
 
 
+_METADATA_METHODS = [
+    ("ensure_story", "create_chronicle", ("c", "s"), False),
+    ("list_stories", "show_stories", ("c",), True),
+    ("acquire", "acquire", ("c", "s"), True),
+    ("release", "release", ("c", "s"), False),
+]
+
+
+async def _script_metadata(monkeypatch, method, statuses):
+    public, native, args, pair = method
+    backend = FakeBackend(FakeCluster())
+    if public in ("list_stories", "acquire"):
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+    elif public == "release":
+        await _open(backend)
+    else:
+        await backend.connect()
+
+    name = f"_native_{native}"
+    original = getattr(backend, name)
+    results = []
+
+    def scripted(*args):
+        status = next(statuses, CL_SUCCESS)
+        result = ((status, None) if pair else status) if status != CL_SUCCESS else original(*args)
+        results.append(result[0] if pair else result)
+        return result
+
+    monkeypatch.setattr(backend, name, scripted)
+
+    async def call():
+        result = await getattr(backend, public)(*args)
+        return result.status if public == "list_stories" else result
+
+    return backend, call, results
+
+
+@pytest.mark.parametrize("method", _METADATA_METHODS, ids=[method[1] for method in _METADATA_METHODS])
+@pytest.mark.parametrize("refusals", [1, 2])
+async def test_metadata_retries_capacity_then_succeeds(monkeypatch, method, refusals):
+    backend, call, results = await _script_metadata(monkeypatch, method, iter([CL_ERR_RPC_CAPACITY] * refusals))
+    monkeypatch.setattr(backend._rng, "uniform", lambda low, high: high)
+    assert await call() == CL_SUCCESS
+    assert results == [CL_ERR_RPC_CAPACITY] * refusals + [CL_SUCCESS]
+    if method[0] == "acquire":
+        assert backend.held() == {("c", "s"): 1}
+    if method[0] == "release":
+        assert backend.story_state("c", "s") == "none"
+
+
+@pytest.mark.parametrize("method", _METADATA_METHODS, ids=[method[1] for method in _METADATA_METHODS])
+async def test_metadata_capacity_retry_is_bounded(monkeypatch, method):
+    backend, call, results = await _script_metadata(monkeypatch, method, iter([CL_ERR_RPC_CAPACITY] * 1000))
+    started = time.monotonic()
+    assert await asyncio.wait_for(call(), 1.5) == CL_ERR_RPC_CAPACITY
+    assert 0.14 <= time.monotonic() - started < 0.75
+    assert len(results) >= 3
+    assert set(results) == {CL_ERR_RPC_CAPACITY}
+    if method[0] == "release":
+        assert backend.story_state("c", "s") == "uncertain"
+
+
+@pytest.mark.parametrize("method", _METADATA_METHODS, ids=[method[1] for method in _METADATA_METHODS])
+@pytest.mark.parametrize("status", [CL_ERR_OUTCOME_UNCONFIRMED, CL_ERR_DEADLINE_EXCEEDED, CL_ERR_NO_CONNECTION])
+async def test_metadata_stops_retrying_at_other_statuses(monkeypatch, method, status):
+    _, call, results = await _script_metadata(monkeypatch, method, iter([CL_ERR_RPC_CAPACITY, status]))
+    assert await call() == status
+    assert results == [CL_ERR_RPC_CAPACITY, status]
+
+
+@pytest.mark.parametrize("method", [_METADATA_METHODS[2], _METADATA_METHODS[3]], ids=["acquire", "release"])
+@pytest.mark.parametrize("interrupt", ["cancel", "close"])
+async def test_metadata_capacity_pause_interrupted(monkeypatch, method, interrupt):
+    backend, call, results = await _script_metadata(monkeypatch, method, iter([CL_ERR_RPC_CAPACITY]))
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 1.0)
+    monkeypatch.setattr(backend_module, "RETRY_PAUSE_S", (0.75, 0.75))
+    loop = asyncio.get_running_loop()
+    paused = asyncio.Event()
+    wait = backend._state_lock.wait
+
+    def observe_wait(timeout=None):
+        loop.call_soon_threadsafe(paused.set)
+        return wait(timeout)
+
+    monkeypatch.setattr(backend._state_lock, "wait", observe_wait)
+    task = asyncio.create_task(call())
+    try:
+        await asyncio.wait_for(paused.wait(), 0.5)
+        state = "acquiring" if method[0] == "acquire" else "releasing"
+        assert backend.story_state("c", "s") == state
+        if interrupt == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await backend.list_stories("c")
+            expected = [CL_ERR_RPC_CAPACITY, CL_SUCCESS] if state == "releasing" else [CL_ERR_RPC_CAPACITY]
+            assert results == expected
+            assert backend.story_state("c", "s") == "none"
+            if state == "releasing":
+                assert backend.cluster.holders("c", "s") == set()
+            else:
+                assert backend.cluster.acquires == 0
+        else:
+            assert await asyncio.wait_for(backend.close(), 0.5) == CL_SUCCESS
+            if state == "acquiring":
+                with pytest.raises(BackendUnbound):
+                    await task
+            else:
+                assert await task == CL_ERR_RPC_CAPACITY
+            assert results == [CL_ERR_RPC_CAPACITY]
+            assert backend.story_state("c", "s") == "none"
+            if state == "releasing":
+                assert backend.cluster.holders("c", "s") == set()
+            else:
+                assert backend.cluster.acquires == 0
+    finally:
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def test_ensure_story_treats_an_existing_chronicle_as_success():
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
@@ -953,9 +1072,10 @@ def test_release_cannot_steal_an_acquire_still_in_handoff():
     assert (cluster.acquires, cluster.releases) == (1, 1)
 
 
-def test_refused_cleanup_of_cancelled_unconfirmed_acquire_does_not_fake_a_holder():
+def test_refused_cleanup_of_cancelled_unconfirmed_acquire_does_not_fake_a_holder(monkeypatch):
     """Round 3 blocker 2 (in-flight cancel): cleanup ReleaseStory returns CL_ERR_RPC_CAPACITY;
     story stays uncertain (no usable handle) so the next acquire settles cleanup and acquires."""
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
 
@@ -982,9 +1102,10 @@ def test_refused_cleanup_of_cancelled_unconfirmed_acquire_does_not_fake_a_holder
     assert (cluster.acquires, cluster.releases) == (2, 2)
 
 
-def test_refused_cleanup_after_finished_unconfirmed_acquire_retries_until_settled():
+def test_refused_cleanup_after_finished_unconfirmed_acquire_retries_until_settled(monkeypatch):
     """Round 3 blocker 2 (finished-first cancel + repeated refusal): a second acquire whose cleanup
     release also fails returns the error (never CL_SUCCESS) and keeps cleanup pending."""
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend, finished, resume, undo_done = _paused_after_acquire(cluster)
 
@@ -1012,9 +1133,10 @@ def test_refused_cleanup_after_finished_unconfirmed_acquire_retries_until_settle
     assert (cluster.acquires, cluster.releases) == (2, 3)
 
 
-def test_refused_cleanup_of_cancelled_successful_acquire_leaves_cleanup_pending():
+def test_refused_cleanup_of_cancelled_successful_acquire_leaves_cleanup_pending(monkeypatch):
     """Cancelled CL_SUCCESS acquire whose undo ReleaseStory returns CL_ERR_RPC_CAPACITY drops the
     handle into uncertain; the next acquire settles cleanup and re-acquires cleanly."""
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
 
@@ -1038,9 +1160,10 @@ def test_refused_cleanup_of_cancelled_successful_acquire_leaves_cleanup_pending(
     assert (cluster.acquires, cluster.releases) == (2, 2)
 
 
-def test_refused_release_moves_story_to_cleanup_pending():
+def test_refused_release_moves_story_to_cleanup_pending(monkeypatch):
     """A normal release() refused with CL_ERR_RPC_CAPACITY drops the handle to uncertain rather
     than keeping a zero-count holder; the next acquire settles ReleaseStory then re-acquires."""
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
     run(_open(backend))
@@ -1481,9 +1604,10 @@ def test_write_retry_succeeds_when_same_acquisition_gains_another_holder():
     assert backend.held() == {("c", "s"): 2}
 
 
-def test_explicit_backend_and_story_states_are_observable_at_gates():
+def test_explicit_backend_and_story_states_are_observable_at_gates(monkeypatch):
     """Every BackendState (unbound, connecting, connected, closing, closed) and StoryState (none,
     acquiring, held, uncertain, releasing) is directly observable while gated."""
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
 
@@ -1534,7 +1658,8 @@ def test_explicit_backend_and_story_states_are_observable_at_gates():
     run(_guarded(cluster, scenario()))
 
 
-def test_release_hold_retries_uncertain_release_without_reacquiring():
+def test_release_hold_retries_uncertain_release_without_reacquiring(monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
 
@@ -1555,7 +1680,8 @@ def test_release_hold_retries_uncertain_release_without_reacquiring():
     run(scenario())
 
 
-def test_stale_release_hold_does_not_release_newer_acquisition_or_uncertainty():
+def test_stale_release_hold_does_not_release_newer_acquisition_or_uncertainty(monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     backend = FakeBackend(cluster)
 

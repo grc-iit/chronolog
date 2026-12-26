@@ -1,7 +1,7 @@
 """ChronoLog access for the MCP server: one py_chronolog_client.Client per process.
 
 `Backend` holds what the real and the fake backend share: connecting on first use, the unbound and closed
-states, counted acquisitions, the retry of refused reads, and running every blocking call in a worker thread
+states, counted acquisitions, retries, and running every blocking call in a worker thread
 so the MCP event loop stays free. `ChronologBackend` fills in the native calls over `py_chronolog_client`,
 which is imported only when the backend first connects. The fake in `tests/fake_backend.py` fills them in
 with an in-memory model.
@@ -11,7 +11,8 @@ ShowStories, Disconnect) run one at a time under one lock. The native client ref
 while another one naming an overlapping chronicle or story is in flight (`MetadataOperationState.h`), so
 running them together would give spurious `CL_ERR_OUTCOME_UNCONFIRMED`. Reads and writes run concurrently:
 the binding releases the GIL in every blocking call and keeps handles valid across a concurrent release.
-The client admits two queries at a time, and `CL_ERR_RPC_CAPACITY` beyond that is retried.
+Reads retry capacity and no-player refusals. Writes, CreateChronicle, ShowStories, AcquireStory, and
+ReleaseStory retry capacity refusals. Metadata retries have a 250 ms budget.
 """
 from __future__ import annotations
 
@@ -104,6 +105,8 @@ READ_RETRY_STATUSES = frozenset({CL_ERR_RPC_CAPACITY, CL_ERR_NO_PLAYERS})
 # A write refused for capacity was not sent (chronolog_client.h, log_event), so sending it again is safe.
 WRITE_RETRY_STATUSES = frozenset({CL_ERR_RPC_CAPACITY})
 RETRY_PAUSE_S = (0.020, 0.100)
+# Keep the window short because releases of separate stories run in sequence.
+METADATA_RETRY_S = 0.25
 
 # After these Connect outcomes the process's client context refuses every later Connect: an unconfirmed
 # Connect leaves a metadata record that blocks every later change (MetadataOperationState.h), and a failed
@@ -749,6 +752,7 @@ class Backend:
             if self._backend_state not in (BackendState.CLOSING, BackendState.CLOSED):
                 self._backend_state = BackendState.CLOSING
                 self._reason = f"the backend was closed; {_RESTART_HINT}"
+                self._state_lock.notify_all()
             if self._backend_state is BackendState.CLOSED:
                 return CL_SUCCESS
         with self._metadata:
@@ -778,6 +782,29 @@ class Backend:
                 self._require_connected_locked()
             return call(*args)
 
+    def _retry_metadata(self, call: Callable[..., Any], *args: Any,
+                        acquire: _AcquireAttempt | None = None) -> Any:
+        """Caller holds `_metadata`. Wait in the worker so story state stays serialized."""
+        # In ChronologClientImpl, -24 means no request was sent: mutation replies with -24 become
+        # -23. ShowStories passes replies through, but the visor drops requests at capacity and
+        # its story listing never replies with -24.
+        deadline = time.monotonic() + METADATA_RETRY_S
+
+        def interrupted() -> bool:
+            return self._backend_state is not BackendState.CONNECTED or (acquire is not None and acquire.cancelled)
+
+        while True:
+            result = call(*args)
+            status = result[0] if isinstance(result, tuple) else result
+            if status != CL_ERR_RPC_CAPACITY:
+                return result
+            pause = self._rng.uniform(*RETRY_PAUSE_S)
+            with self._state_lock:
+                if time.monotonic() + pause >= deadline:
+                    return result
+                if self._state_lock.wait_for(interrupted, pause) or time.monotonic() >= deadline:
+                    return result
+
     # stories
 
     async def ensure_story(self, chronicle: str, story: str) -> int:
@@ -785,21 +812,27 @@ class Backend:
         AcquireStory (ChronicleMetaDirectory::prepare_acquisition); 3.x has no CreateStory."""
         _require_names(chronicle, story)
         await self.connect()
-        status = await asyncio.to_thread(self._metadata_call, self._native_create_chronicle, chronicle)
+        status = await asyncio.to_thread(self._metadata_call, self._retry_metadata,
+                                         self._native_create_chronicle, chronicle)
         return CL_SUCCESS if status == CL_ERR_CHRONICLE_EXISTS else status
 
     async def list_stories(self, chronicle: str) -> ListResult:
         _require_names(chronicle)
         await self.connect()
-        status, stories = await asyncio.to_thread(self._metadata_call, self._native_show_stories, chronicle)
+        status, stories = await asyncio.to_thread(self._metadata_call, self._retry_metadata,
+                                                  self._native_show_stories, chronicle)
         return ListResult(status, sorted(stories) if status == CL_SUCCESS else [])
 
-    def _run_release_under_metadata(self, chronicle: str, story: str, token: int) -> int:
+    def _run_release_under_metadata(self, chronicle: str, story: str, token: int, *,
+                                    retry_capacity: bool = True) -> int:
         """Caller holds `_metadata` and has already placed `(chronicle, story)` in `RELEASING(token)`.
         Runs `_native_release` and transitions `RELEASING` to `NONE` (settled) or `UNCERTAIN(token)`."""
         key = (chronicle, story)
         try:
-            status = self._native_release(chronicle, story)
+            if retry_capacity:
+                status = self._retry_metadata(self._native_release, chronicle, story)
+            else:
+                status = self._native_release(chronicle, story)
         except BaseException:
             with self._state_lock:
                 entry = self._stories.get(key)
@@ -846,6 +879,7 @@ class Backend:
             work.add_done_callback(lambda fut: fut.cancelled() or fut.exception())
             with self._state_lock:
                 attempt.cancelled = True
+                self._state_lock.notify_all()
                 spawn_undo = attempt.finished and attempt.needs_cleanup
             if spawn_undo:
                 if on_orphan is not None:
@@ -957,7 +991,7 @@ class Backend:
                 self._stories[key] = _StoryEntry(StoryState.ACQUIRING, token=attempt.token)
 
         try:
-            status, handle = self._native_acquire(chronicle, story)
+            status, handle = self._retry_metadata(self._native_acquire, chronicle, story, acquire=attempt)
         except BaseException:
             with self._state_lock:
                 entry = self._stories.get(key)
@@ -1069,7 +1103,8 @@ class Backend:
                     self._stories[key] = _StoryEntry(StoryState.RELEASING, token=rel_token)
                 else:
                     raise AssertionError(f"unexpected story state {entry.state} under metadata lock for {key}")
-        return self._run_release_under_metadata(chronicle, story, rel_token)
+        # Shutdown supplies a start deadline and retries releases in its own loop.
+        return self._run_release_under_metadata(chronicle, story, rel_token, retry_capacity=start_deadline is None)
 
     # data
 

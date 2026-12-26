@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from chronomcp import backend as backend_module
 from chronomcp.backend import (
     CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_DURABILITY_UNKNOWN,
@@ -525,7 +526,8 @@ def test_scripted_acquire_success_keeps_holder_and_writes_work():
     assert write(backend, "ok").status == CL_SUCCESS
 
 
-def test_scripted_acquire_pre_dispatch_refusal_changes_no_catalog_roster_or_holders():
+def test_scripted_acquire_pre_dispatch_refusal_changes_no_catalog_roster_or_holders(monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     writer = FakeBackend(cluster)
     reader = FakeBackend(cluster)
@@ -547,7 +549,8 @@ def test_scripted_acquire_pre_dispatch_refusal_changes_no_catalog_roster_or_hold
 
 
 @pytest.mark.parametrize("status", [CL_ERR_RPC_CAPACITY, CL_ERR_DEADLINE_EXCEEDED])
-def test_scripted_release_pre_dispatch_refusal_keeps_holder(status):
+def test_scripted_release_pre_dispatch_refusal_keeps_holder(status, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend = opened()
     cluster.release_statuses.append(status)
     assert run(backend.release("c", "s")) == status

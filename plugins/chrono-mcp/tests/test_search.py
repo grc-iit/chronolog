@@ -112,6 +112,31 @@ async def test_order_cut_and_exclusive_continuation(h):
     assert second.answer_complete and not second.has_more
 
 
+@pytest.mark.parametrize("refused_story", ["runs", "fixes"])
+async def test_search_retries_capacity_refused_acquire(h, monkeypatch, refused_story):
+    await h.stories("runs", "fixes")
+    old = h.event("runs", END - 10)
+    fix = h.event("fixes", END + NS, kind="fix", links=(api.Link("replaces", old),))
+    acquire = h.backend._native_acquire
+    refused = False
+
+    def refuse_once(chronicle, story):
+        nonlocal refused
+        if not refused and story == refused_story:
+            refused = True
+            return api.CL_ERR_RPC_CAPACITY, None
+        return acquire(chronicle, story)
+
+    monkeypatch.setattr(h.backend, "_native_acquire", refuse_once)
+    answer = await h.run(stories=["runs"], since=END - 20)
+    assert refused
+    assert answer.answer_complete and answer.not_covered == []
+    assert keys(answer) == [old]
+    assert answer.results[0].replaced_by == [fix]
+    assert answer.replacements_checked_through is not None
+    assert h.holds("runs", "fixes") == {"runs": set(), "fixes": set()}
+
+
 async def test_cut_again_uses_time_order_before_replaced_order(h):
     await h.stories("a")
     oldest = h.event("a", END - 30)
@@ -331,7 +356,8 @@ async def test_uncertain_acquire_is_left_for_the_backend_to_settle(h):
 
 
 @pytest.mark.parametrize("callbacks", [False, True])
-async def test_refused_release_leaves_only_its_own_token_for_cleanup(h, callbacks):
+async def test_refused_release_leaves_only_its_own_token_for_cleanup(h, callbacks, monkeypatch):
+    monkeypatch.setattr(api, "METADATA_RETRY_S", 0.01)
     await h.stories("a")
     h.cluster.release_statuses.append(api.CL_ERR_RPC_CAPACITY)
     orphans = {}
