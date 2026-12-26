@@ -187,7 +187,8 @@ struct Peer
                         std::string const&,
                         std::string const&,
                         uint64_t,
-                        uint64_t)
+                        uint64_t,
+                        chl::EventPredicate const&)
                     {
                         bool early = scenario == "callback-active";
                         if(early)

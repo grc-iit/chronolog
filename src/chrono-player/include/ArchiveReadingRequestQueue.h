@@ -11,6 +11,7 @@
 
 #include <chronolog_types.h>
 #include <EventOrder.h>
+#include <EventPredicate.h>
 #include <PlaybackQueryId.h>
 #include <TailPosition.h>
 
@@ -20,11 +21,8 @@ namespace chronolog
 class QueryResponseAgent;
 struct PlaybackQueryResponse;
 
-// A tail's archive read is bounded: the reading agent reads the story's files
-// in start-time order and stops once the events accept takes reach
-// max_events (HDF5ArchiveReadingAgent::readArchivedStoryBounded), and hands
-// the point where it stopped back with the archived events. A replay's read
-// has no bound.
+// A tail's archive read counts matching events after its position toward
+// max_events. The reader can also stop at its scan limit when a filter is set.
 struct ArchiveReadBound
 {
     std::size_t max_events = 0;
@@ -51,6 +49,8 @@ public:
     chrono_time endTime;
     // set for a tail, empty for a replay
     std::optional<ArchiveReadBound> bound;
+    // The archive worker owns this copy, even if the query times out.
+    const EventPredicate predicate;
     // The response this read was queued for. Its query ID may be stashed
     // again once the wait for this read has expired and the record is gone.
     std::weak_ptr<PlaybackQueryResponse> responseIdentity;
@@ -61,28 +61,19 @@ public:
                           StoryName const& story,
                           chrono_time const& start,
                           chrono_time const& end,
-                          std::shared_ptr<PlaybackQueryResponse> const& response)
+                          std::shared_ptr<PlaybackQueryResponse> const& response,
+                          std::optional<ArchiveReadBound> read_bound = {},
+                          EventPredicate const& filter = {})
         : queryResponseAgent(query_response_agent)
         , queryId(query_id)
         , chronicleName(chronicle)
         , storyName(story)
         , startTime(start)
         , endTime(end)
+        , bound(std::move(read_bound))
+        , predicate(filter)
         , responseIdentity(response)
     {}
-
-    ArchiveReadingRequest(QueryResponseAgent* query_response_agent,
-                          PlaybackQueryId query_id,
-                          ChronicleName const& chronicle,
-                          StoryName const& story,
-                          chrono_time const& start,
-                          chrono_time const& end,
-                          std::shared_ptr<PlaybackQueryResponse> const& response,
-                          ArchiveReadBound read_bound)
-        : ArchiveReadingRequest(query_response_agent, query_id, chronicle, story, start, end, response)
-    {
-        bound.emplace(std::move(read_bound));
-    }
 
     bool is_valid() const
     {

@@ -122,7 +122,9 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
                                                            uint64_t startTime,
                                                            uint64_t endTime,
                                                            std::list<StoryChunk*>& listOfChunks,
-                                                           const std::string& file_name)
+                                                           const std::string& file_name,
+                                                           EventPredicate const& predicate,
+                                                           std::size_t* scannedEvents)
 {
     std::unique_ptr<H5::H5File> file;
     bool has_events_outside_range = false;
@@ -169,18 +171,16 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
         {
             archive_records.read(dataset, memory_type);
         }
+        if(scannedEvents)
+            *scannedEvents += data.size();
 
-        LOG_DEBUG("[HDF5ArchiveReadingAgent] Creating StoryChunk {}-{} range {}-{}...",
-                  chronicleName,
-                  storyName,
-                  formatWithCommas(startTime),
-                  formatWithCommas(endTime));
         uint64_t const story_id = data.empty() ? 0 : data.front().storyId;
-        auto story_chunk = std::make_unique<StoryChunk>(chronicleName, storyName, story_id, startTime, endTime);
+        bool const filter_events = !predicate.empty();
+        std::unique_ptr<StoryChunk> story_chunk;
         for(auto const& event_hvl: data)
         {
             std::string_view fields;
-            if(event_hvl.eventFields.len != 0)
+            if(with_fields && event_hvl.eventFields.len != 0)
             {
                 fields = {static_cast<char const*>(event_hvl.eventFields.p), event_hvl.eventFields.len};
                 if(checkFieldsBlock(fields) != CL_SUCCESS)
@@ -219,6 +219,13 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
                 continue;
             }
 
+            if(filter_events &&
+               !predicate.matches(EventSequence{event_hvl.eventTime, event_hvl.clientId, event_hvl.eventIndex}, fields))
+            {
+                continue;
+            }
+            if(!story_chunk)
+                story_chunk = std::make_unique<StoryChunk>(chronicleName, storyName, story_id, startTime, endTime);
             LogEvent event(event_hvl.storyId,
                            event_hvl.eventTime,
                            event_hvl.clientId,
@@ -243,9 +250,9 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
             }
         }
 
-        auto const event_count = story_chunk->getEventCount();
-        if(event_count > 0)
+        if(story_chunk && story_chunk->getEventCount() > 0)
         {
+            auto const event_count = story_chunk->getEventCount();
             listOfChunks.emplace_back(story_chunk.get());
             story_chunk.release();
             LOG_DEBUG("[HDF5ArchiveReadingAgent] Inserted a StoryChunk with {} events {}-{} range {}-{} into list",
@@ -257,7 +264,7 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
         }
         else
         {
-            LOG_DEBUG("[HDF5ArchiveReadingAgent] No events in {}-{} are in range {}-{}, "
+            LOG_DEBUG("[HDF5ArchiveReadingAgent] No events in {}-{} matched for range {}-{}, "
                       "no StoryChunk added to list",
                       chronicleName,
                       storyName,
@@ -468,7 +475,8 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chro
                                                        uint64_t endTime,
                                                        std::list<StoryChunk*>& listOfChunks,
                                                        std::optional<std::size_t> maxEvents,
-                                                       EventPredicate const* predicate)
+                                                       EventAcceptor const& accept,
+                                                       EventPredicate const& predicate)
 {
     const StoryKey story_key(chronicleName, storyName);
     constexpr std::size_t bounded_batch_size = 16;
@@ -539,8 +547,13 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chro
 
     int read_status = index_complete ? CL_SUCCESS : CL_ERR_UNKNOWN;
     std::size_t accepted_events = 0;
+    std::size_t scanned_events = 0;
+    bool const limit_scan = maxEvents && !predicate.empty();
     auto const page_full_before = [&](uint64_t start)
-    { return maxEvents && start > startTime && accepted_events >= *maxEvents; };
+    {
+        return maxEvents && start > startTime &&
+               (accepted_events >= *maxEvents || (limit_scan && scanned_events >= tail_scan_limit_));
+    };
     for(;;)
     {
         for(PlannedRange const& range: ranges_to_read)
@@ -563,7 +576,14 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chro
                     }
                 }
                 std::size_t const chunks_before = listOfChunks.size();
-                if(readStoryChunkFile(chronicleName, storyName, startTime, endTime, listOfChunks, file) < 0)
+                if(readStoryChunkFile(chronicleName,
+                                      storyName,
+                                      startTime,
+                                      endTime,
+                                      listOfChunks,
+                                      file,
+                                      predicate,
+                                      limit_scan ? &scanned_events : nullptr) < 0)
                 {
                     read_status = CL_ERR_UNKNOWN;
                     if(maxEvents)
@@ -575,7 +595,7 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chro
                 if(maxEvents && listOfChunks.size() > chunks_before)
                 {
                     StoryChunk const* const chunk = listOfChunks.back();
-                    if(predicate == nullptr || !(*predicate))
+                    if(!accept)
                     {
                         accepted_events += static_cast<std::size_t>(chunk->getEventCount());
                     }
@@ -583,7 +603,7 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedRanges(const ChronicleName& chro
                     {
                         for(auto it = chunk->begin(); it != chunk->end(); ++it)
                         {
-                            if((*predicate)(it->second))
+                            if(accept(it->second))
                             {
                                 ++accepted_events;
                             }
@@ -605,9 +625,11 @@ int chronolog::HDF5ArchiveReadingAgent::readArchivedStory(const ChronicleName& c
                                                           const StoryName& storyName,
                                                           uint64_t startTime,
                                                           uint64_t endTime,
-                                                          std::list<StoryChunk*>& listOfChunks)
+                                                          std::list<StoryChunk*>& listOfChunks,
+                                                          EventPredicate const& predicate)
 {
-    return readArchivedRanges(chronicleName, storyName, startTime, endTime, listOfChunks, std::nullopt, nullptr).status;
+    return readArchivedRanges(chronicleName, storyName, startTime, endTime, listOfChunks, std::nullopt, {}, predicate)
+            .status;
 }
 
 chronolog::HDF5ArchiveReadingAgent::BoundedReadResult
@@ -617,13 +639,14 @@ chronolog::HDF5ArchiveReadingAgent::readArchivedStoryBounded(const ChronicleName
                                                              uint64_t endTime,
                                                              std::list<StoryChunk*>& listOfChunks,
                                                              std::size_t maxEvents,
+                                                             EventAcceptor const& accept,
                                                              EventPredicate const& predicate)
 {
     if(startTime >= endTime)
     {
         return BoundedReadResult{CL_ERR_INVALID_ARG, startTime};
     }
-    return readArchivedRanges(chronicleName, storyName, startTime, endTime, listOfChunks, maxEvents, &predicate);
+    return readArchivedRanges(chronicleName, storyName, startTime, endTime, listOfChunks, maxEvents, accept, predicate);
 }
 
 } // namespace chronolog

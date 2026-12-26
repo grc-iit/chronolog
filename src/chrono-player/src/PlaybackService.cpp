@@ -121,6 +121,7 @@ void PlaybackService::queueArchiveRead(QueryResponseAgent& agent,
                                        chrono_time start,
                                        chrono_time end,
                                        std::shared_ptr<PlaybackQueryResponse> const& response,
+                                       EventPredicate const& predicate,
                                        TailQueryState const* tail)
 {
     try
@@ -129,9 +130,18 @@ void PlaybackService::queueArchiveRead(QueryResponseAgent& agent,
         if(playbackQueryFailNextArchiveSetup.exchange(false, std::memory_order_acq_rel))
             throw std::runtime_error("playback archive setup failed");
 #endif
-        auto request = std::make_unique<ArchiveReadingRequest>(&agent, query, chronicle, name, start, end, response);
+        std::optional<ArchiveReadBound> bound;
         if(tail)
-            request->bound.emplace(ArchiveReadBound::after(tail->after, tail->max_events));
+            bound.emplace(ArchiveReadBound::after(tail->after, tail->max_events));
+        auto request = std::make_unique<ArchiveReadingRequest>(&agent,
+                                                               query,
+                                                               chronicle,
+                                                               name,
+                                                               start,
+                                                               end,
+                                                               response,
+                                                               std::move(bound),
+                                                               predicate);
         theArchiveReadingRequestQueue.pushReadingRequest(request.get());
         request.release();
     }
@@ -160,7 +170,8 @@ public:
                       uint64_t start,
                       uint64_t end,
                       rpc::RpcDeadline ackDeadline,
-                      std::optional<PlaybackService::TailRequest> tail = std::nullopt)
+                      EventPredicate const& predicate,
+                      std::optional<PlaybackService::TailRequest> tail)
         : queryPermit_(std::move(queryPermit))
         , sourcePermit_(std::move(sourcePermit))
         , owner_(std::move(owner))
@@ -174,6 +185,7 @@ public:
         , start_(start)
         , end_(end)
         , ackDeadline_(ackDeadline)
+        , predicate_(predicate)
         , tail_(std::move(tail))
         , request_(request)
     {}
@@ -212,7 +224,8 @@ public:
                                                         tail_->after,
                                                         tail_->max_events,
                                                         operation.deadline(),
-                                                        response_)
+                                                        response_,
+                                                        predicate_)
                                 : service_->prepareQuery(receiver_,
                                                          query_,
                                                          story_,
@@ -221,7 +234,8 @@ public:
                                                          start_,
                                                          end_,
                                                          operation.deadline(),
-                                                         response_);
+                                                         response_,
+                                                         predicate_);
             if(!agent)
             {
                 // prepareQuery stores the response before a failed stash.
@@ -292,6 +306,7 @@ private:
     std::string chronicle_, name_;
     uint64_t start_, end_;
     rpc::RpcDeadline ackDeadline_;
+    const EventPredicate predicate_;
     // set for story_tail_request; start_ and end_ are then unused
     std::optional<PlaybackService::TailRequest> tail_;
     std::shared_ptr<PlaybackQueryResponse> response_;
@@ -377,11 +392,12 @@ void chronolog::PlaybackService::story_playback_request(tl::request const& reque
                                                         ChronicleName const& chronicle,
                                                         StoryName const& name,
                                                         chrono_time const& start,
-                                                        chrono_time const& end)
+                                                        chrono_time const& end,
+                                                        EventPredicate const& predicate)
 {
     // a replay that starts at 0 starts at the earliest event time; see
     // replayStartTime
-    submitQuery(request, receiver, query, story, chronicle, name, replayStartTime(start), end, std::nullopt);
+    submitQuery(request, receiver, query, story, chronicle, name, replayStartTime(start), end, predicate, std::nullopt);
 }
 void chronolog::PlaybackService::story_tail_request(tl::request const& request,
                                                     ServiceId const& receiver,
@@ -390,7 +406,8 @@ void chronolog::PlaybackService::story_tail_request(tl::request const& request,
                                                     ChronicleName const& chronicle,
                                                     StoryName const& name,
                                                     TailPosition const& after,
-                                                    uint32_t const& max_events)
+                                                    uint32_t const& max_events,
+                                                    EventPredicate const& predicate)
 {
     submitQuery(request,
                 receiver,
@@ -400,6 +417,7 @@ void chronolog::PlaybackService::story_tail_request(tl::request const& request,
                 name,
                 replayStartTime(after.time),
                 UINT64_MAX,
+                predicate,
                 TailRequest{after, tailMaxEvents(max_events)});
 }
 void chronolog::PlaybackService::submitQuery(tl::request const& request,
@@ -410,17 +428,23 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
                                              StoryName const& name,
                                              chrono_time start,
                                              chrono_time end,
+                                             EventPredicate const& predicate,
                                              std::optional<TailRequest> tail)
 {
     auto started = rpc::RpcDeadline::Clock::now();
     auto owner = owner_.lock();
-    auto entry = owner ? owner->enter() : std::optional<PlaybackRpcOwner::Entry>{};
     auto attempt = rpc::RpcDeadline::fromStart(
             started,
             std::chrono::milliseconds(owner ? owner->policy.attempt_ms : RpcTimeoutPolicy{}.attempt_ms));
+    auto entry = owner ? owner->enter() : std::optional<PlaybackRpcOwner::Entry>{};
     if(!entry)
     {
         refuseQuery(request, kPlaybackNotServing, attempt);
+        return;
+    }
+    if(predicate.validate() != CL_SUCCESS)
+    {
+        refuseQuery(request, kPlaybackInvalidArgument, attempt);
         return;
     }
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(owner->policy.replay_ms));
@@ -450,6 +474,7 @@ void chronolog::PlaybackService::submitQuery(tl::request const& request,
                                                         start,
                                                         end,
                                                         attempt,
+                                                        predicate,
                                                         std::move(tail));
         auto pending = runtime->submit<int>(std::move(admission->coordinator), std::move(work));
         if(pending.queued())
@@ -475,7 +500,8 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
                                          chrono_time const& start,
                                          chrono_time const& end,
                                          rpc::RpcDeadline const& deadline,
-                                         std::shared_ptr<PlaybackQueryResponse>& response)
+                                         std::shared_ptr<PlaybackQueryResponse>& response,
+                                         EventPredicate const& predicate)
 {
     auto owner = owner_.lock();
     auto runtime = owner ? owner->runtime.lock() : nullptr;
@@ -487,8 +513,17 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     auto storyRoster = theActiveDataStore.getStoryRoster(story);
     auto const& keepers = storyRoster.keepers;
     // No start identity: a replay still fetches the whole [start, end).
-    HotFanout fanout =
-            fetchHotRanges(owner, runtime, storyRoster, story, start, end, 262144, TailPosition{}, deadline, true);
+    HotFanout fanout = fetchHotRanges(owner,
+                                      runtime,
+                                      storyRoster,
+                                      story,
+                                      start,
+                                      end,
+                                      262144,
+                                      TailPosition{},
+                                      deadline,
+                                      true,
+                                      predicate);
     auto& hot = fanout.hot;
     bool const allAnswered = fanout.allAnswered, anyTruncated = fanout.anyTruncated;
     // The coverage reads the replies' last events, which splitHotRange moves
@@ -525,7 +560,7 @@ chronolog::PlaybackService::prepareQuery(ServiceId const& receiver,
     if(agent->stashOwnedQueryResponse(query, response, !plan.archiveNeeded, start) != CL_SUCCESS)
         return nullptr;
     if(plan.archiveNeeded)
-        queueArchiveRead(*agent, query, chronicle, name, start, plan.archiveEnd, response);
+        queueArchiveRead(*agent, query, chronicle, name, start, plan.archiveEnd, response, predicate);
     return agent;
 }
 
@@ -553,7 +588,8 @@ chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> con
                                            uint64_t max_events,
                                            TailPosition const& start_after,
                                            rpc::RpcDeadline const& deadline,
-                                           bool include_open)
+                                           bool include_open,
+                                           EventPredicate const& predicate)
 {
     auto const& keepers = storyRoster.keepers;
     auto hotDeadline = KeeperHotFetchClient::fanoutDeadline(deadline,
@@ -636,7 +672,8 @@ chronolog::PlaybackService::fetchHotRanges(std::shared_ptr<PlaybackRpcOwner> con
                                                 barrier,
                                                 std::optional<rpc::BulkPermits::Permit>(std::move(hotPermits[i])),
                                                 start_after,
-                                                include_open));
+                                                include_open,
+                                                predicate));
         for(size_t i = 0; i < pending.size(); ++i)
         {
             fanout.replyOf[fetched[i]] = fanout.hot.size();
@@ -668,7 +705,8 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
                                                                        TailPosition const& after,
                                                                        uint32_t max_events,
                                                                        rpc::RpcDeadline const& deadline,
-                                                                       std::shared_ptr<PlaybackQueryResponse>& response)
+                                                                       std::shared_ptr<PlaybackQueryResponse>& response,
+                                                                       EventPredicate const& predicate)
 {
     auto owner = owner_.lock();
     auto runtime = owner ? owner->runtime.lock() : nullptr;
@@ -684,7 +722,17 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     uint64_t const start = replayStartTime(after.time);
     auto storyRoster = theActiveDataStore.getStoryRoster(story);
     auto const& keepers = storyRoster.keepers;
-    HotFanout fanout = fetchHotRanges(owner, runtime, storyRoster, story, start, UINT64_MAX, max, after, deadline);
+    HotFanout fanout = fetchHotRanges(owner,
+                                      runtime,
+                                      storyRoster,
+                                      story,
+                                      start,
+                                      UINT64_MAX,
+                                      max,
+                                      after,
+                                      deadline,
+                                      false,
+                                      predicate);
     // The coverage reads the replies' last events, which splitHotRange moves
     // out of them, so it comes first.
     StoryCoverage coverage = storyCoverage(rosterReplies(keepers, fanout), start, UINT64_MAX);
@@ -735,6 +783,6 @@ chronolog::QueryResponseAgent* chronolog::PlaybackService::prepareTail(ServiceId
     TailQueryState const tail{after, max, coverage.bound};
     if(agent->stashOwnedTailResponse(query, response, tail) != CL_SUCCESS)
         return nullptr;
-    queueArchiveRead(*agent, query, chronicle, name, plan.start, plan.end, response, &tail);
+    queueArchiveRead(*agent, query, chronicle, name, plan.start, plan.end, response, predicate, &tail);
     return agent;
 }

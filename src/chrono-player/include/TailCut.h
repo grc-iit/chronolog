@@ -39,8 +39,8 @@ inline uint64_t boundEndTime(EventOrderPoint const& bound)
     return (bound.has_id && bound.time < UINT64_MAX) ? bound.time + 1 : bound.time;
 }
 
-// The archive read of one tail call: [start, end), bounded at the call's
-// max_events (HDF5ArchiveReadingAgent::readArchivedStoryBounded).
+// The archive read covers [start, end). It can stop between file groups
+// when it reaches max_events matches or a filtered read reaches the scan limit.
 struct TailArchiveRead
 {
     bool needed = false;

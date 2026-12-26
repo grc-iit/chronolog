@@ -69,9 +69,8 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
 
         std::list<chl::StoryChunk*> listOfChunks;
 
-        // A tail's read stops once the events after its position reach its
-        // max_events, at the start of the first file it did not read; a
-        // replay reads every file in the range.
+        // The tail's stop point is the first start time left unread when
+        // either limit is reached. A replay reads the whole range.
         int read_status = chl::CL_SUCCESS;
         uint64_t stop_point = 0;
         if(readingRequest->bound)
@@ -82,7 +81,8 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
                                                                           readingRequest->endTime,
                                                                           listOfChunks,
                                                                           readingRequest->bound->max_events,
-                                                                          readingRequest->bound->accept);
+                                                                          readingRequest->bound->accept,
+                                                                          readingRequest->predicate);
             read_status = bounded.status;
             stop_point = bounded.stop_point;
         }
@@ -92,7 +92,8 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
                                                             readingRequest->storyName,
                                                             readingRequest->startTime,
                                                             readingRequest->endTime,
-                                                            listOfChunks);
+                                                            listOfChunks,
+                                                            readingRequest->predicate);
         }
         if(read_status != chl::CL_SUCCESS)
         {

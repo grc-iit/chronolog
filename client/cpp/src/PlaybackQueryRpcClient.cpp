@@ -1,6 +1,9 @@
 #include "PlaybackQueryRpcClient.h"
 #include "ClientQueryService.h"
+#include <EventPredicate.h>
 #include <thallium/serialization/stl/string.hpp>
+#include <thallium/serialization/stl/tuple.hpp>
+#include <thallium/serialization/stl/vector.hpp>
 namespace chronolog
 {
 template <typename... Args>
@@ -61,7 +64,8 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_playback_request(Cli
                        query,
                        attemptMs,
                        query.startTime,
-                       query.endTime);
+                       query.endTime,
+                       EventPredicate{});
 }
 
 rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientRpcContext& owner,
@@ -81,6 +85,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientR
                        query,
                        attemptMs,
                        after,
-                       maxEvents);
+                       maxEvents,
+                       EventPredicate{});
 }
 } // namespace chronolog

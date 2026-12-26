@@ -99,7 +99,9 @@ private:
 // What the replay returns for a submission that failed within its budget.
 int refusedStatus(int submissionStatus)
 {
-    return submissionStatus == CL_ERR_RPC_CAPACITY ? CL_ERR_RPC_CAPACITY : CL_ERR_NO_PLAYERS;
+    if(submissionStatus == CL_ERR_RPC_CAPACITY || submissionStatus == CL_ERR_INVALID_ARG)
+        return submissionStatus;
+    return CL_ERR_NO_PLAYERS;
 }
 void pause(rpc::RpcDeadline const& deadline)
 {

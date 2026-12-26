@@ -40,13 +40,15 @@ TEST(ReplayCallbacks, CloseWaitsForActiveCallbackThenReleasesItsCapture)
     EXPECT_FALSE(state.beginCallback());
 }
 
-TEST(PlaybackSubmitAck, TheQueryIdIsSuccessAndTheReservedValueIsCapacity)
+TEST(PlaybackSubmitAck, MapsAcceptedQueriesAndReservedRefusals)
 {
     using namespace chronolog;
     EXPECT_EQ(playbackSubmitStatus(7, 7), CL_SUCCESS);
     EXPECT_EQ(playbackSubmitStatus(kPlaybackAtCapacity, 7), CL_ERR_RPC_CAPACITY);
-    // The reserved value is in the signed half of the word, which no query id uses.
+    EXPECT_EQ(playbackSubmitStatus(kPlaybackInvalidArgument, 7), CL_ERR_INVALID_ARG);
     EXPECT_GT(kPlaybackAtCapacity, uint32_t{INT32_MAX});
+    EXPECT_GT(kPlaybackInvalidArgument, uint32_t{INT32_MAX});
     EXPECT_EQ(playbackSubmitStatus(kPlaybackNotServing, 7), CL_ERR_NO_PLAYERS);
     EXPECT_EQ(playbackSubmitStatus(8, 7), CL_ERR_NO_PLAYERS);
+    EXPECT_EQ(playbackSubmitStatus(UINT32_MAX, 7), CL_ERR_NO_PLAYERS);
 }

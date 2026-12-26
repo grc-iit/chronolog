@@ -3,12 +3,14 @@
 #include <ConnectResponseMsg.h>
 #include <AcquireStoryResponseMsg.h>
 #include <EventFields.h>
+#include <EventPredicate.h>
 #include <RenewAcquisitionsResponseMsg.h>
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
 #include <margo.h>
 #include <thallium.hpp>
 #include <thallium/serialization/stl/string.hpp>
+#include <thallium/serialization/stl/tuple.hpp>
 #include <thallium/serialization/stl/vector.hpp>
 #include <thallium/serialization/stl/pair.hpp>
 #include <algorithm>
@@ -428,7 +430,8 @@ int main(int argc, char** argv)
                                                          std::string const&,
                                                          std::string const&,
                                                          uint64_t,
-                                                         uint64_t)
+                                                         uint64_t,
+                                                         EventPredicate const&)
             {
                 ++state->replayCalls;
                 if(!gilGateOpen(state, mid))
@@ -482,7 +485,8 @@ int main(int argc, char** argv)
                                                          std::string const&,
                                                          std::string const&,
                                                          TailPosition const& after,
-                                                         uint32_t const& maxEvents)
+                                                         uint32_t const& maxEvents,
+                                                         EventPredicate const&)
             {
                 ++state->tailCalls;
                 state->tailMaxEvents = maxEvents;

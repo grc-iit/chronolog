@@ -3,9 +3,11 @@
 #include "ClientQueryService.h"
 #include <AcquireStoryResponseMsg.h>
 #include <ConnectResponseMsg.h>
+#include <EventPredicate.h>
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
 #include <thallium/serialization/stl/string.hpp>
+#include <thallium/serialization/stl/tuple.hpp>
 #include <thallium/serialization/stl/vector.hpp>
 #include <atomic>
 #include <future>
@@ -84,7 +86,7 @@ struct Peer
         std::atomic<unsigned> submissions{0}, acks{0}, deliveries{0}, responseAttempts{0}, controls{0}, records{0},
                 lastQuery{0}, disconnects{0};
         std::atomic<bool> holdAck{false}, holdResponse{false}, ackFirst{true}, sendResponse{true}, badAck{false},
-                negativeAck{false}, duplicate{false}, duplicateDone{false};
+                invalidAck{false}, negativeAck{false}, duplicate{false}, duplicateDone{false};
         std::atomic<uint64_t> duplicateReceipt{std::numeric_limits<uint64_t>::max()};
         std::atomic<int> ackDelayMs{0}, responseDelayMs{0}, events{1};
     };
@@ -171,6 +173,44 @@ struct Peer
                 ++shared->deliveries;
                 return receipt;
             };
+            auto submit =
+                    [&](tl::request const& request, chl::ServiceId const& receiver, chl::PlaybackQueryId const& query)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(lastMutex);
+                    last.emplace(receiver, query);
+                }
+                ++shared->submissions;
+                uint32_t const id = query.id;
+                shared->lastQuery = id;
+                if(shared->ackDelayMs)
+                    margo_thread_sleep(engine.get_margo_instance(), shared->ackDelayMs);
+                while(shared->holdAck) margo_thread_sleep(engine.get_margo_instance(), 1);
+                if(shared->invalidAck)
+                {
+                    request.respond(int(chl::CL_ERR_INVALID_ARG));
+                    ++shared->acks;
+                    return;
+                }
+                if(shared->ackFirst)
+                {
+                    if(shared->negativeAck)
+                        request.respond(int(chl::CL_ERR_RPC_CAPACITY));
+                    else
+                        request.respond(uint32_t(shared->badAck ? id + 1 : id));
+                    ++shared->acks;
+                }
+                if(shared->responseDelayMs)
+                    margo_thread_sleep(engine.get_margo_instance(), shared->responseDelayMs);
+                while(shared->holdResponse) margo_thread_sleep(engine.get_margo_instance(), 1);
+                if(shared->sendResponse)
+                    send(receiver, query);
+                if(!shared->ackFirst)
+                {
+                    request.respond(id);
+                    ++shared->acks;
+                }
+            };
             procedures.push_back(engine.define(
                     "story_playback_request",
                     [&](tl::request const& request,
@@ -180,37 +220,20 @@ struct Peer
                         std::string const&,
                         std::string const&,
                         uint64_t,
-                        uint64_t)
-                    {
-                        {
-                            std::lock_guard<std::mutex> lock(lastMutex);
-                            last.emplace(receiver, query);
-                        }
-                        ++shared->submissions;
-                        uint32_t const id = query.id;
-                        shared->lastQuery = id;
-                        if(shared->ackDelayMs)
-                            margo_thread_sleep(engine.get_margo_instance(), shared->ackDelayMs);
-                        while(shared->holdAck) margo_thread_sleep(engine.get_margo_instance(), 1);
-                        if(shared->ackFirst)
-                        {
-                            if(shared->negativeAck)
-                                request.respond(int(chl::CL_ERR_RPC_CAPACITY));
-                            else
-                                request.respond(uint32_t(shared->badAck ? id + 1 : id));
-                            ++shared->acks;
-                        }
-                        if(shared->responseDelayMs)
-                            margo_thread_sleep(engine.get_margo_instance(), shared->responseDelayMs);
-                        while(shared->holdResponse) margo_thread_sleep(engine.get_margo_instance(), 1);
-                        if(shared->sendResponse)
-                            send(receiver, query);
-                        if(!shared->ackFirst)
-                        {
-                            request.respond(id);
-                            ++shared->acks;
-                        }
-                    },
+                        uint64_t,
+                        chl::EventPredicate const&) { submit(request, receiver, query); },
+                    uint16_t{25}));
+            procedures.push_back(engine.define(
+                    "story_tail_request",
+                    [&](tl::request const& request,
+                        chl::ServiceId const& receiver,
+                        chl::PlaybackQueryId const& query,
+                        chl::StoryId,
+                        std::string const&,
+                        std::string const&,
+                        chl::TailPosition const&,
+                        uint32_t,
+                        chl::EventPredicate const&) { submit(request, receiver, query); },
                     uint16_t{25}));
             write(ready[1], &servicePort, sizeof(servicePort));
             close(ready[1]);
@@ -269,10 +292,12 @@ int main(int argc, char** argv)
     portal.IP = "127.0.0.1";
     portal.PORT = peer.port;
     portal.PROVIDER_ID = 25;
-    portal.RPC_POLICY.replay_ms = scenario == "shipped-default"                                     ? 180000
-                                  : (scenario == "admission" || scenario == "duplicate-owner")      ? 500
-                                  : (scenario == "negative-ack" || scenario == "refusal-at-expiry") ? 5000
-                                                                                                    : 90;
+    bool const invalidAck = scenario == "invalid-replay-ack" || scenario == "invalid-tail-ack";
+    bool const refusal = invalidAck || scenario == "negative-ack" || scenario == "refusal-at-expiry";
+    portal.RPC_POLICY.replay_ms = scenario == "shipped-default"                                ? 180000
+                                  : (scenario == "admission" || scenario == "duplicate-owner") ? 500
+                                  : refusal                                                    ? 5000
+                                                                                               : 90;
     portal.RPC_POLICY.attempt_ms = scenario == "unknown-capacity" ? 35 : scenario == "refusal-at-expiry" ? 500 : 5000;
     chl::ClientQueryServiceConf query{protocol, "127.0.0.1", 23087, 75};
     auto facade = chl::ChronologClientImpl::GetClientImplInstance(portal, chl::READER_MODE, query);
@@ -507,6 +532,34 @@ int main(int argc, char** argv)
         int expected = scenario == "negative-ack" ? chl::CL_ERR_RPC_CAPACITY : chl::CL_ERR_NO_PLAYERS;
         pass = status == expected &&
                Clock::now() - started < (scenario == "negative-ack" ? Clock::duration(2000ms) : Clock::duration(160ms));
+    }
+    else if(invalidAck)
+    {
+        bool const tail = scenario == "invalid-tail-ack";
+        chl::TailPosition const after = chl::TailPosition::FromTime(100);
+        auto read = [&](chl::TailInfo& info)
+        {
+            return tail ? client->TailStory("chron", "story", after, 10, output, info)
+                        : client->ReplayStory("chron", "story", 100, 200, output);
+        };
+        peer.shared->invalidAck = true;
+        chl::TailInfo refused;
+        status = read(refused);
+        auto const submitted = peer.shared->submissions.load();
+        auto const permits = context->replayQueries.used();
+        bool const retired = chl::ClientQueryServiceTestAccess::firstQuery(*reader).expired();
+        pass = status == chl::CL_ERR_INVALID_ARG && submitted == 1 && permits == 0 && retired && output.size() == 1 &&
+               output.front().log_record() == "sentinel";
+        if(tail)
+            pass = pass && refused.status == chl::CL_ERR_INVALID_ARG && refused.next == after;
+
+        peer.shared->invalidAck = false;
+        chl::TailInfo accepted;
+        int const next = read(accepted);
+        pass = pass && next == chl::CL_SUCCESS && peer.shared->submissions == 2 && output.size() == 1 &&
+               output.front().log_record() == "response";
+        std::cout << "refused_submissions=" << submitted << " permits_after_refusal=" << permits
+                  << " query_retired=" << retired << " next_status=" << next << '\n';
     }
     else if(scenario == "refusal-at-expiry")
     {

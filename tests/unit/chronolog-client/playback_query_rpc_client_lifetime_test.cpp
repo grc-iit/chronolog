@@ -21,7 +21,10 @@
 
 #include <thallium.hpp>
 #include <thallium/serialization/stl/string.hpp>
+#include <thallium/serialization/stl/tuple.hpp>
+#include <thallium/serialization/stl/vector.hpp>
 
+#include <EventPredicate.h>
 #include <RpcRuntime.h>
 #include <ServiceId.h>
 #include <chrono_monitor.h>
@@ -74,7 +77,8 @@ struct FakePlaybackService
                        chl::ChronicleName const&,
                        chl::StoryName const&,
                        chl::chrono_time const&,
-                       chl::chrono_time const&)
+                       chl::chrono_time const&,
+                       chl::EventPredicate const&)
                 {
                     ++requests;
                     request.respond(query.id);
