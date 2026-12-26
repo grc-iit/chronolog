@@ -1,13 +1,44 @@
 #ifndef ACTIVE_TAIL_SOURCE_H
 #define ACTIVE_TAIL_SOURCE_H
 
+#include <chrono>
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 #include <chronolog_types.h>
+#include <EventPredicate.h>
 
 namespace chronolog
 {
+
+inline constexpr std::size_t kFilteredRangeSliceEvents = 16384;
+inline constexpr std::chrono::milliseconds kFilteredRangeSliceTime{5};
+
+struct FilteredRangeSliceClock
+{
+    std::chrono::steady_clock::time_point deadline;
+
+    bool expired(std::size_t visited)
+    {
+        if(visited < next_check)
+        {
+            return false;
+        }
+        next_check = visited + kCheckEvery;
+        return std::chrono::steady_clock::now() >= deadline;
+    }
+
+private:
+    static constexpr std::size_t kCheckEvery = 64;
+    std::size_t next_check = kCheckEvery;
+};
+
+struct ActiveRangeScan
+{
+    std::optional<EventSequence> after;
+    std::vector<LogEvent> events;
+};
 
 // Interface a live story pipeline exposes so the KeeperChunkRetentionStore can serve the
 // most-recent events straight from the active (unsealed) timeline, in addition
@@ -32,8 +63,19 @@ public:
     // the returned event stays valid regardless of subsequent seal/decay.
     virtual bool findActiveEvent(EventSequence const& seq, LogEvent& out) = 0;
 
-    // Copy up to max open events from [start, end) in EventSequence order.
-    virtual std::vector<LogEvent> activeRange(uint64_t start, uint64_t end, std::size_t max) = 0;
+    // Copy up to max matching open events from [start, end) in EventSequence
+    // order. The caller has validated the predicate.
+    virtual std::vector<LogEvent>
+    activeRange(uint64_t start, uint64_t end, std::size_t max, EventPredicate const& predicate) = 0;
+
+    // Append to scan.events and return true when the range or match cap is
+    // reached. Otherwise save the last identity visited in scan.after, even
+    // when the slice found no match.
+    virtual bool activeRangeSlice(uint64_t start,
+                                  uint64_t end,
+                                  std::size_t max,
+                                  ActiveRangeScan& scan,
+                                  EventPredicate const& predicate) = 0;
 };
 
 } // namespace chronolog

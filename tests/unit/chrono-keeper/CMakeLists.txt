@@ -113,10 +113,12 @@ endif()
 add_executable(keeper_recording_service_window_test
     chrono_keeper_recording_service_window_test.cpp
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/AdmissionWindow.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-keeper/src/KeeperStoryPipeline.cpp
 )
 
 target_include_directories(keeper_recording_service_window_test PRIVATE
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
     ${CMAKE_SOURCE_DIR}/src/chrono-common/include
     ${CMAKE_SOURCE_DIR}/client/cpp/include
 )
@@ -143,6 +145,7 @@ add_executable(keeper_retention_store_test
 
 target_include_directories(keeper_retention_store_test PRIVATE
     ${CMAKE_SOURCE_DIR}/src/chrono-keeper/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-player/include
     ${CMAKE_SOURCE_DIR}/src/chrono-common/include
     ${CMAKE_SOURCE_DIR}/client/cpp/include
 )

@@ -184,6 +184,8 @@
 
 #include <ClientConfiguration.h>
 #include <HotRangeResponse.h>
+#include <EventPredicate.h>
+#include <thallium/serialization/stl/tuple.hpp>
 #include <TailPosition.h>
 #include <chronolog_types.h>
 #include <thallium/serialization/stl/string.hpp>
@@ -567,7 +569,8 @@ int fetch_watch(std::string const& chronicle,
                                                                         range_end,
                                                                         max_events,
                                                                         chronolog::TailPosition{},
-                                                                        false);
+                                                                        false,
+                                                                        chronolog::EventPredicate{});
             for(auto const* part: {&response.events, &response.unconfirmed_events})
             {
                 for(auto const& event: *part)

@@ -14,10 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <random>
@@ -28,14 +30,33 @@
 #include <vector>
 
 #include <chrono_monitor.h>
+#include <EventFields.h>
 #include <StoryChunk.h>
 #include <TailPosition.h>
 
 #include <KeeperChunkRetentionStore.h>
+#include <HotRangeSplit.h>
+#include <ReplayEventMerge.h>
 #include <StoryChunkExtractionQueue.h>
 #include <WalObserver.h>
 
 namespace chl = chronolog;
+
+TEST(FilteredRangeSliceClock, ChecksAfterEvery64Visits)
+{
+    using Clock = std::chrono::steady_clock;
+    chl::FilteredRangeSliceClock elapsed;
+    elapsed.deadline = Clock::time_point::min();
+    chl::FilteredRangeSliceClock pending;
+    pending.deadline = Clock::time_point::max();
+
+    for(std::size_t visited: {0, 63, 64, 65, 127, 128})
+    {
+        SCOPED_TRACE(visited);
+        EXPECT_EQ(elapsed.expired(visited), visited == 64 || visited == 128);
+        EXPECT_FALSE(pending.expired(visited));
+    }
+}
 
 // The store and StoryChunkExtractionQueue use the chrono logger; initialize
 // it once (errors only) so the LOG_* macros are safe during these tests.
@@ -96,7 +117,8 @@ public:
     std::vector<chl::EventSequence> activeTailSequences(std::size_t) override { return {}; }
     bool findActiveEvent(chl::EventSequence const&, chl::LogEvent&) override { return false; }
 
-    std::vector<chl::LogEvent> activeRange(uint64_t start, uint64_t end, std::size_t max) override
+    std::vector<chl::LogEvent>
+    activeRange(uint64_t start, uint64_t end, std::size_t max, chl::EventPredicate const&) override
     {
         std::vector<chl::LogEvent> result;
         for(auto const& event: events)
@@ -119,7 +141,83 @@ public:
 
     std::vector<chl::LogEvent> events;
     std::function<void()> after_copy;
+    std::function<void(bool)> after_slice;
+
+    bool activeRangeSlice(uint64_t start,
+                          uint64_t end,
+                          std::size_t max,
+                          chl::ActiveRangeScan& scan,
+                          chl::EventPredicate const& predicate) override
+    {
+        auto const next = std::find_if(events.begin(),
+                                       events.end(),
+                                       [&](chl::LogEvent const& event)
+                                       {
+                                           chl::EventSequence const key{event.time(), event.clientId, event.index()};
+                                           return event.time() >= start && event.time() < end &&
+                                                  (!scan.after || key > *scan.after);
+                                       });
+        bool finished = true;
+        if(next != events.end())
+        {
+            scan.after.emplace(next->time(), next->clientId, next->index());
+            if(predicate.matches(*scan.after, next->fieldsBlock))
+            {
+                scan.events.push_back(*next);
+            }
+            finished = scan.events.size() == max || std::next(next) == events.end();
+        }
+        if(after_slice)
+        {
+            after_slice(finished);
+        }
+        return finished;
+    }
 };
+
+TEST(KeeperChunkRetentionStore, OpenSlicesAndRetentionKeepEachSealedMatchOnce)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    OpenRangeSource source;
+    chl::KeeperChunkRetentionStore store(queue, 0, 0, true);
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    chl::LogEvent const first{story, 12, 1, 0, "first match", block};
+    chl::LogEvent const second{story, 22, 1, 0, "second match", block};
+    chl::LogEvent const last{story, 32, 1, 0, "last match", block};
+    source.events = {{story, 11, 1, 0, "nonmatch"}, first, second, last};
+    auto seal = [&](chl::LogEvent const& event)
+    {
+        auto* chunk = new chl::StoryChunk("chron", "story", story, event.time(), event.time() + 1);
+        ASSERT_EQ(chunk->insertEvent(event), 1);
+        store.ingestSealedChunk(story, chunk);
+    };
+    unsigned slices = 0;
+    source.after_slice = [&](bool finished)
+    {
+        if(++slices == 1)
+        {
+            seal(first);
+            source.events.erase(source.events.begin() + 1);
+        }
+        if(finished)
+        {
+            seal(last);
+            source.events.clear();
+        }
+    };
+    store.registerActiveSource(story, &source);
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+    auto const reply = store.fetchRange(story, 10, 40, 3, {}, true, predicate);
+    EXPECT_EQ(slices, 3u);
+    EXPECT_TRUE(reply.events.empty());
+    EXPECT_EQ(reply.unconfirmed_events, (std::vector<chl::LogEvent>{first, second, last}));
+    EXPECT_FALSE(reply.truncated);
+}
 
 TEST(KeeperChunkRetentionStore, OpenRangeKeepsOneCopyOfEventsSealedDuringFetch)
 {
@@ -1435,6 +1533,7 @@ static void expectSameEvents(std::vector<chl::LogEvent> const& left, std::vector
         EXPECT_EQ(left[i].getClientId(), right[i].getClientId());
         EXPECT_EQ(left[i].index(), right[i].index());
         EXPECT_EQ(left[i].getRecord(), right[i].getRecord());
+        EXPECT_EQ(left[i].fieldsBlock, right[i].fieldsBlock);
     }
 }
 
@@ -1450,6 +1549,62 @@ static void expectSameFetch(chl::HotRangeResponse const& left, chl::HotRangeResp
     EXPECT_EQ(left.answered, right.answered);
 }
 
+TEST(KeeperChunkRetentionStore, FilterCountsMatchesNotEvents)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 0);
+    auto* chunk = new chl::StoryChunk("chron", "story", story, 1, 1001);
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    for(uint64_t time = 1; time <= 1000; ++time)
+    {
+        ASSERT_EQ(chunk->insertEvent(chl::LogEvent(story, time, 1, 0, "record", time % 100 == 0 ? block : "")), 1);
+    }
+    store.ingestSealedChunk(story, chunk);
+    chl::EventPredicate predicate;
+    predicate.kinds = {"match"};
+
+    auto const full = store.fetchRange(story, 1, 1001, 10, {}, false, predicate);
+    ASSERT_EQ(full.unconfirmed_events.size(), 10u);
+    EXPECT_FALSE(full.truncated);
+    for(std::size_t i = 0; i < full.unconfirmed_events.size(); ++i)
+    {
+        EXPECT_EQ(full.unconfirmed_events[i].time(), (i + 1) * 100);
+    }
+    auto const page = store.fetchRange(story, 1, 1001, 9, {}, false, predicate);
+    ASSERT_EQ(page.unconfirmed_events.size(), 9u);
+    EXPECT_TRUE(page.truncated);
+    EXPECT_EQ(page.unconfirmed_events.back().time(), 900u);
+}
+
+TEST(KeeperChunkRetentionStore, FloorAndWatermarkIgnoreTheFilter)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 100);
+    store.ingestSealedChunk(story, makeChunk(story, 10, 20, 12, 1, 1, "retained"));
+    ASSERT_NE(drainOne(queue, store, true), nullptr);
+    store.confirmPersisted(story, 15);
+    store.ingestSealedChunk(story, makeChunk(story, 20, 30, 22, 1, 1, "unconfirmed"));
+    auto const plain = store.fetchRange(story, 20, 30, 10);
+    ASSERT_EQ(plain.hot_floor, 12u);
+    ASSERT_EQ(plain.known_W, 15u);
+    ASSERT_EQ(plain.unconfirmed_events.size(), 1u);
+
+    chl::EventPredicate predicate;
+    predicate.kinds = {"absent"};
+    auto const filtered = store.fetchRange(story, 20, 30, 10, {}, false, predicate);
+    EXPECT_TRUE(filtered.events.empty());
+    EXPECT_TRUE(filtered.unconfirmed_events.empty());
+    EXPECT_FALSE(filtered.truncated);
+    EXPECT_EQ(filtered.hot_floor, plain.hot_floor);
+    EXPECT_EQ(filtered.known_W, plain.known_W);
+}
+
 namespace chronolog
 {
 struct KeeperChunkRetentionStoreTestAccess
@@ -1460,8 +1615,30 @@ struct KeeperChunkRetentionStoreTestAccess
                                                                         TailPosition const& start_after)
     {
         std::size_t visits = 0;
-        auto response = store.fetchRangeImpl<true>(story_id, start, UINT64_MAX, 1, start_after, &visits);
+        auto response = store.fetchRangeImpl<true>(story_id, start, UINT64_MAX, 1, start_after, {}, &visits);
         return {std::move(response), visits};
+    }
+
+    template <std::size_t slice_events = 2,
+              std::chrono::milliseconds::rep slice_time_ms = kFilteredRangeSliceTime.count(),
+              typename BetweenSlices>
+    static HotRangeResponse fetchWithSmallSlices(KeeperChunkRetentionStore& store,
+                                                 StoryId story,
+                                                 uint64_t start,
+                                                 uint64_t end,
+                                                 std::size_t max_events,
+                                                 TailPosition const& after,
+                                                 EventPredicate const& predicate,
+                                                 BetweenSlices between_slices)
+    {
+        return store.fetchRangeImpl<false, slice_events, slice_time_ms>(story,
+                                                                        start,
+                                                                        end,
+                                                                        max_events,
+                                                                        after,
+                                                                        predicate,
+                                                                        nullptr,
+                                                                        between_slices);
     }
 
     // The original two-pass fetch. Use the store's chunk iteration order so
@@ -1527,6 +1704,293 @@ struct KeeperChunkRetentionStoreTestAccess
     }
 };
 } // namespace chronolog
+
+TEST(KeeperChunkRetentionStore, FilteredScanPausesWhenSliceTimeExpires)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 0);
+    store.ingestSealedChunk(story, makeChunk(story, 1, 130, 1, 129, 1, "retained"));
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{1, 1, 0}, {64, 1, 63}, {65, 1, 64}, {128, 1, 127}, {129, 1, 128}};
+    unsigned pauses = 0;
+    auto const reply = chl::KeeperChunkRetentionStoreTestAccess::fetchWithSmallSlices<256, 0>(store,
+                                                                                              story,
+                                                                                              1,
+                                                                                              130,
+                                                                                              10,
+                                                                                              {},
+                                                                                              predicate,
+                                                                                              [&] { ++pauses; });
+
+    EXPECT_EQ(pauses, 2u);
+    EXPECT_FALSE(reply.truncated);
+    ASSERT_EQ(reply.unconfirmed_events.size(), predicate.event_ids.size());
+    for(std::size_t i = 0; i < predicate.event_ids.size(); ++i)
+    {
+        EXPECT_EQ(reply.unconfirmed_events[i].time(), std::get<0>(predicate.event_ids[i]));
+    }
+}
+
+TEST(KeeperChunkRetentionStore, CapCountsMatchesOverSlices)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 0);
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    auto* chunk = new chl::StoryChunk("chron", "story", story, 1, 40);
+    for(uint64_t time = 1; time < 40; ++time)
+    {
+        ASSERT_EQ(chunk->insertEvent(chl::LogEvent(story, time, 1, 0, "record", time % 5 == 0 ? block : "")), 1);
+    }
+    store.ingestSealedChunk(story, chunk);
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+    for(std::size_t cap: {0, 1, 2, 3, 6, 7, 8})
+    {
+        SCOPED_TRACE(cap);
+        auto const reply = chl::KeeperChunkRetentionStoreTestAccess::fetchWithSmallSlices(store,
+                                                                                          story,
+                                                                                          0,
+                                                                                          UINT64_MAX,
+                                                                                          cap,
+                                                                                          {},
+                                                                                          predicate,
+                                                                                          [] {});
+        ASSERT_EQ(reply.unconfirmed_events.size(), std::min<std::size_t>(cap, 7));
+        for(std::size_t i = 0; i < reply.unconfirmed_events.size(); ++i)
+        {
+            EXPECT_EQ(reply.unconfirmed_events[i].time(), (i + 1) * 5);
+        }
+        EXPECT_TRUE(reply.events.empty());
+        EXPECT_EQ(reply.truncated, cap < 7);
+    }
+}
+
+TEST(KeeperChunkRetentionStore, DroppedBetweenSlicesClearsMatchesAndWatermark)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 0);
+    store.ingestSealedChunk(story, makeChunk(story, 10, 20, 12, 4, 1, "retained"));
+    ASSERT_NE(drainOne(queue, store, true), nullptr);
+    store.confirmPersisted(story, 11);
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{12, 1, 0}, {13, 1, 1}, {14, 1, 2}, {15, 1, 3}};
+    unsigned breaks = 0;
+    auto const reply = chl::KeeperChunkRetentionStoreTestAccess::fetchWithSmallSlices(
+            store,
+            story,
+            10,
+            20,
+            10,
+            {},
+            predicate,
+            [&]
+            {
+                ++breaks;
+                store.confirmPersisted(story, chl::kStoryDroppedWatermark);
+            });
+    EXPECT_EQ(breaks, 1u);
+    expectSameFetch(chl::HotRangeResponse{}, reply);
+}
+
+TEST(KeeperChunkRetentionStore, FilteredRangeMatchesFilteringTheUnfilteredReply)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    constexpr unsigned seed = 0x4a1d5eedu;
+    std::mt19937 random(seed);
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+    for(unsigned layout = 0; layout < 2000; ++layout)
+    {
+        SCOPED_TRACE(::testing::Message() << "seed " << seed << ", layout " << layout);
+        chl::StoryChunkExtractionQueue queue;
+        chl::KeeperChunkRetentionStore store(queue, 100);
+        for(unsigned copy = 0, chunks = 2 + random() % 5; copy < chunks; ++copy)
+        {
+            auto* chunk = new chl::StoryChunk("chron", "story", story, 1, 20);
+            auto const record = std::to_string(copy);
+            for(uint64_t time = 2; time < 16; ++time)
+            {
+                for(chl::ClientId client = 1; client <= 2; ++client)
+                {
+                    if(time == 8 || random() % 3 == 0)
+                    {
+                        auto const index = static_cast<chl::chrono_index>(time == 8 ? 0 : random() % 3);
+                        auto const encoded = random() % 2 == 0 ? block : std::string{};
+                        ASSERT_EQ(chunk->insertEvent(chl::LogEvent(story, time, client, index, record, encoded)), 1);
+                    }
+                }
+            }
+            store.ingestSealedChunk(story, chunk);
+            ASSERT_EQ(drainOne(queue, store, copy == 0 || (copy > 1 && random() % 2 == 0)), chunk);
+        }
+        store.confirmPersisted(story, 2 + random() % 18);
+        uint64_t const start = 1 + random() % 8;
+        uint64_t const end = 9 + random() % 12;
+        auto const after = random() % 2 == 0 ? chl::TailPosition{} : afterEvent(8, 1, 0);
+        auto expected = store.fetchRange(story, start, end, 100, after);
+        ASSERT_FALSE(expected.truncated);
+        for(auto* events: {&expected.events, &expected.unconfirmed_events})
+        {
+            events->erase(std::remove_if(events->begin(),
+                                         events->end(),
+                                         [&](auto const& event) {
+                                             return !predicate.matches({event.time(), event.clientId, event.index()},
+                                                                       event.fieldsBlock);
+                                         }),
+                          events->end());
+        }
+        auto const filtered = store.fetchRange(story, start, end, 100, after, false, predicate);
+        expectSameFetch(expected, filtered);
+        auto const small_slices = chl::KeeperChunkRetentionStoreTestAccess::fetchWithSmallSlices(store,
+                                                                                                 story,
+                                                                                                 start,
+                                                                                                 end,
+                                                                                                 100,
+                                                                                                 after,
+                                                                                                 predicate,
+                                                                                                 [] {});
+        expectSameFetch(expected, small_slices);
+    }
+}
+
+TEST(KeeperChunkRetentionStore, FilteredSlicesReportWatermarkAfterChunksAreFreed)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 0);
+    store.ingestSealedChunk(story, makeChunk(story, 10, 20, 11, 2, 1, "nonmatch"));
+    ASSERT_NE(drainOne(queue, store, true), nullptr);
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    chl::LogEvent const archived{story, 22, 1, 0, "archived match", block};
+    chl::LogEvent const hot{story, 32, 1, 0, "hot match", block};
+    auto* archived_chunk = new chl::StoryChunk("chron", "story", story, 20, 30);
+    ASSERT_EQ(archived_chunk->insertEvent(archived), 1);
+    store.ingestSealedChunk(story, archived_chunk);
+    ASSERT_EQ(drainOne(queue, store, true), archived_chunk);
+    auto* hot_chunk = new chl::StoryChunk("chron", "story", story, 30, 40);
+    ASSERT_EQ(hot_chunk->insertEvent(hot), 1);
+    store.ingestSealedChunk(story, hot_chunk);
+    store.confirmPersisted(story, 10);
+
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+    unsigned breaks = 0;
+    auto const reply = chl::KeeperChunkRetentionStoreTestAccess::fetchWithSmallSlices(
+            store,
+            story,
+            10,
+            40,
+            10,
+            {},
+            predicate,
+            [&]
+            {
+                EXPECT_EQ(++breaks, 1u);
+                store.confirmPersisted(story, 30);
+                EXPECT_EQ(store.retainedChunkCount(story), 1u);
+            });
+    EXPECT_EQ(breaks, 1u);
+    EXPECT_EQ(reply.known_W, 30u);
+    EXPECT_EQ(reply.hot_floor, 32u);
+    EXPECT_FALSE(reply.truncated);
+    EXPECT_TRUE(reply.events.empty());
+
+    auto visible = reply.unconfirmed_events;
+    if(archived.time() < reply.known_W)
+    {
+        visible.insert(visible.begin(), archived);
+    }
+    expectSameEvents(visible, {archived, hot});
+}
+
+TEST(KeeperChunkRetentionStore, FilteredSlicesAndArchiveCoverConfirmedMatchesAfterWatermarkRises)
+{
+    ensureLogger();
+    constexpr chl::StoryId story = 42;
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 0);
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    chl::LogEvent const first{story, 12, 1, 0, "first", block};
+    chl::LogEvent const second{story, 22, 1, 0, "second", block};
+    chl::LogEvent const hot{story, 42, 1, 0, "hot", block};
+    auto* archived_chunk = new chl::StoryChunk("chron", "story", story, 10, 30);
+    ASSERT_EQ(archived_chunk->insertEvent(first), 1);
+    ASSERT_EQ(archived_chunk->insertEvent(second), 1);
+    store.ingestSealedChunk(story, archived_chunk);
+    ASSERT_EQ(drainOne(queue, store, true), archived_chunk);
+    auto* hot_chunk = new chl::StoryChunk("chron", "story", story, 40, 50);
+    ASSERT_EQ(hot_chunk->insertEvent(hot), 1);
+    store.ingestSealedChunk(story, hot_chunk);
+    store.confirmPersisted(story, 10);
+
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+    unsigned breaks = 0;
+    auto const reply = chl::KeeperChunkRetentionStoreTestAccess::fetchWithSmallSlices(
+            store,
+            story,
+            0,
+            UINT64_MAX,
+            10,
+            {},
+            predicate,
+            [&]
+            {
+                EXPECT_EQ(++breaks, 1u);
+                store.confirmPersisted(story, 30);
+                EXPECT_EQ(store.retainedChunkCount(story), 1u);
+            });
+    EXPECT_EQ(breaks, 1u);
+    EXPECT_EQ(reply.known_W, 30u);
+    EXPECT_EQ(reply.hot_floor, 42u);
+    EXPECT_FALSE(reply.truncated);
+    expectSameEvents(reply.events, {first, second});
+    expectSameEvents(reply.unconfirmed_events, {hot});
+
+    chl::HotRangeResponse other_keeper;
+    other_keeper.known_W = 40;
+    other_keeper.unconfirmed_events = {hot};
+    std::vector<chl::HotRangeResponse> responses{reply, other_keeper};
+    auto const split = chl::splitHotRange(responses, 0, UINT64_MAX);
+    auto const plan = chl::planReplay(split, 0, UINT64_MAX, true, reply.truncated);
+    ASSERT_TRUE(plan.archiveNeeded);
+    EXPECT_TRUE(plan.complete);
+    EXPECT_EQ(plan.archiveEnd, 40u);
+    expectSameEvents(split.hotEvents, {hot});
+
+    auto asEvent = [](chl::LogEvent const& event)
+    { return chl::Event(event.time(), event.clientId, event.index(), event.getRecord(), event.fieldsBlock); };
+    std::vector<chl::Event> archive;
+    for(auto const& event: {first, second})
+    {
+        if(event.time() < plan.archiveEnd)
+        {
+            archive.push_back(asEvent(event));
+        }
+    }
+    auto const events = chl::mergeReplayEvents(std::move(archive), {asEvent(split.hotEvents.front())});
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[0].time(), first.time());
+    EXPECT_EQ(events[1].time(), second.time());
+    EXPECT_EQ(events[2].time(), hot.time());
+}
 
 TEST(KeeperChunkRetentionStore, FetchRangeMatchesTheOriginalMerge)
 {

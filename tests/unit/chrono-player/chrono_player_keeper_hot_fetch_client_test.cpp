@@ -37,6 +37,7 @@
 #include <PlaybackQueryResponse.h>
 #include <PlaybackService.h>
 #include <QueryResponseTransferAgent.h>
+#include <ReplayCoverage.h>
 
 #include "PlaybackQueryTestSupport.h"
 
@@ -175,7 +176,8 @@ public:
                            uint64_t,
                            uint64_t,
                            chl::TailPosition const&,
-                           bool)
+                           bool,
+                           chl::EventPredicate const&)
     {
         active++;
         auto const until = std::chrono::steady_clock::now() + kHang;
@@ -214,7 +216,8 @@ public:
                            uint64_t,
                            uint64_t,
                            chl::TailPosition const&,
-                           bool include_open)
+                           bool include_open,
+                           chl::EventPredicate const&)
     {
         active++;
         // counted before the reply goes out, so a player that has the reply
@@ -318,6 +321,31 @@ protected:
     std::unique_ptr<chl::KeeperHotFetchClient> hungClient;
 };
 } // namespace
+
+TEST_P(KeeperHotFetch, TruncatedBoundIsTheLastMatch)
+{
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    auto* chunk = new chl::StoryChunk("chron", "story", kStory, 100, 200);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 160, 1, 0, "first match", block)), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 170, 1, 0, "skipped")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 180, 1, 0, "second match", block)), 1);
+    retentionStore.ingestSealedChunk(kStory, chunk);
+    liveClient = clientOf(kLiveKeeperProvider);
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+
+    auto const reply = liveClient->fetchRange(kStory, 100, 200, 1, {}, false, predicate);
+    ASSERT_TRUE(reply.answered);
+    ASSERT_TRUE(reply.truncated);
+    ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(reply.unconfirmed_events.front().time(), 160u);
+    auto const bound = chl::keeperBound(&reply, 100);
+    EXPECT_EQ(bound.reason, chl::HoldingBackReason::TRUNCATED);
+    EXPECT_EQ(bound.bound, chl::EventOrderPoint::atEvent(160, 1, 0));
+    EXPECT_LT(bound.bound, chl::EventOrderPoint::atEvent(180, 1, 0));
+}
 
 TEST_P(KeeperHotFetch, SynchronousFetchCanRequestOpenEvents)
 {

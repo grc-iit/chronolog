@@ -184,7 +184,8 @@ int main(int argc, char** argv)
                                          uint64_t,
                                          uint64_t,
                                          chl::TailPosition const& start_after,
-                                         bool include_open)
+                                         bool include_open,
+                                         chl::EventPredicate const&)
             {
                 ++state->fetches;
                 if(include_open == tailCall)
@@ -226,7 +227,8 @@ int main(int argc, char** argv)
                     uint64_t,
                     uint64_t,
                     chl::TailPosition const&,
-                    bool)
+                    bool,
+                    chl::EventPredicate const&)
             {
                 ++state->fetches;
                 while(!state->release) margo_thread_sleep(state->keepers->get_margo_instance(), 1);
@@ -242,7 +244,8 @@ int main(int argc, char** argv)
                     uint64_t,
                     uint64_t,
                     chl::TailPosition const&,
-                    bool)
+                    bool,
+                    chl::EventPredicate const&)
             {
                 ++state->fetches;
                 chl::HotRangeResponse reply;

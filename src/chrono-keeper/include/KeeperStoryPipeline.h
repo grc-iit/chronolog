@@ -2,6 +2,7 @@
 #define KEEPER_STORY_PIPELINE_H
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <list>
 #include <map>
@@ -86,11 +87,33 @@ public:
 
     bool findActiveEvent(EventSequence const& seq, LogEvent& out) override;
 
-    std::vector<LogEvent> activeRange(uint64_t start, uint64_t end, std::size_t max) override;
+    std::vector<LogEvent>
+    activeRange(uint64_t start, uint64_t end, std::size_t max, EventPredicate const& predicate) override;
 
+    bool activeRangeSlice(uint64_t start,
+                          uint64_t end,
+                          std::size_t max,
+                          ActiveRangeScan& scan,
+                          EventPredicate const& predicate) override;
 
 private:
     friend class KeeperDataStore;
+    friend struct KeeperStoryPipelineTestAccess;
+
+    bool scanActiveRangeSlice(uint64_t start,
+                              uint64_t end,
+                              std::size_t max,
+                              ActiveRangeScan& scan,
+                              EventPredicate const& predicate,
+                              std::chrono::milliseconds slice_time);
+
+    template <bool filtered, std::size_t slice_events>
+    bool scanActiveRange(uint64_t start,
+                         uint64_t end,
+                         std::size_t max,
+                         ActiveRangeScan& scan,
+                         EventPredicate const& predicate,
+                         std::chrono::milliseconds slice_time = kFilteredRangeSliceTime);
 
     // Caller holds sequencingMutex, or is constructing the pipeline.
     uint64_t timelineStartLocked() const { return storyTimelineMap.begin()->first; }

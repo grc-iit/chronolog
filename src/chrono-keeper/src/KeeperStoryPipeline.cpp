@@ -308,36 +308,107 @@ uint64_t chronolog::KeeperStoryPipeline::TimelineStart() const
     return timelineStartLocked();
 }
 
-std::vector<chronolog::LogEvent>
-chronolog::KeeperStoryPipeline::activeRange(uint64_t start, uint64_t end, std::size_t max)
+std::vector<chronolog::LogEvent> chronolog::KeeperStoryPipeline::activeRange(uint64_t start,
+                                                                             uint64_t end,
+                                                                             std::size_t max,
+                                                                             EventPredicate const& predicate)
 {
-    std::vector<LogEvent> events;
-    if(start >= end || max == 0)
+    ActiveRangeScan scan;
+    if(predicate.empty())
     {
-        return events;
+        scanActiveRange<false, 0>(start, end, max, scan, predicate);
     }
+    else
+    {
+        scanActiveRange<true, 0>(start, end, max, scan, predicate);
+    }
+    return std::move(scan.events);
+}
 
+bool chronolog::KeeperStoryPipeline::activeRangeSlice(uint64_t start,
+                                                      uint64_t end,
+                                                      std::size_t max,
+                                                      ActiveRangeScan& scan,
+                                                      EventPredicate const& predicate)
+{
+    return scanActiveRangeSlice(start, end, max, scan, predicate, kFilteredRangeSliceTime);
+}
+
+bool chronolog::KeeperStoryPipeline::scanActiveRangeSlice(uint64_t start,
+                                                          uint64_t end,
+                                                          std::size_t max,
+                                                          ActiveRangeScan& scan,
+                                                          EventPredicate const& predicate,
+                                                          std::chrono::milliseconds slice_time)
+{
+    return scanActiveRange<true, kFilteredRangeSliceEvents>(start, end, max, scan, predicate, slice_time);
+}
+
+template <bool filtered, std::size_t slice_events>
+bool chronolog::KeeperStoryPipeline::scanActiveRange(uint64_t start,
+                                                     uint64_t end,
+                                                     std::size_t max,
+                                                     ActiveRangeScan& scan,
+                                                     EventPredicate const& predicate,
+                                                     std::chrono::milliseconds slice_time)
+{
+    if(start >= end || scan.events.size() >= max)
+    {
+        return true;
+    }
     std::lock_guard<std::mutex> lock(sequencingMutex);
-    auto chunk = storyTimelineMap.upper_bound(start);
+    uint64_t seek_time = start;
+    if constexpr(slice_events > 0)
+    {
+        if(scan.after)
+        {
+            seek_time = std::get<0>(*scan.after);
+        }
+    }
+    auto chunk = storyTimelineMap.upper_bound(seek_time);
     if(chunk != storyTimelineMap.begin())
     {
         --chunk;
     }
-    for(; chunk != storyTimelineMap.end() && chunk->first < end && events.size() < max; ++chunk)
+    [[maybe_unused]] FilteredRangeSliceClock slice_clock;
+    if constexpr(slice_events > 0)
+    {
+        slice_clock.deadline = std::chrono::steady_clock::now() + slice_time;
+    }
+    [[maybe_unused]] std::size_t visited = 0;
+    [[maybe_unused]] EventSequence const* last = nullptr;
+    for(; chunk != storyTimelineMap.end() && chunk->first < end && scan.events.size() < max; ++chunk)
     {
         if(chunk->second == nullptr)
         {
             continue;
         }
         auto const& entries = *chunk->second;
-        for(auto event = entries.lower_bound(start);
-            event != entries.end() && event->second.time() < end && events.size() < max;
-            ++event)
+        auto event = slice_events > 0 && scan.after && chunk->first <= seek_time ? entries.upper_bound(*scan.after)
+                                                                                 : entries.lower_bound(seek_time);
+        for(; event != entries.end() && event->second.time() < end && scan.events.size() < max; ++event)
         {
-            events.push_back(event->second);
+            if constexpr(slice_events > 0)
+            {
+                if(visited == slice_events || slice_clock.expired(visited))
+                {
+                    scan.after = *last;
+                    return false;
+                }
+                ++visited;
+                last = &event->first;
+            }
+            if constexpr(filtered)
+            {
+                if(!predicate.matches(event->first, event->second.fieldsBlock))
+                {
+                    continue;
+                }
+            }
+            scan.events.push_back(event->second);
         }
     }
-    return events;
+    return true;
 }
 
 void chronolog::KeeperStoryPipeline::extractDecayedStoryChunks(uint64_t current_time)

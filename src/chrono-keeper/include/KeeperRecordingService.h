@@ -247,31 +247,37 @@ public:
                            uint64_t end_time,
                            uint64_t max_events,
                            TailPosition const& start_after,
-                           bool include_open)
+                           bool include_open,
+                           EventPredicate const& predicate)
     {
         auto owner = owner_.lock();
         auto entry = owner ? owner->enterPublic() : std::optional<rpc::RpcBulkOwner::Entry>{};
         if(owned_ && !entry)
             return; // No mutation or fabricated empty reply after quiescence.
 
-        // Sample the sealed frontier before taking the retention snapshot (and
-        // without the retention lock held): every chunk below the sample is
-        // already in retention or already visible in the archive (except after
-        // dropStory on destroy), whereas sampling after fetchRange could claim
-        // a chunk sealed between the snapshot and the read.
-        SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
-        HotRangeResponse response = theTailStore.fetchRange(story_id,
-                                                            start_time,
-                                                            end_time,
-                                                            (std::size_t)max_events,
-                                                            start_after,
-                                                            include_open);
-        // A truncated reply keeps the sample: fetchRange sent a prefix, in
-        // EventSequence order, of the events it could send. With a start
-        // identity that prefix is the events strictly after it, so the claim
-        // still holds up to the last served key (see HotRangeResponse.h).
-        response.final_below = frontier.value;
-        response.frontier_state = frontier.state;
+        HotRangeResponse response;
+        if(predicate.validate() == CL_SUCCESS)
+        {
+            // Sample the sealed frontier before the scan. A later sample
+            // could claim a chunk sealed after the scan passed its range.
+            SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
+            response = theTailStore.fetchRange(story_id,
+                                               start_time,
+                                               end_time,
+                                               (std::size_t)max_events,
+                                               start_after,
+                                               include_open,
+                                               predicate);
+            // A truncated reply keeps this sample. Its last served identity
+            // limits the claim to the prefix it holds.
+            response.final_below = frontier.value;
+            response.frontier_state = frontier.state;
+        }
+        else
+        {
+            // The keeper cannot claim a complete range for an invalid predicate.
+            response.truncated = true;
+        }
         std::string const start_identity =
                 start_after.has_id ? to_string(eventOrderPoint(start_after)) : std::string("none");
         LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} start_after={} include_open={} "

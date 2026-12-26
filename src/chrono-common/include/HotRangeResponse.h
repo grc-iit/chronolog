@@ -73,7 +73,7 @@ struct SealedFrontier
 //
 // final_below is the keeper's sealed frontier for the story, sampled before
 // the keeper took the snapshot the reply holds. With frontier_state CLAIM
-// and no start identity: for every event of the story in [start, end) with a
+// and no start identity: for every matching event in [start, end) with a
 // timestamp strictly below final_below that this keeper holds or will hold,
 // the reply has it, or it is already visible in the archive (fetchRange
 // leaves out archive-visible events below known_W, and the keeper frees a
@@ -85,14 +85,13 @@ struct SealedFrontier
 // that identity: events at or before it were not requested, so their absence
 // does not weaken the claim.
 //
-// A truncated reply carries the sampled value and state too, and narrows
-// that promise, which covers only this keeper's events, by its last served
+// A capped reply carries the sampled value and state and narrows the claim by its last served
 // key. fetchRange walks the retained events of [start, end) in EventSequence
 // order, leaves out the archive-visible ones below known_W and, when a start
-// identity is set, the events at or before it (neither counts toward
-// max_events), and sends the rest until max_events. The reply holds a prefix
+// identity is set, the events at or before it. It skips events that do not
+// match the predicate and sends up to max_events matches. The reply holds a prefix
 // of the events it could send, not of every event held. Its claim: for every
-// event of the story in [start, end), strictly after the start identity when
+// matching event of the story in [start, end), strictly after the start identity when
 // one was set, with a timestamp strictly below final_below and an
 // EventSequence key at most the last served key (the larger of the last keys
 // of events and unconfirmed_events) that this keeper holds or will hold, the
@@ -102,13 +101,14 @@ struct SealedFrontier
 //
 // With MODE_OFF, RESTART_GATE or NONE, final_below is 0 and the reply makes
 // no claim; FrontierState says why.
+// An invalid predicate produces an empty, truncated reply with frontier state NONE.
 struct HotRangeResponse
 {
     std::vector<LogEvent> events;                       // ascending EventSequence order
     std::vector<LogEvent> unconfirmed_events;           // ascending EventSequence order
     uint64_t hot_floor = UINT64_MAX;                    // oldest retained tick; UINT64_MAX if none retained
     uint64_t known_W = 0;                               // keeper's last-seen persisted watermark (0 if none)
-    bool truncated = false;                             // max_events cap hit; caller may re-request with a higher start
+    bool truncated = false;                             // match cap omitted an event, or the predicate is invalid
     uint64_t final_below = 0;                           // keeper's sealed frontier for the story; 0 claims nothing
     FrontierState frontier_state = FrontierState::NONE; // whether final_below is a claim, and if not, why
     // Set by the player, not the keeper, and so not serialized: false means the

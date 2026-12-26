@@ -3,6 +3,7 @@
 #include <PlaybackRpcOwner.h>
 #include <RpcFanout.h>
 #include <HotRangeResponse.h>
+#include <EventPredicate.h>
 #include <ServiceId.h>
 #include <TailPosition.h>
 #include <thallium/serialization/stl/vector.hpp>
@@ -27,7 +28,8 @@ public:
                                 uint64_t end,
                                 uint64_t max,
                                 TailPosition start_after = {},
-                                bool include_open = false)
+                                bool include_open = false,
+                                EventPredicate const& predicate = {})
     {
         auto deadline = rpc::RpcDeadline::after(cap_);
         auto owner = owner_.lock();
@@ -45,7 +47,8 @@ public:
                                        {},
                                        {},
                                        std::move(start_after),
-                                       include_open);
+                                       include_open,
+                                       predicate);
         return waitForRange(pending);
     }
     rpc::RpcPending<HotRangeResponse> fetchRangeAsync(rpc::RpcReservation reservation,
@@ -56,7 +59,8 @@ public:
                                                       std::shared_ptr<rpc::FanoutIssueBarrier> barrier = {},
                                                       std::optional<rpc::BulkPermits::Permit> permit = {},
                                                       TailPosition start_after = {},
-                                                      bool include_open = false)
+                                                      bool include_open = false,
+                                                      EventPredicate const& predicate = {})
     {
         auto owner = owner_.lock();
         auto runtime = owner ? owner->runtime.lock() : nullptr;
@@ -81,7 +85,8 @@ public:
                                                                          std::move(barrier),
                                                                          std::move(*permit),
                                                                          std::move(start_after),
-                                                                         include_open));
+                                                                         include_open,
+                                                                         predicate));
     }
     HotRangeResponse waitForRange(rpc::RpcPending<HotRangeResponse>& pending)
     {
@@ -124,7 +129,8 @@ private:
               std::shared_ptr<rpc::FanoutIssueBarrier> barrier,
               rpc::BulkPermits::Permit permit,
               TailPosition start_after,
-              bool include_open)
+              bool include_open,
+              EventPredicate const& predicate)
             : permit_(std::move(permit))
             , barrier_(std::move(barrier))
             , owner_(std::move(owner))
@@ -136,6 +142,7 @@ private:
             , max_(max)
             , start_after_(std::move(start_after))
             , include_open_(include_open)
+            , predicate_(predicate)
         {}
         rpc::RpcResult<HotRangeResponse> run(rpc::OperationContext& operation) override
         {
@@ -170,7 +177,14 @@ private:
                 // Nothing between the issue and wait() throws, so leaving this
                 // scope means wait() has returned and Mercury is done with it.
                 rpc::SettledOnExit settled{operation};
-                pending_.emplace(call_->timed_async(*timeout, story_, start_, end_, max_, start_after_, include_open_));
+                pending_.emplace(call_->timed_async(*timeout,
+                                                    story_,
+                                                    start_,
+                                                    end_,
+                                                    max_,
+                                                    start_after_,
+                                                    include_open_,
+                                                    predicate_));
                 arrived = true;
                 if(barrier_)
                     barrier_->arriveAndWait(operation.deadline());
@@ -195,6 +209,7 @@ private:
         uint64_t start_, end_, max_;
         TailPosition start_after_;
         bool include_open_;
+        EventPredicate predicate_;
         std::optional<thallium::endpoint> endpoint_;
         std::optional<thallium::provider_handle> peer_;
         using Call = decltype(std::declval<thallium::remote_procedure>().on(std::declval<thallium::provider_handle>()));
