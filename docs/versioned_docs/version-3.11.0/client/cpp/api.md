@@ -807,6 +807,13 @@ writes plain Accepted events through `append_event(record)` and answers `CL_ERR_
 `NotSubmitted` to fields, to a Durable write and to an empty record. A subclass that overrides only
 one `append_event` overload adds `using StoryHandle::append_event;` so it does not hide the other.
 
+`&StoryHandle::append_event` now names two functions. Code that takes the address gives the type:
+
+```cpp
+chronolog::AppendResult (chronolog::StoryHandle::*append)(std::string const&) =
+        &chronolog::StoryHandle::append_event;
+```
+
 ---
 
 ## `Event` Class
