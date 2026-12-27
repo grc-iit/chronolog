@@ -31,6 +31,7 @@
 #include <chronolog_types.h>
 
 #include <AdmissionWindow.h>
+#include <EventFields.h>
 #include <IngestionQueue.h>
 #include <KeeperChunkRetentionStore.h>
 #include <KeeperRecordingService.h>
@@ -272,6 +273,23 @@ TEST_P(KeeperRecordingServiceWindow, InvalidFieldsBlockIsRefusedBeforeAdmission)
     RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
     auto event = eventAt(kStory, kNow, 0);
     event.fieldsBlock = "\x01"; // version byte without any fields
+
+    EXPECT_EQ(keeper.record(event), chl::CL_ERR_INVALID_ARG);
+    EXPECT_EQ(keeper.queued(), 0u);
+    EXPECT_TRUE(keeper.registrationsSeenAtEnqueue().empty());
+    EXPECT_EQ(keeper.queue.ingestCounters().counts(kStory).admitted, 0u);
+}
+
+// A story chunk does not take an event with an empty record, so an
+// acknowledged one would lose its fields.
+TEST_P(KeeperRecordingServiceWindow, FieldsWithAnEmptyRecordAreRefusedBeforeAdmission)
+{
+    RecordingKeeper keeper(chl::IngestWindowMode::Reject, GetParam());
+    chl::EventFields fields;
+    fields.kind = "failure";
+    chl::LogEvent event(kStory, kNow, /*client=*/9, 0, "");
+    event.fieldsBlock = chl::encodeEventFields(fields);
+    ASSERT_FALSE(event.fieldsBlock.empty());
 
     EXPECT_EQ(keeper.record(event), chl::CL_ERR_INVALID_ARG);
     EXPECT_EQ(keeper.queued(), 0u);
