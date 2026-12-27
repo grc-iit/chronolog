@@ -194,7 +194,14 @@ pythonEventFields(pybind11::handle kind, pybind11::handle actor, pybind11::handl
             if(!pybind11::isinstance<pybind11::str>(value))
                 throw pybind11::type_error("attribute " + pybind11::repr(key).cast<std::string>() +
                                            " must be a str, not " + pythonTypeName(value));
-            fields.attributes.emplace(encodeFieldText(key), encodeFieldText(value));
+            // Two keys of one dict can have the same text only if a str
+            // subclass compares or hashes in its own way. The message shows
+            // the text, because such a key can have its own __repr__ too.
+            auto const [attribute, added] = fields.attributes.emplace(encodeFieldText(key), encodeFieldText(value));
+            if(!added)
+                throw pybind11::value_error("attribute " +
+                                            pybind11::repr(decodeFieldText(attribute->first)).cast<std::string>() +
+                                            " is given more than once");
         }
     }
     if(!links.is_none())
@@ -216,6 +223,10 @@ pythonEventFields(pybind11::handle kind, pybind11::handle actor, pybind11::handl
                 throw pybind11::type_error("links[" + std::to_string(fields.links.size()) +
                                            "] must be an EventLink, not " + pythonTypeName(item));
             fields.links.push_back(item.cast<EventLink>());
+            // One link over the limit is enough for the native check to refuse
+            // the event. The iterable may have no end.
+            if(fields.links.size() > chronolog::event_fields_detail::kMaxLinks)
+                break;
         }
     }
     return fields;
@@ -581,7 +592,10 @@ public:
     {
         SharedLifetime lock(handleRegistry().handleLifetime, writeBudget(options));
         if(!lock.held())
-            return {CL_ERR_DEADLINE_EXCEEDED, AppendOutcome::NotSubmitted, 0, 0};
+            return {canBeSent(record, fields, options) ? CL_ERR_DEADLINE_EXCEEDED : chronolog::CL_ERR_INVALID_ARG,
+                    AppendOutcome::NotSubmitted,
+                    0,
+                    0};
         return live().append_event(record, fields, options);
     }
 
@@ -594,6 +608,16 @@ public:
     }
 
 private:
+    // The checks StoryHandleImpl::append_event makes before it looks at its
+    // budget.
+    static bool canBeSent(std::string const& record, EventFields const& fields, LogEventOptions const& options)
+    {
+        bool const durable = options.durability == Durability::Durable;
+        return !record.empty() && (durable || options.durability == Durability::Accepted) &&
+               (!durable || (options.attempts != 0 && options.timeout_ms != 0)) &&
+               chronolog::checkEventFields(fields) == CL_SUCCESS;
+    }
+
     StoryHandle& live() const
     {
         if(!slot_->valid)

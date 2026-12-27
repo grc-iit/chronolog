@@ -169,6 +169,45 @@ class KeeperPlaybackTest(unittest.TestCase):
                 )
         self.assertEqual(self.host.command("counts"), before)
 
+    def test_links_are_read_only_up_to_the_limit(self):
+        link = m.EventLink("replaces", m.EventId("chron", "story", 42, 1, 0))
+        before = self.host.command("counts")
+        read = []
+
+        # Finite, so that a binding that reads everything fails the count below
+        # instead of filling the memory.
+        def many_links():
+            for number in range(1000):
+                read.append(number)
+                yield link
+
+        result = self.handle.append_event("record", links=many_links())
+        self.assertEqual(
+            (result.status, result.outcome, result.timestamp, result.event_index),
+            (CL_ERR_INVALID_ARG, m.AppendOutcome.NotSubmitted, 0, 0),
+        )
+        self.assertEqual(len(read), 17)
+        self.assertEqual(self.host.command("counts"), before)
+        self.assert_acknowledged(self.handle.append_event("record", links=[link] * 16))
+
+    def test_attribute_keys_with_the_same_text_are_not_sent(self):
+        # A str subclass can compare by identity, so one dict can hold both keys.
+        class Key(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+            def __repr__(self):
+                raise RuntimeError("not for the message")
+
+        attributes = {Key("exit_code"): "137", Key("exit_code"): "0"}
+        self.assertEqual(len(attributes), 2)
+        before = self.host.command("counts")
+        with self.assertRaisesRegex(ValueError, "attribute 'exit_code' is given more than once"):
+            self.handle.append_event("record", attributes=attributes)
+        self.assertEqual(self.host.command("counts"), before)
+
     def test_unencodable_record_is_not_sent(self):
         before = self.host.command("counts")
         with self.assertRaises(UnicodeEncodeError):
@@ -214,6 +253,16 @@ class KeeperPlaybackTest(unittest.TestCase):
                 (CL_ERR_DEADLINE_EXCEEDED, m.AppendOutcome.NotSubmitted, 0, 0),
             )
             self.assertTrue(0.18 <= elapsed <= 0.8, f"durable append took {elapsed:.3f}s")
+            self.assertTrue(releaser.is_alive())
+            # Arguments that are never valid are reported as such, not as a timeout.
+            options.timeout_ms = 20
+            for record, fields in (("late", {"kind": "chronolog.reserved"}), ("", {})):
+                with self.subTest(record=record, fields=fields):
+                    result = self.handle.append_event(record, **fields, options=options)
+                    self.assertEqual(
+                        (result.status, result.outcome, result.timestamp, result.event_index),
+                        (CL_ERR_INVALID_ARG, m.AppendOutcome.NotSubmitted, 0, 0),
+                    )
             self.assertTrue(releaser.is_alive())
             self.assertEqual(self.host.command("counts").split()[2], durable_calls)
         finally:

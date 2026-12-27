@@ -346,7 +346,7 @@ to a file and resumes from it.
 
 `StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story.
 
-The binding releases the Python GIL around blocking client calls, including connect, disconnect, metadata operations, replay, playback and tail reads. Other Python threads can run while those calls wait. After a successful release or disconnect, using the handle raises `StoryReleasedError` (a `RuntimeError`). The handle keeps its `Client` alive, and `DestroyStory` does not end handles. A release or disconnect that returns `CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED` may also end them. If a handle call cannot get the lock within its time budget, `log_event(record)` returns 0, `log_event(record, options)` returns `(CL_ERR_DEADLINE_EXCEEDED, 0)`, `append_event` returns an `AppendResult` with status `CL_ERR_DEADLINE_EXCEEDED` and outcome `NotSubmitted`, and `playback` returns `CL_ERR_DEADLINE_EXCEEDED` without changing its output. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.
+The binding releases the Python GIL around blocking client calls, including connect, disconnect, metadata operations, replay, playback and tail reads. Other Python threads can run while those calls wait. After a successful release or disconnect, using the handle raises `StoryReleasedError` (a `RuntimeError`). The handle keeps its `Client` alive, and `DestroyStory` does not end handles. A release or disconnect that returns `CL_ERR_OUTCOME_UNCONFIRMED` or `CL_ERR_DEADLINE_EXCEEDED` may also end them. If a handle call cannot get the lock within its time budget, `log_event(record)` returns 0, `log_event(record, options)` returns `(CL_ERR_DEADLINE_EXCEEDED, 0)`, `append_event` returns an `AppendResult` with status `CL_ERR_DEADLINE_EXCEEDED`, or `CL_ERR_INVALID_ARG` for arguments it could never send, and outcome `NotSubmitted`, and `playback` returns `CL_ERR_DEADLINE_EXCEEDED` without changing its output. `AcquireStory`, `ReleaseStory`, `DestroyStory` and `Disconnect` can also return `CL_ERR_DEADLINE_EXCEEDED` when their lock wait uses the time budget.
 
 ```python
 StoryHandle.log_event(event_string: str) -> int
@@ -496,7 +496,8 @@ They are not hashable.
 
 A write that the keeper or the client refuses returns an `AppendResult`. A field that breaks a
 limit, field text that is not valid UTF-8 and an empty record give status `-2`
-(`CL_ERR_INVALID_ARG`) with `NotSubmitted`, and nothing is sent. The calls raise:
+(`CL_ERR_INVALID_ARG`) with `NotSubmitted`, and nothing is sent. An iterable of `links` is read up to
+the first link over the limit of 16. The calls raise:
 
 - `UnicodeEncodeError` for a `str` `record` that is not valid UTF-8, for example a lone surrogate.
   The same text in a field gives status `-2`.
@@ -504,6 +505,8 @@ limit, field text that is not valid UTF-8 and an empty record give status `-2`
   or `actor` that is not `str`, `attributes` that is not a `dict`, an attribute key or value that is
   not `str` (the message names the key), `links` that is not iterable or holds something other than
   `EventLink`, or `options` that is not `LogEventOptions` or `None`.
+- `ValueError` when two attribute keys have the same text. Only a `str` subclass with its own `__eq__`
+  or `__hash__` can cause that.
 - `TypeError` from `EventId` for an integer out of the range of its member.
 - `StoryReleasedError` when the handle's story was released or the client disconnected.
 
