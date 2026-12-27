@@ -147,19 +147,23 @@ bool applyRecord(wal::ScannedRecord const& record,
                         (status == CodecStatus::Truncated ? "cut short" : "a length over the limit") + ")";
                 return false;
             }
+            bool has_fields = false;
             for(auto& extension: extensions)
             {
                 if(extension.tag != kEventFieldsExtensionTag)
                 {
                     continue;
                 }
-                std::string why;
-                if(checkFieldsBlock(extension.value, &why) != CL_SUCCESS)
+                // the writer adds one at most; keeping the last would drop
+                // the fields of the first without a word
+                std::string why = "more than one block";
+                if(has_fields || checkFieldsBlock(extension.value, &why) != CL_SUCCESS)
                 {
                     error = where + ": the E record " + offsetText(record.offset) +
                             " does not decode (invalid event fields: " + why + ")";
                     return false;
                 }
+                has_fields = true;
                 event.fieldsBlock = std::move(extension.value);
             }
             EventSequence const seq{event.time(), event.getClientId(), event.index()};

@@ -527,6 +527,36 @@ TEST_F(WalRecoveryTest, MalformedFieldsBlockRefusesRecovery)
     expectRefused(before, 1);
 }
 
+// The writer adds one fields extension at most. With two, recovery cannot
+// tell which one the event was acknowledged with.
+TEST_F(WalRecoveryTest, SecondFieldsExtensionRefusesRecovery)
+{
+    chl::EventFields fields;
+    fields.kind = "failure";
+    std::string const block = chl::encodeEventFields(fields);
+    ASSERT_FALSE(block.empty());
+    std::vector<std::vector<chl::EventExtension>> const cases{{{1, block}, {1, ""}},
+                                                              {{1, ""}, {1, block}},
+                                                              {{1, block}, {9, "unknown"}, {1, block}}};
+    for(auto const& extensions: cases)
+    {
+        Segment segment(1);
+        segment.names(kStory, "chronicle", "story");
+        segment.event(eventOf(kStory, 90));
+        std::string const frame = frameOf(eventOf(kStory, 100), extensions);
+        segment.group(wal::kGroupFrameBytes + frame.size());
+        uint64_t const offset = segment.raw(frame);
+        write(segment);
+        auto const before = snapshot();
+
+        EXPECT_EQ(recover(), chl::CL_ERR_UNKNOWN);
+        EXPECT_NE(error.find("the E record at offset " + std::to_string(offset) + " does not decode"),
+                  std::string::npos)
+                << error;
+        expectRefused(before, 1);
+    }
+}
+
 TEST_F(WalRecoveryTest, EmptyDirectoryRecoversNothing)
 {
     ASSERT_EQ(recover(), chl::CL_SUCCESS) << error;
