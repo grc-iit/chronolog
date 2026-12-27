@@ -10,7 +10,9 @@
 # deploys without it. The flag is applied only to the generated keeper
 # configs; the template's live_tail_read stays false. The script patches the
 # installed conf template's protocol for the second transport and restores
-# that file on exit. It does not edit the source template.
+# that file on exit. It does not edit the source template. The keepers'
+# WALs go in WORK_DIR/wal; the script refuses to start when that directory
+# already holds a WAL, and removes the ones it made on exit.
 #
 # The seal window is read from the generated keeper config, not hard-coded.
 # A chunk [start, end) seals once the keeper clock reaches end +
@@ -184,6 +186,34 @@ restore_template() {
     fi
 }
 
+# deploy_stack puts keeper n's WAL in WORK_DIR/wal/keeper-<n>. Leaving it
+# there makes the next script that runs deploy_local.sh --clean on this
+# install (visor_reboot_test.sh, visor_restart_test.sh) refuse to start. The
+# script refuses to start when WORK_DIR/wal already holds a WAL, so the WALs
+# removed here are its own. A kept run directory first gets each WAL's small
+# files and a listing of its segments, not the 64 MiB segments themselves
+# (<n>.wal, and <n>.wal.partial for a spare being prepared).
+remove_wal() {
+    local keeper dir kept f
+    for keeper in 1 2; do
+        dir="$WORK_DIR/wal/keeper-$keeper"
+        [ -d "$dir" ] || continue
+        if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ] \
+            && { [ "$FAIL" -ne 0 ] || [ "$KEEP_RUN_DIR" = 1 ]; }; then
+            kept="$RUN_DIR/wal/keeper-$keeper"
+            mkdir -p -- "$kept"
+            for f in "$dir"/*; do
+                [ -f "$f" ] || continue
+                case "$f" in *.wal | *.wal.partial) continue ;; esac
+                command cp -f -- "$f" "$kept/"
+            done
+            ls -l -- "$dir" > "$kept/segments.txt" 2>&1
+        fi
+        rm -rf -- "$dir"
+    done
+    rmdir -- "$WORK_DIR/wal" 2> /dev/null || true
+}
+
 cleanup() {
     # A second Ctrl-C while deploy_local.sh -s is running would re-enter
     # on_signal, see CLEANED, and exit before kill_our_daemons and
@@ -199,6 +229,7 @@ cleanup() {
     fi
     kill_our_daemons
     restore_template
+    remove_wal
     if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ]; then
         if [ "$FAIL" -eq 0 ] && [ "$KEEP_RUN_DIR" != 1 ]; then
             rm -rf -- "$RUN_DIR"
@@ -839,6 +870,13 @@ if [ -z "${PROTOCOLS:-}" ]; then
     else
         PROTOCOLS="$PROTOCOLS ofi+tcp"
     fi
+fi
+
+if [ -n "$(ls -A "$WORK_DIR/wal" 2> /dev/null)" ]; then
+    say "$WORK_DIR/wal already holds a keeper WAL; clean it (deploy_local.sh -c) before running this test"
+    rm -rf -- "$RUN_DIR"
+    RUN_DIR=""
+    exit 2
 fi
 
 running=$(any_daemons)
