@@ -107,6 +107,8 @@ SESSION_OUT=""
 TAIL_PID=""
 TAIL_STOP=""
 RUN_DIR=""
+# Set by deploy_stack: from then on WORK_DIR/wal holds this script's WALs.
+WAL_MADE=0
 
 if [ -z "${PYTHON:-}" ]; then
     if [ -x "$REPO_ROOT/.spack-env/view/bin/python3" ]; then
@@ -195,6 +197,8 @@ restore_template() {
 # (<n>.wal, and <n>.wal.partial for a spare being prepared).
 remove_wal() {
     local keeper dir kept f
+    # Nothing to remove when the script stopped before its first deploy.
+    [ "$WAL_MADE" -eq 1 ] || return 0
     for keeper in 1 2; do
         dir="$WORK_DIR/wal/keeper-$keeper"
         [ -d "$dir" ] || continue
@@ -265,6 +269,7 @@ patch_protocol() {
 deploy_stack() {
     local label=$1
     shift
+    WAL_MADE=1
     env -u LIVE_TAIL "$DEPLOY" -d -w "$WORK_DIR" -k 2 -r 1 --wal "$@" \
         > "$OUT/deploy_${label}.log" 2>&1
 }
