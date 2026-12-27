@@ -125,7 +125,19 @@ jobs:
             spack env activate -p .
             ./tools/deploy/local_single_user_deploy.sh -b -t Debug \
               -B /home/grc-iit/chronolog-build -I /home/grc-iit/chronolog-install
-            ./tools/deploy/local_single_user_deploy.sh -i -t Debug \
+            # mcp_tools_test.sh and instance_tools_test.sh need the MCP venv,
+            # which the install leaves out unless asked. Refs before #783 have
+            # no --with-mcp and refuse it. The MCP install runs uv sync on
+            # plugins/chrono-mcp/uv.lock and looks for uv on PATH or in
+            # ~/.local/bin; the base image has neither, so pip puts a pinned
+            # uv in ~/.local/bin.
+            mcp=()
+            if grep -q -- '--with-mcp)' tools/deploy/local_single_user_deploy.sh; then
+              mcp=(--with-mcp)
+              /usr/bin/python3 -m pip install --user --break-system-packages \
+                --quiet uv==0.13.5
+            fi
+            ./tools/deploy/local_single_user_deploy.sh -i -t Debug \"\${mcp[@]}\" \
               -B /home/grc-iit/chronolog-build -I /home/grc-iit/chronolog-install
           "
 
