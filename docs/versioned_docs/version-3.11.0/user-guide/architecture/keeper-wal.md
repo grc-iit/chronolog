@@ -121,8 +121,8 @@ An event's [fields](../../client/cpp/api.md#event-fields) are written in its `E`
 extension with tag 1, and count toward that limit. A plain event's record has no extension. The
 WAL's format version is unchanged, and a WAL written before 3.11.0 replays with empty fields. A
 keeper older than 3.11.0 skips the extension, so it would replay the events without their fields;
-going back to an older version is not supported. An `E` record whose fields block does not decode
-stops startup, and the log names the segment and offset.
+going back to an older version is not supported. An `E` record whose fields block does not decode,
+or that holds more than one fields block, stops startup, and the log names the segment and offset.
 
 ---
 

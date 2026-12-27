@@ -40,6 +40,7 @@ struct EventLink
     EventId target;
 
     bool operator==(EventLink const& other) const { return type == other.type && target == other.target; }
+    bool operator!=(EventLink const& other) const { return !(*this == other); }
 };
 
 struct EventFields
@@ -54,6 +55,7 @@ struct EventFields
     {
         return kind == other.kind && actor == other.actor && attributes == other.attributes && links == other.links;
     }
+    bool operator!=(EventFields const& other) const { return !(*this == other); }
 };
 
 constexpr std::size_t kMaxFieldsBlockBytes = 65536;

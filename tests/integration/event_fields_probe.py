@@ -5,9 +5,9 @@
 # adds the writer's client id to each line. read reads the story back and
 # compares every event with the ledgers.
 #
-# The Python client does not tell a writer its client id. resolve takes it from
-# the keepers' WAL, where the write path stored it, and not from a read, so
-# that a read that returns another client id is found.
+# resolve takes the writer's client id from the keepers' WAL, where the write
+# path stored it, and not from Client.client_id() (the 3.10.0 module has none)
+# or from a read, so that a read that returns another client id is found.
 #
 # write-old and resolve-old run with the 3.10.0 module, whose handle has no
 # append_event and returns no index. resolve adds the index too, and

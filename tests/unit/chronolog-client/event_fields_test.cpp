@@ -67,25 +67,27 @@ TEST(EventFields, RoundTrip)
     EXPECT_NE(target, different);
     EXPECT_LT(different, target);
 
+    EXPECT_EQ(sample().links.front(), sample().links.front());
     auto differentLink = sample().links.front();
     differentLink.type += "x";
-    EXPECT_FALSE(sample().links.front() == differentLink);
+    EXPECT_NE(sample().links.front(), differentLink);
     differentLink = sample().links.front();
     differentLink.target.index--;
-    EXPECT_FALSE(sample().links.front() == differentLink);
+    EXPECT_NE(sample().links.front(), differentLink);
 
+    EXPECT_EQ(sample(), sample());
     auto differentFields = sample();
     differentFields.kind += "x";
-    EXPECT_FALSE(sample() == differentFields);
+    EXPECT_NE(sample(), differentFields);
     differentFields = sample();
     differentFields.actor += "x";
-    EXPECT_FALSE(sample() == differentFields);
+    EXPECT_NE(sample(), differentFields);
     differentFields = sample();
     differentFields.attributes["app"] += "x";
-    EXPECT_FALSE(sample() == differentFields);
+    EXPECT_NE(sample(), differentFields);
     differentFields = sample();
     differentFields.links.pop_back();
-    EXPECT_FALSE(sample() == differentFields);
+    EXPECT_NE(sample(), differentFields);
 }
 
 TEST(EventFields, EmptyFieldsGiveAnEmptyBlock)

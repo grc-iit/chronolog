@@ -757,7 +757,8 @@ int status = chronolog::checkEventFields(fields, &why); // CL_SUCCESS or CL_ERR_
 ```
 
 The keeper checks the fields again. It answers `CL_ERR_INVALID_ARG` to a block that breaks these
-rules and stores nothing. No value is ever truncated.
+rules, and to an event that has fields but an empty record, and stores nothing. No value is ever
+truncated.
 
 ### Linking to an event just written
 
