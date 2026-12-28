@@ -310,6 +310,8 @@ static EventPredicate pythonEventPredicate(pybind11::handle value)
     auto entries = pybind11::reinterpret_steal<pybind11::list>(PyDict_Items(value.ptr()));
     if(!entries)
         throw pybind11::error_already_set();
+    // Keep one value over the limit so native validation reports the error.
+    std::size_t valueCount = 0;
     for(auto entry: entries)
     {
         auto pair = pybind11::reinterpret_borrow<pybind11::tuple>(entry);
@@ -322,17 +324,31 @@ static EventPredicate pythonEventPredicate(pybind11::handle value)
         {
             auto& output = name == "kinds" ? predicate.kinds : predicate.actors;
             if(name == "actors" && pybind11::isinstance<pybind11::str>(terms))
+            {
                 output.push_back(encodeFieldText(terms));
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
+            }
             else
+            {
                 for(auto item: predicateItems(terms, name.c_str(), "str"))
+                {
                     output.push_back(predicateText(item, name.c_str()));
+                    if(++valueCount > EventPredicate::kMaxValues)
+                        return predicate;
+                }
+            }
         }
         else if(name == "attributes")
         {
             if(!pybind11::isinstance<pybind11::dict>(terms))
                 throw pybind11::type_error("attributes must be a dict, not " + pythonTypeName(terms));
             for(auto const& [attr, text]: pybind11::reinterpret_borrow<pybind11::dict>(terms))
+            {
                 predicate.attributes.push_back({predicateText(attr, "attributes"), predicateText(text, "attributes")});
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
+            }
         }
         else if(name == "link_to")
         {
@@ -355,6 +371,8 @@ static EventPredicate pythonEventPredicate(pybind11::handle value)
                 else
                     throw pybind11::type_error("link_to items must be EventLink, EventId or str, not " +
                                                pythonTypeName(item));
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
             }
         }
         else if(name == "event_ids")
@@ -373,6 +391,8 @@ static EventPredicate pythonEventPredicate(pybind11::handle value)
                         {predicateEventIdInteger<uint64_t>(id[0], "event_ids time"),
                          predicateEventIdInteger<chronolog::ClientId>(id[1], "event_ids client_id"),
                          predicateEventIdInteger<uint32_t>(id[2], "event_ids index")});
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
             }
         }
         else

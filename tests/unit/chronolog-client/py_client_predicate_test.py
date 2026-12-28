@@ -1,3 +1,4 @@
+import itertools
 import struct
 import sys
 import unittest
@@ -217,6 +218,53 @@ class PredicateTest(unittest.TestCase):
                         self.assertEqual((info.status, info.next, info.frontier, info.holding_back),
                                          (CL_ERR_INVALID_ARG, START, 0, []))
             self.assertEqual(self.host.command(f"{channel}_predicate"), before)
+
+    def assert_generator_stops(self, key, item, allowed, **earlier):
+        items_read = 0
+
+        def values():
+            nonlocal items_read
+            for _ in itertools.count():
+                items_read += 1
+                self.assertLessEqual(items_read, allowed)
+                yield item
+
+        self.assertEqual(self.replay_info({**earlier, key: values()})[0], CL_ERR_INVALID_ARG)
+        self.assertEqual(items_read, allowed)
+
+    def test_oversized_iterables_stop(self):
+        cases = (("kinds", "failure"), ("actors", "worker"), ("link_to", LINK), ("event_ids", (150, 1, 0)))
+        for key, item in cases:
+            with self.subTest(key=key):
+                self.assert_generator_stops(key, item, 257)
+
+    def test_value_limit_is_shared(self):
+        self.assert_generator_stops("actors", "worker", 57, kinds=["failure"] * 200)
+        attributes = {f"key{i}": "value" for i in range(255)}
+        self.assert_generator_stops("kinds", "failure", 1, attributes=attributes, actors="worker")
+
+    def test_generator_with_exactly_256_values_is_accepted(self):
+        before, _ = self.host.command("replay_predicate").split()
+        self.assertEqual(self.replay_info({"kinds": (f"kind{i}" for i in range(256))})[0], CL_SUCCESS)
+        after, _ = self.host.command("replay_predicate").split()
+        self.assertGreater(int(after), int(before))
+
+    def test_items_after_value_limit_are_not_read(self):
+        def kinds():
+            yield from itertools.repeat("failure", 257)
+            raise RuntimeError("read past the value limit")
+
+        before = self.host.command("replay_predicate")
+        attributes = {f"key{i}": "value" for i in range(257)}
+        attributes["unread"] = None
+        cases = ({"kinds": kinds(), "actors": [None]}, {"attributes": attributes},
+                 {"kinds": ["failure"] * 256, "actors": "worker", "link_to": [None]})
+        for i, predicate in enumerate(cases):
+            with self.subTest(case=i):
+                self.assertEqual(self.replay_info(predicate)[0], CL_ERR_INVALID_ARG)
+        self.assertEqual(self.host.command("replay_predicate"), before)
+        with self.assertRaisesRegex(TypeError, "kinds"):
+            self.replay_info({"kinds": ["failure"] * 256 + [None]})
 
     def test_find_links_to(self):
         self.assertEqual(self.host.command(f"holding_back {int(m.HoldingBackReason.CLAIM)} keeper"), "OK")
