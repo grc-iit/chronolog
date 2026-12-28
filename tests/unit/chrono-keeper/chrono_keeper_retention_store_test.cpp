@@ -1615,8 +1615,8 @@ struct KeeperChunkRetentionStoreTestAccess
                                                                         TailPosition const& start_after)
     {
         std::size_t visits = 0;
-        auto response = store.fetchRangeImpl<true>(story_id, start, UINT64_MAX, 1, start_after, {}, &visits);
-        return {std::move(response), visits};
+        auto response = store.fetchRangeImpl<true>(story_id, start, UINT64_MAX, 1, start_after, {}, {}, &visits);
+        return {std::move(*response), visits};
     }
 
     template <std::size_t slice_events = 2,
@@ -1631,14 +1631,15 @@ struct KeeperChunkRetentionStoreTestAccess
                                                  EventPredicate const& predicate,
                                                  BetweenSlices between_slices)
     {
-        return store.fetchRangeImpl<false, slice_events, slice_time_ms>(story,
-                                                                        start,
-                                                                        end,
-                                                                        max_events,
-                                                                        after,
-                                                                        predicate,
-                                                                        nullptr,
-                                                                        between_slices);
+        return *store.fetchRangeImpl<false, slice_events, slice_time_ms>(story,
+                                                                         start,
+                                                                         end,
+                                                                         max_events,
+                                                                         after,
+                                                                         predicate,
+                                                                         {},
+                                                                         nullptr,
+                                                                         between_slices);
     }
 
     // The original two-pass fetch. Use the store's chunk iteration order so

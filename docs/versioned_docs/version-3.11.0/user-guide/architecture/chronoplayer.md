@@ -297,11 +297,11 @@ holds every event of the range the keeper holds or will hold, or leaves to the a
 - `mode_off` or `restart_gate`: bound 0, with that reason.
 - `claim`: `final_below` as a time with no identity, reason `claim`. A `final_below` of 0 with
   `claim` is a claim of nothing.
-- A truncated reply holds a prefix, in event order, of what the keeper could send. Its bound is the
-  lower of the claim and the last event it served (the later of the last event in `events` and the
-  last in `unconfirmed_events`), inclusive. A truncated reply that served no event is bound at the
-  fetch's start, with no identity, when that is lower. The reason is `truncated` only when the cut
-  lowered the bound below `final_below`.
+- A reply with `claim` cut short by the match cap holds a prefix, in event order, of what the keeper
+  could send. Its bound is the lower of the claim and the last event it served (the later of the last
+  event in `events` and the last in `unconfirmed_events`), inclusive. If the cap omitted every event,
+  the bound is the fetch's start, with no identity, when that is lower. The reason is `truncated` only when
+  the cut lowered the bound below `final_below`.
 
 What one keeper's `final_below` and `frontier_state` promise, including a truncated reply, is
 [Sealed Frontier](./chronokeeper.md#sealed-frontier) and

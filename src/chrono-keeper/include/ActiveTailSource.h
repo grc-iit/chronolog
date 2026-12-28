@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -14,6 +15,22 @@ namespace chronolog
 
 inline constexpr std::size_t kFilteredRangeSliceEvents = 16384;
 inline constexpr std::chrono::milliseconds kFilteredRangeSliceTime{5};
+
+struct FilteredRangeBudget
+{
+    std::chrono::steady_clock::time_point started{};
+    uint64_t scan_ms = UINT64_MAX;
+
+    bool expired() const
+    {
+        if(scan_ms == UINT64_MAX)
+        {
+            return false;
+        }
+        auto const elapsed = std::chrono::steady_clock::now() - started;
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()) >= scan_ms;
+    }
+};
 
 struct FilteredRangeSliceClock
 {
@@ -38,6 +55,8 @@ struct ActiveRangeScan
 {
     std::optional<EventSequence> after;
     std::vector<LogEvent> events;
+    FilteredRangeBudget budget;
+    bool expired_before_slice = false;
 };
 
 // Interface a live story pipeline exposes so the KeeperChunkRetentionStore can serve the
@@ -70,7 +89,8 @@ public:
 
     // Append to scan.events and return true when the range or match cap is
     // reached. Otherwise save the last identity visited in scan.after, even
-    // when the slice found no match.
+    // when the slice found no match. If the budget expires while waiting for
+    // the timeline lock, set expired_before_slice and return true.
     virtual bool activeRangeSlice(uint64_t start,
                                   uint64_t end,
                                   std::size_t max,

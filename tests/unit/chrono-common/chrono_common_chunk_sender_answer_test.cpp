@@ -208,4 +208,6 @@ TEST(ChunkSenderAnswer, KeeperHandlersAnswerOnlyThroughTheHelper)
     }
     EXPECT_EQ(occurrences(handlers, "request.respond("), 0u);
     EXPECT_EQ(occurrences(handlers, "rpc::respond(request, "), 8u);
+    auto const range_fetch = handlerText(file, "void story_range_fetch(");
+    EXPECT_EQ(occurrences(range_fetch, "rpc::respond(request, "), 1u);
 }

@@ -184,7 +184,8 @@ private:
                                                     max_,
                                                     start_after_,
                                                     include_open_,
-                                                    predicate_));
+                                                    predicate_,
+                                                    static_cast<uint64_t>(timeout->count())));
                 arrived = true;
                 if(barrier_)
                     barrier_->arriveAndWait(operation.deadline());

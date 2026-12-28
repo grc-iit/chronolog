@@ -107,17 +107,19 @@ retires seals its remaining chunks even if the bound has not reached their ends.
 For one story on one keeper: a time below which the keeper's answer is final. The keeper returns it as
 `final_below` with each reply to a replay range fetch (`story_range_fetch`). The promise holds only
 when `frontier_state` is `claim`, covers only the fetched range, and has limits. Among them: a
-truncated reply narrows it by its last served key, a destroyed story's chunks can be freed without
-being written, and a value for the whole story needs every keeper of the recording group to answer with
-a claim. See [What it promises](./chronokeeper.md#what-it-promises) and
+reply cut short by the match cap narrows it by its last served key, a destroyed story's chunks can
+be freed without being written, and a value for the whole story needs every keeper of the recording
+group to answer with a claim. See [What it promises](./chronokeeper.md#what-it-promises) and
 [What it does not promise](./chronokeeper.md#what-it-does-not-promise) for the exact statement.
 
 ## `frontier_state`
 
 The byte sent after `final_below` that says whether the value is a claim. `claim` can carry 0, a claim
 that covers nothing. `mode_off` (keeper in `off` mode), `restart_gate` (only in `reject` mode) and
-`none` (no frontier source, or filled in by ChronoPlayer for a keeper that did not answer) always come
-with 0. A `final_below` of 0 is not a time. See [When it is 0](./chronokeeper.md#when-it-is-0).
+`none` always come with 0. `none` means the keeper has no frontier source, the predicate was invalid,
+the filtered scan ran out of time, or ChronoPlayer filled in a reply for a keeper that did not answer.
+The keeper sets `truncated` for an invalid predicate or an expired scan. A `final_below` of 0 is not
+a time. See [When it is 0](./chronokeeper.md#when-it-is-0).
 
 ## Restart gate
 
@@ -188,7 +190,7 @@ reads. A tail's archive read can stop before an omitted event; the delivery boun
 the archive's stop point (the lower of it and the story bound), and a later call reads on from the
 new position. It is `final_below` as a time with no
 identity, or, for a reply cut at its event limit, its last served event (inclusive) when that is
-lower. A keeper that did not answer, runs `off`, or has not passed its restart gate has bound 0. The
+lower. A keeper that did not answer or reports `none`, `mode_off` or `restart_gate` has bound 0. The
 lowest keeper bound is the story bound. See [Range reads](./chronoplayer.md#range-reads).
 
 ## Holding back

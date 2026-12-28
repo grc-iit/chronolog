@@ -381,22 +381,21 @@ uses both to decide `complete_through` for a replay, and how far a tail can go; 
 
 ### What it promises
 
-Take a reply to a fetch of `[start, end)` whose `frontier_state` is `claim`. Every event of the story
-in `[start, end)` with a timestamp strictly below `final_below`, that this keeper holds or will ever
-hold, is in that reply or is already visible in the archive. The keeper leaves out of a reply the
+Take a reply to a fetch of `[start, end)` whose `frontier_state` is `claim`. Every matching event of
+the story in `[start, end)` with a timestamp strictly below `final_below`, that this keeper holds or
+will ever hold, is in that reply or is already visible in the archive. The keeper leaves out of a reply the
 events that are visible in the archive below its last known
 [persisted watermark](./durable-retention.md) (`known_W`), and it frees a chunk only after that.
 The reply says nothing about events outside `[start, end)`.
 
-A reply cut short by the fetch's event limit (`truncated`) carries the same value and state, and
+A reply cut short by the fetch's match cap (`truncated`) carries the same value and state, and
 narrows this keeper's promise above by its last served key. The keeper walks its retained events of
 `[start, end)` in event order (timestamp, then client id, then event index), leaves out those already
-visible in the archive below `known_W`, and sends the rest until the limit. A truncated reply
-therefore holds a prefix of the events the keeper could send, not of every event it holds. Its claim:
-every event of the story in `[start, end)` with a timestamp strictly below `final_below` and an event
-key (timestamp, client id, event index) at most the last served key, that this keeper holds or will
-ever hold, is in that reply or is already visible in the archive. The last served key is the larger
-of the keys of the last event in `events` and the last in `unconfirmed_events`. A truncated reply
+visible in the archive below `known_W`, and sends matching events until the cap. The capped reply
+holds a prefix of the events the keeper could send. Every matching event of the story that the keeper
+holds or will ever hold is in the reply or visible in the archive if it is in `[start, end)`, its
+timestamp is below `final_below`, and its key is at most the last served key. The last served key is
+the larger of the last keys in `events` and `unconfirmed_events`. A capped reply
 that served no event claims nothing at or above `start`. The limits under
 [What it does not promise](#what-it-does-not-promise), such as a destroyed story, apply to it too.
 
@@ -408,7 +407,7 @@ missing.
 0. A reader that wants a value that survives keeper restarts keeps the largest one it has seen.
 
 A value covers one keeper. A story is spread over the keepers of its recording group, so a statement
-about the whole story needs the smallest bound over all of them (for a truncated reply, its last
+about the whole story needs the smallest bound over all of them (for a capped reply, its last
 served key when that is lower), and no claim if any of them does not answer or answers without a
 claim.
 
@@ -423,7 +422,7 @@ claim.
 | `claim` | 1 | the sealed frontier | The promise above holds. A value above 0 always comes with `claim`. With 0, the keeper answered and its frontier is 0, so the reply claims nothing; a keeper whose clock reads at most `ingest_late_bound_secs` past the Unix epoch, as a test clock can, reports this. |
 | `mode_off` | 2 | 0 | The keeper runs with `ingest_window_mode` `off`. |
 | `restart_gate` | 3 | 0 | The keeper has not passed its restart gate (below). |
-| `none` | 0 | 0 | No claim: the keeper has no frontier source, or ChronoPlayer filled in the reply for a keeper that did not answer. Reserved for those two cases. |
+| `none` | 0 | 0 | No claim. The keeper has no frontier source, the predicate is invalid, the filtered scan ran out of time, or ChronoPlayer filled in the reply for a keeper that did not answer. |
 
 The restart gate, in `reject` mode: a keeper that starts without a floor reservation (WAL off, or no
 valid `admission_floor` file) reports 0 for at least the first `ingest_late_bound_secs` after it
@@ -435,8 +434,9 @@ For a keeper that did not answer a fetch, ChronoPlayer fills in 0 with `none`. I
 which ChronoPlayer sets and the keeper does not send, is the only sign that the keeper did not answer.
 `none` is the zero value, so a reply that sets neither field makes no claim.
 
-Truncation is not a reason for 0: a truncated reply carries the sampled value and state like any
-other, and a `claim` in it stops at its last served key (see above).
+A reply cut short by the match cap keeps the sampled value and state. Its `claim` stops at the last
+served key. An invalid predicate or a filtered scan that ran out of time returns an empty reply with
+`truncated` set, `frontier_state` `none` and `final_below` 0.
 
 The two fields are added to the end of the `story_range_fetch` reply, `final_below` after `truncated`
 and `frontier_state` after `final_below`, so keepers and players have to run the same version.
@@ -502,8 +502,9 @@ In ChronoLog 3.1+, ChronoKeeper directly serves playback queries from client app
 The keeper checks the predicate while scanning retained events and, for replay when enabled,
 events in open chunks. It checks each event before copying it into the reply, so the fetch cap
 counts matches. The scan runs in slices and releases its locks between slices. It pauses before
-taking the locks again so writers can use them. The reply also says how far the archive had
-confirmed the story and the oldest event time the keeper still held when the scan ended.
+taking the locks again so writers can use them. A scan that finishes within its budget reports how
+far the archive had confirmed the story and the oldest event time the keeper still held when the
+scan ended.
 
 See [Filtered read limits](./on-demand-tail-read.md#filtered-read-limits) for the fetch budget
 and the effect on archive reads.

@@ -164,8 +164,14 @@ struct FetchKeeper
                                 uint64_t max_events = 4096,
                                 chl::StoryId id = kStory)
     {
-        return fetchRpc->on(
-                *keeperHandle)(id, start, end, max_events, chl::TailPosition{}, false, chl::EventPredicate{});
+        return fetchRpc->on(*keeperHandle)(id,
+                                           start,
+                                           end,
+                                           max_events,
+                                           chl::TailPosition{},
+                                           false,
+                                           chl::EventPredicate{},
+                                           uint64_t{5000});
     }
 
     chl::HotRangeResponse fetchFromEmptyFrontierService(uint64_t start = 0,
@@ -173,8 +179,14 @@ struct FetchKeeper
                                                         uint64_t max_events = 4096,
                                                         chl::StoryId id = kStory)
     {
-        return fetchRpc->on(
-                *emptyFrontierHandle)(id, start, end, max_events, chl::TailPosition{}, false, chl::EventPredicate{});
+        return fetchRpc->on(*emptyFrontierHandle)(id,
+                                                  start,
+                                                  end,
+                                                  max_events,
+                                                  chl::TailPosition{},
+                                                  false,
+                                                  chl::EventPredicate{},
+                                                  uint64_t{5000});
     }
 
     std::atomic<uint64_t> now{kStart + kLate};

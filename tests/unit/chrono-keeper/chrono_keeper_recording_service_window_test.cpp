@@ -70,7 +70,17 @@ struct KeeperChunkRetentionStoreTestAccess
     static HotRangeResponse
     scanRetained(KeeperChunkRetentionStore& store, StoryId story, EventPredicate const& predicate, std::size_t& pauses)
     {
-        return store.fetchRangeImpl<false, 1>(story, 1, 1000, 10, {}, predicate, nullptr, [&] { ++pauses; });
+        return *store.fetchRangeImpl<false, 1>(story, 1, 1000, 10, {}, predicate, {}, nullptr, [&] { ++pauses; });
+    }
+
+    template <typename BetweenSlices>
+    static std::optional<HotRangeResponse> scanRetainedWithBudget(KeeperChunkRetentionStore& store,
+                                                                  StoryId story,
+                                                                  EventPredicate const& predicate,
+                                                                  FilteredRangeBudget const& budget,
+                                                                  BetweenSlices between_slices)
+    {
+        return store.fetchRangeImpl<false, 1>(story, 1, 1000, 10, {}, predicate, budget, nullptr, between_slices);
     }
 };
 } // namespace chronolog
@@ -316,6 +326,16 @@ void ingestRetainedEvents(chl::KeeperChunkRetentionStore& store, uint32_t event_
     store.ingestSealedChunk(kStory, chunk.release());
 }
 
+void expectNoScanClaim(chl::HotRangeResponse const& reply)
+{
+    EXPECT_TRUE(reply.answered);
+    EXPECT_TRUE(reply.events.empty());
+    EXPECT_TRUE(reply.unconfirmed_events.empty());
+    EXPECT_TRUE(reply.truncated);
+    EXPECT_EQ(reply.final_below, 0u);
+    EXPECT_EQ(reply.frontier_state, chl::FrontierState::NONE);
+}
+
 void expectPauseBetweenRetainedSlices(std::size_t stream_count)
 {
     ensureLogger();
@@ -526,8 +546,14 @@ TEST_P(KeeperRecordingServiceWindow, InvalidPredicateMakesNoClaim)
     ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, kNow, 9, 0, "record", chl::encodeEventFields(fields))), 1);
     keeper.retained.ingestSealedChunk(kStory, chunk);
     auto rpc = keeper.clientEngine->define("story_range_fetch").on(*keeper.keeperHandle);
-    chl::HotRangeResponse const valid =
-            rpc(kStory, kFloor, kNow + 1, uint64_t{10}, chl::TailPosition{}, false, chl::EventPredicate{});
+    chl::HotRangeResponse const valid = rpc(kStory,
+                                            kFloor,
+                                            kNow + 1,
+                                            uint64_t{10},
+                                            chl::TailPosition{},
+                                            false,
+                                            chl::EventPredicate{},
+                                            uint64_t{5000});
     ASSERT_EQ(valid.frontier_state, chl::FrontierState::CLAIM);
     ASSERT_EQ(valid.unconfirmed_events.size(), 1u);
 
@@ -536,17 +562,105 @@ TEST_P(KeeperRecordingServiceWindow, InvalidPredicateMakesNoClaim)
     invalid.attributes.push_back({"last", "value"});
     ASSERT_EQ(invalid.validate(), chl::CL_ERR_INVALID_ARG);
     chl::HotRangeResponse const rejected =
-            rpc(kStory, kFloor, kNow + 1, uint64_t{10}, chl::TailPosition{}, false, invalid);
-    EXPECT_TRUE(rejected.answered);
-    EXPECT_TRUE(rejected.events.empty());
-    EXPECT_TRUE(rejected.unconfirmed_events.empty());
-    EXPECT_EQ(rejected.frontier_state, chl::FrontierState::NONE);
-    EXPECT_EQ(rejected.final_below, 0u);
-    EXPECT_TRUE(rejected.truncated);
+            rpc(kStory, kFloor, kNow + 1, uint64_t{10}, chl::TailPosition{}, false, invalid, uint64_t{5000});
+    expectNoScanClaim(rejected);
     std::vector<chl::HotRangeResponse> replies{rejected};
     auto const split = chl::splitHotRange(replies, kFloor, kNow + 1);
     auto const plan = chl::planReplay(split, kFloor, kNow + 1, rejected.answered, rejected.truncated);
     EXPECT_FALSE(plan.complete);
+}
+
+TEST_P(KeeperRecordingServiceWindow, UnfinishedOpenScanExpires)
+{
+    SliceClock::time_point guard;
+    bool reached_guard = false;
+    SlicedSource source;
+    source.slice = [&](chl::ActiveRangeScan& scan)
+    {
+        if(scan.events.empty())
+        {
+            guard = SliceClock::now() + std::chrono::seconds(2);
+            scan.events.push_back(eventAt(kStory, 50, 0));
+        }
+        // Bound the test even if the scan never checks its budget.
+        reached_guard = SliceClock::now() >= guard;
+        return reached_guard;
+    };
+    RecordingKeeper keeper(chl::IngestWindowMode::Off, GetParam(), true);
+    keeper.retained.registerActiveSource(kStory, &source);
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{50, 9, 0}};
+    auto rpc = keeper.clientEngine->define("story_range_fetch").on(*keeper.keeperHandle);
+    chl::HotRangeResponse const reply = rpc.timed(std::chrono::seconds(5),
+                                                  kStory,
+                                                  uint64_t{1},
+                                                  uint64_t{1000},
+                                                  uint64_t{10},
+                                                  chl::TailPosition{},
+                                                  true,
+                                                  predicate,
+                                                  uint64_t{20});
+    keeper.retained.unregisterActiveSource(kStory, &source);
+    expectNoScanClaim(reply);
+    EXPECT_FALSE(reached_guard);
+}
+
+TEST(KeeperRecordingService, RetainedScanExpiresBetweenSlices)
+{
+    ensureLogger();
+    chl::StoryChunkExtractionQueue queue;
+    chl::KeeperChunkRetentionStore store(queue, 1024);
+    ingestRetainedEvents(store, 64);
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{1, 9, 0}, {64, 9, 0}};
+    chl::FilteredRangeBudget budget;
+    unsigned pauses = 0;
+    auto const reply = RetentionAccess::scanRetainedWithBudget(
+            store,
+            kStory,
+            predicate,
+            budget,
+            [&]
+            {
+                if(++pauses == 1)
+                {
+                    std::thread writer([&] { store.confirmPersisted(kStory, 2); });
+                    writer.join();
+                    budget.scan_ms = 0;
+                }
+            });
+    EXPECT_FALSE(reply);
+    EXPECT_EQ(pauses, 1u);
+    EXPECT_EQ(store.fetchRange(kStory, 1, 1000, 10).known_W, 2u);
+}
+
+TEST_P(KeeperRecordingServiceWindow, OpenAndRetainedScansShareTheBudget)
+{
+    RecordingKeeper keeper(chl::IngestWindowMode::Off, GetParam(), true);
+    ingestRetainedEvents(keeper.retained, 64);
+    SlicedSource source;
+    source.slice = [&](chl::ActiveRangeScan& scan)
+    {
+        scan.events.push_back(eventAt(kStory, 50, 0));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        return true;
+    };
+    keeper.retained.registerActiveSource(kStory, &source);
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{50, 9, 0}};
+    auto rpc = keeper.clientEngine->define("story_range_fetch").on(*keeper.keeperHandle);
+    chl::HotRangeResponse const reply = rpc.timed(std::chrono::seconds(5),
+                                                  kStory,
+                                                  uint64_t{1},
+                                                  uint64_t{1000},
+                                                  uint64_t{10},
+                                                  chl::TailPosition{},
+                                                  true,
+                                                  predicate,
+                                                  uint64_t{20});
+    keeper.retained.unregisterActiveSource(kStory, &source);
+    expectNoScanClaim(reply);
+    EXPECT_EQ(RetentionAccess::retainedSliceEnd(keeper.retained), SliceClock::time_point::min());
 }
 
 TEST_P(KeeperRecordingServiceWindow, RecordEventAnswersBetweenSlicesOnOneStream)
@@ -589,7 +703,7 @@ TEST_P(KeeperRecordingServiceWindow, RecordEventAnswersBetweenSlicesOnOneStream)
     predicate.kinds = {"match"};
     auto rpc = keeper.clientEngine->define("story_range_fetch").on(*keeper.keeperHandle);
     chl::HotRangeResponse const reply =
-            rpc(kStory, kFloor, kNow + 1, uint64_t{10}, chl::TailPosition{}, true, predicate);
+            rpc(kStory, kFloor, kNow + 1, uint64_t{10}, chl::TailPosition{}, true, predicate, uint64_t{5000});
     keeper.retained.unregisterActiveSource(kStory, &source);
     ASSERT_TRUE(record);
     int const result = record->wait();
@@ -649,7 +763,7 @@ TEST_P(KeeperRecordingServiceWindow, PipelineUnregistersAfterSealingBetweenOpenS
     keeper.retained.registerActiveSource(kStory, &source);
     auto rpc = keeper.clientEngine->define("story_range_fetch").on(*keeper.keeperHandle);
     chl::HotRangeResponse const reply =
-            rpc(kStory, uint64_t{0}, UINT64_MAX, uint64_t{3}, chl::TailPosition{}, true, predicate);
+            rpc(kStory, uint64_t{0}, UINT64_MAX, uint64_t{3}, chl::TailPosition{}, true, predicate, uint64_t{5000});
     ASSERT_NE(retirement, ABT_THREAD_NULL);
     EXPECT_EQ(ABT_thread_free(&retirement), ABT_SUCCESS);
     EXPECT_EQ(slices, 1u);

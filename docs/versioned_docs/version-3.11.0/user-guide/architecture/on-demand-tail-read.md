@@ -403,7 +403,8 @@ the status is `CL_SUCCESS` and `complete_through` has reached `end`.
   For a scan of records with 64 attributes and a 256-term attribute filter, the measured rate
   puts a full 5 s budget at about 230,000 events after the tail position. With three or more
   keepers, later waves have less time and can hit the deadline with fewer events.
-  A keeper that misses the deadline is listed as `NO_ANSWER` in `holding_back`.
+  The keeper ends a filtered scan when its time is up and discards any matches it found.
+  A keeper that times out or reports an expired scan is listed as `NO_ANSWER` in `holding_back`.
   Replay returns a partial result. The tail stalls at the same position with `CL_SUCCESS`
   if no keeper reports `mode_off`.
   If the scan times out, use fewer filter values or read without a filter and check the

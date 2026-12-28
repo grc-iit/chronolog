@@ -539,20 +539,37 @@ public:
                                 bool include_open = false,
                                 EventPredicate const& predicate = {})
     {
+        return *fetchRange(story_id, start, end, max_events, start_after, include_open, predicate, {});
+    }
+
+    // An expired filtered scan has no usable prefix.
+    std::optional<HotRangeResponse> fetchRange(StoryId const& story_id,
+                                               uint64_t start,
+                                               uint64_t end,
+                                               std::size_t max_events,
+                                               TailPosition const& start_after,
+                                               bool include_open,
+                                               EventPredicate const& predicate,
+                                               FilteredRangeBudget const& budget)
+    {
         if(!liveTailRead || !include_open || start_after.has_id)
         {
-            return fetchRangeImpl<false>(story_id, start, end, max_events, start_after, predicate);
+            return fetchRangeImpl<false>(story_id, start, end, max_events, start_after, predicate, budget);
         }
 
         // Copy the open prefix first. A seal between the reads can put an event
         // in both copies, while reading retention first could miss it in both.
         // The extra entry detects truncation even when the entire reply is open.
         auto const lookahead = max_events < SIZE_MAX ? max_events + 1 : max_events;
-        auto active = getActiveRange(story_id, start, end, lookahead, predicate);
-        auto response = fetchRangeImpl<false>(story_id, start, end, max_events, start_after, predicate);
-        if(!active.empty())
+        auto active = getActiveRange(story_id, start, end, lookahead, predicate, budget);
+        if(!active)
         {
-            mergeOpenRange(response, active, max_events);
+            return std::nullopt;
+        }
+        auto response = fetchRangeImpl<false>(story_id, start, end, max_events, start_after, predicate, budget);
+        if(response && !active->empty())
+        {
+            mergeOpenRange(*response, *active, max_events);
         }
         return response;
     }
@@ -770,12 +787,16 @@ private:
         return last_slice_end.load(std::memory_order_relaxed) + kPauseBetweenRangeSlices;
     }
 
-    static void pauseBeforeFilteredSlice(SliceEnd const& last_slice_end)
+    static bool pauseBeforeFilteredSlice(SliceEnd const& last_slice_end, FilteredRangeBudget const& budget)
     {
+        if(budget.expired())
+        {
+            return false;
+        }
         auto until = nextSliceTime(last_slice_end);
         if(RangeClock::now() >= until)
         {
-            return;
+            return true;
         }
         ABT_unit_type type;
         bool const can_yield = ABT_initialized() == ABT_SUCCESS && ABT_self_get_type(&type) == ABT_SUCCESS &&
@@ -791,7 +812,8 @@ private:
                 std::this_thread::sleep_until(until);
             }
             until = nextSliceTime(last_slice_end);
-        } while(RangeClock::now() < until);
+        } while(RangeClock::now() < until && !budget.expired());
+        return !budget.expired();
     }
 
     // All three lists are sorted. Take a single prefix in event order and
@@ -880,7 +902,8 @@ private:
     {
         More,
         Done,
-        StoryMissing
+        StoryMissing,
+        Expired
     };
 
     // Only tests count visits, override the slice limits or act between slices.
@@ -888,14 +911,15 @@ private:
               std::size_t slice_events = kFilteredRangeSliceEvents,
               std::chrono::milliseconds::rep slice_time_ms = kFilteredRangeSliceTime.count(),
               typename BetweenSlices = std::nullptr_t>
-    HotRangeResponse fetchRangeImpl(StoryId const& story_id,
-                                    uint64_t start,
-                                    uint64_t end,
-                                    std::size_t max_events,
-                                    TailPosition const& start_after,
-                                    EventPredicate const& predicate,
-                                    std::size_t* entries_visited = nullptr,
-                                    BetweenSlices between_slices = nullptr)
+    std::optional<HotRangeResponse> fetchRangeImpl(StoryId const& story_id,
+                                                   uint64_t start,
+                                                   uint64_t end,
+                                                   std::size_t max_events,
+                                                   TailPosition const& start_after,
+                                                   EventPredicate const& predicate,
+                                                   FilteredRangeBudget const& budget = {},
+                                                   std::size_t* entries_visited = nullptr,
+                                                   BetweenSlices between_slices = nullptr)
     {
         HotRangeResponse response;
         std::optional<EventSequence> after;
@@ -913,34 +937,44 @@ private:
                                                     predicate,
                                                     response,
                                                     entries_visited);
+            return response;
         }
-        else
+        for(;;)
         {
-            for(;;)
+            if(!pauseBeforeFilteredSlice(lastRetainedSliceEnd, budget))
             {
-                pauseBeforeFilteredSlice(lastRetainedSliceEnd);
-                auto const result = fetchRangeSlice<true, count_visits, slice_events, slice_time_ms>(story_id,
-                                                                                                     start,
-                                                                                                     end,
-                                                                                                     max_events,
-                                                                                                     after,
-                                                                                                     predicate,
-                                                                                                     response,
-                                                                                                     entries_visited);
-                if(result == RetainedSliceResult::StoryMissing)
-                {
-                    break;
-                }
-                noteRetainedSliceEnd();
-                if(result == RetainedSliceResult::Done)
-                {
-                    break;
-                }
-                if constexpr(!std::is_same_v<BetweenSlices, std::nullptr_t>)
-                {
-                    between_slices();
-                }
+                return std::nullopt;
             }
+            auto const result = fetchRangeSlice<true, count_visits, slice_events, slice_time_ms>(story_id,
+                                                                                                 start,
+                                                                                                 end,
+                                                                                                 max_events,
+                                                                                                 after,
+                                                                                                 predicate,
+                                                                                                 response,
+                                                                                                 entries_visited,
+                                                                                                 budget);
+            if(result == RetainedSliceResult::Expired)
+            {
+                return std::nullopt;
+            }
+            if(result == RetainedSliceResult::StoryMissing)
+            {
+                break;
+            }
+            noteRetainedSliceEnd();
+            if(result == RetainedSliceResult::Done)
+            {
+                break;
+            }
+            if constexpr(!std::is_same_v<BetweenSlices, std::nullptr_t>)
+            {
+                between_slices();
+            }
+        }
+        if(budget.expired())
+        {
+            return std::nullopt;
         }
         return response;
     }
@@ -958,9 +992,17 @@ private:
                                         std::optional<EventSequence>& after,
                                         EventPredicate const& predicate,
                                         HotRangeResponse& response,
-                                        std::size_t* entries_visited)
+                                        std::size_t* entries_visited,
+                                        FilteredRangeBudget const& budget = {})
     {
         std::lock_guard<std::mutex> lock(tailMutex);
+        if constexpr(filtered)
+        {
+            if(budget.expired())
+            {
+                return RetainedSliceResult::Expired;
+            }
+        }
         // Recording again under the same name creates no retention entry until a
         // chunk seals or a watermark arrives. A slice that sees the gap clears the reply.
         auto story_it = storyRetention.find(story_id);
@@ -1385,24 +1427,30 @@ private:
         return src_it->second->activeTailSequences(n);
     }
 
-    std::vector<LogEvent> getActiveRange(StoryId const& story_id,
-                                         uint64_t start,
-                                         uint64_t end,
-                                         std::size_t max,
-                                         EventPredicate const& predicate)
+    std::optional<std::vector<LogEvent>> getActiveRange(StoryId const& story_id,
+                                                        uint64_t start,
+                                                        uint64_t end,
+                                                        std::size_t max,
+                                                        EventPredicate const& predicate,
+                                                        FilteredRangeBudget const& budget = {})
     {
         ActiveRangeScan scan;
+        scan.budget = budget;
         bool const filtered = !predicate.empty();
         for(;;)
         {
-            if(filtered)
+            if(filtered && !pauseBeforeFilteredSlice(lastOpenSliceEnd, budget))
             {
-                pauseBeforeFilteredSlice(lastOpenSliceEnd);
+                return std::nullopt;
             }
             // Keep the pipeline alive for this slice. If it unregisters
             // before the next slice, it has already sealed its remaining
             // chunks into retention, which the caller will scan next.
             std::lock_guard<std::mutex> lock(activeSourcesMutex);
+            if(filtered && budget.expired())
+            {
+                return std::nullopt;
+            }
             auto src_it = activeSources.find(story_id);
             if(src_it == activeSources.end())
             {
@@ -1419,6 +1467,10 @@ private:
                 continue;
             }
             bool const done = src_it->second->activeRangeSlice(start, end, max, scan, predicate);
+            if(scan.expired_before_slice)
+            {
+                return std::nullopt;
+            }
             // sequencingMutex is free. Record the end before the next scan takes activeSourcesMutex.
             lastOpenSliceEnd.store(RangeClock::now(), std::memory_order_relaxed);
             if(done)

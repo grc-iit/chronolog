@@ -18,8 +18,9 @@ enum class FrontierState : uint8_t
 {
     // No claim. The zero value, so a default-constructed reply never claims: a
     // keeper without a frontier source sends it, and the player fills it in
-    // for a keeper that did not answer (answered is false). Reserved for
-    // those two cases.
+    // for a keeper that did not answer (answered is false). An invalid
+    // predicate or an expired filtered scan also produces NONE. The last
+    // match cannot bound an unfinished scan of open and retained events.
     NONE = 0,
     // The keeper answered and final_below is its sealed frontier; see
     // HotRangeResponse. The frontier can be 0, a claim that covers nothing:
@@ -101,14 +102,16 @@ struct SealedFrontier
 //
 // With MODE_OFF, RESTART_GATE or NONE, final_below is 0 and the reply makes
 // no claim; FrontierState says why.
-// An invalid predicate produces an empty, truncated reply with frontier state NONE.
+// An invalid predicate or an expired filtered scan produces an empty,
+// truncated reply with frontier state NONE. Open and retained events are
+// scanned separately, so partial matches could skip earlier matches.
 struct HotRangeResponse
 {
     std::vector<LogEvent> events;                       // ascending EventSequence order
     std::vector<LogEvent> unconfirmed_events;           // ascending EventSequence order
     uint64_t hot_floor = UINT64_MAX;                    // oldest retained tick; UINT64_MAX if none retained
     uint64_t known_W = 0;                               // keeper's last-seen persisted watermark (0 if none)
-    bool truncated = false;                             // match cap omitted an event, or the predicate is invalid
+    bool truncated = false;                             // match cap, invalid predicate, or expired filtered scan
     uint64_t final_below = 0;                           // keeper's sealed frontier for the story; 0 claims nothing
     FrontierState frontier_state = FrontierState::NONE; // whether final_below is a claim, and if not, why
     // Set by the player, not the keeper, and so not serialized: false means the

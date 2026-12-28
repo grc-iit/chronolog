@@ -357,6 +357,14 @@ bool chronolog::KeeperStoryPipeline::scanActiveRange(uint64_t start,
         return true;
     }
     std::lock_guard<std::mutex> lock(sequencingMutex);
+    if constexpr(slice_events > 0)
+    {
+        if(scan.budget.expired())
+        {
+            scan.expired_before_slice = true;
+            return true;
+        }
+    }
     uint64_t seek_time = start;
     if constexpr(slice_events > 0)
     {

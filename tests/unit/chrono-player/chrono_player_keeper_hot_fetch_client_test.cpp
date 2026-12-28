@@ -182,7 +182,8 @@ public:
                            uint64_t,
                            chl::TailPosition const&,
                            bool,
-                           chl::EventPredicate const&)
+                           chl::EventPredicate const&,
+                           uint64_t)
     {
         active++;
         auto const until = std::chrono::steady_clock::now() + kHang;
@@ -209,8 +210,9 @@ public:
 class OtherKeeper: public tl::provider<OtherKeeper>
 {
 public:
-    OtherKeeper(tl::engine& engine, uint16_t provider_id)
+    OtherKeeper(tl::engine& engine, uint16_t provider_id, bool scan_expired = false)
         : tl::provider<OtherKeeper>(engine, provider_id)
+        , scanExpired(scan_expired)
     {
         define("story_range_fetch", &OtherKeeper::story_range_fetch);
     }
@@ -222,24 +224,37 @@ public:
                            uint64_t,
                            chl::TailPosition const&,
                            bool include_open,
-                           chl::EventPredicate const&)
+                           chl::EventPredicate const&,
+                           uint64_t scan_ms)
     {
         active++;
+        scanMs = scan_ms;
         // counted before the reply goes out, so a player that has the reply
         // sees the count
         requests++;
         requested_open = include_open;
         chl::HotRangeResponse response;
-        response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
-        response.hot_floor = 160;
-        response.final_below = 300;
-        response.frontier_state = chl::FrontierState::CLAIM;
+        if(scanExpired)
+        {
+            response.truncated = true;
+        }
+        else
+        {
+            response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
+            response.hot_floor = 160;
+            response.final_below = 300;
+            response.frontier_state = chl::FrontierState::CLAIM;
+        }
         request.respond(response);
         active--;
     }
 
     std::atomic<int> active{0}, requests{0};
     std::atomic<bool> requested_open{false};
+    std::atomic<uint64_t> scanMs{0};
+
+private:
+    bool const scanExpired;
 };
 
 class KeeperHotFetch: public ::testing::TestWithParam<char const*>
@@ -326,6 +341,54 @@ protected:
     std::unique_ptr<chl::KeeperHotFetchClient> hungClient;
 };
 } // namespace
+
+TEST_P(KeeperHotFetch, SendsTheCappedAttemptBudget)
+{
+    OtherKeeper other(*keeperEngine, kOtherKeeperProvider);
+    auto client = clientOf(kOtherKeeperProvider);
+    auto reservation = runtime->reserve(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
+    ASSERT_TRUE(reservation);
+    auto pending = client->fetchRangeAsync(std::move(reservation), kStory, 0, 1000, 10);
+    ASSERT_TRUE(client->waitForRange(pending).answered);
+    EXPECT_EQ(other.scanMs.load(), static_cast<uint64_t>(kDeadline.count()));
+}
+
+TEST_P(KeeperHotFetch, ZeroBudgetRejectsOnlyFilteredScans)
+{
+    auto rpc = playerOwner->engine->define("story_range_fetch");
+    auto const address = static_cast<std::string>(keeperEngine->self());
+    tl::provider_handle keeper(playerOwner->engine->lookup(address), kLiveKeeperProvider);
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{150, 1, 0}};
+    auto fetch = [&](chl::EventPredicate const& filter, uint64_t scan_ms) -> chl::HotRangeResponse
+    {
+        return rpc.on(keeper).timed(std::chrono::seconds(5),
+                                    kStory,
+                                    uint64_t{0},
+                                    uint64_t{1000},
+                                    uint64_t{10},
+                                    chl::TailPosition{},
+                                    false,
+                                    filter,
+                                    scan_ms);
+    };
+    auto const expired = fetch(predicate, 0);
+    EXPECT_TRUE(expired.answered);
+    EXPECT_TRUE(expired.events.empty());
+    EXPECT_TRUE(expired.unconfirmed_events.empty());
+    EXPECT_TRUE(expired.truncated);
+    EXPECT_EQ(expired.final_below, 0u);
+    EXPECT_EQ(expired.frontier_state, chl::FrontierState::NONE);
+
+    for(auto const& reply: {fetch({}, 0), fetch(predicate, 1000)})
+    {
+        ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+        EXPECT_EQ(reply.unconfirmed_events.front().time(), 150u);
+        EXPECT_FALSE(reply.truncated);
+        EXPECT_EQ(reply.final_below, 200u);
+        EXPECT_EQ(reply.frontier_state, chl::FrontierState::CLAIM);
+    }
+}
 
 TEST_P(KeeperHotFetch, TruncatedBoundIsTheLastMatch)
 {
@@ -1140,6 +1203,40 @@ TEST_P(PlaybackTail, TailPreservesEachKeeperEventFieldsBlock)
     ASSERT_NE(reply, nullptr);
     EXPECT_EQ(archiveRequests, 0u);
     expectKeeperEvents(reply->events, expected);
+}
+
+TEST_P(PlaybackTail, AnsweredScanExpiryStallsReplayCoverageAndTail)
+{
+    auto const expired_keeper = keeperServiceId(kOtherKeeperProvider);
+    otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider, true);
+    data->store.addStoryKeepers(kStory, {expired_keeper, keeperServiceId(kLiveKeeperProvider)});
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{150, 1, 0}, {160, 2, 0}};
+    auto expired_client = clientOf(kOtherKeeperProvider);
+    auto const expired = expired_client->fetchRange(kStory, 100, 1000, 10, {}, false, predicate);
+    ASSERT_TRUE(expired.answered);
+    ASSERT_TRUE(expired.truncated);
+    ASSERT_EQ(expired.frontier_state, chl::FrontierState::NONE);
+
+    auto const replay = prepare(1, 100, 1000, predicate);
+    ASSERT_NE(replay, nullptr);
+    EXPECT_FALSE(replay->complete);
+    EXPECT_EQ(replay->complete_through, 0u);
+    ASSERT_EQ(replay->holding_back.size(), 1u);
+    EXPECT_EQ(replay->holding_back[0].keeper, chl::to_string(expired_keeper));
+    EXPECT_EQ(replay->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
+
+    auto const after = chl::TailPosition::After(chl::Event(100, 7, 2));
+    auto const reply = tail(2, after, 10, {}, predicate);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(reply->status, chl::CL_SUCCESS);
+    EXPECT_EQ(reply->next, after);
+    EXPECT_EQ(reply->frontier, 0u);
+    EXPECT_TRUE(reply->events.empty());
+    ASSERT_EQ(reply->holding_back.size(), 1u);
+    EXPECT_EQ(reply->holding_back[0].keeper, chl::to_string(expired_keeper));
+    EXPECT_EQ(reply->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
+    EXPECT_EQ(otherKeeper->requests.load(), 3);
 }
 
 TEST_P(PlaybackTail, FilteredTailFetchesMatchesWithTheTailCap)

@@ -570,7 +570,8 @@ int fetch_watch(std::string const& chronicle,
                                                                         max_events,
                                                                         chronolog::TailPosition{},
                                                                         false,
-                                                                        chronolog::EventPredicate{});
+                                                                        chronolog::EventPredicate{},
+                                                                        uint64_t{2000});
             for(auto const* part: {&response.events, &response.unconfirmed_events})
             {
                 for(auto const& event: *part)
