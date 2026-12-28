@@ -77,6 +77,11 @@ jobs:
         with:
           ref: ${{ env.TEST_REF }}
 
+      # mcp_search_test.sh takes the 3.10.0 MCP server from this commit
+      # (OLD_COMMIT in mcp_search_probe.py); the checkout has no history.
+      - name: Fetch the 3.10.0 commit
+        run: git fetch --no-tags --depth=1 origin 187e1bc44a336d5064c657dc45fe3b72659e2924
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:

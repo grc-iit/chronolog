@@ -36,7 +36,8 @@ from event_fields_probe import acquire, load_client, player_lines, seen_row
 from mcp_probe import (DAEMONS, INTERRUPTS, MARGIN, NS, POLL, Mcp, Stack, cleanup_on_exit, interrupt, read_json,
                        require, say, stop_process, wait_for)
 
-OLD_COMMIT = "187e1bc4"  # 3.10.0
+# 3.10.0. The nightly workflow's "Fetch the 3.10.0 commit" step names the same hash.
+OLD_COMMIT = "187e1bc44a336d5064c657dc45fe3b72659e2924"
 CL_SUCCESS = 0
 CL_ERR_RPC_CAPACITY = -24
 
@@ -1187,7 +1188,8 @@ def old_server_source(given, run):
         prefix = "plugins/chrono-mcp/src"
         repository = Path(__file__).resolve().parent.parent.parent
         done = subprocess.run(["git", "-C", repository, "archive", OLD_COMMIT, prefix], capture_output=True, timeout=30)
-        require(done.returncode == 0, f"no commit {OLD_COMMIT} (3.10.0) here; set OLD_MCP_SRC: {done.stderr.decode()}")
+        require(done.returncode == 0, f"no commit {OLD_COMMIT} (3.10.0) here; run "
+                f"'git fetch --no-tags --depth=1 origin {OLD_COMMIT}' or set OLD_MCP_SRC: {done.stderr.decode()}")
         with tarfile.open(fileobj=io.BytesIO(done.stdout)) as archive:
             archive.extractall(run / "3.10.0", filter="data")
         given = run / "3.10.0" / prefix
