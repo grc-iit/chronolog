@@ -216,7 +216,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_PyClient_ReplayStoryInfo` | 1 | `py_client_replay_story_info_test.py` | `Client.ReplayStoryInfo` through the Python binding against a fake player: a complete reply and a partial one, and `ReplayStory` returns the same status and events; a Python script, registered only when the Python module is built |
 | `Unit_PyClient_TailStory` | 1 | `py_client_tail_test.py` | The Python `TailStory`, `TailPosition` and `StoryTail` bindings against a fake player; a Python script, registered only when the Python module is built |
 | `Unit_PyClient_TailGapfreeReader` | 1 | `py_tail_gapfree_reader_test.py` | `client/python/examples/tail_gapfree_reader.py` against a stand-in module: it waits one poll after a stall or a capacity refusal, prints a record that is not UTF-8 escaped, and writes its position file through a unique temporary file; a Python script, registered only when the Python module is built |
-| `Unit_PyClient_GilRelease` | 1 | `py_client_gil_test.py` | Python threads run during blocking RPCs. Handle calls coordinate with acquire, release, destroy and disconnect, and `Event.log_record_bytes()` preserves the payload. Uses `py_client_fake_keeper_host.cpp` and registers only when the Python module is built. |
+| `Unit_PyClient_GilRelease` | 1 | `py_client_gil_test.py` | Python threads run during blocking RPCs. `AcquireExistingStory` returns `CL_ERR_NOT_EXIST` and `None` for a missing story. Handle calls coordinate with acquire, release, destroy and disconnect, and `Event.log_record_bytes()` preserves the payload. Uses `py_client_fake_keeper_host.cpp` and registers only when the Python module is built. |
 
 ### RPC runtime (`tests/unit/chrono-rpc/`)
 

@@ -36,7 +36,7 @@ An empty tail page can advance. Always resume from the returned position. See [C
 
 ## Open a story only if it exists
 
-`AcquireExistingStory` in C++ opens a story as `AcquireStory` does, but returns
+`AcquireExistingStory`, in C++ and Python, opens a story as `AcquireStory` does, but returns
 `CL_ERR_NOT_EXIST` and creates nothing when the chronicle or the story does not exist.
 
 ## Archive reads start at once

@@ -1028,6 +1028,44 @@ void BindTailInfo(pybind11::module& m)
             .def_readwrite("holding_back", &BoundTailInfo::holding_back);
 }
 
+// Client.AcquireStory and Client.AcquireExistingStory: `acquire` is the native
+// call and `name` its Python name.
+using NativeAcquire = std::pair<int, StoryHandle*> (Client::*)(std::string const&, std::string const&);
+static auto acquireCall(char const* name, NativeAcquire acquire)
+{
+    return [name, acquire](std::shared_ptr<Client> const& self,
+                           std::string const& chronicle_name,
+                           std::string const& story_name)
+    {
+        // pybind passes None as a null holder here; a Client&
+        // method rejects it during argument conversion instead.
+        if(!self)
+            throw pybind11::type_error(std::string(name) + ": self must be a Client, not None");
+        // handleLifetime is held shared until the pointer is
+        // tracked, so no release can free it before then. The
+        // Python object is built from the tracked handle and
+        // never reads the native pointer.
+        std::pair<int, StoryHandle*> result{CL_ERR_UNKNOWN, nullptr};
+        std::unique_ptr<AcquiredStoryHandle> acquired;
+        {
+            pybind11::gil_scoped_release release;
+            SharedLifetime lock(handleRegistry().handleLifetime, controlBudget());
+            if(!lock.held())
+                result.first = CL_ERR_DEADLINE_EXCEEDED;
+            else
+                result = (self.get()->*acquire)(chronicle_name, story_name);
+            if(result.second)
+                acquired = std::make_unique<AcquiredStoryHandle>(
+                        self,
+                        handleRegistry().track(result.second, chronicle_name, story_name));
+        }
+        pybind11::object handle = pybind11::none();
+        if(acquired)
+            handle = pybind11::cast(std::move(acquired));
+        return pybind11::make_tuple(result.first, std::move(handle));
+    };
+}
+
 void BindChronologClient(pybind11::module& m)
 {
     // Held by shared_ptr so a handle from AcquireStory can keep the Client,
@@ -1089,38 +1127,10 @@ void BindChronologClient(pybind11::module& m)
                      }
                      return status;
                  })
-            .def("AcquireStory",
-                 [](std::shared_ptr<Client> const& self,
-                    std::string const& chronicle_name,
-                    std::string const& story_name)
-                 {
-                     // pybind passes None as a null holder here; a Client&
-                     // method rejects it during argument conversion instead.
-                     if(!self)
-                         throw pybind11::type_error("AcquireStory: self must be a Client, not None");
-                     // handleLifetime is held shared until the pointer is
-                     // tracked, so no release can free it before then. The
-                     // Python object is built from the tracked handle and
-                     // never reads the native pointer.
-                     std::pair<int, StoryHandle*> result{CL_ERR_UNKNOWN, nullptr};
-                     std::unique_ptr<AcquiredStoryHandle> acquired;
-                     {
-                         pybind11::gil_scoped_release release;
-                         SharedLifetime lock(handleRegistry().handleLifetime, controlBudget());
-                         if(!lock.held())
-                             result.first = CL_ERR_DEADLINE_EXCEEDED;
-                         else
-                             result = self->AcquireStory(chronicle_name, story_name);
-                         if(result.second)
-                             acquired = std::make_unique<AcquiredStoryHandle>(
-                                     self,
-                                     handleRegistry().track(result.second, chronicle_name, story_name));
-                     }
-                     pybind11::object handle = pybind11::none();
-                     if(acquired)
-                         handle = pybind11::cast(std::move(acquired));
-                     return pybind11::make_tuple(result.first, std::move(handle));
-                 })
+            .def("AcquireStory", acquireCall("AcquireStory", &Client::AcquireStory))
+            // For a story that must exist: (CL_ERR_NOT_EXIST, None) and nothing
+            // created when it, or its chronicle, does not.
+            .def("AcquireExistingStory", acquireCall("AcquireExistingStory", &Client::AcquireExistingStory))
             .def(
                     "ReleaseStory",
                     [](Client& self, std::string const& chronicle_name, std::string const& story_name)
