@@ -67,10 +67,24 @@ struct KeeperChunkRetentionStoreTestAccess
         store.getActiveRange(story, 1, 1000, 10, predicate);
     }
 
-    static HotRangeResponse
-    scanRetained(KeeperChunkRetentionStore& store, StoryId story, EventPredicate const& predicate, std::size_t& pauses)
+    template <typename ObserveSlice = std::nullptr_t>
+    static HotRangeResponse scanRetained(KeeperChunkRetentionStore& store,
+                                         StoryId story,
+                                         EventPredicate const& predicate,
+                                         std::size_t& pauses,
+                                         ObserveSlice observe_slice = nullptr)
     {
-        return *store.fetchRangeImpl<false, 1>(story, 1, 1000, 10, {}, predicate, {}, nullptr, [&] { ++pauses; });
+        return *store.fetchRangeImpl<false, 1>(
+                story,
+                1,
+                1000,
+                10,
+                {},
+                predicate,
+                {},
+                nullptr,
+                [&] { ++pauses; },
+                observe_slice);
     }
 
     template <typename BetweenSlices>
@@ -345,19 +359,37 @@ void expectPauseBetweenRetainedSlices(std::size_t stream_count)
     ingestRetainedEvents(store, events);
     chl::EventPredicate predicate;
     predicate.kinds = {"absent"};
+    std::vector<std::pair<SliceClock::time_point, SliceClock::time_point>> slices;
+    slices.reserve(stream_count * events);
+    auto const observe_slice = [&](bool starting)
+    {
+        if(starting)
+        {
+            auto const start = SliceClock::now();
+            slices.emplace_back(start, SliceClock::time_point{});
+            // Give another reader time to pass the pause and queue on tailMutex.
+            while(SliceClock::now() < start + std::chrono::microseconds{300}) {}
+        }
+        else
+        {
+            slices.back().second = SliceClock::now();
+        }
+    };
     auto const fetch = [&]
     {
         std::size_t boundaries = 0;
-        auto const start = SliceClock::now();
-        auto const response = RetentionAccess::scanRetained(store, kStory, predicate, boundaries);
-        auto const elapsed = SliceClock::now() - start;
-
+        auto const response = RetentionAccess::scanRetained(store, kStory, predicate, boundaries, observe_slice);
         EXPECT_TRUE(response.unconfirmed_events.empty());
         ASSERT_EQ(boundaries, events - 1);
-        // Each scan waits between its own slices. Slices from different streams can overlap.
-        EXPECT_GE(elapsed, std::chrono::microseconds{100 * (events - 1)});
     };
     runOnStreams(stream_count, std::vector<std::function<void()>>(stream_count, fetch));
+    ASSERT_EQ(slices.size(), stream_count * events);
+    // Neighboring slices share the same pause, including slices from different readers.
+    for(std::size_t i = 1; i < slices.size(); ++i)
+    {
+        auto const gap = std::chrono::duration<double, std::micro>(slices[i].first - slices[i - 1].second);
+        ASSERT_GE(gap.count(), 100.0) << "before slice " << i;
+    }
 }
 
 void expectPauseBetweenOpenSlices(std::size_t stream_count, std::size_t scan_count)

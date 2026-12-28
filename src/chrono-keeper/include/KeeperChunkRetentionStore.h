@@ -772,16 +772,6 @@ private:
     using SliceEnd = std::atomic<RangeClock::time_point>;
     static constexpr std::chrono::microseconds kPauseBetweenRangeSlices{100};
 
-    void noteRetainedSliceEnd()
-    {
-        auto const finished = RangeClock::now();
-        auto previous = lastRetainedSliceEnd.load(std::memory_order_relaxed);
-        // A thread that was preempted after sampling the time must leave a newer time in place.
-        while(previous < finished &&
-              !lastRetainedSliceEnd.compare_exchange_weak(previous, finished, std::memory_order_relaxed))
-        {}
-    }
-
     static RangeClock::time_point nextSliceTime(SliceEnd const& last_slice_end)
     {
         return last_slice_end.load(std::memory_order_relaxed) + kPauseBetweenRangeSlices;
@@ -903,14 +893,16 @@ private:
         More,
         Done,
         StoryMissing,
-        Expired
+        Expired,
+        WaitForPause
     };
 
-    // Only tests count visits, override the slice limits or act between slices.
+    // Only tests count visits, override the slice limits or observe slices.
     template <bool count_visits,
               std::size_t slice_events = kFilteredRangeSliceEvents,
               std::chrono::milliseconds::rep slice_time_ms = kFilteredRangeSliceTime.count(),
-              typename BetweenSlices = std::nullptr_t>
+              typename BetweenSlices = std::nullptr_t,
+              typename ObserveSlice = std::nullptr_t>
     std::optional<HotRangeResponse> fetchRangeImpl(StoryId const& story_id,
                                                    uint64_t start,
                                                    uint64_t end,
@@ -919,7 +911,8 @@ private:
                                                    EventPredicate const& predicate,
                                                    FilteredRangeBudget const& budget = {},
                                                    std::size_t* entries_visited = nullptr,
-                                                   BetweenSlices between_slices = nullptr)
+                                                   BetweenSlices between_slices = nullptr,
+                                                   ObserveSlice observe_slice = nullptr)
     {
         HotRangeResponse response;
         std::optional<EventSequence> after;
@@ -953,17 +946,17 @@ private:
                                                                                                  predicate,
                                                                                                  response,
                                                                                                  entries_visited,
-                                                                                                 budget);
+                                                                                                 budget,
+                                                                                                 observe_slice);
             if(result == RetainedSliceResult::Expired)
             {
                 return std::nullopt;
             }
-            if(result == RetainedSliceResult::StoryMissing)
+            if(result == RetainedSliceResult::WaitForPause)
             {
-                break;
+                continue;
             }
-            noteRetainedSliceEnd();
-            if(result == RetainedSliceResult::Done)
+            if(result == RetainedSliceResult::StoryMissing || result == RetainedSliceResult::Done)
             {
                 break;
             }
@@ -979,12 +972,11 @@ private:
         return response;
     }
 
-    // A slice processes all copies of an identity together so the choice of
-    // payload and its archive classification cannot change at a slice boundary.
     template <bool filtered,
               bool count_visits,
               std::size_t slice_events,
-              std::chrono::milliseconds::rep slice_time_ms = kFilteredRangeSliceTime.count()>
+              std::chrono::milliseconds::rep slice_time_ms = kFilteredRangeSliceTime.count(),
+              typename ObserveSlice = std::nullptr_t>
     RetainedSliceResult fetchRangeSlice(StoryId const& story_id,
                                         uint64_t start,
                                         uint64_t end,
@@ -993,7 +985,8 @@ private:
                                         EventPredicate const& predicate,
                                         HotRangeResponse& response,
                                         std::size_t* entries_visited,
-                                        FilteredRangeBudget const& budget = {})
+                                        FilteredRangeBudget const& budget = {},
+                                        ObserveSlice observe_slice = nullptr)
     {
         std::lock_guard<std::mutex> lock(tailMutex);
         if constexpr(filtered)
@@ -1001,6 +994,12 @@ private:
             if(budget.expired())
             {
                 return RetainedSliceResult::Expired;
+            }
+            // Another reader may have finished a slice while we waited for tailMutex.
+            // Release the lock and give writers the rest of the pause.
+            if(RangeClock::now() < nextSliceTime(lastRetainedSliceEnd))
+            {
+                return RetainedSliceResult::WaitForPause;
             }
         }
         // Recording again under the same name creates no retention entry until a
@@ -1011,7 +1010,41 @@ private:
             response = HotRangeResponse{};
             return RetainedSliceResult::StoryMissing;
         }
+        if constexpr(!std::is_same_v<ObserveSlice, std::nullptr_t>)
+        {
+            observe_slice(true);
+        }
+        auto const result = scanRetainedSlice<filtered, count_visits, slice_events, slice_time_ms>(story_it->second,
+                                                                                                   start,
+                                                                                                   end,
+                                                                                                   max_events,
+                                                                                                   after,
+                                                                                                   predicate,
+                                                                                                   response,
+                                                                                                   entries_visited);
+        if constexpr(!std::is_same_v<ObserveSlice, std::nullptr_t>)
+        {
+            observe_slice(false);
+        }
+        if constexpr(filtered)
+        {
+            lastRetainedSliceEnd.store(RangeClock::now(), std::memory_order_relaxed);
+        }
+        return result;
+    }
 
+    // A slice processes all copies of an identity together so the choice of
+    // payload and its archive classification cannot change at a slice boundary.
+    template <bool filtered, bool count_visits, std::size_t slice_events, std::chrono::milliseconds::rep slice_time_ms>
+    RetainedSliceResult scanRetainedSlice(StoryRetention& story,
+                                          uint64_t start,
+                                          uint64_t end,
+                                          std::size_t max_events,
+                                          std::optional<EventSequence>& after,
+                                          EventPredicate const& predicate,
+                                          HotRangeResponse& response,
+                                          std::size_t* entries_visited)
+    {
         struct Cursor
         {
             std::map<EventSequence, LogEvent>::const_iterator current;
@@ -1022,7 +1055,6 @@ private:
         auto later = [](Cursor const& left, Cursor const& right)
         { return std::tie(left.current->first, left.chunk_order) > std::tie(right.current->first, right.chunk_order); };
 
-        auto& story = story_it->second;
         // A chunk may have been freed between slices. The archive read uses
         // this watermark to cover what the keeper no longer has.
         response.known_W = story.known_w;
@@ -1493,8 +1525,7 @@ private:
     // how long a destroyed story is remembered, covering the chunks of it that
     // are still sealing here; cleared early when the id is recorded again
     std::chrono::milliseconds droppedStoryTtl;
-    // Retained scans share the pause. On one execution stream, another scan
-    // could otherwise take the mutex before the waiting thread wakes up.
+    // Published under tailMutex and read outside it while retained scans pause.
     SliceEnd lastRetainedSliceEnd{RangeClock::time_point::min()};
     std::unordered_map<StoryId, std::chrono::steady_clock::time_point> droppedStories;
     // set once before the services start, so read without a lock
