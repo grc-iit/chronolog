@@ -5,7 +5,7 @@ import sys
 import pytest
 
 from chronomcp.backend import EventKey, Link
-from chronomcp.envelope import EnvelopeError, _validate_event_id, event_key
+from chronomcp.envelope import EnvelopeError, Memory, _validate_event_id, encode, event_key
 from chronomcp.results import MAX_JSON_BYTES, MIN_JSON_BYTES, event_id_json
 from chronomcp.search_query import parse_search
 
@@ -246,6 +246,54 @@ def test_link_target_name_limit():
     assert search_args(chronicle="x", link_to=[{"event_id": event_id_json("s" * 65535, 1, 2, 3)}])
     with pytest.raises(ValueError, match=r"link_to.*story.*65535"):
         search_args(chronicle="x", link_to=[{"event_id": event_id_json("s" * 65536, 1, 2, 3)}])
+
+
+def _remember(**changes):
+    memory = dict(op="op", kind="k", actor="a", content_type="t", content="", attributes={}, links=[], chronicle="c")
+    encode(Memory(**{**memory, **changes}))
+
+
+def _link(link_type="t", story="s", chronicle="c"):
+    return {"type": link_type, "event_id": {**event_id_json(story, 1, 2, 3), "chronicle": chronicle}}
+
+
+def _name(**names):
+    """A search term with no link type, so that two names of 1 and 65535 bytes are within the total."""
+    return {"event_id": _link(**names)["event_id"]}
+
+
+@pytest.mark.parametrize(("size", "stored", "searched"), [
+    (64, lambda text: {"kind": text}, lambda text: {"kinds": [text]}),
+    (256, lambda text: {"actor": text}, lambda text: {"actors": [text]}),
+    (256, lambda text: {"attributes": {text: ""}}, lambda text: {"attributes": {text: ""}}),
+    (64, lambda text: {"links": [_link(text)]}, lambda text: {"link_to": [{"type": text}]}),
+    (65535, lambda text: {"links": [_link(story=text)]}, lambda text: {"link_to": [_name(story=text)]}),
+    (65535, lambda text: {"links": [_link(chronicle=text)]}, lambda text: {"link_to": [_name(chronicle=text)]}),
+])
+def test_remember_and_search_accept_the_same_sizes(size, stored, searched):
+    at_limit, above = "x" * size, "x" * (size + 1)
+    search_args(**searched(at_limit))
+    if size == 65535:
+        # The name passes its own limit; a whole fields block has no room for it next to the rest.
+        with pytest.raises(EnvelopeError, match="over the limit of 65536"):
+            _remember(**stored(at_limit))
+    else:
+        _remember(**stored(at_limit))
+    with pytest.raises(EnvelopeError, match=rf"{size} bytes"):
+        _remember(**stored(above))
+    with pytest.raises(ValueError, match=rf"{size} bytes"):
+        search_args(**searched(above))
+
+
+@pytest.mark.parametrize(("stored", "searched"), [
+    ({"kind": "chronolog.x"}, {"kinds": ["chronolog.x"]}),
+    ({"links": [_link("chronolog.x")]}, {"link_to": [{"type": "chronolog.x"}]}),
+])
+def test_remember_and_search_reserve_the_same_prefix(stored, searched):
+    with pytest.raises(EnvelopeError, match="reserved chronolog. prefix"):
+        _remember(**stored)
+    with pytest.raises(ValueError, match="reserved chronolog. prefix"):
+        search_args(**searched)
 
 
 def test_time_forms_and_limits():

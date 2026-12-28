@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .backend import EventKey, Link
-from .envelope import EnvelopeError, attribute_text, event_key
+from .envelope import (MAX_ACTOR_BYTES, MAX_KEY_BYTES, MAX_KIND_BYTES, MAX_LINK_TYPE_BYTES, MAX_NAME_BYTES,
+                       RESERVED_PREFIX, EnvelopeError, attribute_text, event_key)
 from .results import MAX_JSON_BYTES, MIN_JSON_BYTES, bound, time_bound
 
 _MAX_FILTER_VALUES = 256
@@ -62,8 +63,8 @@ def _check_text(value: Any, name: str, limit: int | None = None, *, reserved: bo
         raise ValueError(f"{name} must be 1 to {limit} bytes in UTF-8")
     if size == 0:
         raise ValueError(f"{name} must be a non-empty string")
-    if reserved and value.startswith("chronolog."):
-        raise ValueError(f"{name} uses the reserved chronolog. prefix")
+    if reserved and value.startswith(RESERVED_PREFIX):
+        raise ValueError(f"{name} uses the reserved {RESERVED_PREFIX} prefix")
 
 
 def _check_list(value: object, name: str, limit: int | None = _MAX_FILTER_VALUES) -> None:
@@ -108,7 +109,7 @@ def _attributes(value: Any) -> tuple[tuple[str, str], ...] | None:
         raise ValueError(f"attributes must be an object with 1 to {_MAX_FILTER_VALUES} entries")
     attributes = []
     for key, item in value.items():
-        _check_text(key, "attributes key", 256)
+        _check_text(key, "attributes key", MAX_KEY_BYTES)
         try:
             text = attribute_text(item)
         except EnvelopeError as error:
@@ -139,12 +140,12 @@ def _parse_links(value: Any, chronicle: str) -> tuple[Link, ...] | None:
             raise ValueError("link_to entries must contain type, event_id or both")
         link_type = term.get("type", "")
         if "type" in term:
-            _check_text(link_type, "link_to.type", 64, reserved=True)
+            _check_text(link_type, "link_to.type", MAX_LINK_TYPE_BYTES, reserved=True)
         target = None
         if "event_id" in term:
             target = _parse_event_key(term["event_id"], chronicle, "link_to")
-            _check_text(target.chronicle, "link_to.event_id chronicle", 65535)
-            _check_text(target.story, "link_to.event_id story", 65535)
+            _check_text(target.chronicle, "link_to.event_id chronicle", MAX_NAME_BYTES)
+            _check_text(target.story, "link_to.event_id story", MAX_NAME_BYTES)
         links.append(Link(link_type, target))
     return tuple(links)
 
@@ -198,8 +199,8 @@ def parse_search(
         chronicle = default_chronicle
     _check_text(chronicle, "chronicle")
     story_values = _stories(stories)
-    kind_values = _string_list(kinds, "kinds", 64, reserved=True)
-    actor_values = _string_list(actors, "actors", 256)
+    kind_values = _string_list(kinds, "kinds", MAX_KIND_BYTES, reserved=True)
+    actor_values = _string_list(actors, "actors", MAX_ACTOR_BYTES)
     attribute_values = _attributes(attributes)
     link_values = _parse_links(link_to, chronicle)
     id_values = _parse_event_ids(event_ids, chronicle, story_values)

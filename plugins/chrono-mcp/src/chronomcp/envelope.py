@@ -17,15 +17,15 @@ from .backend import Event, EventKey, Fields, Link
 
 # The rules of EventFields.h. A value it refuses is refused here first, by name: the client answers only -2,
 # and an error after the operation is recorded leaves its outcome unknown.
-_MAX_KIND_BYTES = 64
-_MAX_ACTOR_BYTES = 256
+MAX_KIND_BYTES = 64
+MAX_ACTOR_BYTES = 256
 _MAX_ATTRIBUTES = 64
-_MAX_KEY_BYTES = 256
+MAX_KEY_BYTES = 256
 _MAX_LINKS = 16
-_MAX_LINK_TYPE_BYTES = 64
-_MAX_NAME_BYTES = 65535
+MAX_LINK_TYPE_BYTES = 64
+MAX_NAME_BYTES = 65535
 _MAX_FIELDS_BYTES = 65536
-_RESERVED_PREFIX = "chronolog."
+RESERVED_PREFIX = "chronolog."
 
 # A WAL record body holds at most 256 MiB (WalFormat.h): a 1-byte type, a 33-byte event header, the record, a
 # 2-byte extension count (LogEventCodec.cpp), and for the fields a 2-byte tag, a 4-byte length and their block.
@@ -229,8 +229,8 @@ def _check_text(value: object, name: str, limit: int | None = None, *, required:
         raise EnvelopeError(f"{name} must be valid UTF-8") from error
     if limit is not None and (size > limit or (required and size == 0)):
         raise EnvelopeError(f"{name} must be {'1 to' if required else 'at most'} {limit} bytes in UTF-8")
-    if reserved and value.startswith(_RESERVED_PREFIX):
-        raise EnvelopeError(f"{name} uses the reserved {_RESERVED_PREFIX} prefix")
+    if reserved and value.startswith(RESERVED_PREFIX):
+        raise EnvelopeError(f"{name} uses the reserved {RESERVED_PREFIX} prefix")
     return size
 
 
@@ -265,10 +265,10 @@ def _event_fields(memory: Memory) -> Fields:
     kind = "" if memory.kind is None else memory.kind
     # (bytes, name) of each value in the block. The other 7 bytes are its version, lengths and counts.
     # Two values can have one name, because a name shows only the beginning of a long key.
-    sizes = [(_check_text(kind, "kind", _MAX_KIND_BYTES, reserved=True), "kind")]
+    sizes = [(_check_text(kind, "kind", MAX_KIND_BYTES, reserved=True), "kind")]
     # context_remember builds the actor from both, so a caller can shorten either.
     sizes.append((_check_text(memory.actor, "actor (the server's identity and the session's agent)",
-                              _MAX_ACTOR_BYTES), "actor"))
+                              MAX_ACTOR_BYTES), "actor"))
 
     if not isinstance(memory.attributes, dict):
         raise EnvelopeError("attributes must be an object")
@@ -281,7 +281,7 @@ def _event_fields(memory: Memory) -> Fields:
     for key, value in memory.attributes.items():
         if not isinstance(key, str):
             raise EnvelopeError("attributes keys must be strings")
-        key_size = _check_text(key, f"attributes key {_shown_key(key)}", _MAX_KEY_BYTES, required=True)
+        key_size = _check_text(key, f"attributes key {_shown_key(key)}", MAX_KEY_BYTES, required=True)
         name = f"attributes value for {_shown_key(key)}"
         try:
             _validate_attributes(value)
@@ -305,13 +305,13 @@ def _event_fields(memory: Memory) -> Fields:
         name = f"links[{position}]"
         if not isinstance(link, dict) or set(link) != {"type", "event_id"}:
             raise EnvelopeError(f"{name} must have exactly a type and an event_id")
-        size = _check_text(link["type"], f"{name} type", _MAX_LINK_TYPE_BYTES, required=True, reserved=True)
+        size = _check_text(link["type"], f"{name} type", MAX_LINK_TYPE_BYTES, required=True, reserved=True)
         try:
             target = event_key(link["event_id"], memory.chronicle)
         except EnvelopeError as error:
             raise EnvelopeError(f"{name} {error}") from error
         for part, text in (("chronicle", target.chronicle), ("story", target.story)):
-            size += _check_text(text, f"{name} event_id {part}", _MAX_NAME_BYTES, required=True)
+            size += _check_text(text, f"{name} event_id {part}", MAX_NAME_BYTES, required=True)
         sizes.append((25 + size, name))
         links.append(Link(link["type"], target))
 
