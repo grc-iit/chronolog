@@ -155,15 +155,23 @@ protected:
     void startArchivedQuery(chl::PlaybackQueryId query_id,
                             uint64_t start,
                             uint64_t end,
-                            std::shared_ptr<chl::PlaybackQueryResponse> response = nullptr)
+                            std::shared_ptr<chl::PlaybackQueryResponse> response = nullptr,
+                            chl::EventPredicate const& filter = {})
     {
         if(!response)
         {
             response = std::make_shared<chl::PlaybackQueryResponse>(query_id);
         }
         ASSERT_EQ(chl::QueryResponseAgentTestAccess::stash(*agent, query_id, response, start), chl::CL_SUCCESS);
-        requestQueue.pushReadingRequest(
-                new chl::ArchiveReadingRequest(agent.get(), query_id, "chronicle", "story", start, end, response));
+        requestQueue.pushReadingRequest(new chl::ArchiveReadingRequest(agent.get(),
+                                                                       query_id,
+                                                                       "chronicle",
+                                                                       "story",
+                                                                       start,
+                                                                       end,
+                                                                       response,
+                                                                       {},
+                                                                       filter));
     }
 
     // The response once the reading agent has made it ready, or null after
@@ -351,24 +359,54 @@ protected:
                    chl::EventOrderPoint const& story_bound,
                    uint64_t end,
                    std::vector<chl::Event> hot = {},
-                   std::vector<chl::HoldingBack> holding_back = {})
+                   std::vector<chl::HoldingBack> holding_back = {},
+                   chl::EventPredicate const& filter = {})
     {
         auto response = std::make_shared<chl::PlaybackQueryResponse>(query_id);
         response->events = std::move(hot);
         response->holding_back = std::move(holding_back);
         chl::TailQueryState tail{after, max_events, story_bound};
         ASSERT_EQ(chl::QueryResponseAgentTestAccess::stashTail(*agent, query_id, response, tail), chl::CL_SUCCESS);
-        requestQueue.pushReadingRequest(
-                new chl::ArchiveReadingRequest(agent.get(),
-                                               query_id,
-                                               "chronicle",
-                                               "story",
-                                               std::max<uint64_t>(after.time, 1),
-                                               end,
-                                               response,
-                                               chl::ArchiveReadBound::after(after, max_events)));
+        requestQueue.pushReadingRequest(new chl::ArchiveReadingRequest(agent.get(),
+                                                                       query_id,
+                                                                       "chronicle",
+                                                                       "story",
+                                                                       std::max<uint64_t>(after.time, 1),
+                                                                       end,
+                                                                       response,
+                                                                       chl::ArchiveReadBound::after(after, max_events),
+                                                                       filter));
     }
 };
+
+TEST_F(ArchiveRequestReplyTail, ReplayReadsOnlyArchiveMatches)
+{
+    publish(window(1, 2, {NS + 100, NS + 200}));
+    publish(window(2, 3, {2 * NS + 100}));
+    chl::EventPredicate filter;
+    filter.event_ids = {{NS + 200, 5, 1}};
+    startArchivedQuery({37}, NS, 3 * NS, nullptr, filter);
+
+    auto response = waitReady({37}, 10s);
+    ASSERT_NE(response, nullptr);
+    EXPECT_TRUE(response->complete);
+    EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{NS + 200}));
+}
+
+TEST_F(ArchiveRequestReplyTail, TailReadsOnlyArchiveMatches)
+{
+    publish(window(1, 2, {NS + 100, NS + 200}));
+    publish(window(2, 3, {2 * NS + 100}));
+    chl::EventPredicate filter;
+    filter.event_ids = {{NS + 200, 5, 1}};
+    startTail({38}, chl::TailPosition::FromTime(NS), 10, chl::EventOrderPoint::atTime(3 * NS), 3 * NS, {}, {}, filter);
+
+    auto response = waitReady({38}, 10s);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->status, chl::CL_SUCCESS);
+    EXPECT_EQ(response->next, chl::TailPosition::FromTime(3 * NS));
+    EXPECT_EQ(timesOf(response->events), (std::vector<uint64_t>{NS + 200}));
+}
 
 // Three archive files of two events each and max_events 2: the read stops
 // after the first file, and the reply holds its two events and resumes at the

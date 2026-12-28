@@ -48,6 +48,7 @@ struct StoryTailTestAccess;
 // is saturated there. next() waits until that maximum instead of
 // overflowing the addition. A negative or zero max_wait does not wait.
 //
+// Each call uses the predicate supplied at construction.
 // max_events defaults to 4096. The player still clamps a call to
 // [1, 262144]; 0 is refused by TailStory. The poll interval defaults to 1s.
 // An interval below 1ms is raised to 1ms, so a stall cannot busy-loop.
@@ -59,7 +60,8 @@ public:
               std::string story,
               TailPosition position = TailPosition::FromStart(),
               std::size_t max_events = 4096,
-              std::chrono::milliseconds poll_interval = std::chrono::seconds(1));
+              std::chrono::milliseconds poll_interval = std::chrono::seconds(1),
+              EventPredicate predicate = {});
 
     StoryTail(StoryTail const&) = delete;
     StoryTail& operator=(StoryTail const&) = delete;
@@ -84,6 +86,7 @@ private:
     TailPosition thePosition{};
     std::size_t theMaxEvents = 4096;
     std::chrono::milliseconds thePollInterval{1000};
+    EventPredicate const thePredicate;
 };
 
 } // namespace chronolog

@@ -49,6 +49,7 @@ public:
                     std::shared_ptr<PlaybackQuery> query,
                     std::shared_ptr<PlaybackQueryRpcClient> route,
                     ServiceId receiver,
+                    EventPredicate const& predicate,
                     uint64_t attempt,
                     std::function<void(bool)> aroundPublish)
         : aroundPublish_(std::move(aroundPublish))
@@ -56,6 +57,7 @@ public:
         , query_(std::move(query))
         , route_(std::move(route))
         , receiver_(std::move(receiver))
+        , predicate_(predicate)
         , attempt_(attempt)
     {}
     rpc::RpcResult<int> run(rpc::OperationContext& operation) override
@@ -67,12 +69,14 @@ public:
                                                                      *query_,
                                                                      query_->after,
                                                                      query_->maxEvents,
+                                                                     predicate_,
                                                                      attempt_)
                                    : route_->send_story_playback_request(*owner_,
                                                                          operation,
                                                                          native_,
                                                                          receiver_,
                                                                          *query_,
+                                                                         predicate_,
                                                                          attempt_);
         int status = result.reply ? playbackSubmitStatus(*result.reply, query_->queryId.id) : result.status;
         if(aroundPublish_)
@@ -93,13 +97,16 @@ private:
     std::shared_ptr<PlaybackQuery> query_;
     std::shared_ptr<PlaybackQueryRpcClient> route_;
     ServiceId receiver_;
+    EventPredicate const predicate_;
     uint64_t attempt_;
     rpc::RpcCallState native_; // Native fields die before their actual owner.
 };
 // What the replay returns for a submission that failed within its budget.
 int refusedStatus(int submissionStatus)
 {
-    return submissionStatus == CL_ERR_RPC_CAPACITY ? CL_ERR_RPC_CAPACITY : CL_ERR_NO_PLAYERS;
+    if(submissionStatus == CL_ERR_RPC_CAPACITY || submissionStatus == CL_ERR_INVALID_ARG)
+        return submissionStatus;
+    return CL_ERR_NO_PLAYERS;
 }
 void pause(rpc::RpcDeadline const& deadline)
 {
@@ -193,6 +200,7 @@ bool ClientQueryService::pruneConsumedQueries() noexcept
 int ClientQueryService::dispatch_query(std::shared_ptr<PlaybackQuery> const& query,
                                        std::shared_ptr<PlaybackQueryRpcClient> const& route,
                                        std::shared_ptr<ClientRpcContext> const& owner,
+                                       EventPredicate const& predicate,
                                        rpc::RpcDeadline const& deadline,
                                        uint64_t attemptMs)
 {
@@ -210,6 +218,7 @@ int ClientQueryService::dispatch_query(std::shared_ptr<PlaybackQuery> const& que
                                                                           query,
                                                                           route,
                                                                           queryServiceId,
+                                                                          predicate,
                                                                           attemptMs,
                                                                           aroundSubmissionPublish_));
     bool observedSubmission = false, waitedOut = false;
@@ -264,6 +273,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
                                StoryName const& story,
                                uint64_t start,
                                uint64_t end,
+                               EventPredicate const& predicate,
                                std::vector<Event>* output,
                                Client::EventCallback callback,
                                ReplayInfo* info,
@@ -341,7 +351,7 @@ int ClientQueryService::replay(ChronicleName const& chronicle,
     }
     // This guard cannot allocate after the query has been published.
     QueryConsumption handoff{query, this, [](ClientQueryService* service, uint32_t id) { service->stop_query(id); }};
-    int status = dispatch_query(query, route, owner, deadline, entry->policy.policy().attempt_ms);
+    int status = dispatch_query(query, route, owner, predicate, deadline, entry->policy.policy().attempt_ms);
     // The receive worker publishes next, frontier, replyStatus and events
     // before its release store of Complete. Read them only after this thread
     // has won Complete -> Consuming. A deadline or submission error leaves
@@ -378,27 +388,30 @@ int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
                                      uint64_t start,
                                      uint64_t end,
+                                     EventPredicate const& predicate,
                                      std::vector<Event>& output,
                                      rpc::RpcDeadline const& deadline,
                                      std::shared_ptr<ReplayEntry> entry)
 {
-    return replay(chronicle, story, start, end, &output, {}, nullptr, nullptr, deadline, std::move(entry));
+    return replay(chronicle, story, start, end, predicate, &output, {}, nullptr, nullptr, deadline, std::move(entry));
 }
 int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
                                      uint64_t start,
                                      uint64_t end,
+                                     EventPredicate const& predicate,
                                      std::vector<Event>& output,
                                      ReplayInfo& info,
                                      rpc::RpcDeadline const& deadline,
                                      std::shared_ptr<ReplayEntry> entry)
 {
-    return replay(chronicle, story, start, end, &output, {}, &info, nullptr, deadline, std::move(entry));
+    return replay(chronicle, story, start, end, predicate, &output, {}, &info, nullptr, deadline, std::move(entry));
 }
 int ClientQueryService::replay_story(ChronicleName const& chronicle,
                                      StoryName const& story,
                                      uint64_t start,
                                      uint64_t end,
+                                     EventPredicate const& predicate,
                                      Client::EventCallback callback,
                                      rpc::RpcDeadline const& deadline,
                                      std::shared_ptr<ReplayEntry> entry)
@@ -407,6 +420,7 @@ int ClientQueryService::replay_story(ChronicleName const& chronicle,
                   story,
                   start,
                   end,
+                  predicate,
                   nullptr,
                   std::move(callback),
                   nullptr,
@@ -418,6 +432,7 @@ int ClientQueryService::tail_story(ChronicleName const& chronicle,
                                    StoryName const& story,
                                    TailPosition const& after,
                                    uint32_t maxEvents,
+                                   EventPredicate const& predicate,
                                    std::vector<Event>& output,
                                    TailInfo& info,
                                    rpc::RpcDeadline const& deadline,
@@ -428,6 +443,7 @@ int ClientQueryService::tail_story(ChronicleName const& chronicle,
                   story,
                   after.time,
                   std::numeric_limits<uint64_t>::max(),
+                  predicate,
                   &output,
                   {},
                   nullptr,

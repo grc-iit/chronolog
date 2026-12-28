@@ -54,12 +54,14 @@ public:
                                 ChronicleName const& chronicle_name,
                                 StoryName const& story_name,
                                 chrono_time const& start_time,
-                                chrono_time const& end_time);
+                                chrono_time const& end_time,
+                                EventPredicate const& predicate);
 
-    // A tail call: the events of the story after `after` and below the story
-    // frontier, in event order, at most max_events (capped at 262144, at
-    // least 1), with next and frontier in the reply (TailCut.h). Admitted,
-    // acknowledged and answered as story_playback_request is.
+    // A tail returns matching events after `after` and below the story
+    // frontier in event order, with next and frontier in the reply (TailCut.h).
+    // max_events counts matches and is clamped to [1, 262144].
+    // A serving player refuses an invalid predicate before reserving a query.
+    // Admission, acknowledgement and replies follow story_playback_request.
     void story_tail_request(tl::request const& request,
                             ServiceId const& requesting_service_id,
                             PlaybackQueryId const& query_id,
@@ -67,7 +69,8 @@ public:
                             ChronicleName const& chronicle_name,
                             StoryName const& story_name,
                             TailPosition const& after,
-                            uint32_t const& max_events);
+                            uint32_t const& max_events,
+                            EventPredicate const& predicate);
 
 private:
     friend struct PlaybackServiceTestAccess;
@@ -80,7 +83,8 @@ private:
                                      chrono_time const&,
                                      chrono_time const&,
                                      rpc::RpcDeadline const&,
-                                     std::shared_ptr<PlaybackQueryResponse>&);
+                                     std::shared_ptr<PlaybackQueryResponse>&,
+                                     EventPredicate const&);
     QueryResponseAgent* prepareTail(ServiceId const&,
                                     PlaybackQueryId const&,
                                     StoryId const&,
@@ -89,7 +93,8 @@ private:
                                     TailPosition const&,
                                     uint32_t,
                                     rpc::RpcDeadline const&,
-                                    std::shared_ptr<PlaybackQueryResponse>&);
+                                    std::shared_ptr<PlaybackQueryResponse>&,
+                                    EventPredicate const&);
     void queueArchiveRead(QueryResponseAgent&,
                           PlaybackQueryId const&,
                           ChronicleName const&,
@@ -97,6 +102,7 @@ private:
                           chrono_time start,
                           chrono_time end,
                           std::shared_ptr<PlaybackQueryResponse> const&,
+                          EventPredicate const&,
                           TailQueryState const* tail = nullptr);
     // story_tail_request's arguments, carried by the query's work
     struct TailRequest
@@ -112,6 +118,7 @@ private:
                      StoryName const&,
                      chrono_time,
                      chrono_time,
+                     EventPredicate const&,
                      std::optional<TailRequest>);
     // The response agent of a client receiver, created on first use.
     QueryResponseAgent* responseAgentFor(std::shared_ptr<PlaybackRpcOwner> const&, ServiceId const&);
@@ -134,7 +141,8 @@ private:
                              uint64_t max_events,
                              TailPosition const& start_after,
                              rpc::RpcDeadline const&,
-                             bool include_open = false);
+                             bool include_open,
+                             EventPredicate const&);
     // Each roster keeper with its reply, for storyCoverage; points into fanout.
     static std::vector<KeeperReply> rosterReplies(std::vector<ServiceId> const& keepers, HotFanout const& fanout);
     using RegistrationObserver = std::function<void(PlaybackService&, bool)>;

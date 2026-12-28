@@ -17,12 +17,17 @@
 #include <ArchiveManifest.h>
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
+#include <EventPredicate.h>
 #include <StoryChunk.h>
 
 namespace fs = std::filesystem;
 
 namespace chronolog
 {
+
+// A filtered tail stops between file groups once it scans this many records,
+// so a sparse filter can advance through the archive a page at a time.
+constexpr std::size_t kTailScanLimit = 262144;
 
 // Reads a story's events back from the HDF5 archive.
 //
@@ -36,8 +41,9 @@ namespace chronolog
 class HDF5ArchiveReadingAgent
 {
 public:
-    explicit HDF5ArchiveReadingAgent(std::string const& archive_path)
+    explicit HDF5ArchiveReadingAgent(std::string const& archive_path, std::size_t tail_scan_limit = kTailScanLimit)
         : archive_path_(fs::absolute(expandTilde(fs::path(archive_path))).make_preferred().string())
+        , tail_scan_limit_(tail_scan_limit)
     {}
 
     ~HDF5ArchiveReadingAgent() { shutdown(); }
@@ -52,17 +58,25 @@ public:
                            uint64_t,
                            uint64_t,
                            std::list<StoryChunk*>&,
-                           const std::string&);
+                           const std::string&,
+                           EventPredicate const& predicate = {},
+                           std::size_t* scannedEvents = nullptr);
 
-    // Every event of the story in [start_time, end_time) the archive holds.
+    // Every event the archive holds in [start_time, end_time) that matches
+    // the validated predicate.
     // CL_SUCCESS when every file that should hold some was read, including when
     // there are none; an error when a file could not be read or the archive
     // directory is missing, with whatever the readable files held in the list.
     // A file removed since it was recorded (its story was destroyed) is
     // skipped and not an error.
-    int readArchivedStory(const ChronicleName&, const StoryName&, uint64_t, uint64_t, std::list<StoryChunk*>&);
+    int readArchivedStory(const ChronicleName&,
+                          const StoryName&,
+                          uint64_t,
+                          uint64_t,
+                          std::list<StoryChunk*>&,
+                          EventPredicate const& predicate = {});
 
-    using EventPredicate = std::function<bool(LogEvent const&)>;
+    using EventAcceptor = std::function<bool(LogEvent const&)>;
 
     struct BoundedReadResult
     {
@@ -83,12 +97,11 @@ public:
     // events in [stop_point, endTime) to listOfChunks; the caller clips at
     // stop_point.
     //
-    // After each start time, counts the events read so far in
-    // [startTime, endTime) that predicate accepts (an empty predicate accepts
-    // all events in the range), and stops once that count reaches maxEvents --
-    // but never before every range whose start time is at or below startTime
-    // has been read, so a successful read with startTime < endTime always
-    // gives stop_point > startTime.
+    // Stops after a start-time group when maxEvents matching events in the
+    // range have passed accept. With a nonempty validated predicate, the
+    // scan limit also stops the read and counts every record in the files
+    // read. Both limits leave all groups starting at or before startTime
+    // in the read, so success always gives stop_point > startTime.
     //
     // The caller owns every StoryChunk appended to listOfChunks, on success
     // and on error. On CL_SUCCESS, stop_point is the start time of the first
@@ -105,6 +118,7 @@ public:
                                                uint64_t endTime,
                                                std::list<StoryChunk*>& listOfChunks,
                                                std::size_t maxEvents,
+                                               EventAcceptor const& accept = {},
                                                EventPredicate const& predicate = {});
 
 private:
@@ -149,7 +163,8 @@ private:
                                          uint64_t endTime,
                                          std::list<StoryChunk*>& listOfChunks,
                                          std::optional<std::size_t> maxEvents,
-                                         EventPredicate const* predicate);
+                                         EventAcceptor const& accept,
+                                         EventPredicate const& predicate);
 
     fs::path expandTilde(fs::path path)
     {
@@ -180,6 +195,7 @@ private:
     void applyDeletion(ArchiveManifestRecord const& record, uint32_t log);
 
     std::string archive_path_;
+    const std::size_t tail_scan_limit_;
     std::mutex index_mutex_;
     // log path -> id, and the tail of each log by id
     std::map<std::string, uint32_t> log_ids_;

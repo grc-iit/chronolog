@@ -94,6 +94,7 @@ set(PUBLIC_HEADER_FILES
     include/ChronologEvent.h
     include/chronolog_types.h
     include/EventFields.h
+    include/EventPredicate.h
     include/EventOrder.h
     include/TailPosition.h
     include/StoryTail.h

@@ -5,7 +5,7 @@ title: "Release notes"
 # ChronoLog 3.11.0
 
 3.11.0 lets an event carry a kind, an actor, attributes and links, written and read from C++ and
-Python. It raises the client protocol to 8. See [Upgrade](#upgrade) before upgrading a deployment.
+Python. Replay and tail can filter events. See [Upgrade](#upgrade) before upgrading a deployment.
 
 ## Events carry fields
 
@@ -25,10 +25,26 @@ See [Event Fields (C++)](client/cpp/api.md#event-fields),
 [HDF5 Archive](user-guide/architecture/hdf5-archive.md#events-in-a-file) and
 [Keeper WAL](user-guide/architecture/keeper-wal.md).
 
+## Filtered reads
+
+C++ and Python can filter replay and tail by event fields or event identity. Use `FindLinksTo`
+to look up direct replacements. For replay and link lookup, an empty result means no match in
+the requested range only when the status is `CL_SUCCESS` and `complete_through` has reached `end`.
+An empty tail page can advance. Always resume from the returned position. See [C++](client/cpp/api.md#eventpredicate),
+[Python](client/python/api.md#event-predicate) and
+[Filtered read limits](user-guide/architecture/on-demand-tail-read.md#filtered-read-limits).
+
+## Archive reads start at once
+
+A replay or tail that needs the archive no longer waits up to a second for its read to start (median
+0.2 ms from queueing to the start of the read on an idle player, Debug build).
+
 ## Upgrade
 
-`CLIENT_PROTOCOL_VERSION` is 8. All clients and all servers of a deployment run the same version:
-upgrade the visor, keepers, graphers, players and clients together, rebuild C++ applications, and
-install the Python client built with the servers. Mixed versions are not supported, and neither is
-going back to an older version: an older release does not keep event fields and cannot read an
-archive file that holds them. Archives and WALs written by 3.10.0 are read as they are.
+3.11.0 uses client protocol 9 for event fields and for filters in replay and tail requests. The visor
+rejects older clients at `Connect` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
+
+Upgrade the visor, keepers, graphers, players and clients together. Rebuild C++ applications and
+install the Python client built with the servers. Downgrades are unsupported because older releases
+cannot preserve event fields or read an archive file that contains them. 3.11.0 can read archives
+and WALs written by 3.10.0.

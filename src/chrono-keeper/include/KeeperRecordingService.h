@@ -42,10 +42,9 @@ using BeforeEnqueueObserver = std::function<void(LogEvent const&)>;
 // Samples the keeper's sealed frontier for a story and says which case gave
 // it: KeeperDataStore::sealedFrontier in the keeper. Passed as a function so
 // this header, and a test that runs the service, need not pull in the data
-// store. story_range_fetch sends the value as final_below and the case as
-// frontier_state, whether or not the reply is truncated; HotRangeResponse.h
-// says what each claims. Empty: final_below = 0 with FrontierState::NONE (no
-// claim).
+// store. A completed scan sends the value as final_below and the case as
+// frontier_state, including when the match cap truncates the reply. An empty
+// function yields final_below = 0 with FrontierState::NONE.
 using SealedFrontierFunction = std::function<SealedFrontier(StoryId)>;
 
 class KeeperRecordingService: public tl::provider<KeeperRecordingService>
@@ -247,31 +246,41 @@ public:
                            uint64_t end_time,
                            uint64_t max_events,
                            TailPosition const& start_after,
-                           bool include_open)
+                           bool include_open,
+                           EventPredicate const& predicate,
+                           uint64_t scan_ms)
     {
+        auto const started = std::chrono::steady_clock::now();
         auto owner = owner_.lock();
         auto entry = owner ? owner->enterPublic() : std::optional<rpc::RpcBulkOwner::Entry>{};
         if(owned_ && !entry)
             return; // No mutation or fabricated empty reply after quiescence.
 
-        // Sample the sealed frontier before taking the retention snapshot (and
-        // without the retention lock held): every chunk below the sample is
-        // already in retention or already visible in the archive (except after
-        // dropStory on destroy), whereas sampling after fetchRange could claim
-        // a chunk sealed between the snapshot and the read.
-        SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
-        HotRangeResponse response = theTailStore.fetchRange(story_id,
-                                                            start_time,
-                                                            end_time,
-                                                            (std::size_t)max_events,
-                                                            start_after,
-                                                            include_open);
-        // A truncated reply keeps the sample: fetchRange sent a prefix, in
-        // EventSequence order, of the events it could send. With a start
-        // identity that prefix is the events strictly after it, so the claim
-        // still holds up to the last served key (see HotRangeResponse.h).
-        response.final_below = frontier.value;
-        response.frontier_state = frontier.state;
+        // An invalid predicate or an expired scan makes no claim. The last
+        // match cannot bound an unfinished scan of open and retained events
+        // because the two sets are scanned separately.
+        HotRangeResponse response;
+        response.truncated = true;
+        if(predicate.validate() == CL_SUCCESS)
+        {
+            // Sample the sealed frontier before the scan. A later sample
+            // could claim a chunk sealed after the scan passed its range.
+            SealedFrontier const frontier = theSealedFrontier ? theSealedFrontier(story_id) : SealedFrontier{};
+            auto fetched = theTailStore.fetchRange(story_id,
+                                                   start_time,
+                                                   end_time,
+                                                   (std::size_t)max_events,
+                                                   start_after,
+                                                   include_open,
+                                                   predicate,
+                                                   FilteredRangeBudget{started, scan_ms});
+            if(fetched)
+            {
+                response = std::move(*fetched);
+                response.final_below = frontier.value;
+                response.frontier_state = frontier.state;
+            }
+        }
         std::string const start_identity =
                 start_after.has_id ? to_string(eventOrderPoint(start_after)) : std::string("none");
         LOG_DEBUG("[KeeperRecordingService] story_range_fetch StoryId={} {}-{} start_after={} include_open={} "

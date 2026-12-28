@@ -38,12 +38,14 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     EventPredicate const&,
                      std::vector<Event>&,
                      Clock::time_point = Clock::now());
     int replay_story(ChronicleName const&,
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     EventPredicate const&,
                      std::vector<Event>&,
                      ReplayInfo&,
                      Clock::time_point = Clock::now());
@@ -51,12 +53,14 @@ public:
                      StoryName const&,
                      uint64_t,
                      uint64_t,
+                     EventPredicate const&,
                      Client::EventCallback,
                      Clock::time_point = Clock::now());
     int tail_story(ChronicleName const&,
                    StoryName const&,
                    TailPosition const&,
                    std::size_t,
+                   EventPredicate const&,
                    std::vector<Event>&,
                    TailInfo&,
                    Clock::time_point = Clock::now());
@@ -94,6 +98,7 @@ private:
                             StoryName const&,
                             uint64_t,
                             uint64_t,
+                            EventPredicate const&,
                             std::vector<Event>&,
                             ReplayInfo*,
                             Clock::time_point);

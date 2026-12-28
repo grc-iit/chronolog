@@ -98,6 +98,21 @@ Since 3.6.0 every bounded RPC call has a budget from the client's `RpcPolicy`. A
 
 `CL_ERR_NOT_REGISTERED` (-113) is a reply to a daemon's stats request. The visor has no registration for that process, so the daemon registers again.
 
+## Filtered reads
+
+- `-2` (`CL_ERR_INVALID_ARG`) means the [predicate](./api.md#event-predicate) breaks a value or size rule, or
+  [`FindLinksTo`](./api.md#findlinksto) received an invalid link type or target.
+- `-18` (`CL_ERR_PARTIAL_RESULT`) on replay or `FindLinksTo` can mean a keeper's reply hit its match cap
+  or the keeper scan missed the fetch deadline.
+- For replay and link lookup, an empty result means no match in the requested range only
+  when the status is `0` (`CL_SUCCESS`) and `complete_through` has reached `end`.
+  In Python, use `ReplayStoryInfo` for a replay. `FindLinksTo` returns `complete_through` itself.
+- [`TailStory`](./api.md#clienttailstory) reports a keeper fetch that missed its deadline as
+  `NO_ANSWER` in `holding_back`. If no keeper reports `mode_off`, the stalled tail still returns
+  `CL_SUCCESS`. It leaves the position where it was. Wait before retrying.
+- A wrong predicate or link lookup argument type raises `TypeError` before the request.
+  An unknown predicate key raises `ValueError`.
+
 ## Error Handling
 
 Since the Python binding returns raw integers, check return codes with simple comparisons or a lookup table:

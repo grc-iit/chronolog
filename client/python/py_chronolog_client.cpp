@@ -52,6 +52,8 @@ using chronolog::Durability;
 using chronolog::EventFields;
 using chronolog::EventId;
 using chronolog::EventLink;
+using chronolog::EventPredicate;
+using chronolog::FoundLink;
 using chronolog::LogEventOptions;
 void BindChronologDurability(pybind11::module& m)
 {
@@ -167,6 +169,22 @@ void BindEventLink(pybind11::module& m)
                      return pybind11::str("EventLink(type={!r}, target={!r})")
                              .format(decodeFieldText(link.type), link.target);
                  });
+
+    pybind11::class_<FoundLink>(m, "FoundLink")
+            .def_readonly("source", &FoundLink::source)
+            .def_property_readonly("type", [](FoundLink const& link) { return decodeFieldText(link.type); })
+            .def_readonly("target", &FoundLink::target)
+            .def(
+                    "__eq__",
+                    [](FoundLink const& lhs, FoundLink const& rhs)
+                    { return lhs.source == rhs.source && lhs.type == rhs.type && lhs.target == rhs.target; },
+                    pybind11::is_operator())
+            .def("__repr__",
+                 [](FoundLink const& link)
+                 {
+                     return pybind11::str("FoundLink(source={!r}, type={!r}, target={!r})")
+                             .format(link.source, decodeFieldText(link.type), link.target);
+                 });
 }
 
 static std::string pythonTypeName(pybind11::handle value)
@@ -231,6 +249,175 @@ pythonEventFields(pybind11::handle kind, pybind11::handle actor, pybind11::handl
     }
     return fields;
 }
+
+static std::string predicateText(pybind11::handle value, char const* key)
+{
+    if(!pybind11::isinstance<pybind11::str>(value))
+        throw pybind11::type_error(std::string(key) + " requires str values, got " + pythonTypeName(value));
+    return encodeFieldText(value);
+}
+
+[[noreturn]] static void singlePredicateItem(char const* key, char const* items, char const* type)
+{
+    throw pybind11::type_error(std::string(key) + " requires an iterable of " + items + ", not a single " + type);
+}
+
+static pybind11::iterator predicateItems(pybind11::handle value, char const* key, char const* items)
+{
+    if(pybind11::isinstance<pybind11::str>(value))
+        singlePredicateItem(key, items, "str");
+    auto message = [&] { return std::string(key) + " requires an iterable of items, got " + pythonTypeName(value); };
+    if(pybind11::isinstance<pybind11::bytes>(value))
+        throw pybind11::type_error(message());
+    try
+    {
+        return pybind11::iter(value);
+    }
+    catch(pybind11::error_already_set& error)
+    {
+        if(!error.matches(PyExc_TypeError))
+            throw;
+        pybind11::raise_from(error, PyExc_TypeError, message().c_str());
+        throw pybind11::error_already_set();
+    }
+}
+
+template <typename T>
+static T predicateEventIdInteger(pybind11::handle value, char const* name)
+{
+    try
+    {
+        return eventIdInteger<T>(value, name);
+    }
+    catch(pybind11::error_already_set& error)
+    {
+        if(!error.matches(PyExc_TypeError))
+            throw;
+        pybind11::raise_from(error, PyExc_TypeError, (std::string(name) + " must be an integer").c_str());
+        throw pybind11::error_already_set();
+    }
+}
+
+static EventPredicate pythonEventPredicate(pybind11::handle value)
+{
+    EventPredicate predicate;
+    if(value.is_none())
+        return predicate;
+    if(!pybind11::isinstance<pybind11::dict>(value))
+        throw pybind11::type_error("predicate must be a dict or None, not " + pythonTypeName(value));
+
+    // An iterable supplied as a value can run Python code and mutate the dict.
+    auto entries = pybind11::reinterpret_steal<pybind11::list>(PyDict_Items(value.ptr()));
+    if(!entries)
+        throw pybind11::error_already_set();
+    // Keep one value over the limit so native validation reports the error.
+    std::size_t valueCount = 0;
+    for(auto entry: entries)
+    {
+        auto pair = pybind11::reinterpret_borrow<pybind11::tuple>(entry);
+        auto key = pair[0];
+        auto terms = pair[1];
+        if(!pybind11::isinstance<pybind11::str>(key))
+            throw pybind11::value_error("unknown predicate key " + pybind11::repr(key).cast<std::string>());
+        auto const name = encodeFieldText(key);
+        if(name == "kinds" || name == "actors")
+        {
+            auto& output = name == "kinds" ? predicate.kinds : predicate.actors;
+            if(name == "actors" && pybind11::isinstance<pybind11::str>(terms))
+            {
+                output.push_back(encodeFieldText(terms));
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
+            }
+            else
+            {
+                for(auto item: predicateItems(terms, name.c_str(), "str"))
+                {
+                    output.push_back(predicateText(item, name.c_str()));
+                    if(++valueCount > EventPredicate::kMaxValues)
+                        return predicate;
+                }
+            }
+        }
+        else if(name == "attributes")
+        {
+            if(!pybind11::isinstance<pybind11::dict>(terms))
+                throw pybind11::type_error("attributes must be a dict, not " + pythonTypeName(terms));
+            for(auto const& [attr, text]: pybind11::reinterpret_borrow<pybind11::dict>(terms))
+            {
+                predicate.attributes.push_back({predicateText(attr, "attributes"), predicateText(text, "attributes")});
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
+            }
+        }
+        else if(name == "link_to")
+        {
+            static constexpr char items[] = "EventLink, EventId or str";
+            if(pybind11::isinstance<EventLink>(terms))
+                singlePredicateItem("link_to", items, "EventLink");
+            if(pybind11::isinstance<EventId>(terms))
+                singlePredicateItem("link_to", items, "EventId");
+            for(auto item: predicateItems(terms, "link_to", items))
+            {
+                if(pybind11::isinstance<EventLink>(item))
+                {
+                    auto const& link = item.cast<EventLink const&>();
+                    // Native validation rejects a term with neither type nor target.
+                    if(link.type.empty())
+                        predicate.links.emplace_back();
+                    else
+                        predicate.links.push_back({link.type, link.target});
+                }
+                else if(pybind11::isinstance<EventId>(item))
+                    predicate.links.push_back({{}, item.cast<EventId const&>()});
+                else if(pybind11::isinstance<pybind11::str>(item))
+                    predicate.links.push_back({encodeFieldText(item), std::nullopt});
+                else
+                    throw pybind11::type_error("link_to items must be EventLink, EventId or str, not " +
+                                               pythonTypeName(item));
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
+            }
+        }
+        else if(name == "event_ids")
+        {
+            static constexpr char items[] = "(time, client_id, index) tuples";
+            if(pybind11::isinstance<pybind11::tuple>(terms) && PyTuple_GET_SIZE(terms.ptr()) == 3 &&
+               !PyTuple_Check(PyTuple_GET_ITEM(terms.ptr(), 0)) && !PyTuple_Check(PyTuple_GET_ITEM(terms.ptr(), 1)) &&
+               !PyTuple_Check(PyTuple_GET_ITEM(terms.ptr(), 2)))
+                singlePredicateItem("event_ids", items, "tuple");
+            for(auto item: predicateItems(terms, "event_ids", items))
+            {
+                if(!pybind11::isinstance<pybind11::tuple>(item) || PyTuple_GET_SIZE(item.ptr()) != 3)
+                    throw pybind11::type_error("event_ids items must be (time, client_id, index) tuples");
+                auto id = pybind11::reinterpret_borrow<pybind11::tuple>(item);
+                predicate.event_ids.push_back(
+                        {predicateEventIdInteger<uint64_t>(id[0], "event_ids time"),
+                         predicateEventIdInteger<chronolog::ClientId>(id[1], "event_ids client_id"),
+                         predicateEventIdInteger<uint32_t>(id[2], "event_ids index")});
+                if(++valueCount > EventPredicate::kMaxValues)
+                    return predicate;
+            }
+        }
+        else
+            throw pybind11::value_error("unknown predicate key " + pybind11::repr(key).cast<std::string>());
+    }
+    return predicate;
+}
+
+static constexpr char predicateDoc[] =
+        "This client must acquire the story before reading. Otherwise the read returns CL_ERR_NOT_ACQUIRED.\n\n"
+        "predicate is a dict. None and {} match every event. An empty list or dict under a key adds no condition. "
+        "An event must match every key with a condition.\n"
+        "kinds takes an iterable of str and actors takes a str or an iterable of str. "
+        "event_ids takes an iterable of (time, client_id, index) tuples. For each of these keys, any listed value "
+        "matches.\n"
+        "attributes takes a dict of str to str. Every key and value must match.\n"
+        "link_to takes an iterable. Every item must match. An EventLink matches type and target on the same link, "
+        "an EventId matches the target, and a str matches the type. An EventLink must have a nonempty type. "
+        "link_to=[A, B] requires a link to A and a link to B.\n\n"
+        "Wrong types raise TypeError. Unknown keys raise ValueError. The read returns CL_ERR_INVALID_ARG and sends "
+        "no request for values that exceed a limit, are empty where a value is required, or are invalid UTF-8.";
 
 // True when a Python override of log_event can be called as
 // log_event(record, options). One written for the one-argument API cannot;
@@ -771,6 +958,16 @@ void BindChronologEvent(pybind11::module& m)
 void BindChronologEventVector(pybind11::module& m) { pybind11::bind_vector<std::vector<Event>>(m, "EventList"); };
 
 using chronolog::HoldingBackReason;
+
+static std::vector<std::pair<std::string, HoldingBackReason>>
+pythonHoldingBack(std::vector<chronolog::HoldingBack> const& entries)
+{
+    std::vector<std::pair<std::string, HoldingBackReason>> holdingBack;
+    holdingBack.reserve(entries.size());
+    for(auto const& entry: entries) holdingBack.emplace_back(entry.keeper, entry.reason);
+    return holdingBack;
+}
+
 void BindHoldingBackReason(pybind11::module& m)
 {
     // Same form as Durability: a pybind11 enum Python code compares with ==
@@ -980,29 +1177,39 @@ void BindChronologClient(pybind11::module& m)
                         return result;
                     },
                     pybind11::arg("chronicle_name"))
-            .def("ReplayStory",
-                 [](Client& self,
-                    std::string const& chronicle,
-                    std::string const& story,
-                    uint64_t start,
-                    uint64_t end,
-                    std::vector<chronolog::Event>& event_series)
-                 {
-                     // ClientQueryService::replay assigns the caller's vector
-                     // only for CL_SUCCESS and CL_ERR_PARTIAL_RESULT. A timeout
-                     // and every other status leave it untouched. Stage into a
-                     // native vector while the GIL is released, then publish
-                     // only those two statuses.
-                     std::vector<chronolog::Event> staged;
-                     int status;
-                     {
-                         pybind11::gil_scoped_release release;
-                         status = self.ReplayStory(chronicle, story, start, end, staged);
-                     }
-                     if(status == CL_SUCCESS || status == CL_ERR_PARTIAL_RESULT)
-                         event_series.swap(staged);
-                     return status;
-                 })
+            .def(
+                    "ReplayStory",
+                    [](Client& self,
+                       std::string const& chronicle,
+                       std::string const& story,
+                       uint64_t start,
+                       uint64_t end,
+                       std::vector<chronolog::Event>& event_series,
+                       pybind11::handle predicate)
+                    {
+                        auto const nativePredicate = pythonEventPredicate(predicate);
+                        // ClientQueryService::replay assigns the caller's vector
+                        // only for CL_SUCCESS and CL_ERR_PARTIAL_RESULT. A timeout
+                        // and every other status leave it untouched. Stage into a
+                        // native vector while the GIL is released, then publish
+                        // only those two statuses.
+                        std::vector<chronolog::Event> staged;
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            status = self.ReplayStory(chronicle, story, start, end, nativePredicate, staged);
+                        }
+                        if(status == CL_SUCCESS || status == CL_ERR_PARTIAL_RESULT)
+                            event_series.swap(staged);
+                        return status;
+                    },
+                    pybind11::arg("chronicle"),
+                    pybind11::arg("story"),
+                    pybind11::arg("start"),
+                    pybind11::arg("end"),
+                    pybind11::arg("event_series"),
+                    pybind11::arg("predicate") = pybind11::none(),
+                    predicateDoc)
             // Range read with coverage metadata. Returns
             // (status, EventList, complete_through, holding_back).
             // holding_back is a list of (keeper, HoldingBackReason). The
@@ -1015,27 +1222,28 @@ void BindChronologClient(pybind11::module& m)
                        std::string const& chronicle,
                        std::string const& story,
                        uint64_t start,
-                       uint64_t end) -> std::tuple<int,
-                                                   std::vector<chronolog::Event>,
-                                                   uint64_t,
-                                                   std::vector<std::pair<std::string, HoldingBackReason>>>
+                       uint64_t end,
+                       pybind11::handle predicate)
                     {
+                        auto const nativePredicate = pythonEventPredicate(predicate);
                         std::vector<chronolog::Event> events;
                         chronolog::ReplayInfo info;
                         int status;
                         {
                             pybind11::gil_scoped_release release;
-                            status = self.ReplayStory(chronicle, story, start, end, events, info);
+                            status = self.ReplayStory(chronicle, story, start, end, nativePredicate, events, info);
                         }
-                        std::vector<std::pair<std::string, HoldingBackReason>> holding_back;
-                        holding_back.reserve(info.holding_back.size());
-                        for(auto const& entry: info.holding_back) holding_back.emplace_back(entry.keeper, entry.reason);
-                        return {status, std::move(events), info.complete_through, std::move(holding_back)};
+                        return std::make_tuple(status,
+                                               std::move(events),
+                                               info.complete_through,
+                                               pythonHoldingBack(info.holding_back));
                     },
                     pybind11::arg("chronicle"),
                     pybind11::arg("story"),
                     pybind11::arg("start"),
-                    pybind11::arg("end"))
+                    pybind11::arg("end"),
+                    pybind11::arg("predicate") = pybind11::none(),
+                    predicateDoc)
             // Events after position and below the story frontier, plus where
             // the next call resumes. Returns (status, EventList, TailInfo).
             // TailInfo.holding_back is a list of (keeper, HoldingBackReason).
@@ -1046,28 +1254,91 @@ void BindChronologClient(pybind11::module& m)
                        std::string const& chronicle,
                        std::string const& story,
                        TailPosition position,
-                       std::size_t max_events) -> std::tuple<int, std::vector<chronolog::Event>, BoundTailInfo>
+                       std::size_t max_events,
+                       pybind11::handle predicate) -> std::tuple<int, std::vector<chronolog::Event>, BoundTailInfo>
                     {
+                        auto const nativePredicate = pythonEventPredicate(predicate);
                         std::vector<chronolog::Event> events;
                         chronolog::TailInfo info;
                         int status;
                         {
                             pybind11::gil_scoped_release release;
-                            status = self.TailStory(chronicle, story, position, max_events, events, info);
+                            status = self.TailStory(chronicle,
+                                                    story,
+                                                    position,
+                                                    max_events,
+                                                    nativePredicate,
+                                                    events,
+                                                    info);
                         }
                         BoundTailInfo bound;
                         bound.status = info.status;
                         bound.next = info.next;
                         bound.frontier = info.frontier;
-                        bound.holding_back.reserve(info.holding_back.size());
-                        for(auto const& entry: info.holding_back)
-                            bound.holding_back.emplace_back(entry.keeper, entry.reason);
+                        bound.holding_back = pythonHoldingBack(info.holding_back);
                         return {status, std::move(events), std::move(bound)};
                     },
                     pybind11::arg("chronicle"),
                     pybind11::arg("story"),
                     pybind11::arg("position"),
-                    pybind11::arg("max_events"));
+                    pybind11::arg("max_events"),
+                    pybind11::arg("predicate") = pybind11::none(),
+                    (std::string("An empty batch with a later next position means the read can continue there.\n\n") +
+                     predicateDoc)
+                            .c_str())
+            .def(
+                    "FindLinksTo",
+                    [](Client& self,
+                       std::string const& chronicle,
+                       std::string const& story,
+                       pybind11::handle targets,
+                       pybind11::handle type,
+                       uint64_t start,
+                       uint64_t end)
+                    {
+                        std::vector<EventId> nativeTargets;
+                        if(pybind11::isinstance<EventId>(targets))
+                            singlePredicateItem("targets", "EventId", "EventId");
+                        for(auto item: predicateItems(targets, "targets", "EventId"))
+                        {
+                            if(!pybind11::isinstance<EventId>(item))
+                                throw pybind11::type_error("targets items must be EventId, not " +
+                                                           pythonTypeName(item));
+                            nativeTargets.push_back(item.cast<EventId const&>());
+                        }
+                        auto const nativeType = predicateText(type, "type");
+                        std::vector<FoundLink> found;
+                        chronolog::ReplayInfo info;
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            status = self.FindLinksTo(chronicle,
+                                                      story,
+                                                      nativeTargets,
+                                                      nativeType,
+                                                      start,
+                                                      end,
+                                                      found,
+                                                      info);
+                        }
+                        return std::make_tuple(status,
+                                               std::move(found),
+                                               info.complete_through,
+                                               pythonHoldingBack(info.holding_back));
+                    },
+                    pybind11::arg("chronicle"),
+                    pybind11::arg("story"),
+                    pybind11::arg("targets"),
+                    pybind11::arg("type"),
+                    pybind11::arg("start"),
+                    pybind11::arg("end"),
+                    "Find links of type (str) to targets (an iterable of EventId). start and end limit the time of "
+                    "the event that carries the link. Target times can fall outside this range.\n"
+                    "This client must acquire the story before reading. Otherwise the read returns "
+                    "CL_ERR_NOT_ACQUIRED.\n"
+                    "An empty type returns CL_ERR_INVALID_ARG. With a valid type, empty targets returns CL_SUCCESS, "
+                    "no links and complete_through 0 without reading.\n"
+                    "Returns (status, list of FoundLink, complete_through, holding_back).");
 };
 
 using chronolog::StoryTail;
@@ -1086,13 +1357,15 @@ public:
                 std::string story,
                 TailPosition position,
                 std::size_t max_events,
-                std::int64_t poll_interval_ms)
+                std::int64_t poll_interval_ms,
+                EventPredicate predicate)
         : tail_(client,
                 std::move(chronicle),
                 std::move(story),
                 position,
                 max_events,
-                std::chrono::milliseconds(poll_interval_ms))
+                std::chrono::milliseconds(poll_interval_ms),
+                std::move(predicate))
     {}
 
     std::pair<int, std::vector<chronolog::Event>> next(std::int64_t max_wait_ms)
@@ -1130,13 +1403,16 @@ void BindStoryTail(pybind11::module& m)
                             std::string const& story,
                             TailPosition const& position,
                             std::size_t max_events,
-                            std::int64_t poll_interval_ms) {
+                            std::int64_t poll_interval_ms,
+                            pybind11::handle predicate)
+                         {
                              return std::make_unique<PyStoryTail>(client,
                                                                   chronicle,
                                                                   story,
                                                                   position,
                                                                   max_events,
-                                                                  poll_interval_ms);
+                                                                  poll_interval_ms,
+                                                                  pythonEventPredicate(predicate));
                          }),
                  pybind11::arg("client"),
                  pybind11::arg("chronicle"),
@@ -1144,6 +1420,8 @@ void BindStoryTail(pybind11::module& m)
                  pybind11::arg("position") = TailPosition::FromStart(),
                  pybind11::arg("max_events") = std::size_t{4096},
                  pybind11::arg("poll_interval_ms") = std::int64_t{1000},
+                 pybind11::arg("predicate") = pybind11::none(),
+                 (std::string(predicateDoc) + "\nStoryTail reports read status from next().").c_str(),
                  pybind11::keep_alive<1, 2>())
             // Poll TailStory until a batch arrives, the wait expires, or the
             // call fails. Returns (status, EventList). The GIL is released

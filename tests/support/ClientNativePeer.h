@@ -35,6 +35,19 @@ struct PeerHoldingBack
     char keeper[96]{};
     uint8_t reason = 0;
 };
+// These snapshots are enabled only by tests that issue serial requests.
+struct PeerPredicate
+{
+    std::atomic<std::size_t> size{0};
+    char bytes[1024]{};
+
+    std::string snapshot() const { return std::string(bytes, size.load()); }
+};
+struct PeerFieldsBlock
+{
+    std::size_t size = 0;
+    char bytes[256]{};
+};
 struct PeerState
 {
     std::atomic<bool> stop{false}, delay{false}, roster{false}, blockRecords{false};
@@ -78,6 +91,9 @@ struct PeerState
     std::atomic<unsigned> replayHoldingBackCount{0};
     std::atomic<unsigned> replayCalls{0};
     PeerHoldingBack replayHoldingBack[8];
+    std::atomic<bool> captureReadPredicates{false}, refuseReadPredicate{false};
+    PeerPredicate replayPredicate, tailPredicate;
+    PeerFieldsBlock replayFields[16];
     // story_tail_request. The reply's events, status, next and frontier come
     // from the tail* fields. complete, complete_through and holding_back come
     // from the replay fields above; a tail caller ignores complete and
@@ -116,11 +132,7 @@ struct PeerState
     std::atomic<unsigned> gilGateTimeoutMs{0};
     std::atomic<unsigned> gilGateTimeouts{0};
     // Prefix and full size of each saved event's binary fields block.
-    struct
-    {
-        std::size_t size = 0;
-        char bytes[256]{};
-    } eventFields[16];
+    PeerFieldsBlock eventFields[16];
     std::atomic<bool> playbackSaved{false};
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&

@@ -36,7 +36,9 @@
 #include <KeeperHotFetchClient.h>
 #include <PlaybackQueryResponse.h>
 #include <PlaybackService.h>
+#include <private/PlaybackSubmitAck.h>
 #include <QueryResponseTransferAgent.h>
+#include <ReplayCoverage.h>
 
 #include "PlaybackQueryTestSupport.h"
 
@@ -62,7 +64,8 @@ struct PlaybackServiceTestAccess
                                             chrono_time start,
                                             chrono_time end,
                                             rpc::RpcDeadline const& deadline,
-                                            std::shared_ptr<PlaybackQueryResponse>& response)
+                                            std::shared_ptr<PlaybackQueryResponse>& response,
+                                            EventPredicate const& predicate)
     {
         return service.prepareQuery(receiver,
                                     PlaybackQueryId{query},
@@ -72,7 +75,8 @@ struct PlaybackServiceTestAccess
                                     start,
                                     end,
                                     deadline,
-                                    response);
+                                    response,
+                                    predicate);
     }
     static QueryResponseAgent* prepareTail(PlaybackService& service,
                                            ServiceId const& receiver,
@@ -81,7 +85,8 @@ struct PlaybackServiceTestAccess
                                            TailPosition const& after,
                                            uint32_t max_events,
                                            rpc::RpcDeadline const& deadline,
-                                           std::shared_ptr<PlaybackQueryResponse>& response)
+                                           std::shared_ptr<PlaybackQueryResponse>& response,
+                                           EventPredicate const& predicate)
     {
         return service.prepareTail(receiver,
                                    PlaybackQueryId{query},
@@ -91,7 +96,8 @@ struct PlaybackServiceTestAccess
                                    after,
                                    max_events,
                                    deadline,
-                                   response);
+                                   response,
+                                   predicate);
     }
 };
 } // namespace chronolog
@@ -175,7 +181,9 @@ public:
                            uint64_t,
                            uint64_t,
                            chl::TailPosition const&,
-                           bool)
+                           bool,
+                           chl::EventPredicate const&,
+                           uint64_t)
     {
         active++;
         auto const until = std::chrono::steady_clock::now() + kHang;
@@ -202,8 +210,9 @@ public:
 class OtherKeeper: public tl::provider<OtherKeeper>
 {
 public:
-    OtherKeeper(tl::engine& engine, uint16_t provider_id)
+    OtherKeeper(tl::engine& engine, uint16_t provider_id, bool scan_expired = false)
         : tl::provider<OtherKeeper>(engine, provider_id)
+        , scanExpired(scan_expired)
     {
         define("story_range_fetch", &OtherKeeper::story_range_fetch);
     }
@@ -214,24 +223,38 @@ public:
                            uint64_t,
                            uint64_t,
                            chl::TailPosition const&,
-                           bool include_open)
+                           bool include_open,
+                           chl::EventPredicate const&,
+                           uint64_t scan_ms)
     {
         active++;
+        scanMs = scan_ms;
         // counted before the reply goes out, so a player that has the reply
         // sees the count
         requests++;
         requested_open = include_open;
         chl::HotRangeResponse response;
-        response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
-        response.hot_floor = 160;
-        response.final_below = 300;
-        response.frontier_state = chl::FrontierState::CLAIM;
+        if(scanExpired)
+        {
+            response.truncated = true;
+        }
+        else
+        {
+            response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
+            response.hot_floor = 160;
+            response.final_below = 300;
+            response.frontier_state = chl::FrontierState::CLAIM;
+        }
         request.respond(response);
         active--;
     }
 
     std::atomic<int> active{0}, requests{0};
     std::atomic<bool> requested_open{false};
+    std::atomic<uint64_t> scanMs{0};
+
+private:
+    bool const scanExpired;
 };
 
 class KeeperHotFetch: public ::testing::TestWithParam<char const*>
@@ -318,6 +341,79 @@ protected:
     std::unique_ptr<chl::KeeperHotFetchClient> hungClient;
 };
 } // namespace
+
+TEST_P(KeeperHotFetch, SendsTheCappedAttemptBudget)
+{
+    OtherKeeper other(*keeperEngine, kOtherKeeperProvider);
+    auto client = clientOf(kOtherKeeperProvider);
+    auto reservation = runtime->reserve(chl::rpc::RpcDeadline::after(std::chrono::seconds(5)));
+    ASSERT_TRUE(reservation);
+    auto pending = client->fetchRangeAsync(std::move(reservation), kStory, 0, 1000, 10);
+    ASSERT_TRUE(client->waitForRange(pending).answered);
+    EXPECT_EQ(other.scanMs.load(), static_cast<uint64_t>(kDeadline.count()));
+}
+
+TEST_P(KeeperHotFetch, ZeroBudgetRejectsOnlyFilteredScans)
+{
+    auto rpc = playerOwner->engine->define("story_range_fetch");
+    auto const address = static_cast<std::string>(keeperEngine->self());
+    tl::provider_handle keeper(playerOwner->engine->lookup(address), kLiveKeeperProvider);
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{150, 1, 0}};
+    auto fetch = [&](chl::EventPredicate const& filter, uint64_t scan_ms) -> chl::HotRangeResponse
+    {
+        return rpc.on(keeper).timed(std::chrono::seconds(5),
+                                    kStory,
+                                    uint64_t{0},
+                                    uint64_t{1000},
+                                    uint64_t{10},
+                                    chl::TailPosition{},
+                                    false,
+                                    filter,
+                                    scan_ms);
+    };
+    auto const expired = fetch(predicate, 0);
+    EXPECT_TRUE(expired.answered);
+    EXPECT_TRUE(expired.events.empty());
+    EXPECT_TRUE(expired.unconfirmed_events.empty());
+    EXPECT_TRUE(expired.truncated);
+    EXPECT_EQ(expired.final_below, 0u);
+    EXPECT_EQ(expired.frontier_state, chl::FrontierState::NONE);
+
+    for(auto const& reply: {fetch({}, 0), fetch(predicate, 1000)})
+    {
+        ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+        EXPECT_EQ(reply.unconfirmed_events.front().time(), 150u);
+        EXPECT_FALSE(reply.truncated);
+        EXPECT_EQ(reply.final_below, 200u);
+        EXPECT_EQ(reply.frontier_state, chl::FrontierState::CLAIM);
+    }
+}
+
+TEST_P(KeeperHotFetch, TruncatedBoundIsTheLastMatch)
+{
+    chl::EventFields fields;
+    fields.kind = "match";
+    auto const block = chl::encodeEventFields(fields);
+    auto* chunk = new chl::StoryChunk("chron", "story", kStory, 100, 200);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 160, 1, 0, "first match", block)), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 170, 1, 0, "skipped")), 1);
+    ASSERT_EQ(chunk->insertEvent(chl::LogEvent(kStory, 180, 1, 0, "second match", block)), 1);
+    retentionStore.ingestSealedChunk(kStory, chunk);
+    liveClient = clientOf(kLiveKeeperProvider);
+    chl::EventPredicate predicate;
+    predicate.kinds = {fields.kind};
+
+    auto const reply = liveClient->fetchRange(kStory, 100, 200, 1, {}, false, predicate);
+    ASSERT_TRUE(reply.answered);
+    ASSERT_TRUE(reply.truncated);
+    ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(reply.unconfirmed_events.front().time(), 160u);
+    auto const bound = chl::keeperBound(&reply, 100);
+    EXPECT_EQ(bound.reason, chl::HoldingBackReason::TRUNCATED);
+    EXPECT_EQ(bound.bound, chl::EventOrderPoint::atEvent(160, 1, 0));
+    EXPECT_LT(bound.bound, chl::EventOrderPoint::atEvent(180, 1, 0));
+}
 
 TEST_P(KeeperHotFetch, SynchronousFetchCanRequestOpenEvents)
 {
@@ -585,7 +681,8 @@ TEST_P(KeeperHotFetchC6, ActivationAfterClosureAndActualCallbackStartNoQueryOrHo
                                                                                  "chron",
                                                                                  "story",
                                                                                  0,
-                                                                                 1000);
+                                                                                 1000,
+                                                                                 chl::EventPredicate{});
                                                  ++*calls;
                                              });
     auto endpoint = playerOwner->engine->lookup(static_cast<std::string>(playerOwner->engine->self()));
@@ -665,7 +762,8 @@ protected:
         return static_cast<uint16_t>(std::stoul(self.substr(self.rfind(':') + 1)));
     }
 
-    std::shared_ptr<chl::PlaybackQueryResponse> prepare(uint32_t query, uint64_t start, uint64_t end)
+    std::shared_ptr<chl::PlaybackQueryResponse>
+    prepare(uint32_t query, uint64_t start, uint64_t end, chl::EventPredicate const& predicate = {})
     {
         std::shared_ptr<chl::PlaybackQueryResponse> response;
         auto* agent = chl::PlaybackServiceTestAccess::prepareQuery(*service,
@@ -675,7 +773,8 @@ protected:
                                                                    start,
                                                                    end,
                                                                    chl::rpc::RpcDeadline::after(kDeadline),
-                                                                   response);
+                                                                   response,
+                                                                   predicate);
         EXPECT_NE(agent, nullptr);
         lastAgent = agent;
         archiveEnd = 0;
@@ -683,6 +782,7 @@ protected:
         while(auto* request = data->requests.popReadingRequest())
         {
             archiveEnd = request->endTime;
+            archiveKinds = request->predicate.kinds;
             ++archiveRequests;
             delete request;
         }
@@ -723,6 +823,7 @@ protected:
     // end of the archive read the last prepare() queued; 0 for none
     uint64_t archiveEnd = 0;
     std::size_t archiveRequests = 0;
+    std::vector<std::string> archiveKinds;
     chl::QueryResponseAgent* lastAgent = nullptr;
     std::unique_ptr<tl::engine> silentEngine;
     std::unique_ptr<HungKeeper> silentKeeper;
@@ -736,6 +837,32 @@ TEST_P(PlaybackCoverage, ReplayPreservesEachKeeperEventFieldsBlock)
     ASSERT_NE(reply, nullptr);
     EXPECT_EQ(archiveRequests, 0u);
     expectKeeperEvents(reply->events, expected);
+}
+
+TEST_P(PlaybackCoverage, FilteredReplayKeepsCoverageAndTheArchiveRange)
+{
+    auto const keeper_events = addKeeperEventsWithFields();
+    auto const all = prepare(1, 100, 180);
+    ASSERT_NE(all, nullptr);
+    ASSERT_EQ(archiveRequests, 1u);
+    auto const archive_end = archiveEnd;
+    chl::EventPredicate filter;
+    filter.kinds = {"last"};
+    auto const matches = prepare(2, 100, 180, filter);
+    ASSERT_NE(matches, nullptr);
+    EXPECT_EQ(archiveRequests, 1u);
+    EXPECT_EQ(archiveEnd, archive_end);
+    EXPECT_EQ(archiveKinds, filter.kinds);
+    EXPECT_EQ(matches->status, all->status);
+    EXPECT_EQ(matches->complete, all->complete);
+    EXPECT_EQ(matches->complete_through, all->complete_through);
+    ASSERT_EQ(matches->holding_back.size(), all->holding_back.size());
+    for(std::size_t i = 0; i < all->holding_back.size(); ++i)
+    {
+        EXPECT_EQ(matches->holding_back[i].keeper, all->holding_back[i].keeper);
+        EXPECT_EQ(matches->holding_back[i].reason, all->holding_back[i].reason);
+    }
+    expectKeeperEvents(matches->events, {keeper_events.back()});
 }
 
 TEST_P(PlaybackCoverage, KeeperThatAnsweredHoldsCompleteThroughAtItsClaim)
@@ -1006,8 +1133,11 @@ protected:
     // One tail call. A queued archive request is answered with archived (the
     // events go in one chunk spanning the request's range), as the reading
     // agent would, and the reply is taken once ready.
-    std::shared_ptr<chl::PlaybackQueryResponse>
-    tail(uint32_t query, chl::TailPosition const& after, uint32_t max_events, Archived const& archived = Archived())
+    std::shared_ptr<chl::PlaybackQueryResponse> tail(uint32_t query,
+                                                     chl::TailPosition const& after,
+                                                     uint32_t max_events,
+                                                     Archived const& archived = Archived(),
+                                                     chl::EventPredicate const& predicate = {})
     {
         std::shared_ptr<chl::PlaybackQueryResponse> pending;
         auto* agent = chl::PlaybackServiceTestAccess::prepareTail(*service,
@@ -1017,7 +1147,8 @@ protected:
                                                                   after,
                                                                   max_events,
                                                                   chl::rpc::RpcDeadline::after(kDeadline),
-                                                                  pending);
+                                                                  pending,
+                                                                  predicate);
         EXPECT_NE(agent, nullptr);
         if(!agent)
             return {};
@@ -1032,6 +1163,7 @@ protected:
             archiveEnd = request->endTime;
             archiveBounded = request->bound.has_value();
             archiveMax = archiveBounded ? request->bound->max_events : 0;
+            archiveKinds = request->predicate.kinds;
             std::list<chl::StoryChunk*> chunks;
             if(!archived.events.empty())
             {
@@ -1071,6 +1203,58 @@ TEST_P(PlaybackTail, TailPreservesEachKeeperEventFieldsBlock)
     ASSERT_NE(reply, nullptr);
     EXPECT_EQ(archiveRequests, 0u);
     expectKeeperEvents(reply->events, expected);
+}
+
+TEST_P(PlaybackTail, AnsweredScanExpiryStallsReplayCoverageAndTail)
+{
+    auto const expired_keeper = keeperServiceId(kOtherKeeperProvider);
+    otherKeeper = std::make_unique<OtherKeeper>(*keeperEngine, kOtherKeeperProvider, true);
+    data->store.addStoryKeepers(kStory, {expired_keeper, keeperServiceId(kLiveKeeperProvider)});
+    chl::EventPredicate predicate;
+    predicate.event_ids = {{150, 1, 0}, {160, 2, 0}};
+    auto expired_client = clientOf(kOtherKeeperProvider);
+    auto const expired = expired_client->fetchRange(kStory, 100, 1000, 10, {}, false, predicate);
+    ASSERT_TRUE(expired.answered);
+    ASSERT_TRUE(expired.truncated);
+    ASSERT_EQ(expired.frontier_state, chl::FrontierState::NONE);
+
+    auto const replay = prepare(1, 100, 1000, predicate);
+    ASSERT_NE(replay, nullptr);
+    EXPECT_FALSE(replay->complete);
+    EXPECT_EQ(replay->complete_through, 0u);
+    ASSERT_EQ(replay->holding_back.size(), 1u);
+    EXPECT_EQ(replay->holding_back[0].keeper, chl::to_string(expired_keeper));
+    EXPECT_EQ(replay->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
+
+    auto const after = chl::TailPosition::After(chl::Event(100, 7, 2));
+    auto const reply = tail(2, after, 10, {}, predicate);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(reply->status, chl::CL_SUCCESS);
+    EXPECT_EQ(reply->next, after);
+    EXPECT_EQ(reply->frontier, 0u);
+    EXPECT_TRUE(reply->events.empty());
+    ASSERT_EQ(reply->holding_back.size(), 1u);
+    EXPECT_EQ(reply->holding_back[0].keeper, chl::to_string(expired_keeper));
+    EXPECT_EQ(reply->holding_back[0].reason, chl::HoldingBackReason::NO_ANSWER);
+    EXPECT_EQ(otherKeeper->requests.load(), 3);
+}
+
+TEST_P(PlaybackTail, FilteredTailFetchesMatchesWithTheTailCap)
+{
+    auto const keeper_events = addKeeperEventsWithFields();
+    chl::EventPredicate filter;
+    filter.kinds = {"last"};
+    auto const reply = tail(1, chl::TailPosition::FromStart(), 1, {}, filter);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_EQ(reply->frontier, 200u);
+    EXPECT_EQ(reply->next, chl::TailPosition::FromTime(155));
+    EXPECT_TRUE(reply->events.empty());
+    EXPECT_EQ(archiveRequests, 1u);
+    EXPECT_EQ(archiveKinds, filter.kinds);
+    auto const next = tail(2, reply->next, 1, {}, filter);
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(next->next, chl::TailPosition::FromTime(200));
+    expectKeeperEvents(next->events, {keeper_events.back()});
 }
 
 // The keeper has a watermark of 170 and an unconfirmed event at 150; the
@@ -1255,7 +1439,9 @@ namespace
 uint32_t submitQuery(std::shared_ptr<chl::PlaybackRpcOwner> const& owner,
                      tl::engine& client,
                      chl::ServiceId receiver,
-                     bool tail = false)
+                     bool tail = false,
+                     chl::EventPredicate const& predicate = {},
+                     std::optional<chl::ServiceId> keeper = {})
 {
     struct Data
     {
@@ -1265,6 +1451,8 @@ uint32_t submitQuery(std::shared_ptr<chl::PlaybackRpcOwner> const& owner,
     };
     auto data = std::make_shared<Data>();
     owner->dependencies = data;
+    if(keeper)
+        data->store.addStoryKeepers(kStory, {*keeper});
     chl::PlaybackService::CreatePlaybackService(owner, 92, data->store, data->requests);
     auto peer = tl::provider_handle(client.lookup(static_cast<std::string>(owner->engine->self())), 92);
     if(tail)
@@ -1277,7 +1465,8 @@ uint32_t submitQuery(std::shared_ptr<chl::PlaybackRpcOwner> const& owner,
                        std::string("chron"),
                        std::string("story"),
                        chl::TailPosition::FromStart(),
-                       uint32_t{100});
+                       uint32_t{100},
+                       predicate);
     return client.define("story_playback_request")
             .on(peer)
             .timed(std::chrono::seconds(1),
@@ -1287,10 +1476,139 @@ uint32_t submitQuery(std::shared_ptr<chl::PlaybackRpcOwner> const& owner,
                    std::string("chron"),
                    std::string("story"),
                    uint64_t{0},
-                   uint64_t{1000});
+                   uint64_t{1000},
+                   predicate);
 }
 constexpr uint32_t kRefusedForCapacity = static_cast<uint32_t>(static_cast<int32_t>(chl::CL_ERR_RPC_CAPACITY));
 } // namespace
+
+class InvalidPlaybackPredicate: public KeeperHotFetchC6
+{
+protected:
+    void SetUp() override
+    {
+        playerPolicy.replay_ms = 500;
+        KeeperHotFetchC6::SetUp();
+    }
+
+    void checkRefusal(bool tail)
+    {
+        OtherKeeper keeper(*keeperEngine, kOtherKeeperProvider);
+        chl::EventPredicate invalid;
+        invalid.kinds = {""};
+        uint32_t const answer = submitQuery(playerOwner,
+                                            *keeperEngine,
+                                            keeperServiceId(kLiveKeeperProvider),
+                                            tail,
+                                            invalid,
+                                            keeperServiceId(kOtherKeeperProvider));
+        EXPECT_EQ(answer, static_cast<uint32_t>(static_cast<int32_t>(chl::CL_ERR_INVALID_ARG)));
+        EXPECT_TRUE(chl::rpc::allControlIdle(*runtime, 6, chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+        EXPECT_EQ(playerOwner->queryPermits.used(), 0u);
+        EXPECT_EQ(playerOwner->responseSources.used(), 0u);
+        EXPECT_EQ(keeper.requests.load(), 0);
+    }
+};
+
+TEST_P(InvalidPlaybackPredicate, ReplayRefusesBeforeFetching) { checkRefusal(false); }
+
+TEST_P(InvalidPlaybackPredicate, TailRefusesBeforeFetching) { checkRefusal(true); }
+
+INSTANTIATE_TEST_SUITE_P(Protocols, InvalidPlaybackPredicate, ::testing::Values("ofi+sockets", "ofi+tcp"));
+
+class PlaybackPredicateRpc: public PlaybackCoverage
+{
+protected:
+    void SetUp() override
+    {
+        playerPolicy.replay_ms = 3000;
+        runtimeCapacity = 6;
+        PlaybackCoverage::SetUp();
+        ASSERT_NE(service, nullptr);
+    }
+
+    uint32_t ask(bool tail, chl::EventPredicate const& filter, uint32_t id = 1)
+    {
+        auto peer =
+                tl::provider_handle(keeperEngine->lookup(static_cast<std::string>(playerOwner->engine->self())), 91);
+        auto receiver = keeperServiceId(kLiveKeeperProvider);
+        if(tail)
+            return keeperEngine->define("story_tail_request")
+                    .on(peer)
+                    .timed(std::chrono::seconds(1),
+                           receiver,
+                           chl::PlaybackQueryId{id},
+                           kStory,
+                           std::string("chron"),
+                           std::string("story"),
+                           chl::TailPosition::FromTime(100),
+                           uint32_t{10},
+                           filter);
+        return keeperEngine->define("story_playback_request")
+                .on(peer)
+                .timed(std::chrono::seconds(1),
+                       receiver,
+                       chl::PlaybackQueryId{id},
+                       kStory,
+                       std::string("chron"),
+                       std::string("story"),
+                       uint64_t{100},
+                       uint64_t{180},
+                       filter);
+    }
+
+    void checkForwarding(bool tail)
+    {
+        auto const events = addKeeperEventsWithFields();
+        chl::EventPredicate filter;
+        filter.kinds = {"last"};
+        ASSERT_EQ(ask(tail, filter), 1u);
+
+        std::unique_ptr<chl::ArchiveReadingRequest> request;
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while(!request && std::chrono::steady_clock::now() < deadline)
+        {
+            request.reset(data->requests.popReadingRequest());
+            if(!request)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_NE(request, nullptr);
+        EXPECT_EQ(request->predicate.kinds, filter.kinds);
+        EXPECT_EQ(request->bound.has_value(), tail);
+        auto response = request->responseIdentity.lock();
+        EXPECT_NE(response, nullptr);
+        if(response)
+            expectKeeperEvents(response->events, {events.back()});
+
+        EXPECT_EQ(request->queryResponseAgent->addArchivedEventsToQueryResponse(request->queryId,
+                                                                                request->responseIdentity,
+                                                                                {},
+                                                                                chl::CL_SUCCESS,
+                                                                                request->endTime),
+                  chl::CL_SUCCESS);
+    }
+
+    void checkStopping(bool tail)
+    {
+        ASSERT_TRUE(playerOwner->quiesceQueries(chl::rpc::RpcDeadline::after(std::chrono::seconds(1))));
+        chl::EventPredicate filter;
+        filter.kinds = {"last"};
+        EXPECT_EQ(ask(tail, filter), chl::kPlaybackNotServing);
+        filter.kinds = {""};
+        EXPECT_EQ(ask(tail, filter, 2), chl::kPlaybackNotServing);
+    }
+};
+
+TEST_P(PlaybackPredicateRpc, ReplayForwardsThePredicateToKeeperAndArchive) { checkForwarding(false); }
+
+TEST_P(PlaybackPredicateRpc, TailForwardsThePredicateToKeeperAndArchive) { checkForwarding(true); }
+
+TEST_P(PlaybackPredicateRpc, StoppingReplayRefusesValidAndInvalidPredicates) { checkStopping(false); }
+
+TEST_P(PlaybackPredicateRpc, StoppingTailRefusesValidAndInvalidPredicates) { checkStopping(true); }
+
+INSTANTIATE_TEST_SUITE_P(Protocols, PlaybackPredicateRpc, ::testing::Values("ofi+sockets", "ofi+tcp"));
+
 // A player that cannot take a query says so at once instead of leaving the
 // client to wait out its replay deadline, and keeps nothing of the query.
 TEST_P(KeeperHotFetchC6, QueryIsRefusedWhenEveryQueryPermitIsTaken)
@@ -1463,7 +1781,8 @@ protected:
                                   std::string("chron"),
                                   std::string("story"),
                                   start,
-                                  end);
+                                  end,
+                                  chl::EventPredicate{});
     }
 
     chl::ArchiveReadingRequest* waitArchiveRequest(std::chrono::milliseconds budget)

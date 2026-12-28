@@ -47,7 +47,7 @@ ChronoLog provides these modes for reading events:
 |---|---|---|
 | **Target Data** | Most recent $N$ events of a story | Available events in time range `[start, end)` |
 | **Data Source** | ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`) | ChronoPlayer: HDF5 archives, plus ChronoKeeper memory for events not yet persisted |
-| **Latency** | **~0.4 ms median, 1–5 ms at p90–p99** | Batch (~1–2 seconds) |
+| **Latency** | **~0.4 ms median, 1–5 ms at p90–p99** | About 5 to 50 ms for up to 10,000 archived events (Release build, one host, idle player) |
 | **Client Mode** | Writer-only mode supported | Requires Reader mode (`ClientQueryServiceConf`) |
 | **Use Cases** | Live dashboards, real-time alerts | Historical analysis, batch processing, audit logs |
 

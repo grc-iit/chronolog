@@ -220,9 +220,8 @@ TAIL_KEEPER=TailKeeper
 TAIL_CRASH=TailCrash
 TAIL_MAX_EVENTS=7
 TAIL_POLL_MS=1000
-# Allowance per TailStory call that returns a page. A call with an archive
-# part waits for the player's archive reading agent, which polls its queue
-# once a second, so a page takes about 1 s.
+# Allowance per TailStory page, including time to queue and read any archive
+# part. The player starts the read as soon as a reader is free.
 TAIL_CALL_SECS=2
 TAIL_SAME_TIME=10
 TAIL_WRITE_EVENTS=40

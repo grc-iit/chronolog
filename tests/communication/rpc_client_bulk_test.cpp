@@ -55,7 +55,7 @@ int replay(std::shared_ptr<chl::ClientRpcContext> const& owner,
     auto deadline = chl::rpc::RpcDeadline::fromStart(started, budget);
     auto retained = std::make_shared<chl::ReplayEntry>(std::move(*native), std::move(*policy));
     return owner->reader
-            ->replay_story("chron", "story", 100, 200, std::forward<Output>(output), deadline, std::move(retained));
+            ->replay_story("chron", "story", 100, 200, {}, std::forward<Output>(output), deadline, std::move(retained));
 }
 struct Work: chl::rpc::OwnedRpcWork<int>
 {
@@ -187,7 +187,8 @@ struct Peer
                         std::string const&,
                         std::string const&,
                         uint64_t,
-                        uint64_t)
+                        uint64_t,
+                        chl::EventPredicate const&)
                     {
                         bool early = scenario == "callback-active";
                         if(early)
@@ -454,7 +455,7 @@ int main(int argc, char** argv)
             std::vector<chl::Event> events{chl::Event{9, 9, 9, "unchanged"}};
             chl::TailInfo info;
             auto started = std::chrono::steady_clock::now();
-            int status = client.facade->tail_story("chron", "story", after, 7, events, info);
+            int status = client.facade->tail_story("chron", "story", after, 7, {}, events, info);
             auto elapsed =
                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
             std::cout << "status=" << status << " info.status=" << info.status << " elapsed_ms=" << elapsed.count()

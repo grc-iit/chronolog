@@ -164,7 +164,14 @@ struct FetchKeeper
                                 uint64_t max_events = 4096,
                                 chl::StoryId id = kStory)
     {
-        return fetchRpc->on(*keeperHandle)(id, start, end, max_events, chl::TailPosition{}, false);
+        return fetchRpc->on(*keeperHandle)(id,
+                                           start,
+                                           end,
+                                           max_events,
+                                           chl::TailPosition{},
+                                           false,
+                                           chl::EventPredicate{},
+                                           uint64_t{5000});
     }
 
     chl::HotRangeResponse fetchFromEmptyFrontierService(uint64_t start = 0,
@@ -172,7 +179,14 @@ struct FetchKeeper
                                                         uint64_t max_events = 4096,
                                                         chl::StoryId id = kStory)
     {
-        return fetchRpc->on(*emptyFrontierHandle)(id, start, end, max_events, chl::TailPosition{}, false);
+        return fetchRpc->on(*emptyFrontierHandle)(id,
+                                                  start,
+                                                  end,
+                                                  max_events,
+                                                  chl::TailPosition{},
+                                                  false,
+                                                  chl::EventPredicate{},
+                                                  uint64_t{5000});
     }
 
     std::atomic<uint64_t> now{kStart + kLate};
@@ -263,7 +277,15 @@ TEST_P(KeeperFinalBelow, ReplayCanReadOpenEventsWithoutAdvancingFrontier)
 
         auto endpoint = keeper.fetchRpc->on(*keeper.keeperHandle);
         auto const fetch = [&](chl::TailPosition const& position, bool include_open) -> chl::HotRangeResponse
-        { return endpoint(kStory, kLateEventTime, kLateEventTime + 1, uint64_t{10}, position, include_open); };
+        {
+            return endpoint(kStory,
+                            kLateEventTime,
+                            kLateEventTime + 1,
+                            uint64_t{10},
+                            position,
+                            include_open,
+                            chl::EventPredicate{});
+        };
         auto const replay = fetch({}, true);
         EXPECT_TRUE(replay.events.empty());
         ASSERT_EQ(replay.unconfirmed_events.size(), live_tail_read ? 2u : 0u);

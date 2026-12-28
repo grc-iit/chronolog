@@ -184,7 +184,9 @@ int main(int argc, char** argv)
                                          uint64_t,
                                          uint64_t,
                                          chl::TailPosition const& start_after,
-                                         bool include_open)
+                                         bool include_open,
+                                         chl::EventPredicate const&,
+                                         uint64_t)
             {
                 ++state->fetches;
                 if(include_open == tailCall)
@@ -226,7 +228,9 @@ int main(int argc, char** argv)
                     uint64_t,
                     uint64_t,
                     chl::TailPosition const&,
-                    bool)
+                    bool,
+                    chl::EventPredicate const&,
+                    uint64_t)
             {
                 ++state->fetches;
                 while(!state->release) margo_thread_sleep(state->keepers->get_margo_instance(), 1);
@@ -242,7 +246,9 @@ int main(int argc, char** argv)
                     uint64_t,
                     uint64_t,
                     chl::TailPosition const&,
-                    bool)
+                    bool,
+                    chl::EventPredicate const&,
+                    uint64_t)
             {
                 ++state->fetches;
                 chl::HotRangeResponse reply;
@@ -324,7 +330,8 @@ int main(int argc, char** argv)
                                                            std::string("chron"),
                                                            std::string("story"),
                                                            position,
-                                                           uint32_t{10});
+                                                           uint32_t{10},
+                                                           chl::EventPredicate{});
             ++expectedReplies;
             auto const until = Clock::now() + 1s;
             while((state->received < expectedReplies || hotCount(*owner, 0) != 0) && Clock::now() < until)
@@ -397,7 +404,8 @@ int main(int argc, char** argv)
                                              std::string("chron"),
                                              std::string("story"),
                                              uint64_t{100},
-                                             uint64_t{200});
+                                             uint64_t{200},
+                                             chl::EventPredicate{});
         auto until = Clock::now() + 1s;
         while((state->received < 1 || hotCount(*owner, 0) != 0) && Clock::now() < until)
             std::this_thread::sleep_for(1ms);
@@ -430,7 +438,8 @@ int main(int argc, char** argv)
                                              std::string("chron"),
                                              std::string("story"),
                                              uint64_t{100},
-                                             uint64_t{200});
+                                             uint64_t{200},
+                                             chl::EventPredicate{});
         auto until = Clock::now() + 1s;
         while((state->received < 1 || hotCount(*owner, 0) != 0) && Clock::now() < until)
             std::this_thread::sleep_for(1ms);
@@ -455,7 +464,8 @@ int main(int argc, char** argv)
                                              std::string("chron"),
                                              std::string("story"),
                                              uint64_t{100},
-                                             uint64_t{200});
+                                             uint64_t{200},
+                                             chl::EventPredicate{});
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - before).count();
         if(query == 1)
             early = ms < 70;

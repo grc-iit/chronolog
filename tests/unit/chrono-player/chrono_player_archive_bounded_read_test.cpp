@@ -15,13 +15,18 @@
 #include <vector>
 #include <unistd.h>
 
+#include <H5Cpp.h>
 #include <thallium.hpp>
 
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
+#include <ArchiveReadingRequestQueue.h>
 #include <HDF5ArchiveReadingAgent.h>
+#include <HotRangeSplit.h>
+#include <ReplayCoverage.h>
 #include <StoryChunk.h>
 #include <StoryChunkWriter.h>
+#include <TailCut.h>
 
 #include "ArchiveTestSupport.h"
 
@@ -92,13 +97,14 @@ protected:
                            uint64_t start,
                            uint64_t end,
                            std::size_t max_events,
-                           chl::HDF5ArchiveReadingAgent::EventPredicate const& predicate = {},
+                           chl::HDF5ArchiveReadingAgent::EventAcceptor const& accept = {},
                            std::string const& chronicle = "chron",
-                           std::string const& story = "story")
+                           std::string const& story = "story",
+                           chl::EventPredicate const& filter = {})
     {
         std::list<chl::StoryChunk*> chunks;
         ReadOutput out;
-        out.result = archive.readArchivedStoryBounded(chronicle, story, start, end, chunks, max_events, predicate);
+        out.result = archive.readArchivedStoryBounded(chronicle, story, start, end, chunks, max_events, accept, filter);
         for(chl::StoryChunk* chunk: chunks)
         {
             for(auto it = chunk->begin(); it != chunk->end(); ++it) { out.times.push_back(it->second.time()); }
@@ -113,6 +119,336 @@ protected:
     fs::path archiveDir;
 };
 } // namespace
+
+TEST_F(ArchiveBoundedRead, BoundedReadStopsAfterTheScanLimit)
+{
+    for(uint64_t start = 1; start <= 40; ++start) publish(window(start, start + 1, {start * NS + 1}));
+
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 16);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate miss;
+    miss.kinds = {"missing"};
+    uint64_t cursor = NS;
+    for(uint64_t next: {17 * NS, 33 * NS, 41 * NS})
+    {
+        auto const out = readBounded(archive, cursor, 41 * NS, 100, {}, "chron", "story", miss);
+        EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+        EXPECT_EQ(out.result.stop_point, next);
+        EXPECT_TRUE(out.times.empty());
+        cursor = out.result.stop_point;
+    }
+
+    std::list<chl::StoryChunk*> chunks;
+    EXPECT_EQ(archive.readArchivedStory("chron", "story", NS, 41 * NS, chunks, miss), chl::CL_SUCCESS);
+    EXPECT_TRUE(chunks.empty());
+    for(auto* chunk: chunks) delete chunk;
+}
+
+TEST_F(ArchiveBoundedRead, ScanLimitKeepsStartTimeGroupsWhole)
+{
+    publish(window(10, 20, {11 * NS, 12 * NS, 13 * NS, 13 * NS + 1}, 1));
+    publish(window(10, 20, {14 * NS}, 2));
+    publish(window(10, 15, {14 * NS + 1}, 3), "2");
+    publish(window(20, 30, {21 * NS}, 1));
+
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 3);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate filter;
+    filter.event_ids = {{14 * NS, 2, 0}, {14 * NS + 1, 3, 0}, {21 * NS, 1, 0}};
+    // The first file contains the cursor and reaches the scan limit using
+    // records before it. Both remaining files at start 10 still contribute.
+    auto const out = readBounded(archive, 14 * NS, 30 * NS, 10, {}, "chron", "story", filter);
+    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 20 * NS);
+    EXPECT_EQ(out.times, (std::vector<uint64_t>{14 * NS, 14 * NS + 1}));
+}
+
+TEST_F(ArchiveBoundedRead, ScanLimitKeepsGroupsStartingAfterTheCursorWhole)
+{
+    publish(window(10, 20, {11 * NS}, 1), "1");
+    publish(window(10, 20, {12 * NS}, 2), "2");
+    publish(window(10, 20, {13 * NS}, 3), "3");
+    publish(window(20, 30, {21 * NS}, 4));
+
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 1);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate filter;
+    filter.event_ids = {{11 * NS, 1, 0}, {12 * NS, 2, 0}, {13 * NS, 3, 0}, {21 * NS, 4, 0}};
+    auto const out = readBounded(archive, 5 * NS, 30 * NS, 10, {}, "chron", "story", filter);
+    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 20 * NS);
+    EXPECT_EQ(out.times, (std::vector<uint64_t>{11 * NS, 12 * NS, 13 * NS}));
+}
+
+TEST_F(ArchiveBoundedRead, ScanLimitDoesNotApplyWithoutAFilter)
+{
+    publish(window(10, 30, {11 * NS, 12 * NS, 13 * NS}));
+    publish(window(20, 30, {21 * NS}, 2));
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 1);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+
+    auto const out = readBounded(archive, 14 * NS, 30 * NS, 2);
+    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 30 * NS);
+    EXPECT_EQ(out.times, (std::vector<uint64_t>{21 * NS}));
+}
+
+TEST_F(ArchiveBoundedRead, EmptyPageAdvancesPastAnOversizedFileContainingTheCursor)
+{
+    publish(window(5, 15, {6 * NS}));
+    publish(window(10, 20, {11 * NS, 12 * NS, 13 * NS}));
+    publish(window(20, 30, {21 * NS}));
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 1);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate miss;
+    miss.kinds = {"missing"};
+    chl::TailPosition const after{12 * NS, true, 5, 1};
+    auto const out = readBounded(archive, after.time, 30 * NS, 10, {}, "chron", "story", miss);
+    auto const cut = chl::cutTail(after,
+                                  10,
+                                  chl::EventOrderPoint::atTime(30 * NS),
+                                  false,
+                                  {true, out.result.status, out.result.stop_point},
+                                  {},
+                                  {});
+    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+    EXPECT_TRUE(out.times.empty());
+    EXPECT_TRUE(cut.events.empty());
+    EXPECT_EQ(cut.next, chl::TailPosition::FromTime(20 * NS));
+    EXPECT_GT(chl::eventOrderPoint(cut.next), chl::eventOrderPoint(after));
+}
+
+TEST_F(ArchiveBoundedRead, OnlyMatchesAfterTheCursorCountTowardMaxEvents)
+{
+    publish(window(10, 20, {11 * NS, 12 * NS, 13 * NS}));
+    publish(window(20, 30, {21 * NS, 22 * NS}));
+    publish(window(30, 40, {31 * NS}));
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 100);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate filter;
+    filter.event_ids = {{12 * NS, 5, 1}, {21 * NS, 5, 0}, {31 * NS, 5, 0}};
+    auto const bound = chl::ArchiveReadBound::after({12 * NS, true, 5, 1}, 1);
+    auto const out = readBounded(archive, 12 * NS, 40 * NS, 1, bound.accept, "chron", "story", filter);
+    EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 30 * NS);
+    EXPECT_EQ(out.times, (std::vector<uint64_t>{12 * NS, 21 * NS}));
+}
+
+TEST_F(ArchiveBoundedRead, AFilterCannotHideAnUnreadableFile)
+{
+    publish(window(10, 20, {11 * NS}));
+    std::string const damaged = publish(window(20, 30, {21 * NS}));
+    std::ofstream(damaged, std::ios::trunc) << "invalid HDF5 file";
+    publish(window(30, 40, {31 * NS}));
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 100);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate miss;
+    miss.kinds = {"missing"};
+    auto const out = readBounded(archive, 10 * NS, 40 * NS, 10, {}, "chron", "story", miss);
+    EXPECT_NE(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 10 * NS);
+    EXPECT_TRUE(out.times.empty());
+
+    chl::PlaybackQueryResponse response(chl::PlaybackQueryId{1});
+    auto const after = chl::TailPosition::FromTime(10 * NS);
+    chl::applyTailCut(response,
+                      chl::cutTail(after,
+                                   10,
+                                   chl::EventOrderPoint::atTime(40 * NS),
+                                   false,
+                                   {true, out.result.status, out.result.stop_point},
+                                   {},
+                                   {}));
+    EXPECT_EQ(response.next, after);
+    ASSERT_EQ(response.holding_back.size(), 1u);
+    EXPECT_EQ(response.holding_back.front().reason, chl::HoldingBackReason::ARCHIVE_UNREADABLE);
+}
+
+TEST_F(ArchiveBoundedRead, AFilterStillChecksFieldsOutsideTheRequestedRange)
+{
+    auto chunk = window(10, 30, {11 * NS});
+    ASSERT_EQ(chunk.insertEvent(chl::LogEvent(kStory, 25 * NS, 5, 1, "damaged fields", "\x02")), 1);
+    publish(std::move(chunk));
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 1);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate miss;
+    miss.kinds = {"missing"};
+    auto const out = readBounded(archive, 10 * NS, 20 * NS, 10, {}, "chron", "story", miss);
+    EXPECT_NE(out.result.status, chl::CL_SUCCESS);
+    EXPECT_EQ(out.result.stop_point, 10 * NS);
+    EXPECT_TRUE(out.times.empty());
+}
+
+TEST_F(ArchiveBoundedRead, FilterMatchesTheUnfilteredReadAcrossAllThreeLayouts)
+{
+    std::string const legacy_path = publish(window(10, 20, {11 * NS, 12 * NS}));
+    {
+        struct LegacyEvent
+        {
+            uint64_t story_id, time;
+            uint32_t client_id, index;
+            hvl_t record;
+        };
+        std::string record = "legacy payload";
+        LegacyEvent events[] = {{kStory, 11 * NS, 5, 0, {record.size(), record.data()}},
+                                {kStory, 12 * NS, 5, 1, {record.size(), record.data()}}};
+        H5::H5File file(legacy_path, H5F_ACC_RDWR);
+        char const* path = "/story_chunks/data.vlen_bytes";
+        file.unlink(path);
+        auto const type = chl::StoryChunkWriter::createLegacyEventCompoundType();
+        hsize_t count = 2;
+        auto dataset = file.createDataSet(path, type, H5::DataSpace(1, &count));
+        dataset.write(events, type);
+    }
+
+    publish(window(10, 20, {13 * NS, 14 * NS}, 2));
+    auto fields = window(10, 20, {15 * NS}, 3);
+    auto const block = chl::encodeEventFields({"failure", "", {}, {}});
+    ASSERT_EQ(fields.insertEvent(chl::LogEvent(kStory, 16 * NS, 3, 1, "with fields", block)), 1);
+    publish(std::move(fields), "2");
+    publish(window(20, 30, {21 * NS}, 4));
+
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 1);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate filter;
+    filter.event_ids = {{11 * NS, 5, 0}, {14 * NS, 2, 1}, {16 * NS, 3, 1}, {21 * NS, 4, 0}};
+    using Record = std::tuple<chl::EventSequence, std::string, std::string>;
+    auto read = [&](chl::EventPredicate const& server_filter, bool filter_in_test)
+    {
+        std::list<chl::StoryChunk*> chunks;
+        EXPECT_EQ(archive.readArchivedStory("chron", "story", 10 * NS, 30 * NS, chunks, server_filter),
+                  chl::CL_SUCCESS);
+        std::vector<Record> records;
+        for(auto const* chunk: chunks)
+        {
+            for(auto const& [id, event]: *chunk)
+            {
+                bool const matches = filter.matches(id, event.fieldsBlock);
+                if(!filter_in_test)
+                {
+                    EXPECT_TRUE(matches);
+                }
+                if(!filter_in_test || matches)
+                    records.emplace_back(id, event.logRecord, event.fieldsBlock);
+            }
+            delete chunk;
+        }
+        return records;
+    };
+    auto const expected = read({}, true);
+    ASSERT_EQ(expected.size(), 4u);
+    EXPECT_EQ(read(filter, false), expected);
+}
+
+TEST_F(ArchiveBoundedRead, FiltersOnEachEncodedField)
+{
+    auto chunk = window(10, 20, {11 * NS});
+    chl::EventId const target{"chron", "story", 11 * NS, 5, 0};
+    chl::EventId const other_target{"chron", "story", 11 * NS, 5, 1};
+    chl::EventFields const match{"failure", "worker", {{"result", "timeout"}}, {{"replaces", target}}};
+    std::vector<chl::EventFields> fields(5, match);
+    fields[1].kind = "routine";
+    fields[2].actor = "scheduler";
+    fields[3].attributes.at("result") = "success";
+    fields[4].links.front().target = other_target;
+    for(std::size_t i = 0; i < fields.size(); ++i)
+    {
+        ASSERT_EQ(chunk.insertEvent(
+                          chl::LogEvent(kStory, 12 * NS + i, 5, i + 1, "fields", chl::encodeEventFields(fields[i]))),
+                  1);
+    }
+    publish(std::move(chunk));
+
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string());
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    std::vector<chl::EventPredicate> filters(4);
+    filters[0].kinds = {match.kind};
+    filters[1].actors = {match.actor};
+    filters[2].attributes = {{"result", "timeout"}};
+    filters[3].links = {{"replaces", target}};
+    for(std::size_t i = 0; i < filters.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        auto const out = readBounded(archive, 10 * NS, 20 * NS, 10, {}, "chron", "story", filters[i]);
+        EXPECT_EQ(out.result.status, chl::CL_SUCCESS);
+        std::vector<uint64_t> expected{12 * NS, 12 * NS + 1, 12 * NS + 2, 12 * NS + 3, 12 * NS + 4};
+        expected.erase(expected.begin() + i + 1);
+        EXPECT_EQ(out.times, expected);
+    }
+}
+
+TEST_F(ArchiveBoundedRead, RareFilterTailsArchiveAndKeeperThroughTheFrontier)
+{
+    for(uint64_t start: {10, 20, 30, 40}) publish(window(start, start + 10, {(start + 1) * NS, (start + 2) * NS}));
+    chl::HDF5ArchiveReadingAgent archive(archiveDir.string(), 2);
+    ASSERT_EQ(archive.initialize(), chl::CL_SUCCESS);
+    chl::EventPredicate filter;
+    filter.event_ids = {{31 * NS, 5, 0}, {55 * NS, 5, 1}};
+    // The keeper also has an unconfirmed copy of the archive match.
+    chl::LogEvent const duplicate(kStory, 31 * NS, 5, 0, "payload");
+    chl::LogEvent const retained[] = {{kStory, 52 * NS, 5, 0, "routine"}, {kStory, 55 * NS, 5, 1, "match"}};
+    auto after = chl::TailPosition::FromTime(10 * NS);
+    std::vector<chl::EventSequence> seen;
+    std::vector<uint64_t> stops;
+    for(int call = 0; call < 5 && after.time < 60 * NS; ++call)
+    {
+        chl::HotRangeResponse keeper;
+        keeper.answered = true;
+        keeper.known_W = 50 * NS;
+        keeper.frontier_state = chl::FrontierState::CLAIM;
+        keeper.final_below = 60 * NS;
+        auto const bound = chl::ArchiveReadBound::after(after, 3);
+        if(bound.accept(duplicate))
+            keeper.unconfirmed_events.push_back(duplicate);
+        for(auto const& event: retained)
+        {
+            chl::EventSequence const id{event.time(), event.clientId, event.index()};
+            if(bound.accept(event) && filter.matches(id, event.fieldsBlock))
+                keeper.events.push_back(event);
+        }
+        auto const coverage = chl::storyCoverage({{"keeper", &keeper}}, after.time, UINT64_MAX);
+        std::vector<chl::HotRangeResponse> replies{std::move(keeper)};
+        auto const split = chl::splitHotRange(replies, after.time, UINT64_MAX);
+        auto const plan = chl::planTailArchiveRead(after, coverage.bound, split.boundary, false);
+        chl::TailArchivePart archive_part;
+        std::vector<chl::Event> archived;
+        if(plan.needed)
+        {
+            std::list<chl::StoryChunk*> chunks;
+            auto const result = archive.readArchivedStoryBounded("chron",
+                                                                 "story",
+                                                                 plan.start,
+                                                                 plan.end,
+                                                                 chunks,
+                                                                 bound.max_events,
+                                                                 bound.accept,
+                                                                 filter);
+            archive_part = {true, result.status, result.stop_point};
+            for(auto const* chunk: chunks)
+            {
+                for(auto const& [id, event]: *chunk)
+                    archived.emplace_back(event.time(),
+                                          event.clientId,
+                                          event.index(),
+                                          event.logRecord,
+                                          event.fieldsBlock);
+                delete chunk;
+            }
+        }
+        std::vector<chl::Event> hot;
+        for(auto const& event: split.hotEvents)
+            hot.emplace_back(event.time(), event.clientId, event.index(), event.logRecord, event.fieldsBlock);
+        auto const cut =
+                chl::cutTail(after, 3, coverage.bound, false, archive_part, std::move(hot), std::move(archived));
+        EXPECT_EQ(cut.status, chl::CL_SUCCESS);
+        ASSERT_GT(chl::eventOrderPoint(cut.next), chl::eventOrderPoint(after));
+        for(auto const& event: cut.events) seen.push_back(event.sequence());
+        after = cut.next;
+        stops.push_back(after.time);
+    }
+    EXPECT_EQ(seen, filter.event_ids);
+    EXPECT_EQ(stops, (std::vector<uint64_t>{20 * NS, 30 * NS, 40 * NS, 50 * NS, 60 * NS}));
+}
 
 TEST_F(ArchiveBoundedRead, StopsAfterFirstStartTimeReachingMaxEvents)
 {

@@ -318,6 +318,34 @@ TEST_P(VisorLeases, RenewWritesNoRow)
     EXPECT_TRUE(held(storyId, 100));
 }
 
+TEST_P(VisorLeases, ConnectRefusesMismatchedProtocolVersions)
+{
+    VisorClientPortal portal(store);
+    prepare(portal);
+    attach(portal, true);
+    tl::engine client(protocol, THALLIUM_CLIENT_MODE);
+    auto visor = client.lookup(portal.core()->engine->self());
+    tl::provider_handle handle(visor, 40);
+    auto connectRpc = client.define("Connect");
+    ClientId const clientId = 200;
+
+    for(auto version: {CLIENT_PROTOCOL_VERSION - 1, CLIENT_PROTOCOL_VERSION + 1})
+    {
+        SCOPED_TRACE(version);
+        ConnectResponseMsg refused = connectRpc.on(handle)(uint32_t{0}, clientId, version);
+        EXPECT_EQ(refused.getErrorCode(), CL_ERR_PROTOCOL_VERSION_MISMATCH);
+        EXPECT_FALSE(hasClient(store->rows(), clientId));
+        EXPECT_FALSE(portal.core()->clients.get_client_info(clientId));
+        EXPECT_FALSE(portal.core()->leases.knows(clientId));
+    }
+
+    ConnectResponseMsg connected = connectRpc.on(handle)(uint32_t{0}, clientId, CLIENT_PROTOCOL_VERSION);
+    ASSERT_EQ(connected.getErrorCode(), CL_SUCCESS);
+    EXPECT_TRUE(hasClient(store->rows(), clientId));
+    EXPECT_TRUE(portal.core()->clients.get_client_info(clientId));
+    EXPECT_TRUE(portal.core()->leases.knows(clientId));
+}
+
 // An acquire holds operationMutex for control_ms and both handler streams
 // hold a request behind it: a renewal sent over RPC still answers at once,
 // and the replies of Connect and AcquireStory carry the lease length.

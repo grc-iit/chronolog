@@ -1,5 +1,4 @@
 #include <private/NativeThreadLabel.h>
-#include <unistd.h>
 #include <list>
 #include <mutex>
 #include <chrono>
@@ -24,27 +23,17 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
               agentState.load(),
               chronolog::rpc::nativeThreadLabel());
 
-    while(!is_shutting_down())
+    // 1. take a reading request off the reading queue
+    // 2. read in the requested data from the archive store
+    // 3. pass the story chunks read from archive to the QueryResponseTransferAgent
+
+    // Waiting blocks the execution stream, so the second reader on it runs
+    // only at shutdown. An archive read never yields, so a stream reads one
+    // request at a time in any case. A wait that yielded would leave the
+    // stream's default scheduler spinning on an empty pool.
+    while(chl::ArchiveReadingRequest* readingRequest =
+                  theReadingRequestQueue.waitReadingRequest([this] { return is_shutting_down(); }))
     {
-        if(theReadingRequestQueue.empty())
-        {
-            sleep(1);
-            continue;
-        }
-
-        // 1. take a reading request off the reading queue
-        // 2. read in the requested data from the archive store
-        // 3. pass the story chunks read from archive to the QueryResponseTransferAgent
-
-        chl::ArchiveReadingRequest* readingRequest = theReadingRequestQueue.popReadingRequest();
-
-        if(readingRequest == nullptr)
-        {
-            // queue might have been drained by another thread before this this thread got a hold
-            // of the reading queue mutex
-            continue;
-        }
-
         if(!readingRequest->is_valid())
         {
             // The query's response waits for this archive read, so a request that cannot be read
@@ -69,9 +58,8 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
 
         std::list<chl::StoryChunk*> listOfChunks;
 
-        // A tail's read stops once the events after its position reach its
-        // max_events, at the start of the first file it did not read; a
-        // replay reads every file in the range.
+        // The tail's stop point is the first start time left unread when
+        // either limit is reached. A replay reads the whole range.
         int read_status = chl::CL_SUCCESS;
         uint64_t stop_point = 0;
         if(readingRequest->bound)
@@ -82,7 +70,8 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
                                                                           readingRequest->endTime,
                                                                           listOfChunks,
                                                                           readingRequest->bound->max_events,
-                                                                          readingRequest->bound->accept);
+                                                                          readingRequest->bound->accept,
+                                                                          readingRequest->predicate);
             read_status = bounded.status;
             stop_point = bounded.stop_point;
         }
@@ -92,7 +81,8 @@ void chronolog::ArchiveReadingAgent::archiveReadingTask()
                                                             readingRequest->storyName,
                                                             readingRequest->startTime,
                                                             readingRequest->endTime,
-                                                            listOfChunks);
+                                                            listOfChunks,
+                                                            readingRequest->predicate);
         }
         if(read_status != chl::CL_SUCCESS)
         {
@@ -191,6 +181,7 @@ void chronolog::ArchiveReadingAgent::shutdownArchiveReading()
                 }
 
                 theReadingRequestQueue.clear();
+                theReadingRequestQueue.wakeReaders();
 
                 // Join threads & execution streams after publishing state under a short lock
                 // and just wait until all the events are collected and

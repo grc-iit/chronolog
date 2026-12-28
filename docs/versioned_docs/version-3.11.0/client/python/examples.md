@@ -132,7 +132,7 @@ the chunk seals. Open events do not advance `complete_through`.
 
 ### Expected Console Output
 
-```
+```text
 client.Connect() returned: 0
 client.AcquireStory() returned: (0, <py_chronolog_client.StoryHandle object>)
 client.ReplayStory() returned: 0
@@ -165,7 +165,7 @@ for keeper, reason in holding_back:
 | Step | What it does |
 |------|-------------|
 | **`ReplayStoryInfo`** | Returns `(status, EventList, complete_through, holding_back)`. `status` matches `ReplayStory` for the same reply. |
-| **`complete_through`** | The time below which the reply holds every event of the range that will ever be readable, clamped to `end`. `0` means the player claims nothing. See [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). |
+| **`complete_through`** | The time below which the reply holds every matching event of the range that will ever be readable, clamped to `end`. `0` means the player claims nothing. See [Limits of a range read](../../user-guide/architecture/chronoplayer.md#limits-of-a-range-read). |
 | **`holding_back`** | A list of `(keeper, HoldingBackReason)`. `keeper` is empty for the archive and for no roster. |
 
 ---
@@ -319,3 +319,93 @@ pipe.
 | **`StoryTail`** | Polls `Client.TailStory` and keeps the position. `next(max_wait_ms)` returns `(status, EventList)`; `position()` is the position to save. |
 
 See [Story Tail](./api.md#story-tail) for the API.
+
+## Filter replay and tail
+
+Run this against a local deployment with the default portal settings. The example uses
+`ReplayStoryInfo` to get the coverage time.
+An empty result means no match in the requested range only when the status is
+`0` (`CL_SUCCESS`) and `complete_through` has reached `end`.
+The same check applies to `FindLinksTo`. A filtered tail can return an empty page before it has
+caught up. Resume from `info.next`.
+
+```python
+import time
+
+import py_chronolog_client as cl
+
+
+def check(status, allowed=(0,)):
+    if status not in allowed:
+        raise RuntimeError(f"ChronoLog returned {status}")
+
+
+def main():
+    portal = cl.ClientPortalServiceConf("ofi+tcp", "127.0.0.1", 5555, 55)
+    query = cl.ClientQueryServiceConf("ofi+tcp", "127.0.0.1", 0, 57)
+    client = cl.Client(portal, query)
+    chronicle, story = "filter-demo", "jobs"
+    check(client.Connect())
+    try:
+        check(client.CreateChronicle(chronicle), (0, -6))  # Allow an existing chronicle.
+        status, handle = client.AcquireStory(chronicle, story)
+        check(status)
+
+        def write(record, kind, links=None):
+            result = handle.append_event(
+                record, kind=kind, actor="worker", attributes={"job": "17"}, links=links
+            )
+            check(result.status)
+            return result
+
+        first = write("Try 32 GB", "failure")
+        original = cl.EventId(chronicle, story, first.timestamp, client.client_id(), first.event_index)
+        middle = write("Job restarted", "progress")
+        last = write("Use 64 GB", "failure", [cl.EventLink("replaces", original)])
+        times = (first.timestamp, middle.timestamp, last.timestamp)
+        start, end = min(times), max(times) + 1
+        predicate = {"kinds": ["failure"], "attributes": {"job": "17"}}
+
+        for _ in range(60):
+            status, events, through, _ = client.ReplayStoryInfo(chronicle, story, start, end, predicate=predicate)
+            check(status, (0, -18))
+            if status == 0 and through >= end:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("Replay did not cover the example range")
+        print(f"Replay matches {len(events)}, checked through {through}")
+
+        position = cl.TailPosition.FromTime(start)
+        for _ in range(60):
+            status, events, info = client.TailStory(chronicle, story, position, 64, predicate=predicate)
+            check(status)
+            for event in events:
+                if event.time() < end:
+                    print(event.log_record())
+            stalled = info.next == position
+            position = info.next  # Advance even when the page is empty.
+            if position.time >= end:
+                break
+            if stalled:
+                time.sleep(1)
+        else:
+            raise RuntimeError("Tail stalled before the end of the example range")
+
+        status, links, through, _ = client.FindLinksTo(chronicle, story, [original], "replaces", start, end)
+        check(status, (0, -18))
+        for link in links:
+            print(f"Replacement at {link.source.time}")
+        print(f"Links checked through {through}")
+        if status == 0 and through >= end and not links:
+            print("No replacement in the range")
+        if status != 0 or through < end:
+            print("Replacement lookup did not cover the full range")
+        check(client.ReleaseStory(chronicle, story))
+    finally:
+        check(client.Disconnect())
+
+
+if __name__ == "__main__":
+    main()
+```

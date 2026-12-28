@@ -1,6 +1,9 @@
 #include "PlaybackQueryRpcClient.h"
 #include "ClientQueryService.h"
+#include <EventPredicate.h>
 #include <thallium/serialization/stl/string.hpp>
+#include <thallium/serialization/stl/tuple.hpp>
+#include <thallium/serialization/stl/vector.hpp>
 namespace chronolog
 {
 template <typename... Args>
@@ -51,6 +54,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_playback_request(Cli
                                                                              rpc::RpcCallState& native,
                                                                              ServiceId const& receiver,
                                                                              PlaybackQuery const& query,
+                                                                             EventPredicate const& predicate,
                                                                              uint64_t attemptMs) const
 {
     return sendRequest(owner,
@@ -61,7 +65,8 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_playback_request(Cli
                        query,
                        attemptMs,
                        query.startTime,
-                       query.endTime);
+                       query.endTime,
+                       predicate);
 }
 
 rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientRpcContext& owner,
@@ -71,6 +76,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientR
                                                                          PlaybackQuery const& query,
                                                                          TailPosition const& after,
                                                                          uint32_t maxEvents,
+                                                                         EventPredicate const& predicate,
                                                                          uint64_t attemptMs) const
 {
     return sendRequest(owner,
@@ -81,6 +87,7 @@ rpc::RpcResult<uint32_t> PlaybackQueryRpcClient::send_story_tail_request(ClientR
                        query,
                        attemptMs,
                        after,
-                       maxEvents);
+                       maxEvents,
+                       predicate);
 }
 } // namespace chronolog
