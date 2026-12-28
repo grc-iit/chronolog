@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +32,7 @@
 #include <chronolog_errcode.h>
 #include <Crc32c.h>
 #include <EventFields.h>
+#include <LogEventCodec.h>
 #include <WalFileSink.h>
 #include <WalFormat.h>
 #include <WalRecovery.h>
@@ -60,6 +62,14 @@ std::string le(uint64_t value, int bytes)
 std::string frameOf(std::string const& body)
 {
     return le(body.size(), 4) + le(chl::crc32c_extend(0, body.data(), body.size()), 4) + body;
+}
+
+// an E record built from the codec, without encodeEvent's checks on extensions
+std::string rawEventFrameOf(chl::LogEvent const& event, std::vector<chl::EventExtension> const& extensions)
+{
+    chl::EncodedEventParts const parts = chl::encodeLogEvent(event, extensions);
+    return frameOf(std::string(1, static_cast<char>(wal::RecordType::Event)) + parts.head + std::string(parts.record) +
+                   parts.tail);
 }
 
 std::string frameOf(chl::LogEvent const& event, std::vector<chl::EventExtension> const& extensions = {})
@@ -527,8 +537,9 @@ TEST_F(WalRecoveryTest, MalformedFieldsBlockRefusesRecovery)
     expectRefused(before, 1);
 }
 
-// The writer adds one fields extension at most. With two, recovery cannot
-// tell which one the event was acknowledged with.
+// The writer adds one fields extension at most, and encodeEvent refuses to
+// add a second. With two, recovery cannot tell which one the event was
+// acknowledged with.
 TEST_F(WalRecoveryTest, SecondFieldsExtensionRefusesRecovery)
 {
     chl::EventFields fields;
@@ -540,10 +551,11 @@ TEST_F(WalRecoveryTest, SecondFieldsExtensionRefusesRecovery)
                                                               {{1, block}, {9, "unknown"}, {1, block}}};
     for(auto const& extensions: cases)
     {
+        EXPECT_THROW(wal::encodeEvent(eventOf(kStory, 100), extensions), std::invalid_argument);
         Segment segment(1);
         segment.names(kStory, "chronicle", "story");
         segment.event(eventOf(kStory, 90));
-        std::string const frame = frameOf(eventOf(kStory, 100), extensions);
+        std::string const frame = rawEventFrameOf(eventOf(kStory, 100), extensions);
         segment.group(wal::kGroupFrameBytes + frame.size());
         uint64_t const offset = segment.raw(frame);
         write(segment);

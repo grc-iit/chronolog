@@ -180,6 +180,20 @@ std::size_t wal::EventFrame::size() const { return frame_header.size() + head.si
 
 wal::EventFrame wal::encodeEvent(LogEvent const& event, std::vector<EventExtension> const& extensions)
 {
+    // Recovery refuses an E record with two fields extensions, so the encoder
+    // must not write one.
+    std::size_t fields_extensions = event.fieldsBlock.empty() ? 0 : 1;
+    for(auto const& extension: extensions)
+    {
+        if(extension.tag == kEventFieldsExtensionTag)
+        {
+            ++fields_extensions;
+        }
+    }
+    if(fields_extensions > 1)
+    {
+        throw std::invalid_argument("WalFormat: more than one event fields extension");
+    }
     EncodedEventParts parts = [&]()
     {
         if(event.fieldsBlock.empty())
