@@ -103,7 +103,7 @@ A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5
 
 3.8.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it. In 3.10.0 the internal keeper range fetch carries an extra field for live replay. Upgrade ChronoPlayers and ChronoKeepers together.
 
-3.11.0 raises the client protocol to 8 for [event fields](#event-fields). A 3.11.0 visor answers the `Connect()` of an older client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
+3.11.0 uses client protocol 9 for [event fields](#event-fields) and for [event predicates](#event-predicate) in replay and tail requests. A 3.11.0 visor rejects older clients at `Connect()` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
 :::
 
 ```python

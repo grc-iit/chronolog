@@ -26,7 +26,7 @@ A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer serv
 
 3.8.0 raises `CLIENT_PROTOCOL_VERSION` to 7. `ReplayStory` and [`TailStory`](#tailstory) share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults (`FromStart`, 0 and 0). Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers, graphers, players and clients together.
 
-3.11.0 raises `CLIENT_PROTOCOL_VERSION` to 8: every event carries its [fields](#event-fields) after the record. A 3.11.0 visor answers the `Connect()` of an older client with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
+3.11.0 uses client protocol 9. Events carry their [fields](#event-fields) after the record, and replay and tail requests carry an [event predicate](#eventpredicate). A 3.11.0 visor rejects older clients at `Connect()` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
 :::
 
 ---
@@ -687,7 +687,7 @@ Its default implementation sends Accepted through `log_event(record)` and answer
 the two `log_event` overloads adds `using StoryHandle::log_event;` so it does not hide the other.
 The new virtual changes the client library's ABI: code built against an earlier `libchronolog_client`
 that calls `log_event`, including the plugins, needs a rebuild but no source change.
-The durable write did not change `CLIENT_PROTOCOL_VERSION`. 3.8.0 raises it to 7 for the replay and tail protocol and 3.11.0 raises it to 8 for event fields; see [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
+The durable write did not change `CLIENT_PROTOCOL_VERSION`. Release 3.8.0 uses protocol 7 for replay and tail. Release 3.11.0 uses protocol 9 for event fields and filtered reads. See [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
 keeper does not register. The client returns `CL_ERR_DURABILITY_UNAVAILABLE` for the resulting
 `HG_NO_MATCH` only while that keeper has never answered a durable call from this client and still
 answers a playback of no story; otherwise it counts as an unanswered attempt (see [Durability error codes](./error-codes.md#durability-error-codes)).

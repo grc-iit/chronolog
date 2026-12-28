@@ -5,7 +5,7 @@
 namespace chronolog
 {
 // ChronoPlayer returns the accepted query id for a playback or tail request.
-// Only protocol 8 clients can connect. They use query ids from 1 to
+// Only protocol 9 clients can connect. They use query ids from 1 to
 // INT32_MAX. Zero signals that the player is unavailable. Reserved negative
 // int32_t values signal capacity and invalid-argument refusals.
 constexpr uint32_t kPlaybackNotServing = 0;
