@@ -56,7 +56,7 @@ Once these are installed, you're ready to move on to setting up ChronoLog!
 First, let's grab the ChronoLog repository. Open your terminal on the desired folder and run:
 
 ```bash
-git clone https://github.com/grc-iit/ChronoLog.git
+git clone --branch v3.7.0 https://github.com/grc-iit/ChronoLog.git
 ```
 
 This will download the project to your local machine. Now you've got all the code you need!
@@ -69,7 +69,7 @@ Spack is an awesome tool for managing software builds. To get Spack, run:
 
 ```bash
 git clone --depth 1 --branch v1.2.2 https://github.com/spack/spack.git
-source /path-to-where-spack-was-cloned/spack/share/spack/setup-env.sh
+source spack/share/spack/setup-env.sh
 ```
 
 Once it's installed, you're one step closer to launching ChronoLog.
@@ -117,7 +117,7 @@ This sets up ChronoLog in a local directory so you can use it.
 You're almost there! To deploy ChronoLog, simply run:
 
 ```bash
-./local_single_user_deploy.sh -d -w /home/$USER/chronolog-install/chronolog/
+./local_single_user_deploy.sh -d -w $HOME/chronolog-install/chronolog/
 ```
 
 ChronoLog is now deployed and ready for action.
@@ -142,10 +142,10 @@ Now that you've got ChronoLog installed and deployed, it's time to explore its c
 
 ### Step 8: Launch the CLI Client
 
-Let's fire up the CLI client! Open your terminal, go to the location where ChronoLog is installed (`/home/$USER/chronolog-install/chronolog` by default), and run:
+Let's fire up the CLI client! Open your terminal, go to the location where ChronoLog is installed (`$HOME/chronolog-install/chronolog` by default), and run:
 
 ```bash
-tools/cli/chrono-client-cli -c conf/default-chrono-client-conf.json
+FI_TCP_IFACE=lo tools/cli/chrono-client-cli -c conf/default-chrono-client-conf.json
 ```
 
 The client connects to ChronoVisor, prints the commands it accepts, and then reads one command per line, so you can manage **Chronicles**, **Stories**, and **Events** directly. See the [CLI Tool](../../client/cli/overview.md) pages for every command.
@@ -184,19 +184,19 @@ Events are the data payloads stored in a Story. To write an event, type:
 -w This is my first event in ChronoLog!
 ```
 
-Everything after `-w` becomes the event's payload, so replace the text with your own message. Do not put it in quotation marks: they would be stored as part of the payload. Each event you write is logged in real time.
+The CLI joins the words after `-w` with single spaces to form the payload. Quotation marks become part of the payload. Check the CLI response to see whether the write succeeded.
 
 ---
 
 ### Step 12: Release the Story
 
-Once you've finished working with a Story, release it. Story needs to be released for peaceful and safe close. To do so:
+Once you've finished working with a Story, release it. Release drops your hold on the story:
 
 ```bash
 -q -s my_chronicle my_story
 ```
 
-This frees up resources while keeping the data intact.
+The last release starts the process of stopping the story on its recording group. Released story data remains available when you acquire it again.
 
 ---
 

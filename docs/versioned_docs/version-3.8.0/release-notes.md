@@ -17,8 +17,7 @@ arrive: about 15 s after the chunk starts with the template, instead of 25 s. A 
 
 Before upgrading:
 
-- Synchronize the clocks of all service and client hosts. A client more than 5 s behind a keeper has
-  every event refused. `deploy_cluster.sh --start` warns about unsynchronized hosts.
+- Synchronize the clocks of all service and client hosts. A keeper refuses an event more than 5 s behind its clock with the template settings. `deploy_cluster.sh --start` warns about unsynchronized hosts.
 - Handle -14 and -15 where your application checks write results.
 - Review settings that depend on `acceptance_window_secs` on the keeper: with `reject` the keeper's
   sealing pass no longer uses it, and it is only a minimum wait before a story's pipeline retires,
@@ -77,9 +76,9 @@ Python `Client.ReplayStoryInfo` returns `(status, EventList, complete_through, h
 [Replay with coverage](client/python/examples.md#replay-with-coverage-replaystoryinfo).
 
 The player keeps the union of every keeper roster a story has been given, and does not drop a keeper
-while the player process runs. A replay asks every keeper in that union.
+while the story incarnation and player process are unchanged. A replay tries to fetch from every keeper in that union within its fetch deadline.
 
-`StoryHandle::playback` is unchanged. It returns the last n events in keeper memory, with no resume
+`StoryHandle::playback` is unchanged. It returns up to the last n events in keeper memory, with no resume
 position and no completeness claim, and is not a tail.
 
 Limits, including a keeper that joins with a lagging clock or a larger late bound, a departed keeper
@@ -115,7 +114,7 @@ answers that it runs `ingest_window_mode` `off` and reports no frontier.
 `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply leaves the last
 three at their defaults. Replay and tail requests and replies also carry a reader session ID so a
 reader that restarts on the same address can reject delayed replies from its previous session.
-A 3.8.0 visor rejects an older client at
-`Connect` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the
+A 3.8.0 visor rejects a `Connect` request that reaches it with an older client protocol, returning
+`CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the
 visor, keepers, graphers, players and clients together, and install the Python client built with
 them. The sealed frontier also changes the `story_range_fetch` reply between keepers and players.

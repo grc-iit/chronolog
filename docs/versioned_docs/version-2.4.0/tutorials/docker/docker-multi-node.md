@@ -7,15 +7,15 @@ title: "Running ChronoLog with Docker (Multi Node)"
 
 ## Welcome!
 
-This simplified tutorial will guide you through quickly setting up **ChronoLog** in a multi-node environment using our automated deployment script. By the end, you'll have a fully operational **distributed ChronoLog system**, with minimal setup steps required.
+This simplified tutorial will guide you through quickly setting up **ChronoLog** in a multi-node environment using our automated deployment script. The tagged helper starts the containers but stalls before deploying the services.
 
 ## Overview
 
 ### What You'll Learn
 
-- Quickly deploy ChronoLog using our automated script.
+- Start containers using the tagged helper.
 - Customize your ChronoLog deployment with flexible configuration options.
-- Easily interact with and verify your ChronoLog setup.
+- Check that the containers are running.
 
 For a **simpler single-node setup**, see our guide: [Running ChronoLog with Docker (Single Node)](./docker-single-node).
 
@@ -51,7 +51,7 @@ docker pull gnosisrc/chronolog:latest
 Retrieve the dynamic deployment script and make it executable:
 
 ```bash
-wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/heads/develop/CI/docker/dynamic_deploy.sh
+wget https://raw.githubusercontent.com/grc-iit/ChronoLog/ChronoLog_2.4.0/CI/docker/dynamic_deploy.sh
 ```
 
 ```bash
@@ -81,22 +81,28 @@ Example:
 ./dynamic_deploy.sh -n 7 -k 2 -g 2 -p 2
 ```
 
-This example will deploy a docker instance for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
+This example starts a container for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
 
-Check your deployment:
+Check that the containers are running:
 
 ```bash
 docker ps
 ```
 
+The [tagged helper](https://github.com/grc-iit/ChronoLog/blob/ChronoLog_2.4.0/CI/docker/dynamic_deploy.sh#L133-L139) waits for background SSH restart jobs that run `sleep infinity`. It stalls before writing the host files. The later build commands use a checkout of `develop`.
+
+
+
 ## Running a Client Performance Test
+
+These steps require a running deployment. The tagged helper stalls before starting ChronoLog services.
 
 ### Step 1: Generate Client Hosts File
 
 Run the following command directly from your host machine:
 
 ```bash
-docker exec chronolog-c1 bash -c 'echo "chronolog-c1" > ~/chronolog_install/Release/conf/hosts_client'
+docker exec chronolog-c1 bash -c 'echo "chronolog-c1" > ~/chronolog-install/chronolog/conf/hosts_client'
 ```
 
 ### Step 2: Run Client Performance Test
@@ -104,7 +110,7 @@ docker exec chronolog-c1 bash -c 'echo "chronolog-c1" > ~/chronolog_install/Rele
 Execute the performance test directly:
 
 ```bash
-docker exec chronolog-c1 bash -c 'LD_LIBRARY_PATH=~/chronolog_install/Release/lib ~/chronolog_repo/.spack-env/view/bin/mpiexec -n 4 -f ~/chronolog_install/Release/conf/hosts_client ~/chronolog_install/Release/bin/client_admin --config ~/chronolog_install/Release/conf/default_client_conf.json -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p -r'
+docker exec chronolog-c1 bash -c 'LD_LIBRARY_PATH=~/chronolog-install/chronolog/lib ~/chronolog-repo/.spack-env/view/bin/mpiexec -n 4 -f ~/chronolog-install/chronolog/conf/hosts_client ~/chronolog-install/chronolog/bin/client_admin --config ~/chronolog-install/chronolog/conf/client_conf.json -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p -r'
 ```
 
 ## Stopping ChronoLog

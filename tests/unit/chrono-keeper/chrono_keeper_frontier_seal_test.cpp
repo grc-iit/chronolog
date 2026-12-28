@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <deque>
 #include <future>
+#include <thread>
 #include <vector>
 
 #include <KeeperDataStore.h>
@@ -105,6 +107,145 @@ TEST_F(KeeperFrontierSeal, IdlePassSealsAtTheExactBoundInOrder)
     expectChunk(start + chunkDuration, start + 2 * chunkDuration, {start + chunkDuration, 1, 1});
     expectChunk(start + 2 * chunkDuration, start + 3 * chunkDuration, {start + 2 * chunkDuration, 1, 2});
     EXPECT_TRUE(extraction.empty());
+}
+
+TEST_F(KeeperFrontierSeal, ConcurrentReplaysKeepEveryEventDuringSealing)
+{
+    using namespace std::chrono_literals;
+    startStory();
+    std::atomic<uint64_t> published{0};
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> misses{0};
+    std::atomic<unsigned> archive_only{0};
+    std::array<unsigned, 8> fetches{};
+    std::vector<std::thread> readers;
+    for(std::size_t i = 0; i < fetches.size(); ++i)
+    {
+        readers.emplace_back(
+                [&, i]
+                {
+                    while(!done.load())
+                    {
+                        auto const time = published.load();
+                        if(time == 0)
+                        {
+                            std::this_thread::yield();
+                            continue;
+                        }
+                        auto const reply = tail.fetchRange(story, time, time + 1, 4, {}, true);
+                        auto const count = reply.events.size() + reply.unconfirmed_events.size();
+                        auto const& events = reply.events.empty() ? reply.unconfirmed_events : reply.events;
+                        if(reply.truncated || count > 1 || (count == 1 && events.front().time() != time) ||
+                           (count == 0 && reply.known_W <= time))
+                        {
+                            ++misses;
+                        }
+                        if(count == 0 && reply.known_W > time)
+                        {
+                            ++archive_only;
+                        }
+                        ++fetches[i];
+                    }
+                });
+    }
+
+    auto const deadline = std::chrono::steady_clock::now() + 2s;
+    unsigned shipped = 0;
+    for(auto time = start; std::chrono::steady_clock::now() < deadline; time += chunkDuration)
+    {
+        now = time + late;
+        admit(time + 1);
+        store.collectIngestedEvents();
+        published = time + 1;
+        std::this_thread::sleep_for(3ms);
+        now = time + chunkDuration + late;
+        store.extractDecayedStoryChunks();
+        auto* chunk = extraction.ejectStoryChunk();
+        EXPECT_NE(chunk, nullptr);
+        if(chunk == nullptr)
+        {
+            break;
+        }
+        auto const end = chunk->getEndTime();
+        tail.markShipped(chunk);
+        extraction.chunkProcessed();
+        tail.confirmPersisted(story, end + 1);
+        tail.releaseStoryTail(story);
+        ++shipped;
+        std::this_thread::sleep_for(1ms);
+    }
+    done = true;
+    for(auto& reader: readers) { reader.join(); }
+    EXPECT_GE(shipped, 2u);
+    EXPECT_EQ(tail.retainedChunkCount(story), 0u);
+    EXPECT_GT(archive_only.load(), 0u);
+    for(auto count: fetches) { EXPECT_GT(count, 0u); }
+    EXPECT_EQ(misses.load(), 0u);
+}
+
+TEST_F(KeeperFrontierSeal, ReplayKeepsOpenEventWhilePipelineRetires)
+{
+    using namespace std::chrono_literals;
+    std::promise<void> final_merge_entered;
+    std::promise<void> resume_final_merge;
+    auto resume = resume_final_merge.get_future();
+    bool retiring = false;
+    unsigned retirement_clock_reads = 0;
+    auto retirement_clock = [&]
+    {
+        // The first clock read sets the retirement time. The second comes
+        // from merging the queued event before finalization moves the chunks.
+        if(retiring && ++retirement_clock_reads == 2)
+        {
+            final_merge_entered.set_value();
+            resume.wait();
+        }
+        return now.load();
+    };
+    chl::KeeperDataStore
+            retiring_store{queue, extraction, tail, 4096, chunkSeconds, 60, 300, 300, &window, retirement_clock};
+    auto const event = start + 1;
+    ASSERT_EQ(retiring_store.startStoryRecording("chronicle", "story", story, start), chl::CL_SUCCESS);
+    admit(event);
+    retiring_store.collectIngestedEvents();
+    auto const before = tail.fetchRange(story, event, event + 1, 4, {}, true);
+    ASSERT_EQ(before.unconfirmed_events.size(), 1u);
+    EXPECT_LE(retiring_store.sealedFrontier(story).value, event);
+    ASSERT_EQ(retiring_store.stopStoryRecording(story), chl::CL_SUCCESS);
+    now += 61 * second;
+    admit(now + 1, 1);
+
+    auto entered = final_merge_entered.get_future();
+    retiring = true;
+    auto retirement = std::async(std::launch::async, [&] { retiring_store.retireDecayedPipelines(); });
+    auto const paused = entered.wait_for(2s);
+    if(paused != std::future_status::ready)
+    {
+        resume_final_merge.set_value();
+    }
+    ASSERT_EQ(paused, std::future_status::ready);
+
+    std::promise<void> fetch_started;
+    auto started = fetch_started.get_future();
+    auto fetch = std::async(std::launch::async,
+                            [&]
+                            {
+                                fetch_started.set_value();
+                                return tail.fetchRange(story, event, event + 1, 4, {}, true);
+                            });
+    started.wait();
+    // An unregistered source lets the fetch finish before the seal and miss
+    // the event. A registered source waits for the timeline lock.
+    auto const fetch_while_paused = fetch.wait_for(100ms);
+    resume_final_merge.set_value();
+    auto const reply = fetch.get();
+    retirement.get();
+
+    EXPECT_EQ(fetch_while_paused, std::future_status::timeout);
+    EXPECT_TRUE(reply.events.empty());
+    EXPECT_EQ(reply.unconfirmed_events, before.unconfirmed_events);
+    EXPECT_FALSE(reply.truncated);
+    EXPECT_FALSE(queue.hasStoryIngestionHandle(story));
 }
 
 TEST_F(KeeperFrontierSeal, RegistrationAndPendingEventBlockPeriodicSealing)
@@ -247,6 +388,10 @@ TEST_F(KeeperFrontierSeal, ShutdownFinalizesWithoutWaitingForTheSealBound)
     shutdown.get();
     EXPECT_FALSE(queue.hasStoryIngestionHandle(story));
     EXPECT_EQ(immediateStore.nativeHandleCount(), 0u);
+    auto const reply = tail.fetchRange(story, start + early, start + early + 1, 4, {}, true);
+    EXPECT_TRUE(reply.events.empty());
+    ASSERT_EQ(reply.unconfirmed_events.size(), 1u);
+    EXPECT_EQ(reply.unconfirmed_events.front().time(), start + early);
     expectChunk(start + early, start + early + chunkDuration, {start + early, 1, 0});
 }
 
@@ -392,6 +537,8 @@ TEST_F(KeeperFrontierSeal, OffStillPrependsWidensAndRetires)
     const uint64_t event = start - chunkDuration + 1;
     queue.ingestLogEvent({story, event, 1, 0, "late under off"});
     offStore.collectIngestedEvents();
+    auto const open = tail.fetchRange(story, event, event + 1, 4, {}, true);
+    ASSERT_EQ(open.unconfirmed_events.size(), 1u);
     ASSERT_EQ(offStore.stopStoryRecording(story), chl::CL_SUCCESS);
     now += chunkDuration;
     offStore.retireDecayedPipelines();
@@ -399,6 +546,9 @@ TEST_F(KeeperFrontierSeal, OffStillPrependsWidensAndRetires)
     now += 3000;
     offStore.retireDecayedPipelines();
     EXPECT_FALSE(queue.hasStoryIngestionHandle(story));
+    auto const retired = tail.fetchRange(story, event, event + 1, 4, {}, true);
+    EXPECT_TRUE(retired.events.empty());
+    EXPECT_EQ(retired.unconfirmed_events, open.unconfirmed_events);
     expectChunk(start - chunkDuration, start, {event, 1, 0});
     EXPECT_EQ(queue.ingestCounters().counts(story).late_merges, 0u);
     EXPECT_EQ(queue.ingestCounters().counts(story).discards, 0u);

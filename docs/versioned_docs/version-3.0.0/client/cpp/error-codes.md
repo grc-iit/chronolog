@@ -5,7 +5,7 @@ title: "Error Codes"
 
 # Error Codes
 
-All Client API methods return an `int` status code. Check the return value against `chronolog::CL_SUCCESS` (0) before proceeding — any negative value indicates an error. All codes are defined in the `chronolog` namespace.
+Client operations report a status directly or as the first item in a pair. Check the return value against `chronolog::CL_SUCCESS` (0) before proceeding — any negative value indicates an error. All codes are defined in the `chronolog` namespace.
 
 ```cpp
 #include <client_errcode.h>
@@ -20,7 +20,7 @@ All Client API methods return an `int` status code. Check the return value again
 | `CL_ERR_INVALID_ARG` | -2 | Invalid argument or parameter |
 | `CL_ERR_NOT_EXIST` | -3 | Chronicle or Story does not exist |
 | `CL_ERR_ACQUIRED` | -4 | Resource is acquired and cannot be destroyed |
-| `CL_ERR_NOT_ACQUIRED` | -5 | Resource is not acquired and cannot be released |
+| `CL_ERR_NOT_ACQUIRED` | -5 | This client has not acquired the Story it tried to release or replay |
 | `CL_ERR_CHRONICLE_EXISTS` | -6 | Chronicle with that name already exists |
 | `CL_ERR_NO_KEEPERS` | -7 | No ChronoKeeper nodes available |
 | `CL_ERR_NO_CONNECTION` | -8 | No connection to ChronoVisor |

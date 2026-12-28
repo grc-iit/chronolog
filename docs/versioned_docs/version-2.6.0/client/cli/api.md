@@ -5,12 +5,12 @@ title: "API Reference"
 
 # CLI API Reference
 
-Full flag reference for the `client_admin` binary.
+Startup options and interactive commands for the `chrono-client-admin` binary.
 
 ## Syntax
 
 ```bash
-client_admin [flags] [arguments]
+bin/chrono-client-admin [flags]
 ```
 
 ## Flags
@@ -20,7 +20,11 @@ client_admin [flags] [arguments]
 | Flag | Arguments | Description |
 |---|---|---|
 | `-i` | — | Launch interactive mode (REPL) |
-| `-f` | `<script>` | Execute commands from a script file |
+| `-r`, `--read` | — | Enable a reader, or run the replay workload in benchmark mode |
+| `-c`, `--config` | `<file>` | Load client configuration |
+| `-f`, `--event_payload_file` | `<file>` | Read timestamped benchmark events from a payload file |
+
+The following commands are entered in the interactive shell.
 
 ### Chronicle Operations
 
@@ -42,6 +46,7 @@ client_admin [flags] [arguments]
 | Flag | Arguments | Description |
 |---|---|---|
 | `-w` | `<event>` | Write an Event with the given string payload |
+| `-r` | `<chronicle> <story> <start> <end>` | Replay archived events in an acquired Story using positive nanosecond bounds |
 
 ### Connection
 
@@ -58,6 +63,7 @@ client_admin [flags] [arguments]
 
 ## Notes
 
+- Start with `-i -r` to enable replay in the interactive shell. Then acquire the named Story before entering `-r`. The CLI exits on a zero, unparseable, or out-of-range timestamp.
 - `-d` is used for both Chronicle and Story destruction; the object type is determined by the subsequent `-c` or `-s` flag.
 - `-a -s` must be called before `-w` — Events are written into the currently acquired Story.
-- In scripted mode (`-f`), each line of the script file is treated as a separate invocation.
+- Chronicle, Story, Event and disconnect commands are entered after starting interactive mode.

@@ -1,9 +1,14 @@
 {
-  "clio-chronolog": {
-    "command": "uvx",
-    "args": [
-      "clio-kit",
-      "chronolog"
-    ]
+  "mcpServers": {
+    "chronolog": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "if [ -n \"$CHRONOLOG_WORK_DIR\" ]; then exec \"$CHRONOLOG_WORK_DIR/bin/chronolog-mcp\"; else exec \"$HOME/chronolog-install/chronolog/bin/chronolog-mcp\"; fi"
+      ],
+      "env": {
+        "CHRONOLOG_MCP_IDENTITY": "${CHRONOLOG_MCP_IDENTITY:-}"
+      }
+    }
   }
 }

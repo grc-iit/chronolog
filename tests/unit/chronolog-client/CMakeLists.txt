@@ -212,6 +212,22 @@ set_target_properties(chronolog_client_tail_story_test PROPERTIES OUTPUT_NAME ch
 gtest_discover_tests(chronolog_client_tail_story_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
 
+# Reader query service port 0 (ephemeral), fixed port, and bind-failure (-32) handling (#719)
+add_executable(chronolog_client_reader_port_test reader_port_test.cpp)
+target_include_directories(chronolog_client_reader_port_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/src
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(chronolog_client_reader_port_test PRIVATE
+    CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>"
+    CHRONOLOG_DEFAULT_CLIENT_CONF_TEMPLATE="${CMAKE_SOURCE_DIR}/conf/default_client_conf.json.in")
+target_link_libraries(chronolog_client_reader_port_test PRIVATE GTest::gtest chronolog_client chrono_rpc thallium)
+add_dependencies(chronolog_client_reader_port_test client_native_peer)
+set_target_properties(chronolog_client_reader_port_test PROPERTIES OUTPUT_NAME chronolog-test-client-reader-port)
+# This fixture and its child native peer bind only 127.0.0.1.
+gtest_discover_tests(chronolog_client_reader_port_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Durability error codes
 add_executable(chronolog_client_errcode_durability_test
     client_errcode_durability_test.cpp
@@ -374,10 +390,30 @@ if(TARGET py_chronolog_client)
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 
+    # GIL released around each blocking Python client call, against a delayed
+    # answer from py_client_fake_keeper_host. Also checks TailPosition fields.
+    add_test(NAME Unit_PyClient_GilRelease
+        COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_gil_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_GilRelease PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
     # tail_gapfree_reader.py's retry after CL_ERR_RPC_CAPACITY, against a
     # stand-in py_chronolog_client module.
     add_test(NAME Unit_PyClient_TailGapfreeReader
         COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_tail_gapfree_reader_test.py
                 ${CMAKE_SOURCE_DIR}/client/python/examples/tail_gapfree_reader.py)
     set_tests_properties(Unit_PyClient_TailGapfreeReader PROPERTIES TIMEOUT 30)
+
+    # The chrono-mcp fake-backend suite. It does not import the binding, so it
+    # does not use py_client_test_environment. The build interpreter usually
+    # has no mcp package; the runner exits 77 and ctest skips it.
+    add_test(NAME Unit_ChronoMCP_FakeBackend
+        COMMAND ${Python_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/plugins/chrono-mcp/ctest_entry.py
+                ${CMAKE_SOURCE_DIR}/plugins/chrono-mcp)
+    set_tests_properties(Unit_ChronoMCP_FakeBackend PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
 endif()

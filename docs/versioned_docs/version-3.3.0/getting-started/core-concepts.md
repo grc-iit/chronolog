@@ -30,17 +30,17 @@ ChronoLog organizes data in a three-level hierarchy:
   <rect x="52" y="86" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="66" cy="98" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="74" y="102" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="112" y="102" fill="#9ca3b0" fontSize="7">timestamp + log record</text>
+  <text x="112" y="102" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
 
   <rect x="52" y="116" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="66" cy="128" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="74" y="132" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="112" y="132" fill="#9ca3b0" fontSize="7">timestamp + log record</text>
+  <text x="112" y="132" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
 
   <rect x="52" y="146" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="66" cy="158" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="74" y="162" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="112" y="162" fill="#9ca3b0" fontSize="7">timestamp + log record</text>
+  <text x="112" y="162" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
 
   <text x="175" y="196" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">ordered by time</text>
 
@@ -57,17 +57,17 @@ ChronoLog organizes data in a three-level hierarchy:
   <rect x="402" y="86" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="416" cy="98" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="424" y="102" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="462" y="102" fill="#9ca3b0" fontSize="7">timestamp + log record</text>
+  <text x="462" y="102" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
 
   <rect x="402" y="116" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="416" cy="128" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="424" y="132" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="462" y="132" fill="#9ca3b0" fontSize="7">timestamp + log record</text>
+  <text x="462" y="132" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
 
   <rect x="402" y="146" width="246" height="24" rx="3" fill="#1e2330" stroke="#3a4050" strokeWidth="0.5"/>
   <circle cx="416" cy="158" r="2" fill="#c3e04d" fillOpacity="0.6"/>
   <text x="424" y="162" fill="#e4e7ed" fontSize="8">Event</text>
-  <text x="462" y="162" fill="#9ca3b0" fontSize="7">timestamp + log record</text>
+  <text x="462" y="162" fill="#9ca3b0" fontSize="7">timestamp, client ID, index, payload</text>
 
   <text x="525" y="196" textAnchor="middle" fill="#9ca3b0" fontSize="7" fontStyle="italic">ordered by time</text>
 </svg>
@@ -87,7 +87,7 @@ ChronoLog is a distributed system composed of four services:
 | **ChronoVisor**   | Manages client sessions, metadata, and service discovery |
 | **ChronoKeeper**  | Ingests Events from clients at high throughput           |
 | **ChronoGrapher** | Merges and persists Event data to long-term storage      |
-| **ChronoPlayer**  | Serves historical replay queries                         |
+| **ChronoPlayer**  | Serves replay queries from the HDF5 archive and, for recent data, the story's ChronoKeepers                         |
 
 The ChronoLog client library abstracts all inter-service communication — your application code talks to a single API, not to individual services.
 
@@ -102,7 +102,7 @@ A typical ChronoLog session follows these steps:
 3. **Acquire a Story** within the Chronicle
 4. **Log Events** to the Story
 5. **Replay** the Story to read back Events in time order
-6. **Release** the Story when done writing
+6. **Release** the Story when done using it
 7. **Disconnect** from the cluster
 
 ```text title="Pseudocode"
@@ -127,4 +127,4 @@ client.disconnect()
 - [**Quick Start**](quick-start.md) — install ChronoLog and run your first deployment
 - [**System Overview**](../user-guide/architecture/system-overview.md) — understand the full architecture
 - [**Data Model**](../user-guide/data-model/overview.md) — learn about event ordering and storage
-- [**First Steps Tutorial**](../tutorials/native-linux/first-steps.md) — a hands-on walkthrough of recording and replaying events
+- [**First Steps Tutorial**](../tutorials/native-linux/first-steps.md) — a hands-on walkthrough of recording events

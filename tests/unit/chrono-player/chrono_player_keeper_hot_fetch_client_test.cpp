@@ -173,7 +173,8 @@ public:
                            uint64_t,
                            uint64_t,
                            uint64_t,
-                           chl::TailPosition const&)
+                           chl::TailPosition const&,
+                           bool)
     {
         active++;
         auto const until = std::chrono::steady_clock::now() + kHang;
@@ -211,12 +212,14 @@ public:
                            uint64_t,
                            uint64_t,
                            uint64_t,
-                           chl::TailPosition const&)
+                           chl::TailPosition const&,
+                           bool include_open)
     {
         active++;
         // counted before the reply goes out, so a player that has the reply
         // sees the count
         requests++;
+        requested_open = include_open;
         chl::HotRangeResponse response;
         response.unconfirmed_events.push_back(chl::LogEvent(story, 160, 2, 0, "other"));
         response.hot_floor = 160;
@@ -227,6 +230,7 @@ public:
     }
 
     std::atomic<int> active{0}, requests{0};
+    std::atomic<bool> requested_open{false};
 };
 
 class KeeperHotFetch: public ::testing::TestWithParam<char const*>
@@ -313,6 +317,17 @@ protected:
     std::unique_ptr<chl::KeeperHotFetchClient> hungClient;
 };
 } // namespace
+
+TEST_P(KeeperHotFetch, SynchronousFetchCanRequestOpenEvents)
+{
+    OtherKeeper keeper(*keeperEngine, kOtherKeeperProvider);
+    auto client = clientOf(kOtherKeeperProvider);
+    EXPECT_TRUE(client->fetchRange(kStory, 0, 1000, 100, {}, true).answered);
+    EXPECT_TRUE(keeper.requested_open.load());
+    EXPECT_TRUE(client->fetchRange(kStory, 0, 1000, 100).answered);
+    EXPECT_FALSE(keeper.requested_open.load());
+    while(keeper.active > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+}
 
 TEST_P(KeeperHotFetch, LiveKeeperReturnsItsRetainedRange)
 {

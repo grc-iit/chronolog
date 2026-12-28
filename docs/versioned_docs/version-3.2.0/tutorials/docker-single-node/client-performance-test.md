@@ -13,29 +13,30 @@ With the ChronoLog environment set up and all components deployed, it's time to 
 
 ### Step 1: Execute the ChronoLog Client
 
-Run the following command to start the **client admin** with multiple MPI processes:
+Run the benchmark with four processes using the MPI installation from the image:
 
 ```bash
-LD_LIBRARY_PATH=~/chronolog_install/Release/lib \
-/home/grc-iit/chronolog_repo/.spack-env/view/bin/mpiexec -n 4 \
-~/chronolog_install/Release/bin/client_admin \
---config ~/chronolog_install/Release/conf/default_conf.json \
+source "$HOME/spack/share/spack/setup-env.sh"
+"$(spack location -i mpich)/bin/mpiexec" -n 4 \
+  "$CHRONOLOG_HOME/tools/benchmark/chrono-bench" \
+  --config "$CHRONOLOG_HOME/conf/default-chrono-client-conf.json" \
 -h 2 -t 2 -a 100 -s 100 -b 100 -n 100 -p
 ```
 
 This command:
 
-- Launches the **ChronoLog client**.
+- Launches **`chrono-bench`**.
 - Uses **4 MPI processes** for parallel execution (`-n 4`).
 - Runs a **performance test** with specific parameters (`-h 2 -t 2 -a 100 -s 100 -b 100 -n 100 -p`).
 
-Once executed, the client will create **Chronicles**, **Stories**, and **Events**, simulating real workloads to evaluate system performance.
+Each rank creates two chronicles and one story per chronicle. It attempts 50 writes per story, with 100 bytes per event.
 
 ## Stopping the ChronoLog Container
 
-Once you're done using ChronoLog, **exit the container**:
+Stop the ChronoLog processes before exiting the container:
 
 ```bash
+"$CHRONOLOG_HOME/tools/deploy/deploy_local.sh" --stop --work-dir "$CHRONOLOG_HOME"
 exit
 ```
 
@@ -56,7 +57,7 @@ docker rm chronolog-instance
 Now that you have ChronoLog running in Docker and have executed a performance test, you're ready to:
 
 - Explore different **ChronoLog deployment options** by checking the [Deployment](../../user-guide/deployment/single-node) guide.
-- Discover the potential of **ChronoLog Clients**: [Client Examples](../../client/cpp/examples) (Basic Client, Interactive Client, Scripted Client & Python Client).
+- Discover the potential of **ChronoLog Clients**: [Client Examples](../../client/cpp/examples) (basic and replay examples).
 - Start **building your own applications** on top of ChronoLog.
 
 If you're interested in scaling out, you can move on to the multi-node setup in [Docker (multi node)](../docker-multi-node/running-chronolog).

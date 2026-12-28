@@ -51,7 +51,7 @@ Use **ChronoKVS** when your application works with named key-value pairs and you
 
 Use **ChronoStream** when your application produces or consumes a continuous flow of events and you need ordered, at-least-once delivery with the ability to replay from any point in the stream. It is a good fit for telemetry pipelines, event-driven architectures, and distributed tracing backends.
 
-Use **ChronoViz** when you want to explore and visualize ChronoLog data interactively through Grafana dashboards. It connects Grafana directly to a running ChronoLog service, letting you browse chronicles and stories, query events over arbitrary time ranges, and render the results in any Grafana panel without writing custom export scripts.
+Use **ChronoViz** when you want to explore and visualize ChronoLog data interactively through Grafana dashboards. It connects Grafana directly to a running ChronoLog service, letting you query events for a named chronicle and story over arbitrary time ranges, and render the results in any Grafana panel without writing custom export scripts.
 
 Use the **LDMS Store** when you already run [OVIS/LDMS](https://github.com/ovis-hpc/ldms) for cluster monitoring and want its metric streams to land in ChronoLog. Unlike the other plugins, it is not an API your application calls: it is an `ldmsd` store plugin that an LDMS aggregator drives, so adopting it is a configuration change on the monitoring side rather than a code change on yours. It is a good fit for capturing node-level telemetry alongside application data in the same tiered log.
 

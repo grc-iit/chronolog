@@ -48,10 +48,8 @@ namespace chronolog
 // Stale watermark views cause only extra retention or redundant re-sends
 // (deduplicated by the grapher / on read), never data loss: E <= W.
 //
-// Locking: one mutex guards every structure; drain-thread callbacks
-// (markShipped/markSendFailed), watermark reports (confirmPersisted), the
-// stall timer (requeueStalled), tail reads and range fetches all serialize
-// here. Queue stashes happen outside the lock.
+// tailMutex guards retained chunks. activeSourcesMutex guards live pipeline
+// registrations. Queue stashes happen outside tailMutex.
 //
 // WAL: with a WalObserver set, the store tells the keeper's WAL when a chunk
 // is first confirmed written, when it deletes a sealed chunk of a destroyed
@@ -503,7 +501,8 @@ public:
         return freed;
     }
 
-    // Serve [start, end) for a replay or tail from all retained chunks. Events
+    // Serve [start, end) for a replay or tail from all retained chunks. Replays
+    // can also request open events when live_tail_read is enabled. Events
     // evicted from the tail index may still be missing from the archive.
     // If any copy is in an archive-visible chunk, send the event in events
     // unless it is below known_W, where the player reads it from the archive
@@ -532,9 +531,25 @@ public:
                                 uint64_t start,
                                 uint64_t end,
                                 std::size_t max_events,
-                                TailPosition const& start_after = {})
+                                TailPosition const& start_after = {},
+                                bool include_open = false)
     {
-        return fetchRangeImpl<false>(story_id, start, end, max_events, start_after);
+        if(!liveTailRead || !include_open || start_after.has_id)
+        {
+            return fetchRangeImpl<false>(story_id, start, end, max_events, start_after);
+        }
+
+        // Copy the open prefix first. A seal between the reads can put an event
+        // in both copies, while reading retention first could miss it in both.
+        // The extra entry detects truncation even when the entire reply is open.
+        auto const lookahead = max_events < SIZE_MAX ? max_events + 1 : max_events;
+        auto active = getActiveRange(story_id, start, end, lookahead);
+        auto response = fetchRangeImpl<false>(story_id, start, end, max_events, start_after);
+        if(!active.empty())
+        {
+            mergeOpenRange(response, active, max_events);
+        }
+        return response;
     }
 
     // Number of chunks currently owned for the story (diagnostics/tests).
@@ -588,8 +603,8 @@ public:
 
     // A live story's pipeline registers itself here so tail reads can also serve the
     // active (unsealed) window when live_tail_read is enabled. The pipeline
-    // unregisters in its destructor, before finalize(), so a query can never reach a
-    // freed pipeline (see the activeSourcesMutex hold in the query paths).
+    // unregisters after handing its final chunks to retention, and waits for
+    // readers holding activeSourcesMutex before it is destroyed.
     void registerActiveSource(StoryId const& story_id, ActiveTailSource* source)
     {
         if(source == nullptr)
@@ -730,6 +745,46 @@ public:
 
 private:
     friend struct KeeperChunkRetentionStoreTestAccess;
+
+    // All three lists are sorted. Take a single prefix in event order and
+    // keep the retained classification when a seal supplied a second copy.
+    static void mergeOpenRange(HotRangeResponse& response, std::vector<LogEvent>& active, std::size_t max_events)
+    {
+        auto key = [](LogEvent const& event) { return EventSequence{event.time(), event.clientId, event.index()}; };
+        auto confirmed = response.events.begin();
+        auto unconfirmed = response.unconfirmed_events.begin();
+        auto open = active.begin();
+        std::vector<LogEvent> merged;
+        merged.reserve(std::min(max_events, active.size() + response.unconfirmed_events.size()));
+        for(std::size_t served = 0;
+            served < max_events && (confirmed != response.events.end() ||
+                                    unconfirmed != response.unconfirmed_events.end() || open != active.end());
+            ++served)
+        {
+            bool const next_confirmed = unconfirmed == response.unconfirmed_events.end() ||
+                                        (confirmed != response.events.end() && key(*confirmed) < key(*unconfirmed));
+            auto& sealed = next_confirmed ? confirmed : unconfirmed;
+            auto const sealed_end = next_confirmed ? response.events.end() : response.unconfirmed_events.end();
+            if(open != active.end() && (sealed == sealed_end || key(*open) < key(*sealed)))
+            {
+                merged.push_back(std::move(*open++));
+                continue;
+            }
+            if(open != active.end() && key(*open) == key(*sealed))
+            {
+                ++open;
+            }
+            if(!next_confirmed)
+            {
+                merged.push_back(std::move(*sealed));
+            }
+            ++sealed;
+        }
+        response.truncated |= confirmed != response.events.end() || unconfirmed != response.unconfirmed_events.end() ||
+                              open != active.end();
+        response.events.erase(confirmed, response.events.end());
+        response.unconfirmed_events = std::move(merged);
+    }
 
     struct ChunkState
     {
@@ -1170,6 +1225,18 @@ private:
             return {};
         }
         return src_it->second->activeTailSequences(n);
+    }
+
+    std::vector<LogEvent> getActiveRange(StoryId const& story_id, uint64_t start, uint64_t end, std::size_t max)
+    {
+        // Keep the registered pipeline alive while it copies under its lock.
+        std::lock_guard<std::mutex> lock(activeSourcesMutex);
+        auto src_it = activeSources.find(story_id);
+        if(src_it == activeSources.end())
+        {
+            return {};
+        }
+        return src_it->second->activeRange(start, end, max);
     }
 
     StoryChunkExtractionQueue& theExtractionQueue;

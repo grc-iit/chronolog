@@ -16,37 +16,36 @@ The configuration file is divided into sections for different components of Chro
 ### Common Fields in All Components
 
 1. **RPC Configuration (`rpc`)**:
-    - **`rpc_implementation`**: Specifies the RPC backend to use. For example, `Thallium_sockets`.
     - **`protocol_conf`**: Defines the protocol configuration, e.g., `ofi+sockets`.
     - **`service_ip`**: IP address of the service.
     - **`service_base_port`**: Base port number for communication.
     - **`service_provider_id`**: A unique identifier for the RPC service.
 
-2. **Monitoring Configuration (`log`)**:
+2. **Monitoring Configuration (`Monitoring.monitor`)**:
     - **`type`**: Type of logging, such as `file`.
     - **`file`**: Name of the log file.
     - **`level`**: Logging verbosity level, e.g., `debug`, `info`, or `warning`.
     - **`filesize`**: Maximum size of log files in bytes before rotation.
     - **`filenum`**: Number of log backups to retain.
-    - **`flushlevel`**: Minimum log level that triggers a flush to disk.
+    - **`flushlevel`**: Minimum log level that immediately flushes the log sink.
 
 ---
 
 ### Component-Specific Sections
 
 #### 1. **Clock Configuration (`clock`)**
-- **`clocksource_type`**: The type of clock source to use. For example, `CPP_STYLE` for C++-style clocks.
-- **`drift_cal_sleep_sec`**: Time in seconds for clock drift calibration.
-- **`drift_cal_sleep_nsec`**: Additional nanoseconds for drift calibration.
+- **`clocksource_type`**: Parsed clock name. The client stamps events with `std::chrono::high_resolution_clock`.
+- **`drift_cal_sleep_sec`**: Parsed calibration interval in seconds. Calibration does not run.
+- **`drift_cal_sleep_nsec`**: Parsed nanoseconds added to the calibration interval.
 
 #### 2. **Authentication (`authentication`)**
-- **`auth_type`**: Defines the authentication mechanism. Example: `RBAC` for Role-Based Access Control.
-- **`module_location`**: File path to the authentication module.
+- **`auth_type`**: Parsed authentication name. No RBAC is enforced.
+- **`module_location`**: Parsed path. No authentication module is loaded.
 
 #### 3. **ChronoVisor Configuration (`chrono_visor`)**
 - **`VisorClientPortalService`**: Specifies the RPC configuration used for the Visor Client Portal Service. This service is responsible for facilitating communication between the ChronoVisor and its clients.
 - **`VisorKeeperRegistryService`**: Specifies the RPC configuration used for the Visor Keeper Registry Service. This service is responsible for registering and managing Keepers in the ChronoVisor's ecosystem.
-- **`Monitoring`**: Monitoring options specific to the ChronoClient. These options control how logging and monitoring are configured for the ChronoVisor.
+- **`Monitoring`**: Monitoring options specific to the ChronoVisor.
 - **`delayed_data_admin_exit_in_secs`**: Specifies the delay (in seconds) before the data admin service exits gracefully. This allows ongoing processes to complete before shutdown.
 
 #### 4. **ChronoKeeper Configuration (`chrono_keeper`)**
@@ -56,7 +55,7 @@ The configuration file is divided into sections for different components of Chro
 - **`VisorKeeperRegistryService`**: Specifies the RPC configuration used for the Visor Keeper Registry Service, enabling communication between the ChronoKeeper and the ChronoVisor.
 - **`KeeperGrapherDrainService`**: Specifies the RPC configuration used for the Keeper Grapher Drain Service, which handles data transfers between the Keeper and the ChronoGrapher.
 - **`Monitoring`**: Monitoring options specific to the ChronoKeeper. These options control how logging and monitoring are configured for the Keeper.
-- **`story_files_dir`**: Directory path for storing story-related files. This is where the Keeper stores serialized story data.
+- **`story_files_dir`**: Directory path for storing story-related files. The Keeper reads this key but does not write story files there; it logs chunks and drains them to the Grapher.
 
 #### 5. **ChronoGrapher Configuration (`chrono_grapher`)**
 - **`RecordingGroup`**: Identifier for the recording group used by the Grapher. It defines a logical grouping of data for storage and retrieval.
@@ -77,7 +76,9 @@ The configuration file is divided into sections for different components of Chro
 - **`Monitoring`**: Monitoring options specific to the ChronoPlayer. These options control how logging and monitoring are configured for the Player.
 
 #### 7. **ChronoClient Configuration (`chrono_client`)**
+This section is not part of `default_conf.json`. It is in the separate client file `default_client_conf.json`, installed to the install `conf` directory.
 - **`VisorClientPortalService`**: Specifies the RPC configuration used for the Visor Client Portal Service. This service manages communication between the ChronoClient and the Visor.
+- **`ClientQueryService`**: Specifies the RPC configuration used for the Client Query Service, which receives replay responses from the ChronoPlayer.
 - **`Monitoring`**: Monitoring options specific to the ChronoClient. These options control how logging and monitoring are configured for the Client.
 
 ---

@@ -14,9 +14,14 @@ public:
     ClientNativeRuntime(ClientNativeRuntime const&) = delete;
     ~ClientNativeRuntime() = default;
     int initialize(std::string address, int mode);
+    int initErrno() const noexcept { return native_.initErrno(); }
+    bool initReturnedNull() const noexcept { return native_.initReturnedNull(); }
+    bool initReturnedLiveMid() const noexcept { return native_.initReturnedLiveMid(); }
     void finalize() { native_.finalize(); }
     void awaitApplicationReferences() const { native_.awaitApplicationReferences(); }
+    void retireLiveMid() { native_.retireLiveMid(); }
     void cleanup();
+    rpc::NativeRetirementSnapshot snapshot() const noexcept { return native_.snapshot(); }
     std::shared_ptr<thallium::engine> engine() const { return native_.engine(); }
 
 private:

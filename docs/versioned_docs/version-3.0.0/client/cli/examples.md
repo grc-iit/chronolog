@@ -7,10 +7,10 @@ title: "Examples"
 
 ## 1. Interactive Session
 
-Launch `client_cli` with a config file and manage a Chronicle/Story lifecycle step by step.
+From the ChronoLog install root, launch `chrono-client-cli` with a config file and manage a Chronicle/Story lifecycle step by step.
 
 ```bash
-client_cli -c /etc/chronolog/client_conf.json
+tools/cli/chrono-client-cli -c conf/default-chrono-client-conf.json
 ```
 
 Once the REPL is running, enter commands one at a time:
@@ -46,20 +46,21 @@ Save the same commands to a plain text file (`scripted_workload.txt`):
 -disconnect
 ```
 
-Pipe it into `client_cli`:
+Pipe it into `chrono-client-cli`:
 
 ```bash
-client_cli -c /etc/chronolog/client_conf.json < scripted_workload.txt
+tools/cli/chrono-client-cli -c conf/default-chrono-client-conf.json < scripted_workload.txt
 ```
 
 Scripted runs are suitable for CI pipelines, synthetic workload generation, and automated integration testing.
 
 ## 3. Replaying Events
 
-When the CLI is configured in WRITER + READER mode (the client configuration file includes a `ClientQueryServiceConf` section), use `-r` to replay events from a Story over a time range `[start, end)`:
+Acquire the story and use `-r` to replay a time range `[start, end)`. Use positive nanosecond timestamps.
 
 ```
--r my_chronicle my_story 0 18446744073709551615
+-a -s my_chronicle my_story
+-r my_chronicle my_story 1 18446744073709551615
 ```
 
-Events are printed to stdout in chronological order. Pair `-r` with `-w` in an interactive session to verify writes end-to-end.
+On success, events are printed to stdout in chronological order. Pair `-r` with `-w` in an interactive session to verify writes end-to-end.

@@ -23,7 +23,7 @@ See [Building for Development](./building-for-development.md) for build workflow
 
 ### Running Tests
 
-ChronoLog's test suite spans unit, functional, integration, end-to-end, communication and overhead tests, with 527 CTest entries in a Debug build, plus integration scripts that deploy their own daemons and the distributed pipeline. This page catalogs the tests, explains how to run subsets with CTest, and documents which tests need a running deployment or are disabled.
+ChronoLog's test suite spans unit, functional, integration, end-to-end, communication and overhead tests, with 528 CTest entries in a Debug build on x86, plus integration scripts that deploy their own daemons and the distributed pipeline. This page catalogs the tests, explains how to run subsets with CTest, and documents which tests need a running deployment or are disabled.
 
 See [Running Tests](./running-tests.md) for the full test catalog and execution instructions.
 
@@ -31,6 +31,6 @@ See [Running Tests](./running-tests.md) for the full test catalog and execution 
 
 1. **Set up your environment** — install dependencies via Spack or pull the Docker image
 2. **Build in Debug mode** — use `local_single_user_deploy.sh --build --build-type Debug`
-3. **Install** — use `local_single_user_deploy.sh --install`
+3. **Install** — use `local_single_user_deploy.sh --install --build-type Debug`
 4. **Run tests** — `ctest --output-on-failure -j$(nproc)` from the build directory
 5. **Start ChronoLog** — use `local_single_user_deploy.sh --start` for manual/integration tests that need a live deployment

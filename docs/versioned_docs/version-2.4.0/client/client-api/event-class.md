@@ -66,7 +66,7 @@ bool Event::operator<(const Event &other) const
 - Compares Events based on event_time, then client_id, and finally eventIndex.
 
 ```cpp
-std::string Event::toString() const
+std::string Event::to_string() const
 ```
 
-- Returns a string representation of the Event in the format: `{Event:<eventTime>:<clientId>:<eventIndex>:<logRecord>}`
+- Returns a string representation of the Event in the format: `{Event: <eventTime>:<clientId>:<eventIndex>:<logRecord>}`

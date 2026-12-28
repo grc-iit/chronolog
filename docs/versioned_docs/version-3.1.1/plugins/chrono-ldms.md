@@ -7,7 +7,7 @@ title: "LDMS Store"
 
 `store_chronolog` is a **store plugin for `ldmsd`**, the daemon of the [OVIS/LDMS](https://github.com/ovis-hpc/ldms) monitoring system. It persists aggregated metric-set samples into ChronoLog: an LDMS aggregator routes matching metric sets to the plugin, and each sample is appended to a ChronoLog Story as one JSON event.
 
-The result is that cluster telemetry lands in the same tiered log as application data, and is readable through the same paths — the low-latency in-memory tail (`playback()`) for live monitoring, and the HDF5 archive (`ReplayStory()`) for historical analysis.
+The result is that cluster telemetry lands in the same tiered log as application data, and is readable through the same paths — the low-latency in-memory tail (`playback()`) for live monitoring, and `ReplayStory()` for historical analysis. Replay reads the HDF5 archive. If the player receives chunks directly, it can also serve recent events from its in-memory store.
 
 ## Where it fits in an LDMS deployment
 
@@ -149,7 +149,7 @@ The ChronoLog client is a process-wide singleton whose endpoint is fixed when it
 Stored samples are ordinary ChronoLog events, so both read paths apply:
 
 - **Tail read** — `StoryHandle::playback()` returns the last *N* events straight from ChronoKeeper memory, in milliseconds. This is the path for live monitoring and alerting. See [On-Demand Tail Read](../user-guide/architecture/on-demand-tail-read.md).
-- **Archive read** — `Client::ReplayStory()` replays a time range from the HDF5 archive via the player, for batch analytics and reporting.
+- **Archive read** — `Client::ReplayStory()` replays a time range for batch analytics and reporting. The player reads from the HDF5 archive and can also serve recent events from its in-memory store if it receives chunks directly.
 
 [ChronoViz](./chronoviz.md) exposes both to Grafana, so an LDMS-fed chronicle can be explored in a dashboard without any export step.
 
@@ -161,7 +161,7 @@ chrono-ldms-example-roundtrip -c <chrono-client-conf.json> ldms meminfo 10 90
 ```
 
 :::note Timing
-An event is visible to `playback()` only once its chunk seals — roughly `story_chunk_duration_secs + acceptance_window_secs` (~25s with shipped defaults), unless the keeper has `live_tail_read` enabled. It becomes visible to `ReplayStory()` later still, once the sealed chunk leaves the keeper tail and is archived: after `tail_retention_secs` (default 60) beyond the chunk's end time, or earlier if the story exceeds `tail_capacity` (default 65536 events). Allow for both windows when checking that samples arrived; the round-trip example's `max_settle_seconds` argument exists for exactly this.
+An event is visible to `playback()` only once its chunk seals — roughly `story_chunk_duration_secs + acceptance_window_secs` (~25s with shipped defaults), unless the keeper has `live_tail_read` enabled. For replay, allow time for the keeper to forward the sealed chunk. That happens `tail_retention_secs` (default 60) after the chunk's end time, or earlier if the story exceeds `tail_capacity` (default 65536 events). The player can read recent events from chunks it receives directly or read them from the archive after the grapher writes them. Use the round-trip example's `max_settle_seconds` to allow for these delays.
 :::
 
 ## Behavior notes

@@ -234,6 +234,60 @@ int main(int argc, char** argv)
                       << peer.state().tailAfterTime.load() << " " << (peer.state().tailAfterHasId.load() ? 1 : 0) << " "
                       << peer.state().tailAfterClient.load() << " " << peer.state().tailAfterIndex.load() << std::endl;
         }
+        else if(cmd == "gil_gate")
+        {
+            unsigned ticks = 0;
+            unsigned timeout_ms = 0;
+            if(!(in >> ticks >> timeout_ms))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().gilGateTicks = ticks;
+            peer.state().gilGateTimeoutMs = timeout_ms;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "gil_beat")
+        {
+            peer.state().gilBeats.fetch_add(1, std::memory_order_acq_rel);
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "acquisitions")
+        {
+            std::cout << "ACQ " << peer.state().acquisitions.load() << std::endl;
+        }
+        else if(cmd == "metadata_delay" || cmd == "delay_connect" || cmd == "delay_disconnect")
+        {
+            int enabled = 0;
+            if(!(in >> enabled) || (enabled != 0 && enabled != 1))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            if(cmd == "metadata_delay")
+                peer.state().delay = enabled != 0;
+            else if(cmd == "delay_connect")
+                peer.state().delayConnect = enabled != 0;
+            else
+                peer.state().delayDisconnect = enabled != 0;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "record_delay_ms" || cmd == "sequence_delay_ms" || cmd == "durable_delay_ms")
+        {
+            int delay_ms = 0;
+            if(!(in >> delay_ms) || delay_ms < 0)
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            if(cmd == "record_delay_ms")
+                peer.state().recordDelayMs = delay_ms;
+            else if(cmd == "durable_delay_ms")
+                peer.state().durableDelayMs = delay_ms;
+            else
+                peer.state().sequenceDelayMs = delay_ms;
+            std::cout << "OK" << std::endl;
+        }
         else if(cmd == "quit")
         {
             std::cout << "BYE" << std::endl;

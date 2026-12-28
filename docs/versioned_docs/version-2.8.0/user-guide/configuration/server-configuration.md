@@ -5,7 +5,7 @@ title: "Server Configuration"
 
 # Server Configuration File
 
-ChronoLog server executables share a single JSON configuration file. The repository ships a template at `default_conf.json.in`; a fully expanded example is installed as `conf/default-chrono-conf.json` and is used by `tools/deploy/deploy_local.sh`.
+ChronoLog server executables share a single JSON configuration file. The repository ships a template at `conf/default_conf.json.in`; a fully expanded example is installed as `conf/default-chrono-conf.json` and is used by `tools/deploy/deploy_local.sh`.
 
 As of ChronoLog v2.8.0 the file is organized into two shared blocks (`clock`, `authentication`) and four per-component sections (`chrono_visor`, `chrono_keeper`, `chrono_grapher`, `chrono_player`). See the [Overview](./overview.md) page for the loader architecture behind these sections.
 
@@ -24,17 +24,17 @@ As of ChronoLog v2.8.0 the file is organized into two shared blocks (`clock`, `a
 
 ## Shared Blocks
 
-These blocks are parsed once by `ConfigurationManager` and are visible to every process.
+These blocks are parsed once by `ConfigurationManager`. The loader validates them (a block that is not an object, or a field of the wrong type, exits with `CL_ERR_INVALID_CONF`); nothing else reads the parsed values, so they have no runtime effect.
 
 ### `clock`
 
-Controls the clock source used for event timestamping. See [Performance Tuning → Clock Source](./performance-tuning.md#clock-source) for the effect of each option.
+Names a clock source. The value is parsed but not used: clients stamp events with the host clock (`std::chrono::high_resolution_clock`). See [Performance Tuning → Clock Source](./performance-tuning.md#clock-source).
 
 | Field                  | Type    | Default       | Description                                                    |
 | ---------------------- | ------- | ------------- | -------------------------------------------------------------- |
-| `clocksource_type`     | string  | `"CPP_STYLE"` | One of `"C_STYLE"`, `"CPP_STYLE"`, `"TSC"`.                    |
-| `drift_cal_sleep_sec`  | integer | `10`          | Seconds between clock drift calibrations.                      |
-| `drift_cal_sleep_nsec` | integer | `0`           | Additional nanoseconds added to the calibration interval.      |
+| `clocksource_type`     | string  | `"C_STYLE"` (template: `"CPP_STYLE"`) | One of `"C_STYLE"`, `"CPP_STYLE"`, `"TSC"`.  |
+| `drift_cal_sleep_sec`  | integer | `10`          | Parsed calibration interval in seconds; no calibration runs.   |
+| `drift_cal_sleep_nsec` | integer | `0`           | Parsed nanoseconds added to that interval.                     |
 
 Backed by `ClockConf` in `src/chrono-common/include/ConfigurationBlocks.h`.
 
@@ -42,8 +42,8 @@ Backed by `ClockConf` in `src/chrono-common/include/ConfigurationBlocks.h`.
 
 | Field             | Type   | Default  | Description                                                |
 | ----------------- | ------ | -------- | ---------------------------------------------------------- |
-| `auth_type`       | string | `"RBAC"` | Authentication mechanism. Currently only `"RBAC"` is used. |
-| `module_location` | string | `""`     | Path to the authentication module shared object.           |
+| `auth_type`       | string | `"RBAC"` | Parsed string; no authentication or RBAC is enforced.      |
+| `module_location` | string | `""`     | Parsed path; no module is loaded.                          |
 
 Backed by `AuthConf` in `src/chrono-common/include/ConfigurationBlocks.h`.
 
@@ -84,45 +84,45 @@ Per-component log sink. Wrapped under a `monitor` key and parsed by `LogConf`.
 
 | Field        | Type    | Description                                                                         |
 | ------------ | ------- | ----------------------------------------------------------------------------------- |
-| `type`       | string  | Log sink type. Currently only `"file"` is supported.                                |
+| `type`       | string  | Log sink type: `"file"` or `"console"`.                                           |
 | `file`       | string  | Log file name.                                                                      |
 | `level`      | string  | Minimum log level: `trace`, `debug`, `info`, `warning`, `error`, `critical`, `off`. |
 | `name`       | string  | Logger name that appears in log lines.                                              |
 | `filesize`   | integer | Maximum file size in bytes before rotation.                                         |
 | `filenum`    | integer | Number of rotated files to keep.                                                    |
-| `flushlevel` | string  | Minimum level that triggers an immediate flush to disk.                             |
+| `flushlevel` | string  | Minimum level that triggers an immediate flush of the log sink.                     |
 
 ### `DataStoreInternals` — story-chunk tuning
 
-Appears in `chrono_keeper`, `chrono_grapher`, and `chrono_player`. Parsed by `DataStoreConf`. See [Performance Tuning → Story Chunk Settings](./performance-tuning.md#story-chunk-settings) for the semantics of each field.
+Appears in `chrono_keeper`, `chrono_grapher`, and `chrono_player`. Parsed by `DataStoreConf`; ChronoPlayer parses it but does not use it. See [Performance Tuning → Story Chunk Settings](./performance-tuning.md#story-chunk-settings) for the semantics of each field.
 
 | Field                       | Type    | Description                                                           |
 | --------------------------- | ------- | --------------------------------------------------------------------- |
-| `max_story_chunk_size`      | integer | Maximum number of events in a single chunk.                           |
-| `story_chunk_duration_secs` | integer | How long a chunk remains open.                                        |
-| `acceptance_window_secs`    | integer | Maximum allowed age of an incoming event relative to wall-clock time. |
-| `inactive_story_delay_secs` | integer | Idle time before an in-memory story is evicted.                       |
+| `max_story_chunk_size`      | integer | Parsed but not enforced; chunks are bounded by time only.             |
+| `story_chunk_duration_secs` | integer | Time range covered by one chunk.                                      |
+| `acceptance_window_secs`    | integer | Time after a chunk's end before the chunk is extracted. A later event is not refused: the pipeline prepends chunks and widens its window. |
+| `inactive_story_delay_secs` | integer | Delay before ChronoGrapher retires a story's pipeline after recording stops. ChronoKeeper waits the acceptance window instead. |
 
 ### `ExtractionModule`
 
-Present under `chrono_keeper` and `chrono_grapher`. Parsed by `ExtractionModuleConfiguration` (`src/chrono-common/include/ExtractionModuleConfiguration.h`). Defines the configurable pipeline of extractors that drains retired StoryChunks. See [Architecture → ChronoKeeper](../architecture/chronokeeper.md) for the concept and [Performance Tuning → Extraction Pipeline](./performance-tuning.md#extraction-pipeline) for tuning guidance.
+Present under `chrono_keeper` and `chrono_grapher`. Parsed by `ExtractionModuleConfiguration` (`src/chrono-common/include/ExtractionModuleConfiguration.h`). Defines the configurable pipeline of extractors that drains StoryChunks extracted from the story pipelines. See [Architecture → ChronoKeeper](../architecture/chronokeeper.md) for the concept and [Performance Tuning → Extraction Pipeline](./performance-tuning.md#extraction-pipeline) for tuning guidance.
 
 | Field                     | Type    | Description                                                                                                                                                                       |
 | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `extraction_stream_count` | integer | Number of parallel extraction-stream threads draining the extraction queue. Default: `2`.                                                                                         |
+| `extraction_stream_count` | integer | Number of parallel extraction-stream threads draining the extraction queue. Default: `1` (template: `2`).                                                                        |
 | `extraction_protocol`     | string  | Thallium protocol used by RDMA-based extractors. Default: `"ofi+sockets"`.                                                                                                        |
-| `extractors`              | object  | Map of extractor instances keyed by an arbitrary label. Each entry must set `"type"` to one of the supported extractor types listed below; additional fields depend on the type.  |
+| `extractors`              | object  | Map of extractor instances keyed by an arbitrary label. Each entry must set `"type"` to one of the supported extractor types listed below; additional fields depend on the type. The loader keys the entries by type, so a second entry of the same type replaces the first.  |
 
 **Supported extractor types**
 
 | `type`                            | Available in        | Required fields                                                                            | Behavior                                                                                                              |
 | --------------------------------- | ------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
 | `csv_extractor`                   | keeper, grapher     | `csv_archive_dir` (string)                                                                 | Writes each StoryChunk as a CSV file under `csv_archive_dir`.                                                         |
-| `single_endpoint_rdma_extractor`  | keeper, grapher     | `receiving_endpoint` (object: `protocol_conf`, `service_ip`, `service_base_port`, `service_provider_id`) | Drains each StoryChunk to one RDMA endpoint (typically a ChronoGrapher's `KeeperGrapherDrainService`).                |
-| `dual_endpoint_rdma_extractor`    | keeper              | Two `receiving_endpoint` entries                                                            | Fans each StoryChunk out to two RDMA endpoints simultaneously (e.g. ChronoGrapher + ChronoPlayer).                    |
+| `single_endpoint_rdma_extractor`  | keeper              | `receiving_endpoint` (object: `protocol_conf`, `service_ip`, `service_base_port`, `service_provider_id`) | Drains each StoryChunk to one RDMA endpoint (typically a ChronoGrapher's `KeeperGrapherDrainService`).                |
+| `dual_endpoint_rdma_extractor`    | keeper              | `grapher_receiving_endpoint` and `player_receiving_endpoint` (objects)                      | Attempts bulk transfer to a Grapher and a second configured endpoint. The 2.8.0 Player starts no Keeper chunk receiver.                    |
 | `hdf5_extractor`                  | grapher             | `hdf5_archive_dir` (string)                                                                 | Serializes each StoryChunk into the HDF5 archive under `hdf5_archive_dir`.                                            |
 
-See the keeper and grapher blocks in [`conf/default_conf.json.in`](https://github.com/grc-iit/ChronoLog/blob/develop/conf/default_conf.json.in) for fully expanded examples.
+See the keeper and grapher blocks in [`conf/default_conf.json.in`](https://github.com/grc-iit/ChronoLog/blob/v2.8.0/conf/default_conf.json.in) for fully expanded examples.
 
 ### `ArchiveReaders` — story files directory
 
@@ -153,7 +153,7 @@ Parsed by `VisorConfiguration` (`src/chrono-visor/include/ChronoVisorConfigurati
 | `VisorClientPortalService`        | object  | `{ "rpc": { ... } }` — endpoint used by clients to connect to ChronoVisor.                    |
 | `VisorKeeperRegistryService`      | object  | `{ "rpc": { ... } }` — endpoint where ChronoKeeper/Grapher/Player register and heartbeat.     |
 | `Monitoring`                      | object  | See [`Monitoring`](#monitoring--logging).                                                     |
-| `delayed_data_admin_exit_in_secs` | integer | Shutdown grace period for the data administration service. Clamped to `(0, 60)`; default `5`. |
+| `delayed_data_admin_exit_in_secs` | integer | Shutdown grace period for the data administration service. A value outside `(0, 60)` becomes `5`; default `3`. |
 
 ## `chrono_keeper`
 
@@ -162,10 +162,10 @@ Parsed by `KeeperConfiguration` (`src/chrono-keeper/include/ChronoKeeperConfigur
 | Field                         | Type    | Description                                                                                |
 | ----------------------------- | ------- | ------------------------------------------------------------------------------------------ |
 | `RecordingGroup`              | integer | Logical group this keeper belongs to. Must match its paired ChronoGrapher.                 |
-| `KeeperRecordingService`      | object  | `{ "rpc": { ... } }` — endpoint that receives events from ChronoVisor for recording.       |
+| `KeeperRecordingService`      | object  | `{ "rpc": { ... } }` — endpoint that receives events from clients for recording.           |
 | `KeeperDataStoreAdminService` | object  | `{ "rpc": { ... } }` — endpoint for admin actions on the keeper's data store.              |
 | `VisorKeeperRegistryService`  | object  | `{ "rpc": { ... } }` — endpoint **on ChronoVisor** where this keeper registers.            |
-| `KeeperGrapherDrainService`   | object  | `{ "rpc": { ... } }` — endpoint **on ChronoGrapher** where drained chunks are delivered.   |
+| `KeeperGrapherDrainService`   | object  | `{ "rpc": { ... } }` — parsed but not used; the extractor's `receiving_endpoint` sets where chunks go. |
 | `Monitoring`                  | object  | See [`Monitoring`](#monitoring--logging).                                                  |
 | `DataStoreInternals`          | object  | See [`DataStoreInternals`](#datastoreinternals--story-chunk-tuning).                       |
 | `ExtractionModule`            | object  | See [`ExtractionModule`](#extractionmodule).                                               |
@@ -208,4 +208,4 @@ Parsed by `PlayerConfiguration` (`src/chrono-player/include/ChronoPlayerConfigur
 
 ## Full Example
 
-The repository ships a fully expanded example at [`conf/default_conf.json.in`](https://github.com/grc-iit/ChronoLog/blob/develop/conf/default_conf.json.in). Default values for every field are defined in the constructors of the configuration classes listed above.
+The repository ships a fully expanded example at [`conf/default_conf.json.in`](https://github.com/grc-iit/ChronoLog/blob/v2.8.0/conf/default_conf.json.in). Default values for every field are defined in the constructors of the configuration classes listed above.

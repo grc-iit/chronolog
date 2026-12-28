@@ -139,7 +139,7 @@ Now that you've got ChronoLog installed and deployed, it's time to explore its c
 Let's fire up the interactive client! Open your terminal, navigate to the `/bin` directory on the location where ChronoLog is installed (`/home/$USER/chronolog-install/chronolog/bin` by default), and run:
 
 ```bash
-./chrono-client_admin -i ../conf/default-chrono-client-conf.json
+./chrono-client-admin -i -c ../conf/default-chrono-client-conf.json
 ```
 
 This will launch the interactive interface, where you can manage **Chronicles**, **Stories**, and **Events** directly.

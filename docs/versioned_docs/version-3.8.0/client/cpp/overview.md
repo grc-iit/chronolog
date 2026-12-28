@@ -5,12 +5,11 @@ title: "Overview"
 
 # C++ Client Overview
 
-The **C++ Client** is ChronoLog's native client library, providing direct integration with the ChronoLog distributed chronicle storage system. It is designed for high-performance applications that require low-latency event logging and replay without serialization overhead.
+The **C++ Client** is ChronoLog's native client library, providing direct integration with the ChronoLog distributed chronicle storage system. It is designed for high-performance applications that require low-latency event logging and replay.
 
 ### Key Features
 
-- No serialization overhead — events are passed as plain `std::string` records.
-- Direct memory access to the ChronoLog event pipeline.
+- Pass event payloads as `std::string` records. The client sends them to ChronoKeeper by RPC.
 - On-demand in-memory reads of the last $N$ events (`StoryHandle::playback`) directly from ChronoKeeper RAM, in milliseconds, with no resume position and no completeness claim.
 - A resumable story tail (`Client::TailStory`, `StoryTail`) that returns every event once, in event order, with the position to resume from. See [Story Tail](./api.md#story-tail).
 - Full API coverage: chronicle and story lifecycle management, event logging, in-memory playback, the story tail, and historical story replay.
@@ -36,10 +35,10 @@ The `Client` class supports two modes depending on which constructor is used:
 
 | Mode | Constructor | Capabilities |
 |------|-------------|-------------|
-| **WRITER_MODE** | `Client(ClientPortalServiceConf const &)` | Event logging only |
-| **WRITER + READER MODE** | `Client(ClientPortalServiceConf const &, ClientQueryServiceConf const &)` | Event logging and story replay |
+| **WRITER_MODE** | `Client(ClientPortalServiceConf const &)` | Chronicle and story management, event logging, and in-memory playback |
+| **WRITER + READER MODE** | `Client(ClientPortalServiceConf const &, ClientQueryServiceConf const &)` | Writer-mode operations, historical replay, and the story tail |
 
-Use the single-argument constructor when you only need to produce events. Pass both a portal and a query service configuration to also enable `ReplayStory`.
+Use the single-argument constructor for writer mode. Pass both a portal and a query service configuration to enable `ReplayStory` and the story tail.
 
 ### Configuration
 

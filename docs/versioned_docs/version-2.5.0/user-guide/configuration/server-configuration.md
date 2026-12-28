@@ -5,7 +5,7 @@ title: "Server Configuration"
 
 # Default Configuration File
 
-ChronoLog executables require a configuration file to initialize and define various parameters and behaviors. The default configuration file template, `default_conf.json.in`, contains all necessary settings. Modify this file to suit your specific deployment and operational preferences.
+ChronoLog executables require a configuration file to initialize and define various parameters and behaviors. The default configuration file template, `default_conf.json.in`, contains all necessary settings. It is installed as `conf/default-chrono-conf.json`. Modify this file to suit your specific deployment and operational preferences.
 
 The configuration file is divided into sections for different components of ChronoLog. Each section contains common settings, such as **RPC configuration** and **logging options**, as well as component-specific configurations. Below, we explain the common fields first, followed by details specific to each component.
 
@@ -14,13 +14,12 @@ The configuration file is divided into sections for different components of Chro
 ### Common Fields in All Components
 
 1. **RPC Configuration (`rpc`)**:
-    - **`rpc_implementation`**: Specifies the RPC backend to use. For example, `Thallium_sockets`.
     - **`protocol_conf`**: Defines the protocol configuration, e.g., `ofi+sockets`.
     - **`service_ip`**: IP address of the service.
     - **`service_base_port`**: Base port number for communication.
     - **`service_provider_id`**: A unique identifier for the RPC service.
 
-2. **Monitoring Configuration (`log`)**:
+2. **Monitoring Configuration (`Monitoring.monitor`)**:
     - **`type`**: Type of logging, such as `file`.
     - **`file`**: Name of the log file.
     - **`level`**: Logging verbosity level, e.g., `debug`, `info`, or `warning`.
@@ -33,13 +32,13 @@ The configuration file is divided into sections for different components of Chro
 ### Component-Specific Sections
 
 #### **Clock Configuration (`clock`)**
-- **`clocksource_type`**: The type of clock source to use. For example, `CPP_STYLE` for C++-style clocks.
-- **`drift_cal_sleep_sec`**: Time in seconds for clock drift calibration.
-- **`drift_cal_sleep_nsec`**: Additional nanoseconds for drift calibration.
+- **`clocksource_type`**: Parsed clock name. Clients timestamp events with `std::chrono::high_resolution_clock`.
+- **`drift_cal_sleep_sec`**: Parsed calibration interval in seconds. Calibration does not run.
+- **`drift_cal_sleep_nsec`**: Parsed nanoseconds added to the calibration interval.
 
 #### **Authentication (`authentication`)**
-- **`auth_type`**: Defines the authentication mechanism. Example: `RBAC` for Role-Based Access Control.
-- **`module_location`**: File path to the authentication module.
+- **`auth_type`**: Parsed authentication name. No RBAC is enforced.
+- **`module_location`**: Parsed module path. No module is loaded.
 
 #### **ChronoVisor Configuration (`chrono_visor`)**
 - **`VisorClientPortalService`**: Specifies the RPC configuration used for the Visor-Client Portal Service. This service is responsible for facilitating communication between the ChronoVisor and its clients.
@@ -52,7 +51,7 @@ The configuration file is divided into sections for different components of Chro
 - **`KeeperDataStoreAdminService`**: Specifies the RPC configuration used for the Keeper Data Store Administration Service, which manages administrative tasks related to the ChronoKeeper's data store.
 - **`VisorKeeperRegistryService`**: Specifies the RPC configuration used for the Visor-Keeper Registry Service, enabling communication between the ChronoKeeper and the ChronoVisor.
 - **`KeeperGrapherDrainService`**: Specifies the RPC configuration used for the Keeper-Grapher Drain Service, which handles data transfers between the ChronoKeeper and the ChronoGrapher.
-- **`story_files_dir`**: Directory path for storing story-related files. This is where the ChronoKeeper stores serialized story data.
+- **`story_files_dir`**: Directory path for storing story-related files. The ChronoKeeper reads this key but does not write story files there; it logs chunks and drains them to the ChronoGrapher.
 
 #### **ChronoGrapher Configuration (`chrono_grapher`)**
 - **`RecordingGroup`**: Identifier for the recording group used by the ChronoGrapher. It defines a logical grouping of data for storage and retrieval.
@@ -71,6 +70,7 @@ The configuration file is divided into sections for different components of Chro
 - **`VisorRegistryService`**: Specifies the RPC configuration used for the Visor Registry Service, which enables communication between the ChronoPlayer and the ChronoVisor.
 
 #### **ChronoClient Configuration (`chrono_client`)**
+This section is not part of the server file. It is in the separate client file, installed as `conf/default-chrono-client-conf.json`.
 - **`VisorClientPortalService`**: Specifies the RPC configuration used for the Visor-Client Portal Service. This service manages communication between the ChronoClient and the ChronoVisor.
 
 ---

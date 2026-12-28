@@ -22,7 +22,7 @@ The **Python Client** is a [pybind11](https://pybind11.readthedocs.io/) binding 
    ```bash
    export PYTHONPATH=/path/to/chronolog/lib:$PYTHONPATH
    ```
-3. Run Python from ChronoLog's Spack environment, `/path/to/ChronoLog/.spack-env/view/bin/python3`. The module is built for that Python (3.14 on the 3.5.0 stack), and no other Python can import it. Its library paths are set at install, so it needs no `LD_LIBRARY_PATH`, and its file name needs no symbolic link.
+3. Run Python from ChronoLog's Spack environment, `/path/to/ChronoLog/.spack-env/view/bin/python3`. The module is built for that Python (3.14 on the 3.5.0 stack), and a different Python version cannot import it. Its library paths are set at install, so it needs no `LD_LIBRARY_PATH`, and its file name needs no symbolic link.
 
 ### Client Modes
 
@@ -30,10 +30,10 @@ The `Client` class supports two modes depending on which constructor is used:
 
 | Mode | Constructor | Capabilities |
 |------|-------------|-------------|
-| **WRITER_MODE** | `Client(ClientPortalServiceConf)` | Event logging only |
-| **WRITER + READER MODE** | `Client(ClientPortalServiceConf, ClientQueryServiceConf)` | Event logging and story replay |
+| **WRITER_MODE** | `Client(ClientPortalServiceConf)` | Chronicle and story management, event logging, and in-memory playback |
+| **WRITER + READER MODE** | `Client(ClientPortalServiceConf, ClientQueryServiceConf)` | Writer-mode operations, and historical replay |
 
-Use the single-argument constructor when you only need to produce events. Pass both a portal and a query service configuration to also enable `ReplayStory`.
+Use the single-argument constructor for writer mode. Pass both a portal and a query service configuration to enable `ReplayStory`.
 
 ### Connection Lifecycle
 

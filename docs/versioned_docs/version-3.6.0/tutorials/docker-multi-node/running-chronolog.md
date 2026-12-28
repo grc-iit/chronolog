@@ -51,7 +51,7 @@ docker pull ghcr.io/grc-iit/chronolog:v3.6.0
 Retrieve the dynamic deployment script and make it executable:
 
 ```bash
-wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/heads/develop/docker/dynamic_deploy.sh
+wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/tags/v3.6.0/docker/dynamic_deploy.sh
 ```
 
 ```bash
@@ -63,7 +63,7 @@ chmod +x dynamic_deploy.sh
 **Default deployment (1 of each component):**
 
 ```bash
-./dynamic_deploy.sh
+./dynamic_deploy.sh -i ghcr.io/grc-iit/chronolog:v3.6.0
 ```
 
 **Customized deployment:**
@@ -73,12 +73,12 @@ Use flags for a custom setup:
 - `-n` total number of components (ChronoVisor + sum of the rest)
 - `-k` number of ChronoKeepers
 - `-g` number of ChronoGraphers
-- `-p` number of ChronoPlayers
+- `-p` number of ChronoPlayers (match the number of ChronoGraphers)
 
 Example:
 
 ```bash
-./dynamic_deploy.sh -n 7 -k 2 -g 2 -p 2
+./dynamic_deploy.sh -i ghcr.io/grc-iit/chronolog:v3.6.0 -n 7 -k 2 -g 2 -p 2
 ```
 
 This example will deploy a Docker instance for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
@@ -93,13 +93,14 @@ docker ps
 
 ## Stopping ChronoLog
 
-Stop all containers:
+Stop the ChronoLog services, then stop the containers:
 
 ```bash
+docker exec chronolog-c1 bash -c 'cd "$CHRONOLOG_HOME" && tools/deploy/deploy_cluster.sh --stop --work-dir "$CHRONOLOG_HOME"'
 docker compose -f dynamic-compose.yaml down
 ```
 
-Remove volumes (required when upgrading to a new ChronoLog image version):
+The shared volume holds the archive. Before removing it for an image upgrade, save the archive as described under [Docker Compose Deployment](../../user-guide/deployment/docker-compose.md#stopping).
 
 ```bash
 docker compose -f dynamic-compose.yaml down -v

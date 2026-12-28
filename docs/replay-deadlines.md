@@ -39,6 +39,10 @@ The client checks the session ID of a reply before it looks up the query
 number, so a restart at the same response endpoint rejects the old session's
 reply. Keep the library loaded while retained work exists.
 
+Upgrade players and keepers together. The internal `story_range_fetch` request
+includes an `include_open` field. Replays set it to read open chunks when
+`live_tail_read` is enabled. Tail requests leave it off.
+
 Map cleanup never spends an extra wait budget after expiry. If its try-lock
 fails, at most two consumed records stay charged until the next replay prunes
 them before new admission. `ClientQueryService::pruneConsumedQueries()` also

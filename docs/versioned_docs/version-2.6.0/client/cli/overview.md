@@ -5,18 +5,18 @@ title: "Overview"
 
 # CLI Tool Overview
 
-`client_admin` is the command-line tool for interacting with a running ChronoLog deployment. It lets you create and destroy Chronicles, acquire and release Stories, write Events, and run scripted workloads — all without writing application code.
+`chrono-client-admin` is the command-line tool for interacting with a running ChronoLog deployment. It lets you create and destroy Chronicles, acquire and release Stories, write Events, and run scripted workloads — all without writing application code.
 
 ## Invocation Modes
 
-`client_admin` supports two modes of operation:
+`chrono-client-admin` supports two modes of operation:
 
 ### Interactive Mode (`-i`)
 
 Launches a REPL-style session where you enter commands one at a time and see results immediately.
 
 ```bash
-client_admin -i
+bin/chrono-client-admin -c conf/default-chrono-client-conf.json -i
 ```
 
 Use interactive mode for:
@@ -24,12 +24,12 @@ Use interactive mode for:
 - Debugging Chronicle/Story state
 - Running ad-hoc operations during development
 
-### Scripted Mode (`-f`)
+### Benchmark Mode
 
-Reads commands from a script file and executes them non-interactively.
+Runs a benchmark with generated events or an event payload file.
 
 ```bash
-client_admin -f scripted_workload.sh
+bin/chrono-client-admin -c conf/default-chrono-client-conf.json -n 1000
 ```
 
 Use scripted mode for:

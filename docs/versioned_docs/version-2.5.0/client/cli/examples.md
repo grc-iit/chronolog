@@ -7,10 +7,10 @@ title: "Examples"
 
 ## 1. Interactive Session
 
-Launch `client_admin` in interactive mode and manage a Chronicle/Story lifecycle step by step.
+Launch `chrono-client-admin` in interactive mode and manage a Chronicle/Story lifecycle step by step.
 
 ```bash
-client_admin -i
+bin/chrono-client-admin -c conf/default-chrono-client-conf.json -i
 ```
 
 Once the prompt appears, enter commands one at a time:
@@ -30,42 +30,20 @@ Each command prints a status message confirming the result. Use interactive mode
 
 ## 2. Scripted Workload
 
-Create a script file (`scripted_workload.sh`) with the same commands:
+Run a benchmark from the installation root:
 
 ```bash
-#!/usr/bin/env bash
-# scripted_workload.sh — basic lifecycle workload
-
-client_admin -c my_chronicle
-client_admin -a -s my_chronicle my_story
-client_admin -w "Event 1"
-client_admin -w "Event 2"
-client_admin -w "Event 3"
-client_admin -q -s my_chronicle my_story
-client_admin -d -s my_chronicle my_story
-client_admin -d -c my_chronicle
+bin/chrono-client-admin -c conf/default-chrono-client-conf.json -n 1000
 ```
 
-Run it with the `-f` flag:
-
-```bash
-client_admin -f scripted_workload.sh
-```
-
-Scripted mode is suitable for CI pipelines, synthetic workload generation, and automated integration testing.
+Use `-f` to supply timestamped payloads.
 
 ## 3. Performance Testing
 
-Add the `--perf` flag to any scripted run to collect timing metrics:
+Add `--perf` to report operation timings and throughput:
 
 ```bash
-client_admin --perf -f scripted_workload.sh
+bin/chrono-client-admin -c conf/default-chrono-client-conf.json -n 1000 --perf
 ```
 
-Performance metrics are printed to stdout after execution, showing operation latencies and throughput. Use this to baseline your deployment before and after configuration changes.
-
-To test collaborative (shared) Story access across multiple clients, add `--shared_story`:
-
-```bash
-client_admin --shared_story -f scripted_workload.sh
-```
+Use `--shared_story` with an MPI run to write to the same Story from multiple ranks.

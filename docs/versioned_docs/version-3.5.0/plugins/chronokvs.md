@@ -20,17 +20,19 @@ It can be used for both local and distributed deployments.
 
 ChronoKVS can be initialized using either the default configuration or a user-provided configuration file, depending on the deployment scenario.
 
-```cpp
-chronokvs::ChronoKVS();
-```
-
-Default constructor. Intended for local deployments using the default configuration. No configuration file is required unless custom settings are needed.
+The constructors are private. Create an instance with one of the `Create` factories. Each returns a `std::unique_ptr<ChronoKVS>` that is connected, or `nullptr` if loading the configuration or connecting to ChronoLog failed; no exception crosses the library boundary, and the reason is logged at the given log level.
 
 ```cpp
-chronokvs::ChronoKVS(const std::string& config_path);
+static std::unique_ptr<chronokvs::ChronoKVS> chronokvs::ChronoKVS::Create(LogLevel level = getDefaultLogLevel()) noexcept;
 ```
 
-Constructor that loads configuration from a file. Required for distributed deployments and optional for local deployments when customizing connection or deployment parameters.
+Uses the built-in default client configuration (a localhost deployment). Intended for local deployments using the default configuration. No configuration file is required unless custom settings are needed.
+
+```cpp
+static std::unique_ptr<chronokvs::ChronoKVS> chronokvs::ChronoKVS::Create(const std::string& config_path, LogLevel level = getDefaultLogLevel()) noexcept;
+```
+
+Loads the client configuration from a file. Required for distributed deployments and optional for local deployments when customizing connection or deployment parameters. An empty `config_path` falls back to the built-in defaults.
 
 ### API
 
@@ -69,3 +71,9 @@ std::optional<EventData> get_latest(const std::string& key);
 ```
 
 Retrieves the latest (most recent) event for the given key. Returns `std::nullopt` if no events exist for that key.
+
+```cpp
+void flush();
+```
+
+ChronoKVS caches story handles to avoid acquiring and releasing a story on every write. `flush()` releases all cached story handles.

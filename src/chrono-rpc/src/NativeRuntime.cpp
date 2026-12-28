@@ -4,6 +4,7 @@
 #include <thread>
 #include <cstdio>
 #include <chrono>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -238,6 +239,13 @@ void NativeProcessGeneration::retireMid()
     --mids_;
     finalizedMids_.fetch_add(1, std::memory_order_release);
 }
+void NativeProcessGeneration::releaseUnstartedMid()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!mids_)
+        throw std::logic_error("Native MID release has no retained generation");
+    --mids_;
+}
 void NativeProcessGeneration::cleanup()
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -301,9 +309,17 @@ void NativeMidRuntime::construct(void* pointer) noexcept
         margo_init_info options = MARGO_INIT_INFO_INITIALIZER;
         options.json_config = R"({"use_progress_thread":true,"progress_spindown_msec":0})";
         options.rpc_pool = self.rpcPool_;
+        errno = 0;
         self.mid_ = margo_init_ext(self.spec_.address.c_str(), self.spec_.mode, &options);
         if(self.mid_ == MARGO_INSTANCE_NULL)
+        {
+            // Margo logs and releases its own state before this return, so
+            // errno is not the bind failure. Keep it only as an incidental
+            // sample; initReturnedNull_ is the confirmed result.
+            self.initErrno_ = errno;
+            self.initReturnedNull_ = true;
             return;
+        }
         self.process_->initializedMids_.fetch_add(1, std::memory_order_release);
         self.engine_ = std::make_shared<thallium::engine>(self.mid_);
         self.constructed_ = true;
@@ -356,6 +372,25 @@ int NativeMidRuntime::initialize(NativeMidSpec spec)
         uncertain_ = false;
         status_ = CL_SUCCESS;
     }
+    else if(initReturnedNull_ && mid_ == MARGO_INSTANCE_NULL)
+    {
+        // margo_init_ext returned MARGO_INSTANCE_NULL cleanly without creating
+        // an instance, so no MID was initialized or needs finalization. Retire
+        // the ABT streams, pool and generation reservation now so cleanup()
+        // settles cleanly.
+        for(auto& stream: rpcStreams_)
+        {
+            checked(ABT_xstream_join(stream), "ABT_xstream_join RPC");
+            checked(ABT_xstream_free(&stream), "ABT_xstream_free RPC");
+            process_->streamsRetired_.fetch_add(1, std::memory_order_release);
+        }
+        rpcStreams_.clear();
+        checked(ABT_pool_free(&rpcPool_), "ABT_pool_free RPC");
+        process_->poolsRetired_.fetch_add(1, std::memory_order_release);
+        process_->releaseUnstartedMid();
+        retained_ = false;
+        uncertain_ = false;
+    }
     return status_;
 }
 void NativeMidRuntime::finalize()
@@ -383,39 +418,44 @@ void NativeMidRuntime::finalize()
     process_->finalizeReturns_.fetch_add(1, std::memory_order_release);
     uncertain_ = false;
 }
+void NativeMidRuntime::retireLiveMid()
+{
+    if(complete_.load(std::memory_order_acquire) || !retained_)
+        return;
+    if(uncertain_)
+        throw std::runtime_error("Native initialization or retirement is not proven settled");
+    finalize();
+    // The wrapper this runtime handed out goes now; every other holder
+    // must already have released its objects (awaitApplicationReferences),
+    // or Margo's cleanup would run later in whichever destructor came last.
+    engine_.reset();
+    unsigned references = 0;
+    if(margo_instance_ref_count(mid_, &references) != HG_SUCCESS || references != 1)
+        throw std::runtime_error("Native MID still has " + std::to_string(references) +
+                                 " references after finalization; only this runtime's may remain");
+    uncertain_ = true;
+    margo_instance_release(mid_); // The last reference: Margo cleans up here.
+    mid_ = MARGO_INSTANCE_NULL;
+    for(auto& stream: rpcStreams_)
+    {
+        checked(ABT_xstream_join(stream), "ABT_xstream_join RPC");
+        checked(ABT_xstream_free(&stream), "ABT_xstream_free RPC");
+        process_->streamsRetired_.fetch_add(1, std::memory_order_release);
+    }
+    rpcStreams_.clear();
+    checked(ABT_pool_free(&rpcPool_), "ABT_pool_free RPC");
+    process_->poolsRetired_.fetch_add(1, std::memory_order_release);
+    process_->retireMid();
+    retained_ = false;
+    uncertain_ = false;
+}
 void NativeMidRuntime::cleanup()
 {
     if(complete_.load(std::memory_order_acquire))
         return;
     if(uncertain_)
         throw std::runtime_error("Native initialization or retirement is not proven settled");
-    if(retained_)
-    {
-        finalize();
-        // The wrapper this runtime handed out goes now; every other holder
-        // must already have released its objects (awaitApplicationReferences),
-        // or Margo's cleanup would run later in whichever destructor came last.
-        engine_.reset();
-        unsigned references = 0;
-        if(margo_instance_ref_count(mid_, &references) != HG_SUCCESS || references != 1)
-            throw std::runtime_error("Native MID still has " + std::to_string(references) +
-                                     " references after finalization; only this runtime's may remain");
-        uncertain_ = true;
-        margo_instance_release(mid_); // The last reference: Margo cleans up here.
-        mid_ = MARGO_INSTANCE_NULL;
-        for(auto& stream: rpcStreams_)
-        {
-            checked(ABT_xstream_join(stream), "ABT_xstream_join RPC");
-            checked(ABT_xstream_free(&stream), "ABT_xstream_free RPC");
-            process_->streamsRetired_.fetch_add(1, std::memory_order_release);
-        }
-        rpcStreams_.clear();
-        checked(ABT_pool_free(&rpcPool_), "ABT_pool_free RPC");
-        process_->poolsRetired_.fetch_add(1, std::memory_order_release);
-        process_->retireMid();
-        retained_ = false;
-        uncertain_ = false;
-    }
+    retireLiveMid();
     process_->cleanup();
     complete_.store(true, std::memory_order_release);
 }

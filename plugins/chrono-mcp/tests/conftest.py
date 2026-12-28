@@ -1,26 +1,17 @@
-"""Shared fixtures for the ChronoLog MCP tests."""
+"""Default pytest run skips tests marked slow. Pass --run-slow to include them."""
+from __future__ import annotations
 
 import pytest
 
-try:
-    from chronomcp.utils import config
-except Exception:  # the Python client or fastmcp missing, or failing to load
-    config = None
+
+def pytest_addoption(parser):
+    parser.addoption("--run-slow", action="store_true", help="run tests marked slow")
 
 
-@pytest.fixture(autouse=True)
-def no_session_left_open():
-    """End any session a test left open, so the next test starts without one."""
-    yield
-    if config is None:
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--run-slow"):
         return
-    if config._story_handle is not None:
-        try:
-            client = config.get_client()
-            client.ReleaseStory(config._active_chronicle, config._active_story)
-            client.Disconnect()
-        except Exception:
-            pass
-    config._story_handle = None
-    config._active_chronicle = None
-    config._active_story = None
+    skip = pytest.mark.skip(reason="slow; pass --run-slow")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip)

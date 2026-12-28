@@ -7,7 +7,7 @@ title: "Running Tests"
 
 ChronoLog's tests come in three groups:
 
-- **CTest entries** in the build tree: unit tests that need nothing running, and integration, end-to-end, communication and overhead tests that need a running deployment.
+- **CTest entries** in the build tree: unit, functional, integration, end-to-end, communication and overhead tests. Some integration and end-to-end tests need a running deployment.
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
@@ -38,11 +38,11 @@ ctest --test-dir ~/chronolog-build/Debug -R 'Unit_ChronoPlayer_'  # one componen
 ctest --test-dir ~/chronolog-build/Debug -R 'ArchiveManifest'     # any name matching a regex
 ```
 
-GTest suites are registered case by case, so `-R Unit_ChronoCommon_StoryChunk` runs all 47 StoryChunk cases.
+GTest suites are registered case by case, so `-R Unit_ChronoCommon_StoryChunk` runs the 47 StoryChunk cases and 5 serialization cases.
 
 ### Tests that need a running deployment
 
-The `Integration_`, `EndToEnd_`, `Communication_` and `Overhead_` entries connect to a running ChronoLog. Start one first, then run them:
+The client, keeper–grapher and plugin integration tests and the end-to-end tests need a running ChronoLog deployment. Start one first, then run them:
 
 ```bash
 ~/chronolog-install/chronolog/tools/deploy/deploy_local.sh -d -w ~/chronolog-install/chronolog -k 2 -r 1
@@ -74,10 +74,10 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
-| `Unit_ChronoCommon_StoryChunk_` | 52 | `chrono_common_story_chunk_test.cpp` | Inserting, merging, erasing and extracting events in a StoryChunk, including window boundaries and duplicates |
+| `Unit_ChronoCommon_StoryChunk_`, `..._StoryChunkSerialization` | 52 | `chrono_common_story_chunk_test.cpp` | Inserting, merging, erasing and extracting events in a StoryChunk, including window boundaries and duplicates |
 | `Unit_ChronoCommon_StoryPipeline_` | 39 | `chrono_common_story_pipeline_test.cpp` | The story pipeline's timeline: chunk allocation, ingestion, decay, prepend/append, finalize, receipts and incarnation numbers |
-| `Unit_ChronoCommon_ArchiveManifest` | 34 | `chrono_common_archive_manifest_test.cpp` | Manifest records, the writer's appends and the reader's tail, including a log replaced on the same inode |
-| `Unit_ChronoCommon_ChunkWriter`, `Unit_ChronoCommon_ArchiveLayout`, `Unit_ChronoCommon_FileSync` | 23 | `chrono_common_story_chunk_writer_test.cpp` | Writing a window through a temporary name into its story directory; name encoding and file names |
+| `Unit_ChronoCommon_ArchiveManifestLine`, `..._ArchiveManifestTest`, `..._ArchiveManifestSync` | 34 | `chrono_common_archive_manifest_test.cpp` | Manifest records, the writer's appends and the reader's tail, including a log replaced on the same inode |
+| `Unit_ChronoCommon_ChunkWriter`, `Unit_ChronoCommon_ArchiveLayout`, `Unit_ChronoCommon_FileSync`, `..._ChunkWriterSync` | 23 | `chrono_common_story_chunk_writer_test.cpp` | Writing a window through a temporary name into its story directory; name encoding and file names |
 | `Unit_ChronoCommon_ConfTemplate` | 7 | `chrono_common_conf_template_test.cpp` | The shipped configuration template keeps the timing rules between components |
 | `Unit_ChronoCommon_DataStoreConf` | 6 | `chrono_common_data_store_conf_test.cpp` | Validation of the DataStoreInternals settings |
 | `Unit_ChronoCommon_IngestWindowConfig` | 4 | `chrono_common_ingest_window_config_test.cpp` | Parsing the keeper's ingest window mode and bounds: defaults, and a bad mode or a bound that is not positive refused |
@@ -97,7 +97,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
-| `Unit_ChronoKeeper_KeeperChunkRetentionStore` | 67 | `chrono_keeper_retention_store_test.cpp` | The keeper's retention store: the tail index, retained chunks, and freeing a chunk only once the grapher has written it |
+| `Unit_ChronoKeeper_KeeperChunkRetentionStore` | 76 | `chrono_keeper_retention_store_test.cpp` | The keeper's retention store: the tail index, retained chunks, and freeing a chunk only once the grapher has written it |
 | `Unit_ChronoKeeper_KeeperWalTest` | 49 | `chrono_keeper_wal_test.cpp` | The WAL committer: group commit, a failed write or sync and the erase of the group, rotation, a retry joining an attempt, release and segment deletion in any order, stop, and a destroy after the WAL failed or in a segment deleted before an older one |
 | `Unit_ChronoKeeper_WalRecoveryTest` | 37 | `chrono_keeper_wal_recovery_test.cpp` | Reading a WAL at startup: log order, torn tails, bad records in the last group and in earlier ones, the copy of a zeroed tail, unknown versions, dropped stories and `dropped-unlogged` |
 | `Unit_ChronoKeeper_WalFileSinkTest` | 22 | `chrono_keeper_wal_file_sink_test.cpp` | The WAL's file layer and its fault-injecting test sink: `flock`, zeroed files, `writev`, renames, directory sync, held and failed syncs |
@@ -132,6 +132,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoGrapher_GrapherConfiguration` | 8 | `grapher_configuration_test.cpp` | A grapher refuses a chain without the HDF5 extractor |
 | `Unit_ChronoGrapher_WatermarkReportTransport` | 9 | `watermark_report_transport_test.cpp` | Watermark reports from the grapher to the keepers over real engines on loopback |
 | `Unit_ChronoGrapher_GrapherDestroy`, `..._ExtractionQueue`, `..._GrapherExtractionChain` | 5 | `grapher_destroy_test.cpp` | A destroy waits for windows still being written |
+| `Unit_ChronoGrapher_GrapherDestroyReport` | 5 | `grapher_destroy_report_test.cpp` | A destroy is reported to the visor only after the manifest's DELETE record is synced and the files are gone; a failed deletion is not reported, a repeated destroy is reported again, and the list is kept when the stats message fails |
 | `Unit_ChronoGrapher_GrapherDataCollectionReport` | 2 | `grapher_data_collection_report_test.cpp` | Watermark reports sent from the data-collection loop |
 | `Unit_ChronoGrapher_GrapherPipelineRetirement` | 2 | `grapher_pipeline_retirement_test.cpp` | A stopped story's pipeline writes its last windows before it is retired |
 | `Unit_ChronoGrapher_Native/WatermarkRpcDeadline`, `..._StoryWatermarkPublication` | 48 | `watermark_rpc_deadline_test.cpp` | Watermark reports under deadlines, over both transports: a report kept pending across attempts, capacity refusals, an expired preparation never sent, the final report at a stop, and native owners kept until the send settles |
@@ -144,9 +145,9 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoPlayer_ArchiveManifestIndex` | 22 | `chrono_player_archive_manifest_index_test.cpp` | The player finds archive files only through the manifest, and drops the files of destroyed stories |
 | `Unit_ChronoPlayer_HotRangeSplit`, `Unit_ChronoPlayer_ReplayPlan` | 20 | `chrono_player_hot_range_split_test.cpp` | Where a replay splits between the archive and the keepers, where a replay that starts at 0 starts, and a whole-range archive read when an answered keeper reports no watermark |
 | `Unit_ChronoPlayer_ArchiveNumberedFiles` | 5 | `chrono_player_archive_numbered_files_test.cpp` | A window written more than once is read from every file |
-| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered`, `..._PlaybackCoverage` | 38 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim. `PlaybackCoverage` checks `complete_through` and `holding_back` on a live reply, including two providers at one address, a keeper with no watermark, an empty roster and keepers the fan-out never reached |
+| `Unit_ChronoPlayer_Transports/KeeperHotFetch`, `..._Transports/KeeperHotFetchC6`, `..._HotFetchPhaseDeadline`, `..._HotFetchUnanswered`, `..._Transports/PlaybackCoverage`, `..._Transports/PlaybackTail` | 60 | `chrono_player_keeper_hot_fetch_client_test.cpp` | Fetches from the keepers in waves of two within one deadline, over both transports; a silent keeper costs one deadline and drops out of the split, an unanswered fetch reports a `final_below` of 0 with `frontier_state` `none`, and a truncated reply keeps the keeper's claim. `PlaybackCoverage` checks `complete_through` and `holding_back` on a live reply, including two providers at one address, a keeper with no watermark, an empty roster and keepers the fan-out never reached |
 | `Unit_ChronoPlayer_ReplayEventMerge` | 4 | `chrono_player_replay_event_merge_test.cpp` | Merging archive and keeper events without duplicates |
-| `Unit_ChronoPlayer_ArchiveRequestReply`, `..._QueryResponseAgentLifetime` | 7 | `chrono_player_archive_request_reply_test.cpp` | An archive read the reading agent cannot use still answers its query, short, and caps `complete_through` at the replay's start without raising a value already below it; a read that succeeds leaves `complete_through` and `holding_back` as the hot fetch set them; deleting the response agent of one client leaves another client's agent on the same provider id working |
+| `Unit_ChronoPlayer_ArchiveRequestReply`, `..._ArchiveRequestReplyTail`, `..._QueryResponseAgentLifetime` | 13 | `chrono_player_archive_request_reply_test.cpp` | An archive read the reading agent cannot use still answers its query, short, and caps `complete_through` at the replay's start without raising a value already below it; a read that succeeds leaves `complete_through` and `holding_back` as the hot fetch set them; tail reads stop at `max_events` and keep their resume position after archive failure; deleting the response agent of one client leaves another client's agent on the same provider id working |
 | `Unit_ChronoPlayer_ArchiveClientId` | 2 | `chrono_player_archive_client_id_test.cpp` | The full 64-bit client id survives the archive |
 | `Unit_ChronoPlayer_ArchiveVisibility` | 2 | `chrono_player_archive_visibility_test.cpp` | Archive reads at the split point |
 | `Unit_ChronoPlayer_PlayerReaderConf` | 2 | `chrono_player_reader_conf_test.cpp` | The `ArchiveReaders` block; removed settings are ignored |
@@ -155,20 +156,22 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoPlayer_PlayerQueries` | 3 | `player_query_quiescence_test.cpp` | Closing the player's query entries refuses new queries without sending anything and waits for those already admitted |
 | `Unit_ChronoPlayer_PlayerRpcPolicy` | 3 | `rpc_policy_configuration_test.cpp` | The player's `RpcPolicy` block: defaults, overrides and refused values |
 | `Unit_ChronoPlayer_ReplayCoverage` | 25 | `chrono_player_replay_coverage_test.cpp` | Each keeper's bound, the story bound, `complete_through` clamped to the end, and the keepers holding it back: no answer, `mode_off`, the restart gate, an empty roster, a truncated reply, a claim of 0, and a whole-range archive read when an answered keeper reports no watermark |
-| `Unit_ChronoPlayer_PlayerStoryKeepers` | 4 | `player_story_keepers_test.cpp` | A second roster adds a new keeper and keeps one the new roster omits, in first-seen order; repeating a roster changes nothing; concurrent updates lose no keeper; another story's roster is left alone |
+| `Unit_ChronoPlayer_PlayerStoryKeepers` | 7 | `player_story_keepers_test.cpp` | A second roster adds a new keeper and keeps one the new roster omits, in first-seen order; repeating a roster changes nothing; concurrent updates lose no keeper; another story's roster is left alone. Recreating a story or replacing the catalog guards against delayed starts of the old story |
+| `Unit_ChronoPlayer_ArchiveBoundedRead` | 18 | `chrono_player_archive_bounded_read_test.cpp` | The tail's bounded archive read: it stops after the first start time that reaches `max_events` but reads files sharing that start time together, never stops before the ranges at or below its start, waits on a manifested file that is missing until it returns or the manifest deletes it, and returns an error with its start as the stop point for an unreadable file, directory or manifest; repeated bounded reads cover the same events as one full read |
+| `Unit_ChronoPlayer_TailCut`, `..._TailArchiveRead`, `..._TailCutProperty` | 21 | `chrono_player_tail_cut_test.cpp` | Where a tail cuts its reply and what `next` is: a cut inside a run of equal-time events resumes at the next event of that time, an archive stop point or story bound below the keepers' bound becomes the delivery bound, an archive failure holds the tail where it was, `ingest_window_mode` `off` gives `CL_ERR_FRONTIER_UNAVAILABLE`, a hot and an archived copy of one event are delivered once, and `max_events` is clamped to 1 through 262,144. `TailArchiveRead` checks the range the archive read covers; `TailCutProperty` checks that repeated calls from `next` deliver every event once, in order |
 
 ### ChronoVisor (`tests/unit/chrono-visor/`)
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
 | `Unit_ChronoVisor_StoryGroupSelection`, `..._ActiveGroups`, `..._ActiveRecordingGroup` | 12 | `story_group_selection_test.cpp` | A story's recording group comes from its story id, stays the same when it is acquired again, and moves only when the groups change |
-| `Unit_ChronoVisor_KeeperRestartStories` | 6 | `keeper_restart_stories_test.cpp` | The stories the visor starts on a registering keeper: only its recording group's active stories, and a stop for one released or moved during the start |
+| `Unit_ChronoVisor_KeeperRestartStories` | 8 | `keeper_restart_stories_test.cpp` | The stories the visor starts on a registering keeper: only its recording group's active stories, and a stop for one released or moved during the start |
 | `Unit_ChronoVisor_ChronicleStoryId` | 3 | `chronicle_story_id_test.cpp` | Name pairs that concatenate alike get different story ids |
-| `Unit_ChronoVisor_Native/AdminDeadline`, `..._Native/RegistryShutdownOwnership`, `..._VisorLifecycleAdmission`, `..._VisorOwnedRuntime` | 71 | `admin_deadline_test.cpp` | ChronoVisor's calls to the keepers, graphers and players under deadlines, over both transports: silent and slow keepers, the roster wait, unconfirmed starts and stops settled by the next acquire or release, held stories started in waves, an admin client deleted or replaced while others keep working (#743), a departed keeper's client freed, and shutdown ownership |
-| `Unit_ChronoVisor_VisorRpcPolicy` | 3 | `rpc_policy_configuration_test.cpp` | ChronoVisor's `RpcPolicy` block: defaults, overrides and refused values |
-| `Unit_ChronoVisor_VisorConfig` | 3 | `visor_config_catalog_test.cpp` | `catalog_db_path`: parsed, the default `visor/catalog.sqlite` when missing, and an empty value refused |
-| `Unit_ChronoVisor_CatalogStore`, `..._SqliteCatalogStore` | 17 | `visor_catalog_store_test.cpp` | The catalog store, run over the SQLite and in-memory stores: changes survive a reopen, a chronicle's delete takes its stories, a duplicate insert changes nothing, the destroy flag; for SQLite also the WAL journal with `synchronous=FULL`, a second open refused, a newer schema refused and an unwritable directory refused |
-| `Unit_ChronoVisor_Native/VisorCatalog` | 26 | `visor_catalog_directory_test.cpp` | The directory written through to the store, over both transports: commit before the memory change, a failed commit changes nothing, the first acquire inserts the story, the directory rebuilt from the store before the ports open, and the destroy flag set before the send, restored after a restart and cleared with the row |
+| `Unit_ChronoVisor_Native/AdminDeadline`, `..._Native/RegistryShutdownOwnership`, `..._VisorLifecycleAdmission`, `..._VisorOwnedRuntime`, `..._VisorRpcSlots` | 101 | `admin_deadline_test.cpp` | ChronoVisor's calls to the keepers, graphers and players under deadlines, over both transports: silent and slow keepers, the roster wait, unconfirmed starts and stops settled by the next acquire or release, held stories started in waves, an admin client deleted or replaced while others keep working (#743), a departed keeper's client freed, and shutdown ownership |
+| `Unit_ChronoVisor_VisorRpcPolicy`, `..._VisorRpcSlots` | 5 | `rpc_policy_configuration_test.cpp` | ChronoVisor's `RpcPolicy` block: defaults, overrides and refused values; `rpc_slots` defaults to 32 and accepts 1 through 255 |
+| `Unit_ChronoVisor_VisorConfig` | 7 | `visor_config_catalog_test.cpp` | `catalog_db_path`: parsed, the default `visor/catalog.sqlite` when missing, and an empty value refused; the acquisition lease seconds: parsed, defaulted when missing, and a value below 3 or above the uint32 range refused |
+| `Unit_ChronoVisor_CatalogStore`, `..._CatalogStoreV2`, `..._InMemoryCatalogStore`, `..._SqliteCatalogStore` | 79 | `visor_catalog_store_test.cpp` | The catalog store, run over the SQLite and in-memory stores: changes survive a reopen, a chronicle's delete takes its stories, a duplicate insert changes nothing, the destroy flag; for SQLite also the WAL journal with `synchronous=FULL`, a second open refused, a newer schema refused and an unwritable directory refused. `CatalogStoreV2` covers schema version 2 on both stores: acquisitions, recordings, clients with their leases, recording groups, pending destroys and pending stops, and how the last row of a destroy deletes or keeps the catalog row |
+| `Unit_ChronoVisor_Native/VisorCatalog`, `..._VisorCatalogDirectory` | 31 | `visor_catalog_directory_test.cpp` | The directory written through to the store, over both transports: commit before the memory change, a failed commit changes nothing, the first acquire inserts the story, the directory rebuilt from the store before the ports open, and the destroy flag set before the send, restored after a restart and cleared with the row |
 | `Unit_ChronoVisor_Native/VisorAcquisitions`, `..._Native/VisorClients` | 24 | `visor_acquisition_persist_test.cpp` | Stores client connections, acquisitions and keeper rosters, then restores them after restart |
 | `Unit_ChronoVisor_Reregistration` | 10 | `reregistration_test.cpp` | Registers again after `CL_ERR_NOT_REGISTERED`, with backoff on failure |
 | `Unit_ChronoVisor_Native/VisorLeases` | 38 | `visor_lease_test.cpp` | Renews and expires leases, restores lease timers after restart and retries failed expiry commits |
@@ -185,26 +188,31 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronologClient_Transports/TailDeadline`, `..._TailPhaseBudget` | 13 | `tail_deadline_test.cpp` | Playback within one `tail_ms`: waves of two keepers, a failed keeper gives a partial result and its slot back, both keepers timing out |
 | `Unit_ChronologClient_ChronologTimer`, `..._ChronologClockOwnership`, `..._StorytellerEventIndex` | 12 | `chronolog_timer_test.cpp` | Strictly increasing timestamps, also across a clock step back and a reconnect; clock failures refused before a send; exhaustion; the event index |
 | `Unit_ChronologRpc_ClientRpcPolicy`, `..._RpcPolicy`, `..._RpcPolicyContext` | 10 | `rpc_policy_test.cpp` | Loading and validating the client's `RpcPolicy`, and the policy frozen at the first `Connect` |
-| `Unit_ChronologClient_MetadataOperationState`, `..._RpcPolicyContext` | 4 | `metadata_operation_state_test.cpp` | An unconfirmed metadata change blocks conflicting ones until a later answer resolves it |
+| `Unit_ChronologClient_MetadataOperationState`, `..._RpcPolicyContext` | 9 | `metadata_operation_state_test.cpp` | An unconfirmed metadata change blocks conflicting ones until a later answer resolves it; a retried acquire or release is admitted, and a disconnect settles the unknown ones |
 | `Unit_ChronologClient_ReplayCallbacks` | 2 | `replay_deadline_test.cpp` | A replay callback is never called after the budget runs out, and closing waits for one already running |
 | `Unit_ChronologClient_AppendCompatibility` | 1 | `append_deadline_test.cpp` | A `StoryHandle` subclass written for the old API still gets an acknowledgement and an unconfirmed fallback from `append_event` |
 | `Unit_ChronologClient_PlaybackQueryRpcClientLifetime` | 1 | `playback_query_rpc_client_lifetime_test.cpp` | Deleting a reader's playback route to one player leaves its route to another player on the same provider id working |
 | `Unit_ChronologClient_QueryServiceAddressTest` | 10 | `query_service_address_test.cpp` | The address a reader listens on when the visor is on another host |
 | `Unit_ChronologClient_ClientIdentityTest` | 5 | `chronolog_client_identity_test.cpp` | The `ClientId` layout |
 | `Unit_ChronologClient_ClientLoginName` | 4 | `client_login_name_test.cpp` | The logged user name when the process has no login name |
+| `Unit_ChronologClient_ClientLease` | 11 | `client_lease_renewal_test.cpp` | The client's lease renewal thread against a fake visor: it renews every third of the lease, shortens the interval when an acquire answers a shorter lease, keeps writing after a failed renewal, connects again after the visor forgot the client, stops on disconnect, and takes neither a write slot nor the policy lock |
 | `Unit_ChronologClient_LogEventOptions` | 4 | `client_log_event_options_test.cpp` | The defaults of `LogEventOptions`, and the default `log_event(record, options, event_time)` of a `StoryHandle` subclass |
-| `Unit_ChronologClient_ClientErrcode` | 4 | `client_errcode_durability_test.cpp`, `client_errcode_visor_test.cpp` | The durability, visor and ingest window error codes and their names; reserved codes keep their meaning |
+| `Unit_ChronologClient_ClientErrcode` | 5 | `client_errcode_durability_test.cpp`, `client_errcode_visor_test.cpp` | The durability, visor, ingest window and tail frontier error codes and their names; reserved codes keep their meaning |
 | `Unit_PyClient_DurableBinding` | 1 | `py_client_durable_binding_test.py` | The Python binding of `Durability`, `LogEventOptions` and `log_event(record, options)`; a Python script, registered only when the Python module is built |
 | `Unit_PyClient_IngestWindow` | 1 | `py_client_ingest_window_test.py` | The Python binding passes the ingest window codes through from a fake keeper; a Python script, registered only when the Python module is built |
 | `Unit_ChronologClient_EventOrderPoint`, `..._HoldingBack` | 12 | `event_order_test.cpp` | A point in event order: a time with no identity orders before every event at that time, identities order by time then client id then index, and the operators do not hide `ServiceId`'s. `HoldingBack` defaults to no reason, its reason values and names are fixed, and it serializes the keeper then the reason |
+| `Unit_ChronologClient_TailPosition` | 7 | `chronolog_client_tail_position_test.cpp` | `TailPosition` order: a time with no identity orders before every event at that time, equal times order by client id then index, `After(event)` follows that event, and serialization round-trips |
+| `Unit_ChronologClient_Transports/TailStoryClient`, `..._StoryTail` | 36 | `chronolog_client_tail_story_test.cpp` | `Client::TailStory` against a fake player over both transports: `TailInfo` from the reply, a deadline, a stall, an old session's page refused, `CL_ERR_FRONTIER_UNAVAILABLE`, no reply, a capacity refusal and the `max_events` limits. `StoryTail` returns at once with events, waits one poll on a stall or a capacity refusal, and honours `max_wait` |
 | `Unit_ChronologClient_PlaybackQueryResponseSerialization`, `..._Transports/ReplayInfoClient` | 9 | `replay_info_test.cpp` | A replay reply round-trips `complete_through` and every holding-back reason in wire order. Over both transports, the client fills `ReplayInfo` from a complete reply and from a partial one, the older overloads return the same status and events, and a call with no reply clears `complete_through` and `holding_back` |
 | `Unit_PyClient_ReplayStoryInfo` | 1 | `py_client_replay_story_info_test.py` | `Client.ReplayStoryInfo` through the Python binding against a fake player: a complete reply and a partial one, and `ReplayStory` returns the same status and events; a Python script, registered only when the Python module is built |
+| `Unit_PyClient_TailStory` | 1 | `py_client_tail_test.py` | The Python `TailStory`, `TailPosition` and `StoryTail` bindings against a fake player; a Python script, registered only when the Python module is built |
+| `Unit_PyClient_TailGapfreeReader` | 1 | `py_tail_gapfree_reader_test.py` | `client/python/examples/tail_gapfree_reader.py` against a stand-in module: it waits one poll after a stall or a capacity refusal, prints a record that is not UTF-8 escaped, and writes its position file through a unique temporary file; a Python script, registered only when the Python module is built |
 
 ### RPC runtime (`tests/unit/chrono-rpc/`)
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
-| `Unit_ChronologRpc_RpcRuntime`, `..._RpcRuntimeOwner` | 47 | `rpc_runtime_test.cpp` | Admitting calls into a fixed set of slots, one deadline per call, keeping unanswered work and its slot, giving slots back (also to back-to-back calls), close and drain |
+| `Unit_ChronologRpc_RpcRuntime`, `..._RpcRuntimeOwner` | 48 | `rpc_runtime_test.cpp` | Admitting calls into a fixed set of slots, one deadline per call, keeping unanswered work and its slot, giving slots back (also to back-to-back calls), close and drain |
 | `Unit_ChronologRpc_RpcDeadline` | 5 | `rpc_deadline_test.cpp` | Deadline arithmetic: the entry time kept, attempts capped, invalid budgets refused, no overflow |
 | `Unit_ChronologLifecycle_LifecycleJoin` | 2 | `lifecycle_record_test.cpp` | A lifecycle step's join survives a caller's expiry |
 
@@ -212,7 +220,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
-| `Unit_ChronoSQL_ChronoSQLParser`, `..._RowCodec`, `..._Metadata` | 28 | `tests/unit/chronosql/chronosql_*_test.cpp` | ChronoSQL's parser, row encoding and table metadata |
+| `Unit_ChronoSQL_ChronoSQLParser`, `..._ChronoSQLRowCodec`, `..._ChronoSQLMetadata` | 28 | `tests/unit/chronosql/chronosql_*_test.cpp` | ChronoSQL's parser, row encoding and table metadata |
 | `Unit_ChronoKVS_ChronoKVSLogger_` | 25 | `tests/unit/chronokvs/chronokvs_logger_test.cpp` | ChronoKVS logging levels and macros (Debug build; Release registers fewer) |
 | `Unit_ChronoPubSub_ChronoPubSubLogger_` | 25 | `tests/unit/chronopubsub/chronopubsub_logger_test.cpp` | The same for ChronoPubSub |
 | `Unit_ChronoKVS_ChronoKVSConfig`, `Unit_ChronoPubSub_ChronoPubSubConfig`, `Unit_ChronoSQL_ChronoSQLConfig` | 6 | `tests/unit/chrono{kvs,pubsub,sql}/*_config_test.cpp` | Loading each plugin's configuration file |
@@ -248,9 +256,11 @@ The other five functional tests are disabled (see above).
 
 ---
 
-## Tests That Need a Running Deployment
+## Integration, End-to-End, Package, Communication and Overhead Tests {#tests-that-need-a-running-deployment}
 
 ### Integration
+
+These tests need a running deployment.
 
 | CTest Name | Source File | What it covers |
 |---|---|---|
@@ -275,13 +285,13 @@ These need no deployment; each runs its own engines in the test process, over bo
 
 | CTest prefix | Cases | Source File | What it covers |
 |---|---:|---|---|
-| `Integration_ClientMetadataDeadline_` | 52 | `tests/integration/client/client_metadata_deadline_test.cpp` | Connect, disconnect and the metadata calls within `control_ms`: unconfirmed outcomes kept without a retry, capacity, concurrent callers with their own budgets |
+| `Integration_ClientMetadataDeadline_` | 54 | `tests/integration/client/client_metadata_deadline_test.cpp` | Connect, disconnect and the metadata calls within `control_ms`: unconfirmed outcomes kept without a retry, capacity, concurrent callers with their own budgets |
 | `Integration_ClientReplayDeadline_` | 40 | `tests/integration/client/client_replay_deadline_test.cpp` | `ReplayStory` within `replay_ms`: admission, the player's answer, bad acknowledgements, callbacks |
 | `Integration_ClientAppendDeadline_` | 38 | `tests/integration/client/client_append_deadline_test.cpp` | Accepted appends within `append_ms`: the event identity on the wire, refusals, late and lost replies, expiry at each stage, clock failures |
-| `Integration_ClientAcquireDeadline_` | 15 | `tests/integration/client/client_acquire_deadline_test.cpp` | `AcquireStory` against ChronoVisor's portal: the confirmed roster, saturation, lost replies |
+| `Integration_ClientAcquireDeadline_` | 17 | `tests/integration/client/client_acquire_deadline_test.cpp` | `AcquireStory` against ChronoVisor's portal: the confirmed roster, saturation, lost replies |
 | `Integration_ChronologRpcColdLifecycle_` | 10 | `tests/unit/chrono-rpc/rpc_native_cold_lifecycle_probe.cpp` | Starting and retiring native engines: blocked constructors and cleanup, two engines retired in either order |
 | `Integration_ChronologNativeRuntime_` | 4 | `tests/unit/chrono-rpc/native_runtime_test.cpp` | The native runtime keeps its constructor and cleanup after a caller expires, and several engines share one generation |
-| `Integration_ChronologRegistryLifecycle_` | 2 | `tests/unit/chrono-keeper/registry_lifecycle_test.cpp` | A registration that expires does not replace the live native call |
+| `Integration_ChronologRegistryLifecycle_` | 7 | `tests/unit/chrono-keeper/registry_lifecycle_test.cpp` | A registration that expires does not replace the live native call, the separate sending engine is used and retired, unanswered stats and registrations settle after their attempt, and the registry reply limit is parsed in libfabric's integer syntax |
 
 ### End-to-end
 
@@ -294,7 +304,7 @@ These need no deployment; each runs its own engines in the test process, over bo
 | `EndToEnd_DestructiveAPIs_DisconnectAutoRelease` | `tests/end-to-end/destructive-apis/destructive_apis_disconnect_autorelease_test.cpp` | Disconnect releases the stories a client holds |
 | `EndToEnd_DataIntegrity_StoryId`, `..._EventCount`, `..._EventOrder` | `tests/end-to-end/data-integrity/data_integrity_*_test.cpp` | Archived events match a reference input: story id, count and order |
 
-`DestructiveAPIs_Setup`/`_Cleanup` and `DataIntegrity_Setup`/`_Cleanup` are CTest fixtures for these tests; they check the deployment but do not start one. `DataIntegrity_Setup` writes its input with `chrono-client-admin`, which the build no longer produces, so the data-integrity tests do not run. With the template's timings, the destructive-API tests can time out waiting for a story's first archive file, since the grapher's acceptance window alone is 60 s.
+`DestructiveAPIs_Setup`/`_Cleanup` and `DataIntegrity_Setup`/`_Cleanup` are CTest fixtures for these tests; they check the deployment but do not start one. `DataIntegrity_Setup` needs `bin/chrono-client-admin`, which the build no longer produces. Without it, the fixture fails and exits with status 1, so CTest does not run the dependent tests. With the template's timings, the destructive-API tests can time out waiting for a story's first archive file, since the grapher's acceptance window alone is 60 s.
 
 ### Package discovery
 
@@ -307,6 +317,8 @@ These need no deployment; each runs its own engines in the test process, over bo
 
 ### Communication and overhead
 
+These tests need no ChronoLog deployment. The standalone Thallium client needs the test server.
+
 | CTest Name | Source File | What it covers |
 |---|---|---|
 | `Communication_Thallium_ServerRepeaterRpc` | `tests/communication/thallium_server_test.cpp` | A Thallium RPC server |
@@ -317,7 +329,7 @@ These need no deployment; each runs its own engines in the test process, over bo
 | `Communication_RpcBulkLifetime_*` (22) | `tests/communication/rpc_bulk_lifetime_test.cpp` | A keeper's chunk send: capacity, large chunks, an expired preparation, identity and route of a resend; both transports |
 | `Communication_RpcBulkReceiver_*` (8) | `tests/communication/rpc_bulk_receiver_test.cpp` | The grapher's receiver: busy when its two receive slots are taken, decode and reply errors |
 | `Communication_RpcChunkReceive_*` (8) | `tests/communication/rpc_chunk_receive_test.cpp` | Pulling a chunk in pieces, its checksum, duplicates and pull errors |
-| `Communication_RpcPlayerResponse_*` (6) | `tests/communication/rpc_player_response_test.cpp` | The player's hot fetch and answer, also with three keepers, and a round trip of `complete_through` and `holding_back` on the wire; both transports |
+| `Communication_RpcPlayerResponse_*` (8) | `tests/communication/rpc_player_response_test.cpp` | The player's hot fetch and answer, also with three keepers, a round trip of `complete_through` and `holding_back` on the wire, and a tail reply; both transports |
 | `Communication_RpcDeadlineCapability_*` (2) | `tests/communication/rpc_deadline_capability_probe.cpp` | Timed forwards and bulk transfers against a delayed peer, with the caller and the drain bounded, on each transport |
 | `Overhead_Clock_HighResolutionClock` | `tests/overhead/clock/clock_high_resolution_test.cpp` | Clock resolution and monotonicity |
 | `Overhead_Clock_TimestampCollection` | `tests/overhead/clock/clock_timestamp_collection_test.cpp` | Cost of collecting timestamps |

@@ -9,7 +9,7 @@ ChronoLog uses **GitHub Actions** with two workflows that must pass before a pul
 
 ## Clang Format Check
 
-**File:** `.github/workflows/clang-format-check.yml`
+**File:** `.github/workflows/check-format.yml`
 
 | | |
 |---|---|
@@ -27,11 +27,11 @@ See [Code Style](./code-style.md) for how to format code locally and set up the 
 
 ## ChronoLog CI
 
-**File:** `.github/workflows/ci.yml`
+**File:** `.github/workflows/integration-pipeline.yml`
 
 | | |
 |---|---|
-| **Triggers** | Pull requests to `develop`/`main`; pushes to `develop`/`main` (when Spack or Docker files change); manual dispatch |
+| **Triggers** | Pull requests to `develop`/`main`; manual dispatch |
 | **Runner** | `ubuntu-24.04` |
 
 This workflow has three sequential jobs:

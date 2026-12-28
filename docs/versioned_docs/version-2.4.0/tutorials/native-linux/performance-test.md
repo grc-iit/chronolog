@@ -29,37 +29,37 @@ If this command does not return any output, it means ChronoLog is not running. I
 
 ## Step 2: Prepare the Scripted Client Admin Test
 
-We will use **Scripted Client Admin** to run a performance test. To do this, create a script file (e.g., `scripted.sh`) containing a set of messages to be sent during the test.
+We will use **Scripted Client Admin** to run a performance test. To do this, create a payload file (e.g., `payload.txt`) with one syslog-style event per line.
 
 Example:
 
 ```
-event 1
-event 2
-event 3
-event 4
-event 5
-event 6
-event 7
-event 8
-event 9
-event 10
+Nov  5 14:36:49 node app: event 1
+Nov  5 14:36:50 node app: event 2
+Nov  5 14:36:51 node app: event 3
+Nov  5 14:36:52 node app: event 4
+Nov  5 14:36:53 node app: event 5
+Nov  5 14:36:54 node app: event 6
+Nov  5 14:36:55 node app: event 7
+Nov  5 14:36:56 node app: event 8
+Nov  5 14:36:57 node app: event 9
+Nov  5 14:36:58 node app: event 10
 ```
 
 ---
 
 ## Step 3: Run the Performance Test
 
-Execute the following command to start the performance test:
+From the directory containing `payload.txt`, run:
 
 ```bash
-./client_admin -f scripted.sh -c /home/$USER/chronolog/Debug/conf/default_conf.json --perf
+~/chronolog-install/chronolog/bin/client_admin -f payload.txt -c ~/chronolog-install/chronolog/conf/client_conf.json --perf
 ```
 
 ### Breakdown of the Command
 
-- `-f scripted.sh`: Specifies the script file containing test commands.
-- `-c /home/$USER/chronolog/Debug/conf/default_conf.json`: Points to the system's configuration file.
+- `-f payload.txt`: Specifies the file containing timestamped event payloads.
+- `-c ~/chronolog-install/chronolog/conf/client_conf.json`: Points to the system's configuration file.
 - `--perf`: Enables performance testing mode.
 
 ---
@@ -73,28 +73,19 @@ Once you run the test, the log will display several sections, including system s
 After executing the command, you will see the system's operational status:
 
 ```bash
-Config file specified: /home/$USER/chronolog/Debug/conf/default_conf.json
+Config file specified: ~/chronolog-install/chronolog/conf/client_conf.json
 Interactive mode: off
 Chronicle count: 1
 Story count: 1
-Event input file specified: scripted.sh
+Event input file specified: payload.txt
 Barrier: false
 Shared story: false
-[ConfigurationManager] Loading configuration from file: /home/$USER/chronolog/Debug/conf/default_conf.json
+[ClientAdmin] Configuration file loaded successfully from '~/chronolog-install/chronolog/conf/client_conf.json'.
 ```
 
 ### 2. Configuration Details
 
-The system will then output its configuration settings:
-
-```bash
-******** Start of configuration output ********
-CLOCK_CONF: CLOCKSOURCE_TYPE: CPP_STYLE, DRIFT_CAL_SLEEP_SEC: 10, DRIFT_CAL_SLEEP_NSEC: 0
-AUTH_CONF: AUTH_TYPE: RBAC, MODULE_PATH: /path/to/auth_module
-...
-CLIENT_CONF: [VISOR_CLIENT_PORTAL_SERVICE_CONF: [RPC_CONF: [PROTO_CONF: ofi+sockets, IP: 127.0.0.1, BASE_PORT: 5555, SERVICE_PROVIDER_ID: 55, PORTS: ]], CLIENT_LOG_CONF:[TYPE: file, FILE: chrono_client.log, LEVEL: DEBUG, NAME: ChronoClient, LOGFILESIZE: 1048576, LOGFILENUM: 3, FLUSH LEVEL: WARN]]
-******** End of configuration output ********
-```
+The client prints its configured portal, query, and logging settings. The default portal uses `ofi+sockets`, address `127.0.0.1`, port `5555`, and provider ID `55`.
 
 ### 3. Performance Results
 

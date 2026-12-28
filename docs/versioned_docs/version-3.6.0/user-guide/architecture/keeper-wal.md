@@ -195,8 +195,7 @@ those holding an unconfirmed event, and the active one. The confirmed ones are w
 archive a second time, and replay returns each event once. A story whose chunk stays unconfirmed
 keeps only the segments that hold its events, not the newer ones.
 
-A restarted keeper registers with the visor again, retrying every 5 seconds while the visor still
-holds its old entry. The visor then starts a pipeline on it for every story its recording group's
+A restarted keeper registers with the visor again, retrying within the startup budget. It waits 1 ms after a failed registration attempt before trying again. The visor then starts a pipeline on it for every story its recording group's
 clients still hold, so accepted writes after the restart are kept too.
 
 ---

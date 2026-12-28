@@ -23,7 +23,7 @@ See [Building for Development](./building-for-development.md) for build workflow
 
 ### Running Tests
 
-ChronoLog's test suite spans unit, integration, communication, overhead, and system tests, with ~133 CTest entries in a debug build. This page catalogs every test, explains how to run subsets with CTest, and documents which tests require a live deployment (manual tests) or are temporarily disabled.
+ChronoLog's test suite spans unit, integration, communication, overhead, and system tests. This page catalogs every test, explains how to run subsets with CTest, and documents which tests require a live deployment (manual tests) or are temporarily disabled.
 
 See [Running Tests](./running-tests.md) for the full test catalog and execution instructions.
 

@@ -43,7 +43,7 @@ docker compose version
 ### Step 1: Pull ChronoLog Docker Image
 
 ```bash
-docker pull ghcr.io/grc-iit/chronolog:v3.0.0
+docker pull ghcr.io/grc-iit/chronolog:v3.2.0
 ```
 
 ### Step 2: Download the Deployment Script
@@ -51,7 +51,7 @@ docker pull ghcr.io/grc-iit/chronolog:v3.0.0
 Retrieve the dynamic deployment script and make it executable:
 
 ```bash
-wget https://raw.githubusercontent.com/grc-iit/ChronoLog/refs/heads/develop/docker/dynamic_deploy.sh
+wget https://raw.githubusercontent.com/grc-iit/ChronoLog/v3.2.0/docker/dynamic_deploy.sh
 ```
 
 ```bash
@@ -60,10 +60,12 @@ chmod +x dynamic_deploy.sh
 
 ### Step 3: Run the Deployment Script
 
+The released helper looks for `tools/deploy_cluster.sh`, but the image installs it under `tools/deploy/`. Before running the downloaded helper, change both the executable check and the final invocation to use `tools/deploy/deploy_cluster.sh`. Add `--work-dir $CHRONOLOG_PREFIX` to that invocation so it uses the install root.
+
 **Default deployment (1 of each component):**
 
 ```bash
-./dynamic_deploy.sh
+./dynamic_deploy.sh -i ghcr.io/grc-iit/chronolog:v3.2.0
 ```
 
 **Customized deployment:**
@@ -73,12 +75,12 @@ Use flags for a custom setup:
 - `-n` total number of components (ChronoVisor + sum of the rest)
 - `-k` number of ChronoKeepers
 - `-g` number of ChronoGraphers
-- `-p` number of ChronoPlayers
+- `-p` number of ChronoPlayers (one per grapher group)
 
 Example:
 
 ```bash
-./dynamic_deploy.sh -n 7 -k 2 -g 2 -p 2
+./dynamic_deploy.sh -n 7 -k 2 -g 2 -p 2 -i ghcr.io/grc-iit/chronolog:v3.2.0
 ```
 
 This example will deploy a Docker instance for the ChronoVisor, 2 instances for ChronoKeepers, 2 for ChronoGraphers and 2 for ChronoPlayers.
@@ -93,13 +95,14 @@ docker ps
 
 ## Stopping ChronoLog
 
-Stop all containers:
+Stop ChronoLog before tearing down the containers:
 
 ```bash
+docker exec chronolog-c1 bash -c '"$CHRONOLOG_HOME/tools/deploy/deploy_cluster.sh" --stop --work-dir "$CHRONOLOG_HOME"'
 docker compose -f dynamic-compose.yaml down
 ```
 
-Remove volumes (required when upgrading to a new ChronoLog image version):
+To discard the shared volume, including archived files and generated configs, run:
 
 ```bash
 docker compose -f dynamic-compose.yaml down -v

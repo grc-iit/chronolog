@@ -66,7 +66,7 @@ The diagram below shows a point-in-time snapshot of two stories (S1 and S2) as t
   {/* === CHRONOGRAPHER (center-left) === */}
   <rect x="152" y="54" width="160" height="326" rx="6" fill="none" stroke="#4a90a4" strokeWidth="0.75" strokeDasharray="6,3" strokeOpacity="0.4"/>
   <text x="164" y="68" fill="#4a90a4" fontSize="8" fontWeight="600" fillOpacity="0.7">CHRONOGRAPHER</text>
-  <text x="164" y="80" fill="#9ca3b0" fontSize="6">Merged complete chunks</text>
+  <text x="164" y="80" fill="#9ca3b0" fontSize="6">Merged chunks</text>
 
   {/* Story 1 section */}
   <rect x="162" y="92" width="140" height="100" rx="4" fill="#252b3b" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.4"/>
@@ -187,7 +187,7 @@ Reading right-to-left, each tier plays a distinct role:
 
 - **Clients** generate individual LogEvents and stream them to ChronoKeepers via RPC.
 - **ChronoKeepers** (compute nodes) group incoming events into time-windowed **partial StoryChunks**. Each Keeper only sees the events sent to it, so its chunks contain a subset of the full story.
-- **ChronoGrapher** (storage node) receives partial chunks from all Keepers and **merges** them into complete, globally-ordered StoryChunks.
+- **ChronoGrapher** (storage node) receives partial chunks from Keepers and **merges** received events into StoryChunks ordered within each Story.
 - **Persistent Tier** stores the final, archived StoryChunks in HDF5 format on the POSIX filesystem.
 
 At any instant, the newest data lives on the right (still being generated), while progressively older, more complete data has migrated left through the pipeline toward persistent storage.
@@ -204,7 +204,7 @@ A **Story** is a time-series dataset composed of individual log events that clie
 
 A **StoryChunk** is a container for events belonging to the same story that fall into the time range **[start_time, end_time)** — including the start time and excluding the end time. Events within a StoryChunk are ordered by their **EventSequence = (timestamp, ClientId, index)**.
 
-StoryChunks are the fundamental unit of data movement through the pipeline. They travel from ChronoKeepers to ChronoGrapher as partial batches, get merged into complete batches, and are eventually archived to persistent storage.
+StoryChunks are the fundamental unit of data movement through the pipeline. They travel from ChronoKeepers to ChronoGrapher as partial batches, get merged into larger time windows, and are eventually archived to persistent storage.
 
 ### StoryPipeline
 
@@ -306,7 +306,7 @@ A key design goal of ChronoLog is to distribute the ingestion workload across ma
   <rect x="60" y="252" width="600" height="90" rx="6" fill="#252b3b" stroke="#c3e04d" strokeWidth="1" strokeOpacity="0.5"/>
   <circle cx="76" cy="268" r="3" fill="#c3e04d" fillOpacity="0.8"/>
   <text x="84" y="272" fill="#c3e04d" fontSize="8" fontWeight="600">ChronoGrapher</text>
-  <text x="240" y="272" fill="#9ca3b0" fontSize="7">merges partial chunks into complete, globally-ordered StoryChunks</text>
+  <text x="240" y="272" fill="#9ca3b0" fontSize="7">merges the received chunks in Story event order</text>
 
   {/* Merge visualization: partial chunks → complete chunks */}
   {/* Left side: partial inputs */}
@@ -352,11 +352,11 @@ A key design goal of ChronoLog is to distribute the ingestion workload across ma
 
 Because each client can send events to any ChronoKeeper, each Keeper involved in the same story recording can only have a **subset** of the story's events for a given time range. These are called **partial StoryChunks**.
 
-When the ChronoGrapher receives partial StoryChunks for the same story and overlapping time ranges from different Keepers, it **merges** them into complete StoryChunks that contain events from all clients, sorted by EventSequence. StoryChunks in the ChronoGrapher's pipeline typically use longer time ranges (coarser granularity) than those in the ChronoKeepers, since the Grapher operates at a slower, batch-oriented cadence.
+When the ChronoGrapher receives partial StoryChunks for the same story and overlapping time ranges from different Keepers, it **merges** them into StoryChunks that contain the received events, sorted by EventSequence. StoryChunks in the ChronoGrapher's pipeline typically use longer time ranges (coarser granularity) than those in the ChronoKeepers, since the Grapher operates at a slower, batch-oriented cadence.
 
 ## Acceptance Windows
 
-Each tier in the pipeline holds onto its StoryChunks for a configurable **acceptance window** before forwarding them downstream. This window provides tolerance for network delays and late-arriving events — an event that arrives slightly after its chunk's time range has ended can still be inserted into the correct chunk, as long as the acceptance window has not yet expired.
+Keepers and Graphers use a configurable **acceptance window** after each chunk’s end to decide when it can be extracted. This window provides tolerance for network delays and late-arriving events — an event that arrives slightly after its chunk's time range has ended can still be inserted into the correct chunk, if the chunk is still in memory. A late event can cause the pipeline to prepend a chunk and extend its window.
 
 <svg viewBox="0 0 720 260" width="100%" xmlns="http://www.w3.org/2000/svg" fontFamily="system-ui, sans-serif">
   <rect x="0" y="0" width="720" height="260" rx="10" fill="#1e2330"/>
@@ -371,19 +371,19 @@ Each tier in the pipeline holds onto its StoryChunks for a configurable **accept
 
   {/* Tick marks */}
   <line x1="160" y1="35" x2="160" y2="41" stroke="#9ca3b0" strokeWidth="0.5" strokeOpacity="0.5"/>
-  <text x="160" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">t=0s</text>
+  <text x="160" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">Start</text>
 
   <line x1="280" y1="35" x2="280" y2="41" stroke="#9ca3b0" strokeWidth="0.5" strokeOpacity="0.5"/>
-  <text x="280" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">t=30s</text>
+  <text x="280" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">Keeper chunk ends</text>
 
   <line x1="400" y1="35" x2="400" y2="41" stroke="#9ca3b0" strokeWidth="0.5" strokeOpacity="0.5"/>
-  <text x="400" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">t=60s</text>
+  <text x="400" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">Eligible for transfer</text>
 
   <line x1="520" y1="35" x2="520" y2="41" stroke="#9ca3b0" strokeWidth="0.5" strokeOpacity="0.5"/>
-  <text x="520" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">t=120s</text>
+  <text x="520" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">Grapher chunk ends</text>
 
   <line x1="640" y1="35" x2="640" y2="41" stroke="#9ca3b0" strokeWidth="0.5" strokeOpacity="0.5"/>
-  <text x="640" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">t=240s</text>
+  <text x="640" y="50" textAnchor="middle" fill="#9ca3b0" fontSize="5">Eligible for archive</text>
 
   {/* Vertical phase transition lines */}
   <line x1="280" y1="55" x2="280" y2="110" stroke="#3a4050" strokeWidth="0.5" strokeDasharray="3,2"/>
@@ -428,7 +428,7 @@ Each tier in the pipeline holds onto its StoryChunks for a configurable **accept
   <text x="130" y="184" textAnchor="end" fill="#c3e04d" fontSize="7" fontWeight="600">Grapher</text>
   <text x="130" y="193" textAnchor="end" fill="#c3e04d" fontSize="7" fontWeight="600">Window</text>
   <rect x="450" y="172" width="190" height="28" rx="4" fill="none" stroke="#4a90a4" strokeWidth="0.75" strokeDasharray="6,3" strokeOpacity="0.4"/>
-  <text x="545" y="190" textAnchor="middle" fill="#9ca3b0" fontSize="5" fontStyle="italic">merge partial chunks from all Keepers</text>
+  <text x="545" y="190" textAnchor="middle" fill="#9ca3b0" fontSize="5" fontStyle="italic">merge received partial chunks</text>
   {/* Arrow from extract to grapher */}
   <line x1="425" y1="162" x2="450" y2="180" stroke="#c3e04d" strokeWidth="0.75" strokeOpacity="0.5"/>
   <polygon points="450,182 444,178 448,174" fill="#c3e04d" fillOpacity="0.5"/>
@@ -443,16 +443,16 @@ Each tier in the pipeline holds onto its StoryChunks for a configurable **accept
   <polygon points="665,210 659,206 661,200" fill="#c3e04d" fillOpacity="0.5"/>
 
   {/* Bracket annotation: total time from event to archive */}
-  <text x="430" y="252" textAnchor="middle" fill="#9ca3b0" fontSize="6" fontStyle="italic">{"Total time from event ingestion to persistent archive: ~240s (configurable per tier)"}</text>
+  <text x="430" y="252" textAnchor="middle" fill="#9ca3b0" fontSize="6" fontStyle="italic">Illustrated phases; archive latency depends on chunk boundaries and processing</text>
 </svg>
 
-The lifecycle of a single StoryChunk follows these phases:
+An event passes through these chunk phases before reaching the archive:
 
-1. **Chunk Duration** — During the chunk's time window (default: 30 seconds), the ChronoKeeper groups arriving events into the chunk by StoryId and timestamp.
-2. **Keeper Acceptance Window** — After the chunk's time range ends, the Keeper continues accepting late events for a configurable window (default: 60 seconds from chunk start) to tolerate network delays.
-3. **Extract and Transfer** — Once the acceptance window expires, the Keeper serializes the partial StoryChunk and sends it to the ChronoGrapher via RDMA bulk transfer.
-4. **Grapher Acceptance Window** — The ChronoGrapher holds the chunk in its own pipeline (default: 180 seconds), during which it merges partial chunks from different Keepers into complete StoryChunks.
-5. **Archive** — When the Grapher's acceptance window expires, the complete StoryChunk is extracted and written to HDF5 persistent storage.
+1. **Chunk Duration** — During the chunk's time window (template: 10 seconds), the ChronoKeeper groups arriving events into the chunk by StoryId and timestamp.
+2. **Keeper Acceptance Window** — After the chunk's time range ends, the Keeper continues accepting late events for a configurable window (template: 15 seconds after chunk end) to tolerate network delays.
+3. **Extract and Transfer** — Once the acceptance window expires, the Keeper serializes the partial StoryChunk and sends it to the ChronoGrapher via Mercury bulk transfer.
+4. **Grapher Acceptance Window** — The ChronoGrapher merges received events into its own 60-second chunks. The template acceptance window is 180 seconds after the Grapher chunk ends.
+5. **Archive** — After the Grapher chunk's acceptance window expires, the chunk is queued to be written to HDF5.
 
 All timing parameters are configurable per deployment to balance between latency (shorter windows) and completeness (longer windows that tolerate more delay).
 
@@ -463,5 +463,5 @@ The distributed Story Pipeline model provides several key advantages for high-th
 - **Parallelized ingestion** — Using a group of ChronoKeepers running on different HPC nodes to record individual events for the same story distributes the immediate ingestion workload and parallelizes early sequencing of events into partial StoryChunks across compute nodes.
 - **Batch data movement** — Moving events in presorted batches (StoryChunks) between compute and storage nodes, rather than forwarding individual events, provides significantly higher overall throughput across the network.
 - **Progressive ordering** — Events are first locally sorted within each Keeper, then globally merged at the Grapher. This two-phase approach avoids the bottleneck of a centralized sequencer.
-- **Network delay tolerance** — Configurable acceptance windows at each tier ensure that late-arriving events are correctly placed, without sacrificing pipeline throughput.
+- **Network delay tolerance** — Configurable acceptance windows let Keepers and Graphers keep chunks open for late arrivals.
 - **Decoupled processing** — Each tier operates independently: Keepers can continue ingesting while the Grapher merges and archives, preventing back-pressure from slowing down client applications.

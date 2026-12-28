@@ -77,9 +77,10 @@ struct KeeperModel
     // events of the sealed chunks it retains, each with whether its chunk is
     // visible in the archive
     std::vector<std::pair<chl::LogEvent, bool>> retained;
-    // events it admitted into chunks not sealed yet, which fetchRange does
-    // not serve; with a claim, all at or above final_below
+    // events it admitted into chunks not sealed yet, all at or above
+    // final_below when it makes a claim
     std::vector<chl::LogEvent> unsealed;
+    bool include_open = false;
 };
 
 struct StoryModel
@@ -137,6 +138,16 @@ chl::HotRangeResponse fetchLikeKeeper(KeeperModel const& keeper, uint64_t start,
         }
         auto emplaced = merged.emplace(keyOf(held.first), held);
         emplaced.first->second.second = emplaced.first->second.second || held.second;
+    }
+    if(keeper.include_open)
+    {
+        for(auto const& open: keeper.unsealed)
+        {
+            if(start <= open.time() && open.time() < end)
+            {
+                merged.try_emplace(keyOf(open), open, false);
+            }
+        }
     }
     std::size_t served = 0;
     for(auto const& entry: merged)
@@ -667,6 +678,24 @@ TEST(ReplayCoverage, UntruncatedReplyIsBoundByFinalBelowAlone)
     auto bound = chl::keeperBound(&response, kStart);
     EXPECT_EQ(bound.bound, EventOrderPoint::atTime(500));
     EXPECT_EQ(bound.reason, HoldingBackReason::CLAIM);
+}
+
+TEST(ReplayCoverage, OpenEventsReachTheReplayWithoutAdvancingCompleteThrough)
+{
+    StoryModel story;
+    auto& keeper = story.keeper("keeper", 500);
+    auto const sealed = event(400, 1, 0);
+    auto const open = event(600, 1, 1);
+    story.retainUnconfirmed(keeper, sealed);
+    keeper.unsealed.push_back(open);
+    auto const sealed_only = replay(story, kStart, kEnd);
+    EXPECT_EQ(sealed_only.reply, (std::set<EventSequence>{keyOf(sealed)}));
+    EXPECT_EQ(sealed_only.coverage.complete_through, 500u);
+
+    keeper.include_open = true;
+    auto const with_open = replay(story, kStart, kEnd);
+    EXPECT_EQ(with_open.reply, (std::set<EventSequence>{keyOf(sealed), keyOf(open)}));
+    EXPECT_EQ(with_open.coverage.complete_through, sealed_only.coverage.complete_through);
 }
 
 TEST(ReplayCoverage, SeveralEventsAtTheBoundsTimeFromDifferentClients)

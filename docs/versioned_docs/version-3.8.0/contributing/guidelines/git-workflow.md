@@ -11,10 +11,10 @@ ChronoLog uses Git for version control and collaborative development. This page 
 
 ChronoLog employs a modified GitFlow workflow. Key aspects include:
 
-- **Main Branch:** Houses stable releases, with each major version ensuring API backward compatibility. No active development occurs on this branch.
+- **Main Branch:** Houses stable releases. Check the release notes for client compatibility. No active development occurs on this branch.
 - **Develop Branch:** Serves as the integration branch for ongoing development, always ahead of the most recent stable release and must always build successfully with passing unit tests.
 - **Feature and Bug Fix Branches:** Based on the Develop branch for ongoing development and bug fixes. Each is merged back after completion and reviewed through pull requests.
-- **Release Branches:** Managed uniquely by promoting the latest stable release branch to the top of the GitHub branch list instead of merging it back to the main branch. This approach supports applying bug fixes across multiple active releases.
+- **Release Branches:** A prepared release is merged into `main` and tagged. This approach supports applying bug fixes across multiple active releases.
 
 For more detailed practices and branching strategies, visit [Comparing Workflows](https://www.atlassian.com/git/tutorials/comparing-workflows).
 

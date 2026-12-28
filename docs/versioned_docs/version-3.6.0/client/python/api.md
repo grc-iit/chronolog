@@ -15,7 +15,7 @@ import py_chronolog_client
 
 ## `ClientPortalServiceConf` Class
 
-Holds the connection parameters for the ChronoVisor portal service (used for chronicle and story management and event logging).
+Holds the connection parameters for the ChronoVisor portal service (used for the client session and chronicle and story management).
 
 ### Constructor
 
@@ -30,7 +30,7 @@ ClientPortalServiceConf(proto, ip, port, provider_id)
 | `port` | `int` | Port number of the portal service |
 | `provider_id` | `int` | Margo/Thallium provider ID |
 
-**Default values** (matching `ClientConfiguration` defaults):
+**Values matching the C++ defaults** (pass all four arguments in Python):
 
 | Field | Default |
 |-------|---------|
@@ -43,7 +43,7 @@ ClientPortalServiceConf(proto, ip, port, provider_id)
 
 ## `ClientQueryServiceConf` Class
 
-Holds the connection parameters for the ChronoPlayer query service (used for story replay). Only needed when constructing a client in WRITER + READER mode.
+Holds the local bind parameters for the service that receives ChronoPlayer's replay replies. Only needed when constructing a client in WRITER + READER mode.
 
 ### Constructor
 
@@ -54,11 +54,11 @@ ClientQueryServiceConf(proto, ip, port, provider_id)
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `proto` | `str` | Transport protocol (e.g. `"ofi+tcp"`) |
-| `ip` | `str` | IP address of the ChronoPlayer query service |
+| `ip` | `str` | IP address the client listens on |
 | `port` | `int` | Port number of the query service |
 | `provider_id` | `int` | Margo/Thallium provider ID |
 
-**Default values**:
+**Values matching the C++ defaults** (pass all four arguments in Python):
 
 | Field | Default |
 |-------|---------|
@@ -76,15 +76,15 @@ The `Client` class manages the connection to ChronoVisor and provides all chroni
 ### Constructors
 
 ```python
-# WRITER mode — event logging only
+# WRITER mode — metadata, event logging, and in-memory playback
 Client(portal_conf: ClientPortalServiceConf)
 
-# WRITER + READER mode — event logging and story replay
+# WRITER + READER mode — also supports replay
 Client(portal_conf: ClientPortalServiceConf, query_conf: ClientQueryServiceConf)
 ```
 
-- The first constructor creates a write-only client connected to the ChronoVisor portal service.
-- The second constructor additionally connects to the ChronoPlayer query service, enabling `ReplayStory`. Calling `ReplayStory` on a write-only client returns `-11` (`CL_ERR_NOT_READER_MODE`).
+- The first constructor configures the ChronoVisor portal endpoint for `Connect()`. The client can manage metadata, log events and play back recent events.
+- The second constructor also configures the local query service that receives ChronoPlayer replies, enabling `ReplayStory`. It returns `-11` (`CL_ERR_NOT_READER_MODE`) in writer mode.
 
 ### Connection
 
@@ -119,8 +119,8 @@ Client.CreateChronicle(chronicle_name: str) -> int
 Client.DestroyChronicle(chronicle_name: str) -> int
 ```
 
-- Permanently delete the chronicle, including all of its stories and any persisted archive data.
-- Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if any story within the chronicle is currently acquired (by any client), or another error code on failure.
+- Request deletion of the chronicle, its stories and their archived data.
+- Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if any story within the chronicle is acquired by another client, or another error code on failure. The visor releases the caller's own acquisitions as part of the destroy.
 
 ```python
 Client.ShowChronicles() -> tuple[int, list[str]]
@@ -144,7 +144,7 @@ Client.ReleaseStory(chronicle_name: str,
                     story_name: str) -> int
 ```
 
-- Release the story handle obtained from `AcquireStory`. Pending events buffered by this client are flushed before the call returns.
+- Release the acquisition and invalidate the story handle. Read visibility still depends on the keeper and archive.
 - Returns `0` (`CL_SUCCESS`) on success, `-5` (`CL_ERR_NOT_ACQUIRED`) if the story was not acquired by this client.
 
 ```python
@@ -152,8 +152,8 @@ Client.DestroyStory(chronicle_name: str,
                     story_name: str) -> int
 ```
 
-- Permanently delete the story, including any persisted archive data.
-- Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if the story is currently acquired (by any client), or another error code on failure.
+- Request deletion of the story and its archived data.
+- Returns `0` (`CL_SUCCESS`) on success, `-4` (`CL_ERR_ACQUIRED`) if another client holds the story, or another error code on failure. The visor releases the caller's own acquisition as part of the destroy.
 
 ```python
 Client.ShowStories(chronicle_name: str) -> tuple[int, list[str]]
@@ -171,9 +171,10 @@ Client.ReplayStory(chronicle_name: str,
                    event_series: EventList) -> int
 ```
 
-- Retrieve all events in the story whose timestamps fall within the half-open range `[start, end)`.
-- Events are appended to `event_series` (an `EventList` instance that must be created by the caller) in chronological order.
-- Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, or another error code on failure.
+- Retrieve events available for replay whose timestamps fall within the half-open range `[start, end)`.
+- The story must be acquired by this client with `AcquireStory`; otherwise the call returns `-5` (`CL_ERR_NOT_ACQUIRED`) and sends no request.
+- On success or a partial result, the returned events replace the contents of `event_series` (an `EventList` the caller supplies) in event order.
+- Returns `0` (`CL_SUCCESS`) on success, `-11` (`CL_ERR_NOT_READER_MODE`) if the client was constructed without a `ClientQueryServiceConf`, `-12` (`CL_ERR_QUERY_TIMED_OUT`) if the query did not complete in time, `-5` (`CL_ERR_NOT_ACQUIRED`) if this client has not acquired the story, or another error code on failure. If the player cannot reserve a query slot, the player leaves the request unanswered and the client returns `CL_ERR_QUERY_TIMED_OUT`.
 - Returns `-18` (`CL_ERR_PARTIAL_RESULT`) when ChronoPlayer answered but knows the series is short: a keeper of the story was not fetched, or did not answer, within the player's fetch deadline (its `attempt_ms`, 5 s, for all the story's keepers, fetched two at a time), a keeper's answer hit its per-query event cap, or an archive file in the range could not be read. `event_series` holds the events it did gather; retry the range to pick up the rest.
 
 ---
@@ -192,7 +193,7 @@ StoryHandle.log_event(event_string: str) -> int
   once the keeper acknowledged it, and `0` otherwise. Up to 3.5.0 it returned the timestamp whatever
   the keeper answered. A `0` can also mean the append was sent and not answered in time, so the
   event may be stored; the overload below returns the code.
-- A keeper crash before ChronoGrapher writes the event loses it. Use the overload below with
+- A keeper crash can lose an event that has only been acknowledged in memory. Use the overload below with
   `Durability.Durable` when the call must not return until the event is on the keeper's disk.
 
 ```python
@@ -253,7 +254,7 @@ StoryHandle.playback(n: int, events: EventList) -> int
 
 - **On-Demand Tail Read**: Retrieve the most recent `n` events of this story directly from ChronoKeeper in-memory buffers (`KeeperChunkRetentionStore`), bypassing the ChronoPlayer/HDF5 archive path.
 - `events` is an `EventList` instance populated in place with the returned `Event` objects in ascending order.
-- Returns `0` (`CL_SUCCESS`) on success, `-7` (`CL_ERR_NO_KEEPERS`), `-12` (`CL_ERR_QUERY_TIMED_OUT`), `-18` (`CL_ERR_PARTIAL_RESULT`), or `-1` (`CL_ERR_UNKNOWN`).
+- Returns `0` (`CL_SUCCESS`) on success, `-7` (`CL_ERR_NO_KEEPERS`), `-12` (`CL_ERR_QUERY_TIMED_OUT`), `-18` (`CL_ERR_PARTIAL_RESULT`), `-22` (`CL_ERR_DEADLINE_EXCEEDED`), `-24` (`CL_ERR_RPC_CAPACITY`), `-5` (`CL_ERR_NOT_ACQUIRED`), or `-1` (`CL_ERR_UNKNOWN`).
 - Supported in writer-only client mode (`ClientPortalServiceConf` only).
 
 
@@ -291,10 +292,7 @@ options = py_chronolog_client.LogEventOptions()
 ### Constructor
 
 ```python
-Event(event_time: int = 0,
-      client_id: int = 0,
-      index: int = 0,
-      log_record: str = "")
+Event(event_time: int, client_id: int, index: int, log_record: str)
 ```
 
 ### Getters
@@ -310,7 +308,7 @@ Event.log_record() -> str   # the log record string
 
 ## `EventList` Class
 
-`EventList` is the container returned (by reference) by `Client.ReplayStory`. Create an empty instance before calling `ReplayStory` and pass it as the last argument.
+`EventList` holds the events that `Client.ReplayStory` writes to the caller's output argument. Create an instance and pass it as the last argument.
 
 ```python
 event_series = py_chronolog_client.EventList()

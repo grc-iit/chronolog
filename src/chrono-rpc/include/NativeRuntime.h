@@ -30,6 +30,7 @@ public:
     NativeRetirementSnapshot snapshot() const noexcept;
     int retainMid();
     void retireMid();
+    void releaseUnstartedMid();
     void cleanup();
     bool cleanupComplete() const noexcept { return complete_.load(std::memory_order_acquire); }
 
@@ -68,6 +69,12 @@ public:
     void finalize();
     // Calls finalize first if the owner has not.
     void cleanup();
+    // Finalizes a MID margo_init returned, drops this runtime's engine wrapper,
+    // and retires the handler streams, pool and MID reservation. The process
+    // generation stays for cleanup(), as a null MID's reservation release does.
+    // No-op when the MID is no longer retained.
+    void retireLiveMid();
+    NativeRetirementSnapshot snapshot() const noexcept { return process_->snapshot(); }
     std::shared_ptr<thallium::engine> engine() const { return engine_; }
     bool cleanupComplete() const noexcept { return complete_.load(std::memory_order_acquire); }
     // The references thallium objects outside this runtime still hold on the
@@ -76,6 +83,15 @@ public:
     // waits for that after it released its own objects. 0 before
     // initialization and after cleanup.
     unsigned applicationReferences() const noexcept;
+    // errno sampled after margo_init_ext returned null. Margo logs and cleans
+    // up before returning, so this is not the bind error. Log it only as
+    // incidental.
+    int initErrno() const noexcept { return initErrno_; }
+    // True only when margo_init_ext itself returned MARGO_INSTANCE_NULL.
+    bool initReturnedNull() const noexcept { return initReturnedNull_; }
+    // True when margo_init_ext returned a MID. Engine setup may still have
+    // failed afterward. False when the call returned null or did not run.
+    bool initReturnedLiveMid() const noexcept { return mid_ != MARGO_INSTANCE_NULL; }
     // Waits until applicationReferences() is 0. A holder that never lets go
     // keeps the caller waiting, so after 5 s this prints the count to stderr
     // once; the stop attempt's own deadline bounds the wait.
@@ -85,8 +101,10 @@ private:
     static void construct(void*) noexcept;
     std::shared_ptr<NativeProcessGeneration> process_;
     NativeMidSpec spec_;
-    bool attempted_ = false, retained_ = false, constructed_ = false, uncertain_ = false, finalizeCalled_ = false;
+    bool attempted_ = false, retained_ = false, constructed_ = false, initReturnedNull_ = false, uncertain_ = false,
+         finalizeCalled_ = false;
     int status_ = 0;
+    int initErrno_ = 0;
     ABT_pool rpcPool_ = ABT_POOL_NULL;
     std::vector<ABT_xstream> rpcStreams_;
     ABT_thread constructor_ = ABT_THREAD_NULL;

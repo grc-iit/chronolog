@@ -11,35 +11,23 @@ With your multi-node ChronoLog deployment running, you can now run a client perf
 
 ## Running a Client Performance Test
 
-### Step 1: Generate Client Hosts File
-
-Run the following command directly from your host machine:
+Run four MPI benchmark ranks inside `chronolog-c1`. The deployment helper has already set up the cluster, so no MPI hosts file is needed for this single-container client workload.
 
 ```bash
-docker exec chronolog-c1 bash -c 'echo "chronolog-c1" > ~/chronolog_install/Release/conf/hosts_client'
+docker exec chronolog-c1 bash -c '
+  source "$HOME/spack/share/spack/setup-env.sh"
+  "$(spack location -i mpich)/bin/mpiexec" -n 4 \
+    "$CHRONOLOG_HOME/tools/benchmark/chrono-bench" \
+    --config "$CHRONOLOG_HOME/conf/default-chrono-client-conf.json" \
+    -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p
+'
 ```
 
-### Step 2: Run Client Performance Test
-
-Execute the performance test directly:
-
-```bash
-docker exec chronolog-c1 bash -c 'LD_LIBRARY_PATH=~/chronolog_install/Release/lib ~/chronolog_repo/.spack-env/view/bin/mpiexec -n 4 -f ~/chronolog_install/Release/conf/hosts_client ~/chronolog_install/Release/bin/client_admin --config ~/chronolog_install/Release/conf/default_client_conf.json -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p -r'
-```
+Each rank attempts 4,096 writes of 4,096 bytes each. This is a write benchmark; `-r` would switch it to replay mode.
 
 ## Stopping ChronoLog
 
-Stop all containers:
-
-```bash
-docker compose -f dynamic-compose.yaml down
-```
-
-Remove volumes (optional):
-
-```bash
-docker compose -f dynamic-compose.yaml down -v
-```
+Follow [Stopping ChronoLog](./running-chronolog.md#stopping-chronolog) to stop the services and containers.
 
 ## What's Next?
 

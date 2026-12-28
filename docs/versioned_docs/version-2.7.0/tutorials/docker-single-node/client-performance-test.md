@@ -13,13 +13,15 @@ With the ChronoLog environment set up and all components deployed, it's time to 
 
 ### Step 1: Execute the ChronoLog Client
 
-Run the following command to start the **client admin** with multiple MPI processes:
+Run the following command to start the **`chrono-bench`** benchmark client with multiple MPI processes. Use the MPICH installed by Spack. Load the Spack shell setup to locate its launcher.
 
 ```bash
-LD_LIBRARY_PATH=~/chronolog_install/Release/lib \
-/home/grc-iit/chronolog_repo/.spack-env/view/bin/mpiexec -n 4 \
-~/chronolog_install/Release/bin/client_admin \
---config ~/chronolog_install/Release/conf/default_conf.json \
+source ~/spack/share/spack/setup-env.sh
+mpich_prefix="$(spack location -i mpich)"
+LD_LIBRARY_PATH=~/chronolog-install/chronolog/lib \
+"$mpich_prefix/bin/mpiexec" -n 4 \
+~/chronolog-install/chronolog/tools/benchmark/chrono-bench \
+--config ~/chronolog-install/chronolog/conf/default-chrono-client-conf.json \
 -h 2 -t 2 -a 100 -s 100 -b 100 -n 100 -p
 ```
 

@@ -64,7 +64,7 @@ To start an interactive session first:
 ```bash
 salloc -N 8 --time=01:00:00
 # then, from the interactive shell:
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --record-groups 2
+./deploy_cluster.sh --start --work-dir ../.. --job-id $SLURM_JOB_ID --record-groups 2
 ```
 
 ## Recording Groups
@@ -145,7 +145,7 @@ Exactly one mode must be specified per invocation:
 | Mode | Description |
 |------|-------------|
 | `--start` | Start all ChronoLog processes across the cluster |
-| `--stop` | Stop all ChronoLog processes gracefully. Keepers stop first and get 4 minutes, since each waits for ChronoGrapher to confirm its chunks written; other processes are force-killed after 5 minutes. |
+| `--stop` | Stops ChronoPlayer and ChronoKeeper in parallel, then ChronoGrapher, then ChronoVisor. Keepers wait for ChronoGrapher to confirm that it wrote their chunks. The script allows 4 minutes for keepers and 5 minutes for each other service before force-killing it. |
 | `--clean` | Remove generated config files, per-group host files, logs, and output. All processes must be stopped first. |
 
 ## Options
@@ -170,16 +170,16 @@ Exactly one mode must be specified per invocation:
 
 ## Examples
 
-Start with pre-configured host files (default work-dir):
+From `tools/deploy` in the installed tree, start with pre-configured host files:
 
 ```bash
-./deploy_cluster.sh --start
+./deploy_cluster.sh --start --work-dir ../..
 ```
 
 Start using a Slurm job with 2 recording groups:
 
 ```bash
-./deploy_cluster.sh --start --job-id $SLURM_JOB_ID --record-groups 2
+./deploy_cluster.sh --start --work-dir ../.. --job-id $SLURM_JOB_ID --record-groups 2
 ```
 
 Start from a custom installation with 3 recording groups:
@@ -191,17 +191,17 @@ Start from a custom installation with 3 recording groups:
 Stop the deployment using existing host files:
 
 ```bash
-./deploy_cluster.sh --stop
+./deploy_cluster.sh --stop --work-dir ../..
 ```
 
 Stop using a Slurm job (re-derives hosts from job):
 
 ```bash
-./deploy_cluster.sh --stop --job-id $SLURM_JOB_ID
+./deploy_cluster.sh --stop --work-dir ../.. --job-id $SLURM_JOB_ID
 ```
 
 Clean up generated files (run after stopping):
 
 ```bash
-./deploy_cluster.sh --clean
+./deploy_cluster.sh --clean --work-dir ../..
 ```

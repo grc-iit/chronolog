@@ -1,8 +1,11 @@
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -13,6 +16,7 @@
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
 
+#include <RpcPolicy.h>
 #include <chronolog_client.h>
 #include "StoryTail.h"
 
@@ -76,6 +80,14 @@ static bool takesOptions(pybind11::function const& override)
     }
 }
 
+using chronolog::CL_ERR_DEADLINE_EXCEEDED;
+using chronolog::CL_ERR_NOT_ACQUIRED;
+using chronolog::CL_ERR_OUTCOME_UNCONFIRMED;
+using chronolog::CL_ERR_PARTIAL_RESULT;
+using chronolog::CL_ERR_RPC_CAPACITY;
+using chronolog::CL_ERR_UNKNOWN;
+using chronolog::CL_SUCCESS;
+using chronolog::Client;
 using chronolog::StoryHandle;
 class PyStoryHandle: public StoryHandle
 {
@@ -125,13 +137,325 @@ public:
     }
 };
 
+// Story handle lifetime across a GIL release.
+//
+// Client::AcquireStory returns a borrowed pointer. The native client frees it
+// once a ReleaseStory of that story or a Disconnect returns CL_SUCCESS, and
+// callers must synchronize handle calls against both (chronolog_client.h,
+// above enum AppendOutcome). With the GIL released, one Python thread can
+// reach that release while another holds the pointer or is still receiving
+// it from AcquireStory. Every Client in a process shares one native context
+// (ChronologClientImpl::GetClientImplInstance), so a release through any
+// Client can free a handle another Client acquired. The lock below is
+// therefore one per process.
+//
+// Lock order: the GIL is released first, then handleLifetime is taken, and
+// it is dropped before the GIL is taken back. No thread waits for the GIL
+// while holding handleLifetime, and no thread waits for handleLifetime while
+// holding the GIL, so the two cannot deadlock.
+//
+// The wait for handleLifetime is bounded by the call's own budget from the
+// default RpcTimeoutPolicy (RpcPolicy.h). Python has no way to set another
+// policy: Client::SetRpcTimeoutPolicy is not bound. A call that cannot take
+// the lock in time returns the code its native call gives when the budget
+// runs out before anything is sent, and touches no handle.
+
+// A reader/writer lock with deadlines that prefers writers: once an
+// exclusive waiter is queued, no new shared holder enters, so a stream of
+// handle calls cannot hold off a ReleaseStory. Each shared holder leaves
+// within its own bounded native call. An exclusive waiter whose deadline
+// passes leaves the queue and lets the blocked shared waiters in.
+class HandleLifetimeLock
+{
+public:
+    using Clock = std::chrono::steady_clock;
+
+    // now() + budget, saturated at time_point::max(). A durable write's
+    // budget (attempts x timeout_ms) can exceed what Clock::duration holds,
+    // and a sum that overflowed would put the deadline in the past. Same
+    // rule as rpc::RpcDeadline::fromStart.
+    static Clock::time_point deadlineAfter(std::chrono::milliseconds budget)
+    {
+        constexpr auto maxBudget = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::duration::max());
+        if(budget >= maxBudget)
+            return Clock::time_point::max();
+        auto const duration = std::chrono::duration_cast<Clock::duration>(budget);
+        auto const now = Clock::now();
+        return now > Clock::time_point::max() - duration ? Clock::time_point::max() : now + duration;
+    }
+
+    bool lockSharedUntil(Clock::time_point deadline)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if(!changed_.wait_until(lock, deadline, [this] { return !writer_ && writersWaiting_ == 0; }))
+            return false;
+        ++readers_;
+        return true;
+    }
+
+    void unlockShared()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(--readers_ == 0)
+            changed_.notify_all();
+    }
+
+    bool lockUntil(Clock::time_point deadline)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++writersWaiting_;
+        bool const taken = changed_.wait_until(lock, deadline, [this] { return !writer_ && readers_ == 0; });
+        --writersWaiting_;
+        if(!taken)
+        {
+            changed_.notify_all();
+            return false;
+        }
+        writer_ = true;
+        return true;
+    }
+
+    void unlock()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        writer_ = false;
+        changed_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::size_t readers_ = 0;
+    std::size_t writersWaiting_ = 0;
+    bool writer_ = false;
+};
+
+class SharedLifetime
+{
+public:
+    SharedLifetime(HandleLifetimeLock& lock, std::chrono::milliseconds budget)
+        : lock_(lock)
+        , held_(lock.lockSharedUntil(HandleLifetimeLock::deadlineAfter(budget)))
+    {}
+    ~SharedLifetime()
+    {
+        if(held_)
+            lock_.unlockShared();
+    }
+    SharedLifetime(SharedLifetime const&) = delete;
+    SharedLifetime& operator=(SharedLifetime const&) = delete;
+    bool held() const { return held_; }
+
+private:
+    HandleLifetimeLock& lock_;
+    bool held_;
+};
+
+class ExclusiveLifetime
+{
+public:
+    ExclusiveLifetime(HandleLifetimeLock& lock, std::chrono::milliseconds budget)
+        : lock_(lock)
+        , held_(lock.lockUntil(HandleLifetimeLock::deadlineAfter(budget)))
+    {}
+    ~ExclusiveLifetime()
+    {
+        if(held_)
+            lock_.unlock();
+    }
+    ExclusiveLifetime(ExclusiveLifetime const&) = delete;
+    ExclusiveLifetime& operator=(ExclusiveLifetime const&) = delete;
+    bool held() const { return held_; }
+
+private:
+    HandleLifetimeLock& lock_;
+    bool held_;
+};
+
+// Budgets of the default policy, the one every Python Client runs with.
+static std::chrono::milliseconds controlBudget()
+{
+    return std::chrono::milliseconds(chronolog::RpcTimeoutPolicy{}.control_ms);
+}
+static std::chrono::milliseconds appendBudget()
+{
+    return std::chrono::milliseconds(chronolog::RpcTimeoutPolicy{}.append_ms);
+}
+static std::chrono::milliseconds tailBudget()
+{
+    return std::chrono::milliseconds(chronolog::RpcTimeoutPolicy{}.tail_ms);
+}
+// Same budget as StoryHandleImpl::log_event(record, options): append_ms for
+// an accepted write, attempts x timeout_ms for a durable one, capped where
+// the clock would overflow (deadlineAfter then saturates).
+static std::chrono::milliseconds writeBudget(LogEventOptions const& options)
+{
+    if(options.durability != chronolog::Durability::Durable)
+        return appendBudget();
+    uint64_t const budget = uint64_t(options.timeout_ms) * options.attempts;
+    uint64_t const cap = uint64_t(
+            std::chrono::duration_cast<std::chrono::milliseconds>(HandleLifetimeLock::Clock::duration::max()).count());
+    return std::chrono::milliseconds(std::min(budget, cap));
+}
+
+struct AcquiredSlot
+{
+    StoryHandle* native;
+    std::string chronicle;
+    std::string story;
+    bool valid; // guarded by handleLifetime: read shared, written exclusive
+};
+
+class StoryReleasedError: public std::runtime_error
+{
+public:
+    explicit StoryReleasedError(AcquiredSlot const& slot)
+        : std::runtime_error("StoryHandle for chronicle '" + slot.chronicle + "' story '" + slot.story +
+                             "' was ended by ReleaseStory or Disconnect; acquire the story again")
+    {}
+};
+
+class HandleRegistry
+{
+public:
+    // Shared: a call that uses a native StoryHandle, and AcquireStory until
+    // its result is tracked. Exclusive: ReleaseStory, DestroyStory and
+    // Disconnect.
+    HandleLifetimeLock handleLifetime;
+
+    // Caller holds handleLifetime shared.
+    std::shared_ptr<AcquiredSlot> track(StoryHandle* native, std::string const& chronicle, std::string const& story)
+    {
+        auto slot = std::make_shared<AcquiredSlot>(AcquiredSlot{native, chronicle, story, true});
+        std::lock_guard<std::mutex> lock(slotsMutex_);
+        slots_.erase(std::remove_if(slots_.begin(),
+                                    slots_.end(),
+                                    [](std::weak_ptr<AcquiredSlot> const& entry) { return entry.expired(); }),
+                     slots_.end());
+        slots_.push_back(slot);
+        return slot;
+    }
+
+    // Caller holds handleLifetime exclusive. A null story ends every handle.
+    void end(std::string const* chronicle, std::string const* story)
+    {
+        std::lock_guard<std::mutex> lock(slotsMutex_);
+        for(auto const& entry: slots_)
+            if(auto slot = entry.lock(); slot && (!story || (slot->chronicle == *chronicle && slot->story == *story)))
+                slot->valid = false;
+    }
+
+private:
+    std::mutex slotsMutex_;
+    std::vector<std::weak_ptr<AcquiredSlot>> slots_;
+};
+
+// Never destroyed, so a handle freed during interpreter shutdown still finds it.
+static HandleRegistry& handleRegistry()
+{
+    static HandleRegistry* registry = new HandleRegistry;
+    return *registry;
+}
+
+// A ReleaseStory or Disconnect that returned CL_SUCCESS has freed the
+// handles. One with an unknown outcome may free them later on a native
+// worker (RpcPending::wait gives up at the deadline while the work goes on),
+// so those handles are ended too. Acquiring a story that is still held
+// returns its handle again. A CL_ERR_DEADLINE_EXCEEDED from the binding's own
+// lock wait returns before the native call and ends nothing.
+static bool mayHaveEndedHandles(int status)
+{
+    return status == CL_SUCCESS || status == CL_ERR_OUTCOME_UNCONFIRMED || status == CL_ERR_DEADLINE_EXCEEDED;
+}
+
+// The Python object AcquireStory returns. It owns a reference to the Client,
+// which keeps the native context alive while the handle is reachable, and
+// checks under handleLifetime that its story was not released before it
+// touches the native pointer. Its methods block on the lock and on RPCs, so
+// they are called with the GIL released.
+class AcquiredStoryHandle final: public StoryHandle
+{
+public:
+    AcquiredStoryHandle(std::shared_ptr<Client> client, std::shared_ptr<AcquiredSlot> slot)
+        : client_(std::move(client))
+        , slot_(std::move(slot))
+    {}
+
+    using StoryHandle::log_event;
+
+    // On a lock timeout each returns what its native call returns when the
+    // budget is gone before anything is sent: log_event(record) gives 0
+    // (StorytellerClient.cpp:96-97, an append that is not Acknowledged),
+    // log_event(record, options) and append_event give
+    // CL_ERR_DEADLINE_EXCEEDED with no event time (StorytellerClient.cpp:140
+    // and :286-287), playback gives CL_ERR_DEADLINE_EXCEEDED from its
+    // reservation (RpcRuntime.cpp:496-497) and leaves `events` alone.
+    uint64_t log_event(std::string const& record) override
+    {
+        SharedLifetime lock(handleRegistry().handleLifetime, appendBudget());
+        if(!lock.held())
+            return 0;
+        return live().log_event(record);
+    }
+
+    int log_event(std::string const& record, LogEventOptions const& options, uint64_t& event_time) override
+    {
+        SharedLifetime lock(handleRegistry().handleLifetime, writeBudget(options));
+        if(!lock.held())
+        {
+            event_time = 0;
+            return CL_ERR_DEADLINE_EXCEEDED;
+        }
+        return live().log_event(record, options, event_time);
+    }
+
+    chronolog::AppendResult append_event(std::string const& payload) override
+    {
+        SharedLifetime lock(handleRegistry().handleLifetime, appendBudget());
+        if(!lock.held())
+            return {CL_ERR_DEADLINE_EXCEEDED, chronolog::AppendOutcome::NotSubmitted, 0, 0};
+        return live().append_event(payload);
+    }
+
+    int playback(size_t n, std::vector<chronolog::Event>& events) override
+    {
+        SharedLifetime lock(handleRegistry().handleLifetime, tailBudget());
+        if(!lock.held())
+            return CL_ERR_DEADLINE_EXCEEDED;
+        return live().playback(n, events);
+    }
+
+private:
+    StoryHandle& live() const
+    {
+        if(!slot_->valid)
+            throw StoryReleasedError(*slot_);
+        return *slot_->native;
+    }
+
+    std::shared_ptr<Client> client_;
+    std::shared_ptr<AcquiredSlot> slot_;
+};
+
 void BindChronologStoryHandle(pybind11::module& m)
 {
     pybind11::class_<StoryHandle, PyStoryHandle>(m, "StoryHandle")
             .def(pybind11::init<>())
-            .def("log_event",
-                 pybind11::overload_cast<std::string const&>(&StoryHandle::log_event),
-                 pybind11::arg("log_string"))
+            // log_event(record) on a handle from AcquireStory waits on the
+            // keeper append for up to append_ms, so the GIL is released.
+            // Arguments are already C++ here. A Python subclass is called
+            // with the GIL held, as before.
+            .def(
+                    "log_event",
+                    [](StoryHandle& self, std::string const& log_string)
+                    {
+                        auto* acquired = dynamic_cast<AcquiredStoryHandle*>(&self);
+                        if(!acquired)
+                            return self.log_event(log_string);
+                        pybind11::gil_scoped_release release;
+                        return acquired->log_event(log_string);
+                    },
+                    pybind11::arg("log_string"))
             // Write `log_string` and wait until it reached options.durability.
             // Returns (status, event_time). A durable write can block for
             // options.attempts x options.timeout_ms, so the GIL is released.
@@ -153,7 +477,45 @@ void BindChronologStoryHandle(pybind11::module& m)
             // memory. No resume position and no completeness claim. A
             // resumable read is Client.TailStory and StoryTail. Returns
             // CL_SUCCESS on success; events are in ascending order.
-            .def("playback", &StoryHandle::playback, pybind11::arg("n"), pybind11::arg("events"));
+            //
+            // The gather waits on the keepers, so the GIL is released and the
+            // result lands in a native vector first. The caller's list is
+            // then left as the direct call would have left it.
+            // StoryHandleImpl::playback returns CL_ERR_NOT_ACQUIRED or
+            // CL_ERR_RPC_CAPACITY before it touches its output
+            // (StorytellerClient.cpp), and AcquiredStoryHandle returns
+            // CL_ERR_DEADLINE_EXCEEDED without calling it when the lock wait
+            // runs out. Every other path runs gather_story_tail, which clears
+            // the output first (KeeperTailReader.cpp) and, when it returns one
+            // of those three statuses, adds nothing. So the staged vector
+            // still holding its one placeholder means the output was not
+            // touched.
+            .def(
+                    "playback",
+                    [](StoryHandle& self, size_t n, std::vector<chronolog::Event>& events)
+                    {
+                        auto* acquired = dynamic_cast<AcquiredStoryHandle*>(&self);
+                        if(!acquired)
+                            return self.playback(n, events);
+                        std::vector<chronolog::Event> staged(1);
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            status = acquired->playback(n, staged);
+                        }
+                        bool untouched = (status == CL_ERR_NOT_ACQUIRED || status == CL_ERR_RPC_CAPACITY ||
+                                          status == CL_ERR_DEADLINE_EXCEEDED) &&
+                                         !staged.empty();
+                        if(!untouched)
+                            events.swap(staged);
+                        return status;
+                    },
+                    pybind11::arg("n"),
+                    pybind11::arg("events"));
+
+    // Not constructible from Python. AcquireStory returns one.
+    pybind11::class_<AcquiredStoryHandle, StoryHandle>(m, "AcquiredStoryHandle");
+    pybind11::register_exception<StoryReleasedError>(m, "StoryReleasedError", PyExc_RuntimeError);
 };
 
 PYBIND11_MAKE_OPAQUE(std::pair<int, StoryHandle>);
@@ -166,7 +528,16 @@ void BindChronologEvent(pybind11::module& m)
             .def("time", &Event::time)
             .def("client_id", &Event::client_id)
             .def("index", &Event::index)
-            .def("log_record", &Event::log_record);
+            // log_record() decodes the record as UTF-8 and raises
+            // UnicodeDecodeError when it cannot. log_record_bytes() returns
+            // the raw bytes, including invalid UTF-8 and embedded NUL.
+            .def("log_record", &Event::log_record)
+            .def("log_record_bytes",
+                 [](Event const& event)
+                 {
+                     std::string const& record = event.log_record();
+                     return pybind11::bytes(record.data(), record.size());
+                 });
 };
 
 
@@ -188,7 +559,6 @@ void BindHoldingBackReason(pybind11::module& m)
             .value("TRUNCATED", HoldingBackReason::TRUNCATED);
 }
 
-using chronolog::Client;
 using chronolog::TailPosition;
 
 // Python view of TailInfo. holding_back is a list of (keeper, reason), the
@@ -236,24 +606,171 @@ void BindTailInfo(pybind11::module& m)
 
 void BindChronologClient(pybind11::module& m)
 {
-    pybind11::class_<Client>(m, "Client")
+    // Held by shared_ptr so a handle from AcquireStory can keep the Client,
+    // and with it the native context, alive.
+    pybind11::class_<Client, std::shared_ptr<Client>>(m, "Client")
             .def(pybind11::init<const ClientPortalServiceConf&>())
             .def(pybind11::init<const ClientPortalServiceConf&, const ClientQueryServiceConf&>())
-            .def("Connect", &Client::Connect)
-            .def("Disconnect", &Client::Disconnect)
-            .def("CreateChronicle", &Client::CreateChronicle)
-            .def("DestroyChronicle", &Client::DestroyChronicle)
-            .def("AcquireStory", &Client::AcquireStory, pybind11::return_value_policy::reference)
-            .def("ReleaseStory", &Client::ReleaseStory, pybind11::arg("chronicle_name"), pybind11::arg("story_name"))
-            .def("DestroyStory", &Client::DestroyStory, pybind11::arg("chronicle_name"), pybind11::arg("story_name"))
-            .def("ShowChronicles", &Client::ShowChronicles)
-            .def("ShowStories", &Client::ShowStories, pybind11::arg("chronicle_name"))
+            // Each call below waits on a visor or player RPC. The GIL is
+            // released only around that C++ call. pybind builds the Python
+            // return value (status int, name list, or StoryHandle wrapper)
+            // after the scoped release has reacquired it.
+            .def("Connect",
+                 [](Client& self)
+                 {
+                     int status;
+                     {
+                         pybind11::gil_scoped_release release;
+                         status = self.Connect();
+                     }
+                     return status;
+                 })
+            .def("Disconnect",
+                 [](Client& self)
+                 {
+                     int status;
+                     {
+                         pybind11::gil_scoped_release release;
+                         ExclusiveLifetime lock(handleRegistry().handleLifetime, controlBudget());
+                         if(!lock.held())
+                             return static_cast<int>(CL_ERR_DEADLINE_EXCEEDED);
+                         status = self.Disconnect();
+                         if(mayHaveEndedHandles(status))
+                             handleRegistry().end(nullptr, nullptr);
+                     }
+                     return status;
+                 })
+            .def("CreateChronicle",
+                 [](Client& self, std::string const& chronicle_name)
+                 {
+                     int status;
+                     {
+                         pybind11::gil_scoped_release release;
+                         status = self.CreateChronicle(chronicle_name);
+                     }
+                     return status;
+                 })
+            .def("DestroyChronicle",
+                 [](Client& self, std::string const& chronicle_name)
+                 {
+                     int status;
+                     {
+                         pybind11::gil_scoped_release release;
+                         status = self.DestroyChronicle(chronicle_name);
+                     }
+                     return status;
+                 })
+            .def("AcquireStory",
+                 [](std::shared_ptr<Client> const& self,
+                    std::string const& chronicle_name,
+                    std::string const& story_name)
+                 {
+                     // pybind passes None as a null holder here; a Client&
+                     // method rejects it during argument conversion instead.
+                     if(!self)
+                         throw pybind11::type_error("AcquireStory: self must be a Client, not None");
+                     // handleLifetime is held shared until the pointer is
+                     // tracked, so no release can free it before then. The
+                     // Python object is built from the tracked handle and
+                     // never reads the native pointer.
+                     std::pair<int, StoryHandle*> result{CL_ERR_UNKNOWN, nullptr};
+                     std::unique_ptr<AcquiredStoryHandle> acquired;
+                     {
+                         pybind11::gil_scoped_release release;
+                         SharedLifetime lock(handleRegistry().handleLifetime, controlBudget());
+                         if(!lock.held())
+                             result.first = CL_ERR_DEADLINE_EXCEEDED;
+                         else
+                             result = self->AcquireStory(chronicle_name, story_name);
+                         if(result.second)
+                             acquired = std::make_unique<AcquiredStoryHandle>(
+                                     self,
+                                     handleRegistry().track(result.second, chronicle_name, story_name));
+                     }
+                     pybind11::object handle = pybind11::none();
+                     if(acquired)
+                         handle = pybind11::cast(std::move(acquired));
+                     return pybind11::make_tuple(result.first, std::move(handle));
+                 })
+            .def(
+                    "ReleaseStory",
+                    [](Client& self, std::string const& chronicle_name, std::string const& story_name)
+                    {
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            ExclusiveLifetime lock(handleRegistry().handleLifetime, controlBudget());
+                            if(!lock.held())
+                                return static_cast<int>(CL_ERR_DEADLINE_EXCEEDED);
+                            status = self.ReleaseStory(chronicle_name, story_name);
+                            if(mayHaveEndedHandles(status))
+                                handleRegistry().end(&chronicle_name, &story_name);
+                        }
+                        return status;
+                    },
+                    pybind11::arg("chronicle_name"),
+                    pybind11::arg("story_name"))
+            .def(
+                    "DestroyStory",
+                    [](Client& self, std::string const& chronicle_name, std::string const& story_name)
+                    {
+                        int status;
+                        {
+                            pybind11::gil_scoped_release release;
+                            ExclusiveLifetime lock(handleRegistry().handleLifetime, controlBudget());
+                            if(!lock.held())
+                                return static_cast<int>(CL_ERR_DEADLINE_EXCEEDED);
+                            status = self.DestroyStory(chronicle_name, story_name);
+                        }
+                        return status;
+                    },
+                    pybind11::arg("chronicle_name"),
+                    pybind11::arg("story_name"))
+            .def("ShowChronicles",
+                 [](Client& self)
+                 {
+                     std::pair<int, std::vector<std::string>> result;
+                     {
+                         pybind11::gil_scoped_release release;
+                         result = self.ShowChronicles();
+                     }
+                     return result;
+                 })
+            .def(
+                    "ShowStories",
+                    [](Client& self, std::string const& chronicle_name)
+                    {
+                        std::pair<int, std::vector<std::string>> result;
+                        {
+                            pybind11::gil_scoped_release release;
+                            result = self.ShowStories(chronicle_name);
+                        }
+                        return result;
+                    },
+                    pybind11::arg("chronicle_name"))
             .def("ReplayStory",
-                 pybind11::overload_cast<std::string const&,
-                                         std::string const&,
-                                         uint64_t,
-                                         uint64_t,
-                                         std::vector<chronolog::Event>&>(&Client::ReplayStory))
+                 [](Client& self,
+                    std::string const& chronicle,
+                    std::string const& story,
+                    uint64_t start,
+                    uint64_t end,
+                    std::vector<chronolog::Event>& event_series)
+                 {
+                     // ClientQueryService::replay assigns the caller's vector
+                     // only for CL_SUCCESS and CL_ERR_PARTIAL_RESULT. A timeout
+                     // and every other status leave it untouched. Stage into a
+                     // native vector while the GIL is released, then publish
+                     // only those two statuses.
+                     std::vector<chronolog::Event> staged;
+                     int status;
+                     {
+                         pybind11::gil_scoped_release release;
+                         status = self.ReplayStory(chronicle, story, start, end, staged);
+                     }
+                     if(status == CL_SUCCESS || status == CL_ERR_PARTIAL_RESULT)
+                         event_series.swap(staged);
+                     return status;
+                 })
             // Range read with coverage metadata. Returns
             // (status, EventList, complete_through, holding_back).
             // holding_back is a list of (keeper, HoldingBackReason). The

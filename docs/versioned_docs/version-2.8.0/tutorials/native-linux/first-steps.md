@@ -130,16 +130,16 @@ If you see 4 processes like the ones listed on the command, congratulations! Chr
 
 ---
 
-## Running the Interactive Client Admin
+## Running the Interactive CLI
 
-Now that you've got ChronoLog installed and deployed, it's time to explore its capabilities with the **Interactive Client Admin**. This tool lets you interact with the ChronoLog system in real time, and it's perfect for getting hands-on experience.
+Now that you've got ChronoLog installed and deployed, it's time to explore its capabilities with the **Interactive CLI**. This tool lets you interact with the ChronoLog system in real time, and it's perfect for getting hands-on experience.
 
-### Step 8: Launch the Interactive Client Admin
+### Step 8: Launch the Interactive CLI
 
-Let's fire up the interactive client! Open your terminal, navigate to the `/bin` directory on the location where ChronoLog is installed (`/home/$USER/chronolog-install/chronolog/bin` by default), and run:
+Let's fire up the interactive client! Open your terminal, navigate to the `tools/cli` directory on the location where ChronoLog is installed (`/home/$USER/chronolog-install/chronolog/tools/cli` by default), and run:
 
 ```bash
-./chrono-client_admin -i ../conf/default-chrono-client-conf.json
+./chrono-client-cli -c ../../conf/default-chrono-client-conf.json
 ```
 
 This will launch the interactive interface, where you can manage **Chronicles**, **Stories**, and **Events** directly.

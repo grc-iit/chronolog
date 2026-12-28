@@ -50,7 +50,7 @@ Once these are installed, you're ready to move on to setting up ChronoLog!
 First, let's grab the ChronoLog repository. Open your terminal on the desired folder and run:
 
 ```bash
-git clone https://github.com/grc-iit/ChronoLog.git
+git clone --branch ChronoLog_2.4.0 https://github.com/grc-iit/ChronoLog.git
 ```
 
 This will download the project to your local machine. Now you've got all the code you need!
@@ -75,7 +75,7 @@ Once it's installed, you're one step closer to launching ChronoLog.
 Navigate to the "deploy" folder inside the ChronoLog repository:
 
 ```bash
-cd /path-to-repo/deploy
+cd /path-to-repo/tools/deploy/ChronoLog
 ```
 
 Replace `/path-to-repo/` with the actual path to where you cloned the ChronoLog repository.
@@ -99,7 +99,7 @@ This will compile the project in Debug mode. Don't worry if it takes a little wh
 Now, let's install ChronoLog to your local machine. Run:
 
 ```bash
-./local_single_user_deploy.sh -i -w /home/$USER/chronolog/Debug
+./local_single_user_deploy.sh -i -t Debug -I ~/chronolog-install
 ```
 
 This sets up ChronoLog in a local directory so you can use it.
@@ -111,7 +111,7 @@ This sets up ChronoLog in a local directory so you can use it.
 You're almost there! To deploy ChronoLog, simply run:
 
 ```bash
-./local_single_user_deploy.sh -d -w /home/$USER/chronolog/Debug
+./local_single_user_deploy.sh -d -w ~/chronolog-install/chronolog
 ```
 
 ChronoLog is now deployed and ready for action.
@@ -139,7 +139,7 @@ Now that you've got ChronoLog installed and deployed, it's time to explore its c
 Let's fire up the interactive client! Open your terminal, navigate to the /bin directory on the location where ChronoLog is installed, and run:
 
 ```bash
-client_admin -i ../conf/visor_conf.json
+./client_admin -i -c ../conf/client_conf.json
 ```
 
 This will launch the interactive interface, where you can manage **Chronicles**, **Stories**, and **Events** directly.
@@ -160,7 +160,7 @@ This creates a new Chronicle named `my_chronicle`. Feel free to replace `my_chro
 
 ### Step 10: Acquire a Story in Your Chronicle
 
-Stories are individual data streams within a Chronicle. Story needs to be acquired before being accessed. To acquire a Story, type:
+Stories are individual data streams within a Chronicle. A Story needs to be acquired before being accessed. To acquire a Story, type:
 
 ```bash
 -a -s my_chronicle my_story
@@ -184,7 +184,7 @@ Replace the text inside the quotation marks with your own message. Each event yo
 
 ### Step 12: Release the Story
 
-Once you've finished working with a Story, release it. Story needs to be released for peaceful and safe close. To do so:
+Release the Story when you're finished with it:
 
 ```bash
 -q -s my_chronicle my_story

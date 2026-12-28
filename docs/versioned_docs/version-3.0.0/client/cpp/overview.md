@@ -9,8 +9,7 @@ The **C++ Client** is ChronoLog's native client library, providing direct integr
 
 ### Key Features
 
-- No serialization overhead — events are passed as plain `std::string` records.
-- Direct memory access to the ChronoLog event pipeline.
+- Applications pass event payloads as `std::string` records.
 - Full API coverage: chronicle and story lifecycle management, event logging, and story replay.
 - Configurable structured logging via [spdlog](https://github.com/gabime/spdlog).
 

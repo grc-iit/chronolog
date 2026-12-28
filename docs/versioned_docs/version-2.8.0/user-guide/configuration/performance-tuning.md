@@ -9,11 +9,11 @@ This page covers the configuration knobs that most directly affect ChronoLog's t
 
 ## Story Chunk Settings
 
-A *story chunk* is the unit of data that flows through the pipeline: Keeper buffers events into chunks, drains them to Grapher, which persists them to storage. Three parameters govern chunk behavior in `DataStoreInternals`.
+A *story chunk* is the unit of data that flows through the pipeline: Keeper buffers events into chunks, drains them to Grapher, which persists them to storage. Four parameters govern chunk behavior in `DataStoreInternals`.
 
 ### `max_story_chunk_size`
 
-Maximum size of a single story chunk in the number of Events.
+Intended maximum size of a single story chunk in the number of Events. ChronoKeeper and ChronoGrapher store the value but do not enforce it; chunks are bounded by time only.
 
 | Component     | Default |
 | ---------------| ---------|
@@ -21,11 +21,11 @@ Maximum size of a single story chunk in the number of Events.
 | ChronoGrapher | `4096`  |
 | ChronoPlayer  | `4096`  |
 
-**Effect**: larger chunks reduce per-chunk overhead (fewer RPC calls, fewer I/O operations) but increase memory usage and the minimum latency before an event reaches persistent storage. Tune this based on your expected event payload size.
+**Effect**: none in this release.
 
 ### `story_chunk_duration_secs`
 
-How long (in seconds) a chunk remains open, accumulating events, before it is sealed and drained downstream.
+Time range (in seconds) covered by one chunk. A chunk is drained downstream once the acceptance window has passed after its end.
 
 | Component | Default |
 |---|---|
@@ -37,18 +37,18 @@ How long (in seconds) a chunk remains open, accumulating events, before it is se
 
 ### `acceptance_window_secs`
 
-Maximum age (in seconds) of an incoming event timestamp, relative to the current wall clock, for the event to be accepted. Events older than this are rejected.
+Time (in seconds) a chunk stays in memory after its end time before it is extracted and drained. An event older than the oldest chunk is not rejected: the pipeline prepends chunks for it and widens its window to the event's delay.
 
 | Component | Default |
 |---|---|
 | ChronoKeeper | `15` |
 | ChronoGrapher | `180` |
 
-**Effect**: a wider window accommodates clock skew between client hosts and the ChronoKeeper nodes, and allows late-arriving events to be stored correctly. Narrowing the window tightens the ordering guarantee but rejects events from slow or clock-skewed producers.
+**Effect**: a wider window accommodates clock skew between client hosts and the ChronoKeeper nodes, and allows late-arriving events to be stored correctly. Narrowing the window drains chunks sooner; events from slow or clock-skewed producers then arrive after their chunk was drained and go into a prepended chunk.
 
 ### `inactive_story_delay_secs`
 
-How long (in seconds) a story with no new events is kept in memory before being evicted.
+How long (in seconds) ChronoGrapher keeps a story's pipeline after recording of the story stops. ChronoKeeper parses the value but waits the acceptance window instead.
 
 | Component | Default |
 |---|---|
@@ -86,7 +86,7 @@ Number of parallel worker threads draining the extraction queue through the conf
 
 ### `extractors`
 
-The composition of the extractor chain itself is a tuning surface: chains can be shortened (drop CSV mirroring), lengthened (add a parallel RDMA target), or swapped (use `dual_endpoint_rdma_extractor` to deliver chunks to both ChronoGrapher and ChronoPlayer in one pass). See [Server Configuration → ExtractionModule](./server-configuration.md#extractionmodule) for the schema.
+The composition of the extractor chain itself is a tuning surface: chains can be shortened (drop CSV mirroring), lengthened (add an extractor of another type; the loader keeps one entry per type), or swapped (use `dual_endpoint_rdma_extractor` to attempt delivery to a Grapher and a second endpoint; this release’s Player starts no Keeper chunk receiver). See [Server Configuration → ExtractionModule](./server-configuration.md#extractionmodule) for the schema.
 
 ## Recording Groups
 
@@ -96,7 +96,7 @@ The composition of the extractor chain itself is a tuning surface: chains can be
 
 Applies to: `chrono_keeper`, `chrono_grapher`, `chrono_player`.
 
-Recording groups are logical partitions that pair ChronoKeeper and ChronoGrapher instances. In a multi-node deployment, recordin group IDs determine which ChronoGrapher drains which ChronoKeeper. The default value of `7` is a single-group configuration. When deploying multiple ChronoKeeper+ChronoGrapher pairs, assign each pair the same group ID and ensure no two pairs share the same ID.
+Recording groups are logical partitions that pair ChronoKeeper and ChronoGrapher instances. In a multi-node deployment, processes register with ChronoVisor under their group ID, and ChronoVisor assigns each new story to one active group (one with a ChronoGrapher and at least one ChronoKeeper). The ChronoGrapher that drains a ChronoKeeper is set by the keeper's extractor `receiving_endpoint`. The default value of `7` is a single-group configuration. When deploying multiple ChronoKeeper+ChronoGrapher pairs, assign each pair the same group ID and ensure no two pairs share the same ID.
 
 ## Clock Source
 
@@ -110,12 +110,12 @@ Recording groups are logical partitions that pair ChronoKeeper and ChronoGrapher
 
 ### `clocksource_type`
 
-Controls the mechanism used to generate event timestamps across all components.
+Names a mechanism for generating event timestamps. The value is parsed but not used in this release: clients stamp events with `std::chrono::high_resolution_clock`.
 
 | Value | Enum | Description |
 |---|---|---|
 | `"C_STYLE"` | `C_STYLE` (0) | Uses C `gettimeofday`. Portable but lowest resolution. |
-| `"CPP_STYLE"` | `CPP_STYLE` (1) | Uses C++ `std::chrono::high_resolution_clock`. **Default.** Good balance of portability and precision. |
+| `"CPP_STYLE"` | `CPP_STYLE` (1) | Uses C++ `std::chrono::high_resolution_clock`. Template value; the compiled default is `C_STYLE`. Good balance of portability and precision. |
 | `"TSC"` | `TSC` (2) | Reads the CPU timestamp counter directly. Lowest latency and highest resolution, but requires a stable, invariant TSC across all sockets. Not suitable for systems with dynamic CPU frequency scaling unless `constant_tsc` is set. |
 
 :::caution
@@ -141,10 +141,8 @@ Number of seconds ChronoVisor waits after receiving a shutdown signal before ter
 | Goal                                           | Recommended change                                                                            |
 | ------------------------------------------------| -----------------------------------------------------------------------------------------------|
 | Lower write-to-query latency                   | Reduce `story_chunk_duration_secs` on ChronoKeeper (e.g., `5`) and ChronoGrapher (e.g., `30`) |
-| Higher throughput / better batching            | Increase `max_story_chunk_size` (e.g., `16384` or `65536`)                                    |
 | Tolerate high clock skew across nodes          | Increase `acceptance_window_secs` on ChronoKeeper (e.g., `60`)                                |
-| Reduce memory usage with many stories          | Decrease `inactive_story_delay_secs` on Keeper and Grapher                                    |
-| Minimum timestamp latency on bare-metal HPC    | Set `clocksource_type` to `"TSC"` (verify invariant TSC first)                                |
+| Reduce memory usage with many stories          | Decrease `inactive_story_delay_secs` on ChronoGrapher                                         |
 | Prevent data loss at shutdown under heavy load | Increase `delayed_data_admin_exit_in_secs` to `10` or more                                    |
 | High client fan-in into ChronoKeeper           | Raise `KeeperRecordingService.IngestionThreadCount` (e.g., `8` or `16`)                       |
 | Many ChronoKeepers draining one ChronoGrapher  | Raise `KeeperGrapherDrainService.IngestionThreadCount` to match concurrent drain RPCs         |

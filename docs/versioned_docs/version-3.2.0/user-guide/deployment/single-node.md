@@ -5,7 +5,7 @@ title: "Single Node Deployment"
 
 # Single Node Deployment
 
-`deploy_local.sh` deploys ChronoLog on a single machine from an already-installed ChronoLog tree. It handles starting, stopping, and cleaning only — it does not build or install. The script is located at `tools/deploy/deploy_local.sh` in the repository, and is also copied into the installed tree at `<work-dir>/deploy/deploy_local.sh`.
+`deploy_local.sh` deploys ChronoLog on a single machine from an already-installed ChronoLog tree. It handles starting, stopping, and cleaning only — it does not build or install. The script is located at `tools/deploy/deploy_local.sh` in the repository, and is also copied into the installed tree at `<work-dir>/tools/deploy/deploy_local.sh`.
 
 ## Prerequisites
 
@@ -52,7 +52,7 @@ Exactly one mode must be specified per invocation:
 | Mode | Description |
 |------|-------------|
 | `--start` | Start all ChronoLog processes |
-| `--stop` | Stop all ChronoLog processes gracefully (force-kills after timeout) |
+| `--stop` | Stops ChronoKeeper, ChronoPlayer, ChronoGrapher, then ChronoVisor. The script allows 240 s for keepers and 30 s for each other service before force-killing it. |
 | `--clean` | Remove generated config files, logs, and output artifacts. Requires all processes to be stopped first. |
 
 ## Options

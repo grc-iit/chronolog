@@ -370,6 +370,7 @@ void chronolog::KeeperDataStore::retireDecayedPipelines()
                 std::lock_guard frontierLock(frontierMutex);
                 theMapOfStoryPipelines.erase(story_id);
                 theIngestionQueue.removeIngestionHandle(story_id);
+                pipeline->finalize();
                 delete pipeline;
             }
             theTailStore.releaseStoryTail(story_id);

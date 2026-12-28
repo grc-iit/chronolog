@@ -17,7 +17,7 @@ Every new feature and bug fix should include tests. ChronoLog uses **Google Test
 | Integration scripts | `tests/integration/*.sh` | Scenarios across keepers, graphers and players; each deploys and stops its own daemons | No (they start one) |
 | End-to-end | `tests/end-to-end/` | Client APIs against a deployment: tail read, destroy, data integrity | Yes |
 | Distributed | `tests/distributed/` | The NFS pass that the distributed pipeline runs | Run by the pipeline |
-| Communication | `tests/communication/` | Thallium RPC and MPI | Yes |
+| Communication | `tests/communication/` | Thallium RPC and MPI | Standalone test processes |
 | Overhead | `tests/overhead/` | Clock and lock costs | No |
 
 ## Writing Unit Tests

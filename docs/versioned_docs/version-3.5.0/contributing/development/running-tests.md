@@ -7,7 +7,7 @@ title: "Running Tests"
 
 ChronoLog's tests come in three groups:
 
-- **CTest entries** in the build tree: unit tests that need nothing running, and integration, end-to-end, communication and overhead tests that need a running deployment.
+- **CTest entries** in the build tree: unit tests that need nothing running, and integration, end-to-end, communication and overhead tests.
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
@@ -42,7 +42,7 @@ GTest suites are registered case by case, so `-R Unit_ChronoCommon_StoryChunk` r
 
 ### Tests that need a running deployment
 
-The `Integration_`, `EndToEnd_`, `Communication_` and `Overhead_` entries connect to a running ChronoLog. Start one first, then run them:
+The `Integration_` and `EndToEnd_` entries connect to a running ChronoLog. Start one first, then run them:
 
 ```bash
 ~/chronolog-install/chronolog/tools/deploy/deploy_local.sh -d -w ~/chronolog-install/chronolog -k 2 -r 1
@@ -50,7 +50,7 @@ ctest --test-dir ~/chronolog-build/Debug -R 'Integration_Client_|EndToEnd_' --ou
 ~/chronolog-install/chronolog/tools/deploy/deploy_local.sh -s -w ~/chronolog-install/chronolog
 ```
 
-The local pipeline in CI runs the whole CTest set against a single-host deployment of 5 keepers and 3 recording groups.
+The local pipeline in CI runs the whole CTest set with a single-host deployment of 5 keepers and 3 recording groups. Communication and overhead tests start their own processes.
 
 ### Disabled tests
 
@@ -103,7 +103,7 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_ChronoKeeper_WalReleaseTracker` | 9 | `chrono_keeper_wal_release_tracker_test.cpp` | The table of pending durable events: release by a confirmed chunk, copies in two segments, and which segments can be deleted |
 | `Unit_ChronoKeeper_KeeperReleaseDataLoss`, `..._KeeperOrphanAtRetirementDataLoss` | 6 | `chrono_keeper_release_dataloss_test.cpp` | Releasing a story does not lose events still in its pipeline |
 | `Unit_ChronoKeeper_KeeperExtractionChain` | 4 | `chrono_keeper_extraction_chain_test.cpp` | The chain hands extracted chunks to the retention store instead of deleting them |
-| `Unit_ChronoKeeper_KeeperWalReplay` | 4 | `chrono_keeper_wal_replay_test.cpp` | Recovered events become sealed chunks aligned to the chunk duration, under the story id taken from the names, and stay retained until the grapher confirms them |
+| `Unit_ChronoKeeper_KeeperWalReplay` | 5 | `chrono_keeper_wal_replay_test.cpp` | Recovered events become sealed chunks aligned to the chunk duration, under the story id taken from the names, and stay retained until the grapher confirms them |
 | `Unit_ChronoKeeper_KeeperOrphanRecovery` | 3 | `chrono_keeper_orphan_recovery_test.cpp` | Events that arrive for a story with no pipeline are sealed and kept |
 | `Unit_ChronoKeeper_KeeperChunkRetentionCap` | 2 | `chrono_keeper_retention_cap_test.cpp` | The `retention_cap_mb` alarm |
 | `Unit_ChronoKeeper_KeeperStoryRetirement` | 2 | `chrono_keeper_story_retirement_test.cpp` | A retired story frees its chunks only when they are written and out of the tail |
@@ -231,7 +231,7 @@ The other five functional tests are disabled (see above).
 | `EndToEnd_DestructiveAPIs_DisconnectAutoRelease` | `tests/end-to-end/destructive-apis/destructive_apis_disconnect_autorelease_test.cpp` | Disconnect releases the stories a client holds |
 | `EndToEnd_DataIntegrity_StoryId`, `..._EventCount`, `..._EventOrder` | `tests/end-to-end/data-integrity/data_integrity_*_test.cpp` | Archived events match a reference input: story id, count and order |
 
-`DestructiveAPIs_Setup`/`_Cleanup` and `DataIntegrity_Setup`/`_Cleanup` are CTest fixtures for these tests; they check the deployment but do not start one. `DataIntegrity_Setup` writes its input with `chrono-client-admin`, which the build no longer produces, so the data-integrity tests do not run. With the template's timings, the destructive-API tests can time out waiting for a story's first archive file, since the grapher's acceptance window alone is 60 s.
+`DestructiveAPIs_Setup`/`_Cleanup` and `DataIntegrity_Setup`/`_Cleanup` are CTest fixtures for these tests; they check the deployment but do not start one. `DataIntegrity_Setup` expects `chrono-client-admin`, which this build does not install. The fixture exits with status 1 when the executable is missing. With the template's timings, the destructive-API tests can time out waiting for a story's first archive file, since the grapher's acceptance window alone is 60 s.
 
 ### Package discovery
 

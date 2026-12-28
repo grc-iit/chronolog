@@ -28,7 +28,7 @@ These blocks are parsed once by `ConfigurationManager` and are visible to every 
 
 ### `clock`
 
-Controls the clock source used for event timestamping. See [Performance Tuning → Clock Source](./performance-tuning.md#clock-source) for the effect of each option.
+The loader parses the clock setting. Clients timestamp events with `std::chrono::high_resolution_clock`. See [Performance Tuning → Clock Source](./performance-tuning.md#clock-source) for the effect of each option.
 
 | Field                  | Type    | Default       | Description                                                    |
 | ---------------------- | ------- | ------------- | -------------------------------------------------------------- |
@@ -42,8 +42,8 @@ Backed by `ClockConf` in `chrono_common/include/ConfigurationBlocks.h`.
 
 | Field             | Type   | Default  | Description                                                |
 | ----------------- | ------ | -------- | ---------------------------------------------------------- |
-| `auth_type`       | string | `"RBAC"` | Authentication mechanism. Currently only `"RBAC"` is used. |
-| `module_location` | string | `""`     | Path to the authentication module shared object.           |
+| `auth_type`       | string | `"RBAC"` | Parsed mechanism name. No RBAC is enforced. |
+| `module_location` | string | `""`     | Parsed path. No module is loaded.           |
 
 Backed by `AuthConf` in `chrono_common/include/ConfigurationBlocks.h`.
 
@@ -101,7 +101,7 @@ Appears in `chrono_keeper`, `chrono_grapher`, and `chrono_player`. Parsed by `Da
 | `max_story_chunk_size`      | integer | Maximum number of events in a single chunk.                           |
 | `story_chunk_duration_secs` | integer | How long a chunk remains open.                                        |
 | `acceptance_window_secs`    | integer | Maximum allowed age of an incoming event relative to wall-clock time. |
-| `inactive_story_delay_secs` | integer | Idle time before an in-memory story is evicted.                       |
+| `inactive_story_delay_secs` | integer | Delay before the Grapher retires a stopped Story pipeline. The Keeper waits its acceptance window.                       |
 
 ### `Extractors` / `ArchiveReaders` — story files directory
 
@@ -171,4 +171,4 @@ Parsed by `PlayerConfiguration` (`ChronoPlayer/include/ChronoPlayerConfiguration
 
 ## Full Example
 
-The repository ships a fully expanded example at [`default_conf.json.in`](https://github.com/grc-iit/ChronoLog/blob/develop/default_conf.json.in). Default values for every field are defined in the constructors of the configuration classes listed above.
+The repository ships a fully expanded example at [`default_conf.json.in`](https://github.com/grc-iit/ChronoLog/blob/v2.6.0/default_conf.json.in). Default values for every field are defined in the constructors of the configuration classes listed above.

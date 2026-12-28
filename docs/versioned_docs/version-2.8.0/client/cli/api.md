@@ -5,22 +5,24 @@ title: "API Reference"
 
 # CLI API Reference
 
-Full flag reference for the `client_admin` binary.
+Startup options and interactive commands for `chrono-client-cli`.
 
 ## Syntax
 
 ```bash
-client_admin [flags] [arguments]
+tools/cli/chrono-client-cli --config conf/default-chrono-client-conf.json
 ```
 
 ## Flags
 
-### Mode Flags
+### Startup Flags
 
 | Flag | Arguments | Description |
 |---|---|---|
-| `-i` | — | Launch interactive mode (REPL) |
-| `-f` | `<script>` | Execute commands from a script file |
+| `-c`, `--config` | `<file>` | Read client configuration from a JSON file |
+| `-u`, `--usage` | — | Print startup options |
+
+The flags below are commands entered after the CLI connects.
 
 ### Chronicle Operations
 
@@ -42,6 +44,7 @@ client_admin [flags] [arguments]
 | Flag | Arguments | Description |
 |---|---|---|
 | `-w` | `<event>` | Write an Event with the given string payload |
+| `-r` | `<chronicle> <story> <start> <end>` | Replay archived Events in the acquired Story using positive nanosecond bounds |
 
 ### Connection
 
@@ -49,15 +52,31 @@ client_admin [flags] [arguments]
 |---|---|---|
 | `-disconnect` | — | Disconnect from the ChronoLog server |
 
-### Optional Modifiers
+### Benchmark Options
+
+Use `tools/benchmark/chrono-bench` for scripted workloads.
 
 | Flag | Arguments | Description |
 |---|---|---|
-| `--perf` | — | Collect and report performance metrics for operations |
-| `--shared_story` | — | Enable collaborative (shared) Story access for testing |
+| `-c`, `--config` | `<file>` | Load the client configuration |
+| `-w`, `--write` | — | Record events (default) |
+| `-r`, `--read` | — | Replay a prior workload with matching names |
+| `-h`, `--chronicle_count` | `<count>` | Chronicles per MPI rank |
+| `-t`, `--story_count` | `<count>` | Stories per rank, divided among the Chronicles |
+| `-a`, `--min_event_size` | `<bytes>` | Minimum generated payload size |
+| `-s`, `--ave_event_size` | `<bytes>` | Mean generated payload size |
+| `-b`, `--max_event_size` | `<bytes>` | Maximum generated payload size |
+| `-n`, `--event_count` | `<count>` | Generated events per rank, divided among the Stories |
+| `-g`, `--event_interval` | `<microseconds>` | Delay between generated events |
+| `-y`, `--barrier` | — | Barrier between workload operations |
+| `-f` | `<file>` | Read timestamped payloads (also `--event_payload_file=<file>`) |
+| `-u`, `--usage` | — | Print benchmark options |
+| `-p`, `--perf` | — | Report performance metrics after the benchmark completes |
+| `-o`, `--shared_story` | — | Have the MPI ranks record to the same Story |
 
 ## Notes
 
+- Acquire the named Story before entering `-r`. The CLI exits on a zero, unparseable, or out-of-range timestamp.
 - `-d` is used for both Chronicle and Story destruction; the object type is determined by the subsequent `-c` or `-s` flag.
 - `-a -s` must be called before `-w` — Events are written into the currently acquired Story.
-- In scripted mode (`-f`), each line of the script file is treated as a separate invocation.
+- Use `-disconnect` to close the CLI after releasing acquired Stories.

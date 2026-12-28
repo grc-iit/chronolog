@@ -19,21 +19,11 @@ Run the benchmark client `chrono-bench` in the `chronolog-c1` container, directl
 docker exec chronolog-c1 bash -c 'cd "$CHRONOLOG_HOME" && tools/benchmark/chrono-bench -c conf/default-chrono-client-conf.json -w -a 4096 -b 4096 -s 4096 -n 4096 -t 1 -h 1 -p'
 ```
 
-The deployment script set `conf/default-chrono-client-conf.json` in that container to the ChronoVisor's address, so the client reaches the distributed deployment. The test writes (`-w`) 4096 Events (`-n 4096`) of 4096 bytes (`-a`, `-s` and `-b` are the minimum, average and maximum payload size) to one Story (`-t 1`) of one Chronicle (`-h 1`), and prints the performance results (`-p`). See [How to Run a Performance Test](../native-linux/performance-test) for how to read them, and run `tools/benchmark/chrono-bench -u` in the container for every option.
+The deployment script set `conf/default-chrono-client-conf.json` in that container to the ChronoVisor's address, so the client reaches the distributed deployment. The test attempts to write (`-w`) 4096 Events (`-n 4096`) of 4096 bytes (`-a`, `-s` and `-b` are the minimum, average and maximum payload size) to one Story (`-t 1`) of one Chronicle (`-h 1`), and prints the performance results (`-p`). See [How to Run a Performance Test](../native-linux/performance-test) for how to read them, and run `tools/benchmark/chrono-bench -u` in the container for every option.
 
 ## Stopping ChronoLog
 
-Stop all containers:
-
-```bash
-docker compose -f dynamic-compose.yaml down
-```
-
-Remove volumes (optional):
-
-```bash
-docker compose -f dynamic-compose.yaml down -v
-```
+Follow [Stopping ChronoLog](./running-chronolog.md#stopping-chronolog) to stop the services and containers. That section also covers the shared volume.
 
 ## What's Next?
 

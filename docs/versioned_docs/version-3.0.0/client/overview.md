@@ -23,12 +23,12 @@ See [C++ Client](./cpp/overview.md) for the complete API reference.
 
 ### Python Client
 
-A pybind11-based wrapper that exposes the C++ client API to Python. It is well suited for data-science workflows, prototyping, and any situation where development speed matters more than raw throughput. The Python client supports chronicle creation, story acquisition, event logging, and playback queries.
+A pybind11-based wrapper that exposes the C++ client API to Python. It is well suited for data-science workflows, prototyping, and any situation where development speed matters more than raw throughput. The Python client supports chronicle creation, story acquisition, event logging, and replay queries.
 
 See [Python Client](./python/overview.md) for setup instructions and the API reference.
 
 ### CLI Tool
 
-`client_admin` is a command-line utility for interacting with a running ChronoLog deployment. It supports both interactive and scripted modes, making it useful for ad-hoc administration, quick smoke tests, and automated performance benchmarks.
+`chrono-client-cli` is a command-line utility for interacting with a running ChronoLog deployment. It supports both interactive and scripted modes, making it useful for ad-hoc administration, quick smoke tests, and automated performance benchmarks.
 
 See [CLI Tool](./cli/overview.md) for the full command reference and usage examples.

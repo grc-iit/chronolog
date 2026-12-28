@@ -5,7 +5,7 @@ title: "Docker Compose"
 
 # Docker Compose Deployment
 
-`dynamic_deploy.sh` provides a containerized multi-node environment for developing and testing ChronoLog without physical cluster hardware. It generates a Docker Compose file at runtime, starts the containers, configures SSH between them, and deploys the pre-built ChronoLog services across the cluster — following the same SSH-based approach as the [multi-node deployment](./multi-node.md). Unlike the [single-node](./single-node.md) and [multi-node](./multi-node.md) bare-metal scripts, this workflow handles the full lifecycle from image launch through service startup in one step. The script is located at `docker/dynamic_deploy.sh` in the repository.
+`dynamic_deploy.sh` provides a containerized multi-node environment for developing and testing ChronoLog without physical cluster hardware. It generates a Docker Compose file at runtime, starts the containers, and prepares SSH for deploying the pre-built ChronoLog services across the cluster — following the same SSH-based approach as the [multi-node deployment](./multi-node.md). The script is located at `docker/dynamic_deploy.sh` in the repository.
 
 ## Prerequisites
 
@@ -17,13 +17,13 @@ title: "Docker Compose"
 
 ## Docker Image
 
-All containers use `ghcr.io/grc-iit/chronolog:v2.8.0` (or `ghcr.io/grc-iit/chronolog:latest`). The image provides:
+The script defaults to `ghcr.io/grc-iit/chronolog:latest`. Use `-i ghcr.io/grc-iit/chronolog:v2.8.0` to select this release. The image provides:
 
 - Ubuntu 24.04 base
 - Spack package manager with pre-installed dependencies (MPICH, Mochi/Thallium, etc.)
 - `grc-iit` user account
-- ChronoLog pre-installed at `$CHRONOLOG_HOME` (`/home/grc-iit/chronolog-release-install/chronolog/`)
-- OpenSSH server for inter-container SSH (started automatically by the container entrypoint)
+- ChronoLog pre-installed at `$CHRONOLOG_HOME` (`/home/grc-iit/chronolog-install/chronolog/`)
+- OpenSSH server for inter-container SSH (started by the generated Compose command)
 
 ChronoLog is **pre-built and ready to deploy** — no compilation is needed inside the containers.
 
@@ -48,24 +48,25 @@ All containers are connected to the `chronolog_net` bridge network and mount the
 | `-k` | `1` | >= 1 | Number of ChronoKeeper containers |
 | `-g` | `1` | >= 1 | Number of ChronoGrapher containers |
 | `-p` | `1` | >= 1 | Number of ChronoPlayer containers |
+| `-i` | `ghcr.io/grc-iit/chronolog:latest` | — | Container image |
 
 The script exits with an error if `-n` does not equal `1 + k + g + p`.
 
 ## Deployment Steps
 
-Running `dynamic_deploy.sh` performs the following steps in order:
+The helper runs these steps in order. Steps 5 and 6 are the intended continuation after the SSH restart.
 
 1. **Generate `dynamic-compose.yaml`** — writes a Compose file that defines one service per container (`c1`...`cN`), all sharing `shared_home` and `chronolog_net`.
 2. **Start containers** — runs `docker compose -f dynamic-compose.yaml up -d`; containers `c2`...`cN` depend on `c1`.
 3. **SSH key setup on `c1`** — generates an RSA 4096-bit key pair under `/home/grc-iit/.ssh/`, copies the public key to `authorized_keys`, and scans host keys for all containers into `known_hosts`. Sets correct permissions on the `.ssh` directory.
-4. **Restart SSH on all containers** — ensures the SSH daemon is running and accepts the newly configured keys.
-5. **Generate host files** — writes one hostname per line into `~/chronolog-release-install/chronolog/conf/`:
+4. **Restart SSH on all containers** — ensures the SSH daemon is running and accepts the newly configured keys. The tagged helper waits for its background SSH restart jobs, which run `sleep infinity`. It stalls before generating host files. See the [SSH restart loop](https://github.com/grc-iit/ChronoLog/blob/v2.8.0/docker/dynamic_deploy.sh#L142-L145).
+5. **Generate host files** — the script is set up to write one hostname per line into `~/chronolog-release-install/chronolog/conf/`:
    - `hosts_visor` — `c1`
    - `hosts_keeper` — `c2` ... `c(K+1)`
    - `hosts_grapher` — `c(K+2)` ... `c(K+G+1)`
    - `hosts_player` — `c(K+G+2)` ... `c(N)`
    - `hosts_clients` and `hosts_all` — all containers
-6. **Deploy** — runs `deploy_cluster.sh` with the host files generated in step 5. ChronoLog processes are started across all containers via SSH, matching the multi-node deployment flow.
+6. **Deploy** — the script attempts to run `deploy_cluster.sh` with the host files from step 5. The helper expects `~/chronolog-release-install/chronolog` and `tools/deploy_cluster.sh`. The release image installs to `~/chronolog-install/chronolog` and ships the script at `tools/deploy/deploy_cluster.sh`. See the [helper paths](https://github.com/grc-iit/ChronoLog/blob/v2.8.0/docker/dynamic_deploy.sh#L147-L170) and [image build](https://github.com/grc-iit/ChronoLog/blob/v2.8.0/.github/workflows/create-release.yml#L311-L320).
 
 ## Examples
 
@@ -73,30 +74,30 @@ Default 4-container deployment (1 ChronoVisor, 1 ChronoKeeper, 1 ChronoGrapher, 
 
 ```bash
 cd docker
-./dynamic_deploy.sh
+./dynamic_deploy.sh -i ghcr.io/grc-iit/chronolog:v2.8.0
 ```
 
 8-container deployment with 3 keepers, 2 graphers, and 2 players:
 
 ```bash
 cd docker
-./dynamic_deploy.sh -n 8 -k 3 -g 2 -p 2
+./dynamic_deploy.sh -n 8 -k 3 -g 2 -p 2 -i ghcr.io/grc-iit/chronolog:v2.8.0
 ```
 
 ## Stopping
 
-Bring down the containers:
+From the directory where you ran the helper, bring down the containers:
 
 ```bash
-docker compose -f docker/dynamic-compose.yaml down
+docker compose -f dynamic-compose.yaml down
 ```
 
 To also remove the `shared_home` volume (required when upgrading to a new ChronoLog image version):
 
 ```bash
-docker compose -f docker/dynamic-compose.yaml down -v
+docker compose -f dynamic-compose.yaml down -v
 ```
 
 :::note
-`dynamic-compose.yaml` is generated at runtime in the `docker/` directory. A static 4-node reference file is available at `docker/distributed.docker-compose.yaml` if you need a fixed, pre-defined topology without running the generation script.
+`dynamic-compose.yaml` is generated in the working directory. A static 4-node reference file is available at `docker/distributed.docker-compose.yaml` if you need a fixed, pre-defined topology without running the generation script.
 :::

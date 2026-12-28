@@ -5,7 +5,7 @@ title: "Single Node Deployment"
 
 # Single Node Deployment
 
-`deploy_local.sh` deploys ChronoLog on a single machine from an already-installed ChronoLog tree. It handles starting, stopping, and cleaning only — it does not build or install. The script is located at `tools/deploy/deploy_local.sh` in the repository, and is also copied into the installed tree at `<work-dir>/deploy/deploy_local.sh`.
+`deploy_local.sh` deploys ChronoLog on a single machine from an already-installed ChronoLog tree. It handles starting, stopping, restarting a keeper and cleaning — it does not build or install. The script is located at `tools/deploy/deploy_local.sh` in the repository, and is also copied into the installed tree at `<work-dir>/tools/deploy/deploy_local.sh`.
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ The script operates on a ChronoLog installation tree with the following structur
 └── output/       # Story file output (created automatically)
 ```
 
-If `--work-dir` is not specified, the script first looks relative to its own location, then falls back to `$HOME/chronolog-install/chronolog`.
+The script first looks one directory above its own directory, then falls back to `$HOME/chronolog-install/chronolog`. Pass the install root with `--work-dir` to select another installation.
 
 ## Configuration Files
 
@@ -52,7 +52,7 @@ Exactly one mode must be specified per invocation:
 | Mode | Description |
 |------|-------------|
 | `--start` | Start all ChronoLog processes |
-| `--stop` | Stop all ChronoLog processes gracefully (force-kills after timeout). With the keeper WAL on, it reads each keeper's `exit-summary` and reports durable events still pending in a WAL |
+| `--stop` | Send SIGTERM to the keepers, then the players, graphers and visor in order. The script allows 240 seconds for keepers and 30 seconds for each other role before using SIGKILL. With the keeper WAL on, it reads each keeper's `exit-summary` and reports durable events still pending in a WAL |
 | `--clean` | Remove generated config files and logs, and the archive in the output directory: the files its manifest names, their story directories if empty, then `%manifest`. Other files in the output directory stay. Requires all processes to be stopped first. A keeper WAL directory is removed only when its `exit-summary` shows no pending events; one with pending events or no summary is reported and nothing is removed, unless `--force` is given |
 | `--restart-keeper <n>` | Start keeper `n` again with the configuration `--start` generated for it, so it reuses the same ports and WAL directory |
 
@@ -87,39 +87,39 @@ All processes are launched with `nohup` and their output is written to `<monitor
 
 ## Examples
 
-Start with default settings (auto-detects installation):
+Start from the installation root:
 
 ```bash
-./deploy_local.sh --start
+tools/deploy/deploy_local.sh --work-dir "$PWD" --start
 ```
 
 Start with 5 keepers and 2 recording groups:
 
 ```bash
-./deploy_local.sh --start --keepers 5 --record-groups 2
+tools/deploy/deploy_local.sh --work-dir "$PWD" --start --keepers 5 --record-groups 2
 ```
 
 Start from a custom installation directory:
 
 ```bash
-./deploy_local.sh --start --work-dir /path/to/install
+tools/deploy/deploy_local.sh --start --work-dir /path/to/install
 ```
 
 Stop the deployment:
 
 ```bash
-./deploy_local.sh --stop
+tools/deploy/deploy_local.sh --work-dir "$PWD" --stop
 ```
 
 Clean up generated files (run after stopping):
 
 ```bash
-./deploy_local.sh --clean
+tools/deploy/deploy_local.sh --work-dir "$PWD" --clean
 ```
 
 Start with the keeper WAL on, so durable writes are accepted, and restart keeper 1 after it stops or crashes:
 
 ```bash
-./deploy_local.sh --start --wal
-./deploy_local.sh --restart-keeper 1
+tools/deploy/deploy_local.sh --work-dir "$PWD" --start --wal
+tools/deploy/deploy_local.sh --work-dir "$PWD" --restart-keeper 1
 ```

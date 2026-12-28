@@ -7,7 +7,7 @@ title: "Examples"
 
 ## Basic Example
 
-This example demonstrates the full lifecycle of a ChronoLog session: connecting to ChronoVisor, creating a chronicle, acquiring a story, logging events, replaying the events, and cleaning up. It corresponds to the `client_lib_basic_example.cpp` file in the source tree.
+This example demonstrates the full lifecycle of a ChronoLog session: connecting to ChronoVisor, creating a chronicle, acquiring a story, logging events, replaying the events, and cleaning up. It is adapted from `client_lib_basic_example.cpp` in the source tree.
 
 ```cpp
 #include <cstdlib>
@@ -25,7 +25,7 @@ This example demonstrates the full lifecycle of a ChronoLog session: connecting 
 int main(int argc, char** argv)
 {
     // ── 1. Load configuration ────────────────────────────────────────────────
-    // parse_conf_path_arg reads the -conf <path> command-line option.
+    // parse_conf_path_arg reads -c <path> or --config <path>.
     // If no path is supplied the ClientConfiguration defaults are used:
     //   portal → 127.0.0.1:5555, query → 127.0.0.1:5557
     std::string conf_file_path = parse_conf_path_arg(argc, argv);
@@ -92,12 +92,8 @@ int main(int argc, char** argv)
     story_handle->log_event("Event 3");
 
     // ── 8. Wait for persistence ──────────────────────────────────────────────
-    // Background processes in ChronoLog need time to flush and index events
-    // before they become visible to ReplayStory. The required duration depends
-    // on system configuration and load.
-    //
-    // NOTE: This is a temporary workaround. Future versions may provide an
-    // explicit flush/sync mechanism that eliminates this fixed delay.
+    // Wait for the events to become readable. The delay depends on keeper
+    // chunk sealing, archive progress, and configuration.
     sleep(120);
 
     // ── 9. Replay events ─────────────────────────────────────────────────────
@@ -141,11 +137,11 @@ int main(int argc, char** argv)
 | **Connect** | Opens a session with ChronoVisor over the configured transport (`ofi+sockets` by default). |
 | **CreateChronicle** | Registers a top-level namespace. Returns `CL_ERR_CHRONICLE_EXISTS` if one already exists with that name, which is safe to ignore if you just want to ensure it exists. |
 | **AcquireStory** | Opens (and creates if necessary) a story within the chronicle. The returned `StoryHandle*` is used for all subsequent writes. |
-| **log_event** | Appends an event record to the story. The call is non-blocking; events are buffered and flushed in the background. A durable write (`LogEventOptions{Durability::Durable}`) blocks until the keeper has synced the event to its write-ahead log; see [`StoryHandle`](./api.md#storyhandle-class). |
-| **sleep(120)** | Waits for background persistence to complete before issuing a replay. See the note in the code above. |
-| **ReplayStory** | Fetches every event in the given time range, from the archive and, for the most recent ones, from keeper memory. Requires the client to have been constructed with a `ClientQueryServiceConf` (READER mode). |
-| **ReleaseStory** | Flushes buffered events and releases the story handle. Must be called before `DestroyStory`. |
-| **DestroyStory / DestroyChronicle** | Permanently removes the story and chronicle. Both fail with `CL_ERR_ACQUIRED` if the resource is still held by any client. |
+| **log_event** | Appends an event record to the story. The call waits for the keeper and returns the event's timestamp, or 0 if the keeper did not answer `CL_SUCCESS`. A durable write (`LogEventOptions{Durability::Durable}`) blocks until the keeper has synced the event to its write-ahead log; see [`StoryHandle`](./api.md#storyhandle-class). |
+| **sleep(120)** | Gives the keeper and archive time to make the events readable before the replay. |
+| **ReplayStory** | Fetches available events in the given time range, from the archive and, for the most recent ones, from keeper memory. Requires the client to have been constructed with a `ClientQueryServiceConf` (READER mode). |
+| **ReleaseStory** | Releases the acquisition and invalidates the story handle. |
+| **DestroyStory / DestroyChronicle** | Request deletion of the story and chronicle; deletion can stay pending. Both fail with `CL_ERR_ACQUIRED` if another client holds a story being destroyed. |
 
 ### Expected Console Output
 
@@ -157,9 +153,9 @@ int main(int argc, char** argv)
 [ClientExample] AcquireStory: CL_SUCCESS
 [ClientExample] ReplayStory: CL_SUCCESS
 [ClientExample] Replayed 3 event(s):
-{Event:1234567890:42:0:Event 1}
-{Event:1234567891:42:1:Event 2}
-{Event:1234567892:42:2:Event 3}
+{Event: 1234567890:42:0:Event 1}
+{Event: 1234567891:42:1:Event 2}
+{Event: 1234567892:42:2:Event 3}
 [ClientExample] ReleaseStory: CL_SUCCESS
 [ClientExample] DestroyStory: CL_SUCCESS
 [ClientExample] DestroyChronicle: CL_SUCCESS
@@ -216,14 +212,18 @@ int main(int argc, char** argv)
     }
     std::cout << "Logged 20 events.\n";
 
-    // Playback the last 5 events from keeper memory
-    std::vector<chronolog::Event> tail_events;
-    int playback_rc = story_handle->playback(5, tail_events);
+    // Keep the story acquired while the keeper partial chunks seal.
+    std::this_thread::sleep_for(std::chrono::seconds(40));
 
-    if(playback_rc == chronolog::CL_SUCCESS)
+    // Playback the last 5 events from keeper memory
+    std::vector<chronolog::Event> playback_events;
+    int playback_rc = story_handle->playback(5, playback_events);
+
+    if(playback_rc == chronolog::CL_SUCCESS || playback_rc == chronolog::CL_ERR_PARTIAL_RESULT)
     {
-        std::cout << "Successfully retrieved " << tail_events.size() << " tail event(s):\n";
-        for(auto const& ev : tail_events)
+        std::cout << chronolog::to_string_client(playback_rc) << ": retrieved "
+                  << playback_events.size() << " event(s):\n";
+        for(auto const& ev : playback_events)
         {
             std::cout << "  [" << ev.time() << "] " << ev.log_record() << "\n";
         }

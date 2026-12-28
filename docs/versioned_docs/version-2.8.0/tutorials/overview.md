@@ -13,8 +13,8 @@ The Tutorials section provides hands-on walkthroughs for common ChronoLog tasks.
 
 Get started with ChronoLog on bare-metal Linux without containers. These tutorials cover building from source, running your first system test, and executing performance benchmarks.
 
-- [First Steps](./native-linux/first-steps.md) — set up ChronoLog on Linux and run the first system test
-- [Performance Test](./native-linux/performance-test.md) — execute scripted performance tests with the client admin tool
+- [First Steps](./native-linux/first-steps.md) — set up ChronoLog on Linux and use the interactive CLI
+- [Performance Test](./native-linux/performance-test.md) — execute scripted performance tests with the `chrono-bench` tool
 
 ### Docker (Single Node)
 

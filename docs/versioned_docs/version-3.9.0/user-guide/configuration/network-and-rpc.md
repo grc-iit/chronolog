@@ -65,8 +65,7 @@ range between those hosts and keep the range clear of fixed service ports.
 With `ofi+tcp`, the service programs set `NA_OFI_OP_RETRY_TIMEOUT=10000`
 (milliseconds) and `FI_TCP_MAX_SAVED=1024` when the variables are unset.
 Set them in the service environment to override the defaults. Mercury gives up
-on retryable posts after the first limit. This affects untimed keeper chunk
-sends and player query responses. The retry limit applies only while Mercury
+on retryable posts after the first limit. This affects keeper chunk transfers and posted player query replies. The retry limit applies only while Mercury
 retries a post the provider has not accepted. A player reply to a closed port
 typically hits it after about 10 s with the default. The second limit bounds
 unmatched messages saved per peer. Services log warnings as timed-out calls
@@ -157,7 +156,7 @@ Since 3.6.0 every RPC that a client or a server component makes has a deadline. 
 | `append_ms` | 5000 | One accepted `log_event` / `append_event` |
 | `control_ms` | 5000 | One metadata call: connect, disconnect, chronicle and story create, acquire, release and destroy, show; and ChronoVisor's start and stop of a story on its components |
 | `tail_ms` | 5000 | One playback (`StoryHandle::playback`), both its phases |
-| `replay_ms` | 180000 | One `ReplayStory`, including the player's answer |
+| `replay_ms` | 180000 | One `ReplayStory` or `TailStory` query, including the player's answer |
 | `attempt_ms` | 5000 | The cap on any single RPC attempt inside an operation; a component's answer to another also uses it |
 | `startup_ms` | 30000 | A server component's startup: its RPC services, its registration with ChronoVisor and, on a keeper, the WAL replay |
 | `shutdown_ms` | 30000 | One stop attempt of a component |
@@ -181,12 +180,11 @@ The table below lists the default ports for every service across all ChronoLog c
 | **ChronoVisor** | `VisorKeeperRegistryService` | 8888 | 88 | ChronoKeeper, ChronoGrapher, ChronoPlayer |
 | **ChronoKeeper** | `KeeperRecordingService` | 6666 | 66 | ChronoClient (event logging & playback) |
 | **ChronoKeeper** | `KeeperDataStoreAdminService` | 7777 | 77 | ChronoVisor (admin) |
-| **ChronoKeeper** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoGrapher |
 | **ChronoGrapher** | `KeeperGrapherDrainService` | 3333 | 33 | ChronoKeeper |
 | **ChronoGrapher** | `DataStoreAdminService` | 4444 | 44 | ChronoVisor (admin) |
 | **ChronoPlayer** | `PlayerStoreAdminService` | 2222 | 22 | ChronoVisor (admin) |
-| **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (queries) |
-| **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper (sealed chunks) |
+| **ChronoPlayer** | `PlaybackQueryService` | 2525 | 25 | ChronoClient (replay and tail queries) |
+| **ChronoPlayer** | `PlayerRecordingService` | 7878 | 78 | ChronoKeeper with `dual_endpoint_rdma_extractor` |
 | **ChronoClient** | `VisorClientPortalService` | 5555 | 55 | → ChronoVisor |
 | **ChronoClient** | `ClientQueryService` | 5557 | 57 | ← ChronoPlayer (responses) |
 
@@ -212,7 +210,7 @@ On `node01` (`chrono_visor` block):
 }
 ```
 
-On `node02` (`chrono_keeper` and `chrono_grapher` blocks), the `VisorKeeperRegistryService` entry points **to** the visor:
+On `node02`, `chrono_keeper.VisorKeeperRegistryService` and `chrono_grapher.VisorRegistryService` point to the visor. Set `KeeperRecordingService` in the keeper block to the keeper host:
 ```json
 "VisorKeeperRegistryService": {
   "rpc": { "service_ip": "10.0.0.1", "service_base_port": 8888, ... }

@@ -101,7 +101,7 @@ git push
 | Methods / Functions | camelCase | `acquireStory()`, `processEvent()` |
 | Member variables | camelCase, private members prefixed with `the` | `theStoryId`, `theEventQueue` |
 | Local variables | camelCase | `storyName`, `eventCount` |
-| Enums | PascalCase name, UPPER_CASE values | `enum class CLogStoryAcquisitionResult { CL_SUCCESS, CL_ERR_UNKNOWN }` |
+| Enums | PascalCase name, UPPER_CASE values | `enum ClientErrorCode { CL_SUCCESS = 0, CL_ERR_UNKNOWN = -1 }` |
 | Typedefs / Aliases | PascalCase | `StoryId`, `ChunkMap` |
 | Namespaces | lowercase | `chronolog` |
 | Header guards | `#ifndef` with full path | `#ifndef CHRONO_COMMON_CHRONOLOG_ERRCODE_H` |

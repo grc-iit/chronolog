@@ -107,6 +107,14 @@ struct PeerState
     // and next = FromTime(tailEmptyNextTime).
     std::atomic<unsigned> tailEmptyReplies{0};
     std::atomic<uint64_t> tailEmptyNextTime{0};
+    // When gilGateTicks is non-zero, a handler snapshots gilBeats on arrival
+    // and does not answer until the counter has advanced that many times, or
+    // gilGateTimeoutMs has passed. gil_beat from the Python counter thread is
+    // the only thing that advances gilBeats. A wait that holds the GIL cannot.
+    std::atomic<uint64_t> gilBeats{0};
+    std::atomic<unsigned> gilGateTicks{0};
+    std::atomic<unsigned> gilGateTimeoutMs{0};
+    std::atomic<unsigned> gilGateTimeouts{0};
 };
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<int>::is_always_lock_free);
