@@ -20,8 +20,11 @@ namespace chronolog
 // version. The codec knows no tags: it returns every extension it reads and
 // the caller skips the tags it does not know. The codec does not write the WAL
 // record-type byte; the WAL prefixes it.
+// The WAL's encodeEvent adds a nonempty fieldsBlock as extension 1. Its
+// extensions argument must omit tag 1 when the block is nonempty.
 
 constexpr uint8_t kLogEventCodecVersion = 1;
+constexpr uint16_t kEventFieldsExtensionTag = 1;
 
 // Largest encoded event, version byte through the last extension. The WAL
 // treats a record body over 256 MiB as corruption.

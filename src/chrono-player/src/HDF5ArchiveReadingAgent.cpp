@@ -1,11 +1,14 @@
 #include <algorithm>
 #include <memory>
+#include <memory_resource>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <H5Cpp.h>
 
 #include <ArchiveLayout.h>
 #include <chronolog_errcode.h>
+#include <EventFields.h>
 #include <StoryChunkWriter.h>
 #include <HDF5FileAccess.h>
 #include <HDF5ArchiveReadingAgent.h>
@@ -29,6 +32,61 @@ namespace
 {
 // how much of a manifest log one read takes at most
 constexpr std::size_t kManifestPieceBytes = 4 * 1024 * 1024;
+
+// The records of one read and the memory HDF5 puts their variable-length bytes
+// in. A read that fails partway leaves records that point to buffers HDF5 has
+// already given back, and records that still hold bytes of the file instead of
+// a pointer. So nothing may free what a record points to: giving a buffer back
+// does nothing, and all of them go with this object.
+class ArchiveRecords
+{
+public:
+    explicit ArchiveRecords(std::size_t count)
+        : records(count)
+    {}
+
+    // LogEventHVL frees its buffers, but these belong to the arena.
+    ~ArchiveRecords()
+    {
+        for(auto& record: records)
+        {
+            record.logRecord = {};
+            record.eventFields = {};
+        }
+    }
+
+    ArchiveRecords(ArchiveRecords const&) = delete;
+    ArchiveRecords& operator=(ArchiveRecords const&) = delete;
+
+    void read(H5::DataSet const& dataset, H5::CompType const& memory_type)
+    {
+        H5::DSetMemXferPropList transfer;
+        transfer.setVlenMemManager(allocate, &arena, release, nullptr);
+        dataset.read(records.data(), memory_type, H5::DataSpace::ALL, H5::DataSpace::ALL, transfer);
+    }
+
+    std::vector<LogEventHVL> records;
+
+private:
+    // Called by HDF5, which is C code: no exception may leave it. When it
+    // returns null, HDF5 fails the read.
+    static void* allocate(std::size_t size, void* arena) noexcept
+    {
+        try
+        {
+            // the bytes need no alignment
+            return static_cast<std::pmr::monotonic_buffer_resource*>(arena)->allocate(size, 1);
+        }
+        catch(...)
+        {
+            return nullptr;
+        }
+    }
+
+    static void release(void*, void*) noexcept {}
+
+    std::pmr::monotonic_buffer_resource arena;
+};
 } // namespace
 
 struct ErrorReport
@@ -67,7 +125,6 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
                                                            const std::string& file_name)
 {
     std::unique_ptr<H5::H5File> file;
-    StoryChunk* story_chunk = nullptr;
     bool has_events_outside_range = false;
     try
     {
@@ -92,72 +149,52 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
                   dataset_name,
                   formatWithCommas(dims_out[0]));
 
-        H5::CompType defined_comp_type = StoryChunkWriter::createEventCompoundType();
-        H5::CompType probed_data_type = dataset.getCompType();
-        if(probed_data_type.getNmembers() != defined_comp_type.getNmembers())
+        H5::CompType const file_type = dataset.getCompType();
+        bool const with_fields = file_type.getNmembers() == 6;
+        H5::CompType const expected_type = with_fields ? StoryChunkWriter::createEventWithFieldsCompoundType()
+                                                       : StoryChunkWriter::createEventCompoundType();
+        if(file_type != expected_type &&
+           (with_fields || file_type != StoryChunkWriter::createLegacyEventCompoundType()))
         {
-            LOG_WARNING(
-                    "[HDF5ArchiveReadingAgent] Error reading dataset {} : Not a compound type with the same #members",
-                    file_name);
-            return CL_ERR_UNKNOWN;
-        }
-        // a file written before client ids were widened has a 32-bit clientId;
-        // reading it through the current type widens the id
-        if(probed_data_type != defined_comp_type &&
-           probed_data_type != StoryChunkWriter::createLegacyEventCompoundType())
-        {
-            LOG_WARNING("[HDF5ArchiveReadingAgent]Error reading dataset {} : Compound type mismatch", file_name);
+            LOG_WARNING("[HDF5ArchiveReadingAgent] Compound type mismatch in {}", file_name);
             return CL_ERR_UNKNOWN;
         }
 
         LOG_DEBUG("[HDF5ArchiveReadingAgent] Reading data from dataset {}", dataset_name);
-        std::vector<LogEventHVL> data;
-        data.resize(dims_out[0]);
-        dataset.read(data.data(), defined_comp_type);
-        // HDF5 allocates each variable-length record with malloc. Give the
-        // buffers back to HDF5 on the way out of this scope and detach them,
-        // or ~LogEventHVL frees them with delete[].
-        struct VlenRecordReclaim
+        // The memory type also lets HDF5 widen legacy client ids to 64 bits.
+        H5::CompType const memory_type = StoryChunkWriter::createEventMemoryType(with_fields);
+        ArchiveRecords archive_records(dims_out[0]);
+        std::vector<LogEventHVL> const& data = archive_records.records;
+        if(!data.empty())
         {
-            std::vector<LogEventHVL>& records;
-            H5::CompType const& type;
-            H5::DataSpace const& space;
-
-            ~VlenRecordReclaim()
-            {
-                if(records.empty())
-                {
-                    return;
-                }
-                try
-                {
-                    H5::DataSet::vlenReclaim(records.data(), type, space);
-                }
-                catch(H5::Exception const&)
-                {
-                    LOG_ERROR("[HDF5ArchiveReadingAgent] Failed to reclaim variable-length records");
-                }
-                for(auto& record: records)
-                {
-                    record.logRecord.p = nullptr;
-                    record.logRecord.len = 0;
-                }
-            }
-        } reclaim_records{data, defined_comp_type, dataspace};
+            archive_records.read(dataset, memory_type);
+        }
 
         LOG_DEBUG("[HDF5ArchiveReadingAgent] Creating StoryChunk {}-{} range {}-{}...",
                   chronicleName,
                   storyName,
                   formatWithCommas(startTime),
                   formatWithCommas(endTime));
-        uint64_t story_id = 0;
-        if(!data.empty())
-        {
-            story_id = data[0].storyId;
-        }
-        story_chunk = new StoryChunk(chronicleName, storyName, story_id, startTime, endTime);
+        uint64_t const story_id = data.empty() ? 0 : data.front().storyId;
+        auto story_chunk = std::make_unique<StoryChunk>(chronicleName, storyName, story_id, startTime, endTime);
         for(auto const& event_hvl: data)
         {
+            std::string_view fields;
+            if(event_hvl.eventFields.len != 0)
+            {
+                fields = {static_cast<char const*>(event_hvl.eventFields.p), event_hvl.eventFields.len};
+                if(checkFieldsBlock(fields) != CL_SUCCESS)
+                {
+                    LOG_WARNING("[HDF5ArchiveReadingAgent] Invalid event fields in {} at time {}",
+                                file_name,
+                                event_hvl.eventTime);
+                    return CL_ERR_UNKNOWN;
+                }
+            }
+            if(has_events_outside_range)
+            {
+                continue;
+            }
             if(event_hvl.eventTime < startTime)
             {
                 LOG_DEBUG("[HDF5ArchiveReadingAgent] Skipping event with time {} outside range {}-{}",
@@ -173,14 +210,21 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
                           formatWithCommas(startTime),
                           formatWithCommas(endTime));
                 has_events_outside_range = true;
-                break;
+                if(!with_fields)
+                {
+                    break;
+                }
+                // A damaged block makes the whole file unreadable, even
+                // when the event falls outside the requested range.
+                continue;
             }
 
             LogEvent event(event_hvl.storyId,
                            event_hvl.eventTime,
                            event_hvl.clientId,
                            event_hvl.eventIndex,
-                           std::string(static_cast<char*>(event_hvl.logRecord.p), event_hvl.logRecord.len));
+                           std::string(static_cast<char const*>(event_hvl.logRecord.p), event_hvl.logRecord.len),
+                           std::string(fields));
             if(story_chunk->insertEvent(event) == 0)
             {
                 LOG_WARNING("[HDF5ArchiveReadingAgent] Failed to insert event with time {} into StoryChunk {}-{}",
@@ -199,11 +243,13 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
             }
         }
 
-        if(story_chunk->getEventCount() > 0)
+        auto const event_count = story_chunk->getEventCount();
+        if(event_count > 0)
         {
-            listOfChunks.emplace_back(story_chunk);
+            listOfChunks.emplace_back(story_chunk.get());
+            story_chunk.release();
             LOG_DEBUG("[HDF5ArchiveReadingAgent] Inserted a StoryChunk with {} events {}-{} range {}-{} into list",
-                      formatWithCommas(story_chunk->getEventCount()),
+                      formatWithCommas(event_count),
                       chronicleName,
                       storyName,
                       formatWithCommas(startTime),
@@ -217,7 +263,6 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
                       storyName,
                       formatWithCommas(startTime),
                       formatWithCommas(endTime));
-            delete story_chunk;
         }
     }
     catch(H5::FileIException& error)
@@ -230,7 +275,6 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
         H5::Exception::walkErrorStack(H5E_WALK_UPWARD, error_walker, &report);
         for(const auto& msg: report.messages) { LOG_ERROR("[HDF5ArchiveReadingAgent] {}", msg); }
 
-        delete story_chunk;
         return -1;
     }
     catch(H5::Exception& error)
@@ -242,7 +286,6 @@ int chronolog::HDF5ArchiveReadingAgent::readStoryChunkFile(const ChronicleName& 
         ErrorReport report;
         H5::Exception::walkErrorStack(H5E_WALK_UPWARD, error_walker, &report);
         for(const auto& msg: report.messages) { LOG_ERROR("[HDF5ArchiveReadingAgent] {}", msg); }
-        delete story_chunk;
         return -1;
     }
     if(has_events_outside_range)

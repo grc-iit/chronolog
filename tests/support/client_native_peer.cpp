@@ -2,6 +2,7 @@
 #include <chronolog_client.h>
 #include <ConnectResponseMsg.h>
 #include <AcquireStoryResponseMsg.h>
+#include <EventFields.h>
 #include <RenewAcquisitionsResponseMsg.h>
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
@@ -10,6 +11,7 @@
 #include <thallium/serialization/stl/string.hpp>
 #include <thallium/serialization/stl/vector.hpp>
 #include <thallium/serialization/stl/pair.hpp>
+#include <algorithm>
 #include <array>
 #include <sys/prctl.h>
 #include <signal.h>
@@ -17,6 +19,53 @@
 using namespace chronolog;
 namespace
 {
+EventSequence sequenceOf(test::PeerEvent const& saved) { return {saved.time, saved.clientId, saved.eventIndex}; }
+
+std::vector<EventSequence> savedSequences(test::PeerState const& state, unsigned route, StoryId story, uint64_t n)
+{
+    std::vector<EventSequence> sequences;
+    unsigned const count = state.eventCount.load(std::memory_order_acquire);
+    for(unsigned slot = 0; slot < count; ++slot)
+    {
+        auto const& saved = state.events[slot];
+        if(saved.route == route && saved.storyId == story)
+            sequences.push_back(sequenceOf(saved));
+    }
+    std::sort(sequences.begin(), sequences.end());
+    if(sequences.size() > n)
+        sequences.erase(sequences.begin(), sequences.end() - n);
+    return sequences;
+}
+
+std::vector<LogEvent>
+savedPayloads(test::PeerState const& state, unsigned route, StoryId story, std::vector<EventSequence> const& sequences)
+{
+    auto const* end = state.events + state.eventCount.load(std::memory_order_acquire);
+    std::vector<LogEvent> payloads;
+    for(auto const& sequence: sequences)
+    {
+        auto const* saved =
+                std::find_if(state.events,
+                             end,
+                             [&](test::PeerEvent const& event) {
+                                 return event.route == route && event.storyId == story && sequenceOf(event) == sequence;
+                             });
+        if(saved == end)
+            return {};
+        auto const& fields = state.eventFields[saved - state.events];
+        // A short payload reply makes playback report an error.
+        if(saved->size >= sizeof(saved->record) || fields.size > sizeof(fields.bytes))
+            return {};
+        payloads.emplace_back(story,
+                              saved->time,
+                              saved->clientId,
+                              saved->eventIndex,
+                              std::string(saved->record, saved->size),
+                              std::string(fields.bytes, fields.size));
+    }
+    return payloads;
+}
+
 // False when the gate was armed and the Python counter did not advance
 // gilGateTicks times after this call. The handler then answers an error so
 // the client returns instead of waiting out its RPC budget.
@@ -231,7 +280,12 @@ int main(int argc, char** argv)
             saved.eventIndex = event.eventIndex;
             saved.route = route;
             saved.durable = durable ? 1 : 0;
-            std::strncpy(saved.record, event.logRecord.c_str(), sizeof(saved.record) - 1);
+            auto const copied = std::min(event.logRecord.size(), sizeof(saved.record) - 1);
+            std::memcpy(saved.record, event.logRecord.data(), copied);
+            saved.record[copied] = '\0';
+            auto& fields = state->eventFields[index];
+            fields.size = event.fieldsBlock.size();
+            std::memcpy(fields.bytes, event.fieldsBlock.data(), std::min(fields.size, sizeof(fields.bytes)));
             state->eventCount.store(index + 1, std::memory_order_release);
         }
         state->eventWriter.clear(std::memory_order_release);
@@ -253,7 +307,7 @@ int main(int argc, char** argv)
         roster.emplace_back(protocol, "127.0.0.1", keeperPort, clock ? 52 : 74);
         calls.push_back(keeper->define(
                 "tail_get_sequences",
-                [state, mid, i](thallium::request const& req, StoryId, uint64_t)
+                [state, mid, i](thallium::request const& req, StoryId story, uint64_t n)
                 {
                     ++state->sequenceCalls;
                     if(!gilGateOpen(state, mid))
@@ -265,22 +319,39 @@ int main(int argc, char** argv)
                         margo_thread_sleep(mid, 1);
                     if(!state->dropSequences.load())
                     {
-                        req.respond(std::vector<EventSequence>{EventSequence(100 + i, 1, 0)});
+                        if(state->playbackSaved.load())
+                            req.respond(savedSequences(*state, i, story, n));
+                        else
+                            req.respond(std::vector<EventSequence>{EventSequence(100 + i, 1, 0)});
                         ++state->sequenceReplies;
                     }
                 },
                 clock ? 52 : 74));
         calls.push_back(keeper->define(
                 "tail_get_events",
-                [state, mid](thallium::request const& req, StoryId story, std::vector<EventSequence> const& seqs)
+                [state, mid, clock, i](thallium::request const& req,
+                                       StoryId story,
+                                       std::vector<EventSequence> const& seqs)
                 {
                     ++state->payloadCalls;
                     if(auto delay = state->payloadDelayMs.load())
                         margo_thread_sleep(mid, delay);
                     std::vector<LogEvent> result;
-                    if(!state->shortPayloads.load())
+                    if(!state->shortPayloads.load() && state->playbackSaved.load())
+                        result = savedPayloads(*state, i, story, seqs);
+                    else if(!state->shortPayloads.load())
                         for(auto const& seq: seqs)
-                            result.emplace_back(story, std::get<0>(seq), std::get<1>(seq), std::get<2>(seq), "tail");
+                        {
+                            auto const time = std::get<0>(seq);
+                            auto block = clock && i != 1 ? encodeEventFields({"", std::to_string(time), {}, {}})
+                                                         : std::string{};
+                            result.emplace_back(story,
+                                                time,
+                                                std::get<1>(seq),
+                                                std::get<2>(seq),
+                                                "tail",
+                                                std::move(block));
+                        }
                     if(!state->dropPayloads.load())
                     {
                         req.respond(result);

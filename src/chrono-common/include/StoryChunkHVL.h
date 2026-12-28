@@ -51,7 +51,7 @@ public:
     [[nodiscard]] size_t getTotalPayloadSize() const
     {
         size_t total_size = 0;
-        for(auto const& event: logEvents) { total_size += event.second.logRecord.len; }
+        for(auto const& event: logEvents) { total_size += event.second.logRecord.len + event.second.eventFields.len; }
         return total_size;
     }
 

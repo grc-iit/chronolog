@@ -33,6 +33,7 @@
 
 #include <chronolog_errcode.h>
 #include <ChronoKeeperConfiguration.h>
+#include <EventFields.h>
 #include <KeeperWal.h>
 #include <LogEventCodec.h>
 #include <StoryChunk.h>
@@ -1279,6 +1280,33 @@ TEST_F(KeeperWalTest, RetryOfADurableEventIsNotWrittenAgain)
     // once released, a late retry is a new copy (at-least-once), here refused
     wal->eventDiscarded(kStory, identityOf(event));
     EXPECT_EQ(append(event), chl::CL_ERR_DURABILITY_UNAVAILABLE);
+}
+
+TEST_F(KeeperWalTest, DurableAppendRecoversEventsWithAndWithoutFields)
+{
+    startWal();
+    chl::EventFields fields;
+    fields.kind = "failure";
+    fields.attributes.emplace("app", "compiler");
+    chl::LogEvent const withFields(kStory, 1000, 1, 0, "with fields", chl::encodeEventFields(fields));
+    ASSERT_FALSE(withFields.fieldsBlock.empty());
+    auto const plain = makeEvent(kStory, 2000);
+
+    ASSERT_EQ(append(withFields), chl::CL_SUCCESS);
+    ASSERT_EQ(append(plain), chl::CL_SUCCESS);
+
+    auto const recovered = recoverDirectory();
+    ASSERT_EQ(recovered.stories.count(kStory), 1u);
+    auto const& events = recovered.stories.at(kStory).events;
+    ASSERT_EQ(events.size(), 2u);
+    for(auto const* expected: {&withFields, &plain})
+    {
+        auto const it = events.find(identityOf(*expected));
+        ASSERT_NE(it, events.end());
+        EXPECT_EQ(it->second.getStoryId(), expected->getStoryId());
+        EXPECT_EQ(it->second.getRecord(), expected->getRecord());
+        EXPECT_EQ(it->second.fieldsBlock, expected->fieldsBlock);
+    }
 }
 
 // Each group the committer writes starts with a G record of the group's size,

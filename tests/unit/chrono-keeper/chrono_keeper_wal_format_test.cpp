@@ -23,6 +23,7 @@
 
 #include <chronolog_errcode.h>
 #include <Crc32c.h>
+#include <EventFields.h>
 #include <WalFormat.h>
 
 namespace chl = chronolog;
@@ -312,6 +313,20 @@ TEST(WalFormat, EventFrameWrittenAsFourPiecesScansLikeAContiguousCopy)
     expectSameEvent(event, event_out);
 }
 
+TEST(WalFormat, EventWithoutFieldsKeepsItsOriginalBytes)
+{
+    // Captured from the base build, including the frame length and CRC.
+    constexpr char original[] = "\x2a\x00\x00\x00\x02\xef\xf6\x22"
+                                "E\x01"
+                                "\x01\x00\x00\x00\x00\x00\x00\x00"
+                                "\x02\x00\x00\x00\x00\x00\x00\x00"
+                                "\x03\x00\x00\x00\x00\x00\x00\x00"
+                                "\x04\x00\x00\x00\x06\x00\x00\x00"
+                                "record\x00\x00";
+    chl::LogEvent const event(1, 2, 3, 4, "record");
+    EXPECT_EQ(join(wal::encodeEvent(event)), std::string(original, sizeof(original) - 1));
+}
+
 TEST(WalFormat, EventBodyOverTheFrameLimitIsRefused)
 {
     // the codec allows an encoded event of exactly kMaxEncodedEventBytes; with
@@ -344,6 +359,30 @@ TEST(WalFormat, EventBodyOverTheFrameLimitIsRefused)
     chl::LogEvent event_out;
     ASSERT_EQ(chl::CodecStatus::Ok, chl::decodeLogEvent(e_body.data() + 1, e_body.size() - 1, event_out));
     expectSameEvent(event, event_out);
+}
+
+TEST(WalFormat, FieldsBlockCountsTowardTheEncodedEventLimit)
+{
+    constexpr std::size_t codec_overhead = 33 + 2;    // Header and extension count.
+    constexpr std::size_t extension_overhead = 2 + 4; // Tag and length.
+    chl::EventFields fields;
+    fields.kind = "failure";
+    chl::LogEvent event(1, 2, 3, 4, "", chl::encodeEventFields(fields));
+    ASSERT_FALSE(event.fieldsBlock.empty());
+    std::size_t const largest_codec_record =
+            chl::kMaxEncodedEventBytes - codec_overhead - extension_overhead - event.fieldsBlock.size();
+    event.logRecord.assign(largest_codec_record + 1, 'r');
+    EXPECT_THROW(wal::encodeEvent(event), std::length_error);
+
+    // The codec fits exactly, but the WAL record type adds one byte.
+    event.logRecord.pop_back();
+    EXPECT_THROW(wal::encodeEvent(event), std::length_error);
+    event.logRecord.pop_back();
+    EXPECT_EQ(wal::encodeEvent(event).size(), wal::kFrameHeaderBytes + wal::kMaxBodyBytes);
+
+    // Removing the block makes the same record fit with room to spare.
+    event.fieldsBlock.clear();
+    EXPECT_LT(wal::encodeEvent(event).size(), wal::kFrameHeaderBytes + wal::kMaxBodyBytes);
 }
 
 TEST(WalFormat, StringRecordBodyOverTheFrameLimitIsRefused)

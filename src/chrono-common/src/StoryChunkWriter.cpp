@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -273,14 +274,14 @@ hsize_t StoryChunkWriter::writeStoryChunk(StoryChunk& story_chunk, std::string* 
     data.reserve(story_chunk.getEventCount());
     for(const auto& event: story_chunk)
     {
-        hvl_t log_record;
-        log_record.len = event.second.logRecord.size();
-        log_record.p = (void*)event.second.logRecord.data();
+        hvl_t const log_record{event.second.logRecord.size(), const_cast<char*>(event.second.logRecord.data())};
+        hvl_t const fields{event.second.fieldsBlock.size(), const_cast<char*>(event.second.fieldsBlock.data())};
         data.emplace_back(event.second.getStoryId(),
                           event.second.time(),
                           event.second.getClientId(),
                           event.second.index(),
-                          log_record);
+                          log_record,
+                          fields);
     }
     return writeWindow(story_chunk.getChronicleName(),
                        story_chunk.getStoryName(),
@@ -384,35 +385,74 @@ hsize_t StoryChunkWriter::writeWindow(std::string const& chronicle_name,
     return 0;
 }
 
+H5::CompType StoryChunkWriter::createEventCompoundType()
+{
+    // The reader compares the file type exactly. Keep the size and offsets
+    // written by 3.10.0 even when LogEventHVL changes.
+    H5::CompType type(std::size_t{48});
+    type.insertMember("storyId", 0, H5::PredType::NATIVE_UINT64);
+    type.insertMember("eventTime", 8, H5::PredType::NATIVE_UINT64);
+    type.insertMember("clientId", 16, H5::PredType::NATIVE_UINT64);
+    type.insertMember("eventIndex", 24, H5::PredType::NATIVE_UINT32);
+    type.insertMember("logRecord", 32, H5::VarLenType(H5::PredType::NATIVE_UINT8));
+    return type;
+}
+
+H5::CompType StoryChunkWriter::createEventWithFieldsCompoundType()
+{
+    H5::CompType type = createEventCompoundType();
+    type.setSize(64);
+    type.insertMember("eventFields", 48, H5::VarLenType(H5::PredType::NATIVE_UINT8));
+    return type;
+}
+
+H5::CompType StoryChunkWriter::createEventMemoryType(bool with_fields)
+{
+    H5::CompType type(sizeof(LogEventHVL));
+    H5::VarLenType const bytes(H5::PredType::NATIVE_UINT8);
+    type.insertMember("storyId", HOFFSET(LogEventHVL, storyId), H5::PredType::NATIVE_UINT64);
+    type.insertMember("eventTime", HOFFSET(LogEventHVL, eventTime), H5::PredType::NATIVE_UINT64);
+    type.insertMember("clientId", HOFFSET(LogEventHVL, clientId), H5::PredType::NATIVE_UINT64);
+    type.insertMember("eventIndex", HOFFSET(LogEventHVL, eventIndex), H5::PredType::NATIVE_UINT32);
+    type.insertMember("logRecord", HOFFSET(LogEventHVL, logRecord), bytes);
+    if(with_fields)
+    {
+        type.insertMember("eventFields", HOFFSET(LogEventHVL, eventFields), bytes);
+    }
+    return type;
+}
+
 hsize_t StoryChunkWriter::writeEvents(std::unique_ptr<H5::H5File>& file, std::vector<LogEventHVL>& data)
 {
-    int ret = 0;
     try
     {
         /*
          * Create a group in the file
         */
         LOG_DEBUG("[StoryChunkWriter] Creating group: {}", groupName);
-        auto* group = new H5::Group(file->createGroup(groupName));
+        H5::Group const group = file->createGroup(groupName);
 
         hsize_t dim_size = data.size();
         LOG_DEBUG("[StoryChunkWriter] Creating dataspace with size: {}", dim_size);
-        auto* dataspace = new H5::DataSpace(numDims, &dim_size);
+        H5::DataSpace const dataspace(numDims, &dim_size);
 
         // target dtype for the file
         LOG_DEBUG("[StoryChunkWriter] Creating data type for events...");
-        H5::CompType data_type = createEventCompoundType();
+        bool const with_fields = std::any_of(data.begin(),
+                                             data.end(),
+                                             [](LogEventHVL const& event) { return event.eventFields.len != 0; });
+        H5::CompType const file_type = with_fields ? createEventWithFieldsCompoundType() : createEventCompoundType();
+        H5::CompType const memory_type = createEventMemoryType(with_fields);
 
         LOG_DEBUG("[StoryChunkWriter] Creating dataset: {}", dsetName);
-        auto* dataset = new H5::DataSet(
-                file->createDataSet("/" + groupName + "/" + dsetName + ".vlen_bytes", data_type, *dataspace));
+        H5::DataSet const dataset =
+                file->createDataSet("/" + groupName + "/" + dsetName + ".vlen_bytes", file_type, dataspace);
 
         LOG_DEBUG("[StoryChunkWriter] Writing data to dataset...");
-        dataset->write(&data.front(), data_type);
-
-        delete dataset;
-        delete dataspace;
-        delete group;
+        if(!data.empty())
+        {
+            dataset.write(data.data(), memory_type);
+        }
 
         return data.size();
     }
@@ -436,7 +476,7 @@ hsize_t StoryChunkWriter::writeEvents(std::unique_ptr<H5::H5File>& file, std::ve
         LOG_ERROR("[StoryChunkWriter] DataTypeIException: {}", error.getCDetailMsg());
         H5::DataTypeIException::printErrorStack();
     }
-    return ret;
+    return 0;
 }
 
 } // namespace chronolog

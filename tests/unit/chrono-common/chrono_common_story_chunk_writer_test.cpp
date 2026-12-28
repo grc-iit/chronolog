@@ -151,6 +151,25 @@ TEST_F(ChunkWriter, ASuccessfulWriteLeavesOnlyTheWindowFile)
     EXPECT_TRUE(chl::isWindowFileName(fs::path(fileNames()[0]).filename().string()));
 }
 
+TEST_F(ChunkWriter, PlainChunkKeepsItsType)
+{
+    chl::StoryChunkWriter writer(dir.string(), "story_chunks", "data");
+    chl::StoryChunk chunk = window(60, 3, 16);
+    std::string file_name;
+    ASSERT_GT(writer.writeStoryChunk(chunk, &file_name), 0u);
+
+    H5::CompType expected(std::size_t{48});
+    expected.insertMember("storyId", 0, H5::PredType::NATIVE_UINT64);
+    expected.insertMember("eventTime", 8, H5::PredType::NATIVE_UINT64);
+    expected.insertMember("clientId", 16, H5::PredType::NATIVE_UINT64);
+    expected.insertMember("eventIndex", 24, H5::PredType::NATIVE_UINT32);
+    expected.insertMember("logRecord", 32, H5::VarLenType(H5::PredType::NATIVE_UINT8));
+
+    H5::H5File file(file_name, H5F_ACC_RDONLY, H5::FileCreatPropList::DEFAULT, chl::archiveFileAccess());
+    H5::DataSet const dataset = file.openDataSet("/story_chunks/data.vlen_bytes");
+    EXPECT_TRUE(dataset.getCompType() == expected);
+}
+
 // A write that fails midway must not leave the window's name pointing at a file
 // the player cannot read.
 TEST_F(ChunkWriter, AFailedWriteLeavesNothingBehind)

@@ -42,14 +42,14 @@ void ensureLogger()
 }
 
 // chunk i spans [i*100, (i+1)*100)
-chl::StoryChunk* makeLargeChunk(int i)
+chl::StoryChunk*
+makeLargeChunk(int i, std::string const& record = std::string(kPayloadBytes, 'x'), std::string const& fields_block = {})
 {
     uint64_t const start = 100 * (uint64_t)i;
     auto* chunk = new chl::StoryChunk("chron", "story", kStory, start, start + 100, 64);
     for(int e = 0; e < kEventsPerChunk; e++)
     {
-        chunk->insertEvent(
-                chl::LogEvent(kStory, start + (uint64_t)e, 1, (chl::chrono_index)e, std::string(kPayloadBytes, 'x')));
+        chunk->insertEvent(chl::LogEvent(kStory, start + (uint64_t)e, 1, (chl::chrono_index)e, record, fields_block));
     }
     return chunk;
 }
@@ -111,4 +111,34 @@ TEST(KeeperChunkRetentionCap, WarnsOncePerCrossing)
     for(int i = 4; i < 7; i++) { store.ingestSealedChunk(kStory, makeLargeChunk(i)); }
     std::string const second_crossing = testing::internal::GetCapturedStdout();
     EXPECT_EQ(countOccurrences(second_crossing, kCapWarning), 1u);
+}
+
+TEST(KeeperChunkRetentionCap, CountsFieldsBlockBytesTowardCap)
+{
+    ensureLogger();
+    constexpr std::size_t block_bytes = 60 * 1024;
+    const std::string record(10, 'r');
+    chl::EventFields fields{"", "", {{"payload", ""}}, {}};
+    fields.attributes.at("payload").resize(block_bytes - chl::encodeEventFields(fields).size(), 'x');
+    const std::string block = chl::encodeEventFields(fields);
+    ASSERT_EQ(block.size(), block_bytes);
+    const std::string large_record(record.size() + block.size(), 'r');
+
+    chl::StoryChunkExtractionQueue plain_queue, fields_queue;
+    chl::KeeperChunkRetentionStore plain_store(plain_queue, 0, kCapMb), fields_store(fields_queue, 0, kCapMb);
+    for(int i = 0; i < 6; ++i)
+    {
+        SCOPED_TRACE(i);
+        testing::internal::CaptureStdout();
+        plain_store.ingestSealedChunk(kStory, makeLargeChunk(i, large_record));
+        const std::string plain_log = testing::internal::GetCapturedStdout();
+        testing::internal::CaptureStdout();
+        fields_store.ingestSealedChunk(kStory, makeLargeChunk(i, record, block));
+        const std::string fields_log = testing::internal::GetCapturedStdout();
+        EXPECT_EQ(fields_store.retainedByteCount(), plain_store.retainedByteCount());
+        EXPECT_EQ(countOccurrences(plain_log, kCapWarning), i == 4 ? 1u : 0u);
+        EXPECT_EQ(countOccurrences(fields_log, kCapWarning), i == 4 ? 1u : 0u);
+    }
+    shipAll(plain_queue, plain_store);
+    shipAll(fields_queue, fields_store);
 }

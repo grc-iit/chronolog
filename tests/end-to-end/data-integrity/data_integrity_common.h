@@ -168,9 +168,10 @@ hdf5_files_for_story(std::string const& hdf5Dir, std::string const& chronicle, s
     return out;
 }
 
-// POD with the same layout as chronolog::LogEventHVL (data members only) but
-// without an owning destructor. Letting LogEventHVL's destructor run after
-// H5::DataSet::vlenReclaim caused a double free; this POD avoids it.
+// POD with the members every archived event has, but without the owning
+// destructor of chronolog::LogEventHVL, which freed the record a second time
+// after H5::DataSet::vlenReclaim. It leaves out the member eventFields, which
+// only a file with event fields has; HDF5 then skips it in the read.
 struct LogEventHVLPOD
 {
     uint64_t storyId;

@@ -47,6 +47,26 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_event_order_test DESTINATION tests)
 endif()
 
+# Event fields block codec; header-only
+add_executable(chronolog_client_event_fields_test
+    event_fields_test.cpp
+    event_copy_test.cpp
+)
+
+target_include_directories(chronolog_client_event_fields_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+)
+
+target_link_libraries(chronolog_client_event_fields_test PRIVATE
+    GTest::gtest_main
+)
+
+set_target_properties(chronolog_client_event_fields_test PROPERTIES OUTPUT_NAME chronolog-test-client-event-fields)
+gtest_discover_tests(chronolog_client_event_fields_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_event_fields_test DESTINATION tests)
+endif()
+
 # TailPosition: a resume position in event order. Header-only; cereal comes
 # from thallium. ChronologEvent.h is the only client type the header needs.
 add_executable(chronolog_client_tail_position_test
@@ -301,6 +321,14 @@ add_dependencies(durable_deadline_test client_native_peer)
 gtest_discover_tests(durable_deadline_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
 
+add_executable(append_fields_test append_fields_test.cpp)
+target_include_directories(append_fields_test PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(append_fields_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(append_fields_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(append_fields_test client_native_peer)
+gtest_discover_tests(append_fields_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Client handling of keeper ingest-window refusals (-14 / -15) across
 # append_event, log_event(record) and log_event(record, options, event_time).
 add_executable(ingest_window_client_test ingest_window_client_test.cpp)
@@ -396,6 +424,13 @@ if(TARGET py_chronolog_client)
         COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/py_client_gil_test.py
                 $<TARGET_FILE:py_client_fake_keeper_host>)
     set_tests_properties(Unit_PyClient_GilRelease PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
+    add_test(NAME Unit_PyClient_EventFields
+        COMMAND ${Python_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/py_client_event_fields_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_EventFields PROPERTIES
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 

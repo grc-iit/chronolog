@@ -110,7 +110,15 @@ TEST_P(TailDeadline, ThreeKeepersAreReadInWavesOfTheFreeSlots)
     ASSERT_EQ(3u, events.size());
     EXPECT_EQ(3u, peer.state().sequenceCalls.load());
     EXPECT_EQ(3u, peer.state().payloadCalls.load());
-    for(auto const& event: events) EXPECT_EQ("tail", event.log_record());
+    std::vector<std::string> const blocks{encodeEventFields({"", "100", {}, {}}),
+                                          {},
+                                          encodeEventFields({"", "102", {}, {}})};
+    for(size_t i = 0; i < events.size(); ++i)
+    {
+        EXPECT_EQ((EventSequence{100 + i, 1, 0}), events[i].sequence());
+        EXPECT_EQ("tail", events[i].log_record());
+        EXPECT_EQ(blocks[i], events[i].fields_block()) << "keeper " << i;
+    }
 }
 TEST_P(TailDeadline, TruncatedPayloadIsPartialAndNotAnEmptyCompleteRead)
 {

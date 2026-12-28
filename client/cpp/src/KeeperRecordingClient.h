@@ -134,11 +134,13 @@ public:
 
     // A durable write: record_event_durable, sent again with the identical
     // event after an attempt that got no answer, up to `attempts` times, all
-    // within the operation's deadline. The keeper stores an event identity at
-    // most once, so the resend cannot create a second copy. It runs as one
-    // owned job on one runtime slot, so a keeper that stopped answering costs
-    // that slot, not one per attempt. Every attempt goes to this keeper: the
-    // story's keeper list is read only by the caller, before submission.
+    // within the operation's deadline. The keeper stores the event at most
+    // once while it tracks the identity. The write runs as one owned job on
+    // one runtime slot. Every attempt goes to this keeper: the story's keeper
+    // list is read only by the caller, before submission.
+    //
+    // The keeper forgets an identity once its chunk is confirmed, so it can
+    // refuse a retry although it stored the event. See log_event in chronolog_client.h.
     //
     // A keeper that lacks the RPC answers the forward with HG_NO_MATCH. That
     // is also HG_NOENTRY, which a forward to a dead keeper gets over
@@ -159,17 +161,26 @@ public:
             , procedures_(std::move(procedures))
             , answered_(std::move(answered))
         {}
-        // A reply carries the final durable status. No reply with
-        // may_have_dispatched set means an attempt went unanswered and nothing
-        // later ruled out that it stored the event.
-        rpc::RpcResult<int> send(rpc::OperationContext& operation,
-                                 ChronicleName const& chronicle,
-                                 StoryName const& story,
-                                 LogEvent const& event,
-                                 uint32_t timeoutMs,
-                                 uint32_t attempts)
+        struct Reply
         {
-            bool mayBeStored = false;
+            int status;
+            bool earlier_attempt_unanswered;
+        };
+
+        // A reply carries the final durable status and whether an earlier
+        // attempt went unanswered. A refusal after an unanswered attempt leaves
+        // append_event unconfirmed. log_event returns the refusal as-is
+        // except for CL_ERR_DURABILITY_UNAVAILABLE and CL_ERR_DURABILITY_FULL.
+        // With no reply, may_have_dispatched means an attempt may have reached
+        // the keeper.
+        rpc::RpcResult<Reply> send(rpc::OperationContext& operation,
+                                   ChronicleName const& chronicle,
+                                   StoryName const& story,
+                                   LogEvent const& event,
+                                   uint32_t timeoutMs,
+                                   uint32_t attempts)
+        {
+            bool earlierAttemptUnanswered = false;
             for(uint32_t attempt = 1; attempt <= attempts; ++attempt)
             {
                 auto started = rpc::RpcDeadline::Clock::now();
@@ -177,37 +188,22 @@ public:
                 switch(sendOnce(operation, chronicle, story, event, timeoutMs, code))
                 {
                     case Outcome::Answered:
-                        // The keeper answers a retry from its WAL, or joins it
-                        // to the in-flight attempt with the same identity,
-                        // before it applies the ingest window, and
-                        // CL_ERR_EVENT_TOO_LATE and CL_ERR_EVENT_TOO_EARLY pass
-                        // through unchanged without retrying. Once the keeper
-                        // has forgotten an earlier attempt (its chunk was
-                        // confirmed), a retry is checked as a new write: it can
-                        // get CL_ERR_EVENT_TOO_LATE although that attempt stored
-                        // the event, or be stored again if still inside the
-                        // window. Likewise, a retry answered
-                        // CL_ERR_EVENT_TOO_EARLY stored nothing itself, but an
-                        // earlier attempt that reaches the keeper later can
-                        // still be admitted and stored; see chronolog_client.h.
-                        if(mayBeStored && (code == CL_ERR_DURABILITY_UNAVAILABLE || code == CL_ERR_DURABILITY_FULL))
-                            code = CL_ERR_DURABILITY_UNKNOWN;
-                        return {CL_SUCCESS, true, code};
+                        return {CL_SUCCESS, true, Reply{code, earlierAttemptUnanswered}};
                     case Outcome::NotRegistered:
                         // Nothing stored here, but an earlier unanswered
                         // attempt may have reached a keeper that stored it.
-                        if(!mayBeStored)
-                            return {CL_SUCCESS, true, CL_ERR_DURABILITY_UNAVAILABLE};
+                        if(!earlierAttemptUnanswered)
+                            return {CL_SUCCESS, true, Reply{CL_ERR_DURABILITY_UNAVAILABLE, false}};
                         return {CL_ERR_OUTCOME_UNCONFIRMED, true, std::nullopt};
                     case Outcome::NotSent:
-                        if(mayBeStored)
+                        if(earlierAttemptUnanswered)
                             return {CL_ERR_OUTCOME_UNCONFIRMED, true, std::nullopt};
                         return {code, false, std::nullopt};
                     case Outcome::TimedOut:
-                        mayBeStored = true;
+                        earlierAttemptUnanswered = true;
                         break;
                     case Outcome::TransportError:
-                        mayBeStored = true;
+                        earlierAttemptUnanswered = true;
                         // A forward to a dead keeper fails at once over
                         // ofi+sockets. Each attempt takes timeoutMs, as one
                         // that times out does, so the attempts span the time

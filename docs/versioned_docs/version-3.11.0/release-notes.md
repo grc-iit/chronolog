@@ -1,0 +1,34 @@
+---
+title: "Release notes"
+---
+
+# ChronoLog 3.11.0
+
+3.11.0 lets an event carry a kind, an actor, attributes and links, written and read from C++ and
+Python. It raises the client protocol to 8. See [Upgrade](#upgrade) before upgrading a deployment.
+
+## Events carry fields
+
+`StoryHandle::append_event(record, fields, options)` writes an event with its fields, Accepted or
+Durable, and returns the timestamp and index that identify it, so a later event can link to it.
+`Event::fields()` reads them back through `ReplayStory`, `TailStory` and `playback`. In Python,
+`StoryHandle.append_event` takes `kind`, `actor`, `attributes` and `links`, `Event` has methods of
+those names, and `Client.client_id()` is new. `actor` is what the writer says it is and is not
+checked.
+
+The fields are kept in the keeper WAL and in the archive. An archive file gets a sixth member,
+`eventFields`, only when one of its events has fields; files of plain events keep their layout.
+`log_event` and `append_event(record)` are unchanged.
+
+See [Event Fields (C++)](client/cpp/api.md#event-fields),
+[Event Fields (Python)](client/python/api.md#event-fields),
+[HDF5 Archive](user-guide/architecture/hdf5-archive.md#events-in-a-file) and
+[Keeper WAL](user-guide/architecture/keeper-wal.md).
+
+## Upgrade
+
+`CLIENT_PROTOCOL_VERSION` is 8. All clients and all servers of a deployment run the same version:
+upgrade the visor, keepers, graphers, players and clients together, rebuild C++ applications, and
+install the Python client built with the servers. Mixed versions are not supported, and neither is
+going back to an older version: an older release does not keep event fields and cannot read an
+archive file that holds them. Archives and WALs written by 3.10.0 are read as they are.

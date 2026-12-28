@@ -935,7 +935,8 @@ private:
         std::size_t bytes = 0;
         for(auto it = chunk->begin(); it != chunk->end(); ++it)
         {
-            bytes += it->second.logRecord.size() + 64; // payload + per-event bookkeeping estimate
+            auto const& event = it->second;
+            bytes += event.logRecord.size() + event.fieldsBlock.size() + 64; // payload + per-event bookkeeping estimate
         }
         return bytes;
     }

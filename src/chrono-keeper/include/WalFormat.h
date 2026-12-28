@@ -98,6 +98,9 @@ struct EventFrame
 // Throws std::length_error when the body would exceed kMaxBodyBytes: an event
 // the codec accepts at exactly kMaxEncodedEventBytes is one byte too large once
 // the type byte is added.
+// A nonempty fieldsBlock is added as extension 1. Throws std::invalid_argument
+// when the event would get more than one extension 1: two in extensions, or
+// one there and a nonempty fieldsBlock. Recovery refuses such a record.
 EventFrame encodeEvent(LogEvent const&, std::vector<EventExtension> const& extensions = {});
 
 // "%020llu.wal", so names sort in segment order

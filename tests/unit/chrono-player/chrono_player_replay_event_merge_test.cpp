@@ -55,3 +55,16 @@ TEST(ReplayEventMerge, EventsDifferingOnlyInClientIdAreDifferentEvents)
     auto merged = chl::mergeReplayEvents({event(100, 1, 0)}, {event(100, 2, 0)});
     EXPECT_EQ(merged.size(), 2u);
 }
+
+TEST(ReplayEventMerge, KeepsFieldsOnArchivedAndKeeperEvents)
+{
+    const auto archive_block = chl::encodeEventFields({"failure", "archived-writer", {}, {}});
+    const auto keeper_block = chl::encodeEventFields({"failure", "keeper-writer", {}, {}});
+    const chl::Event archived(100, 1, 0, "archived", archive_block);
+    const chl::Event retained(110, 2, 0, "retained", keeper_block);
+
+    const auto merged = chl::mergeReplayEvents({archived}, {archived, retained});
+    ASSERT_EQ(merged.size(), 2u);
+    EXPECT_EQ(merged[0].fields_block(), archive_block);
+    EXPECT_EQ(merged[1].fields_block(), keeper_block);
+}

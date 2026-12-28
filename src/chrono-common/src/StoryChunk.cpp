@@ -297,12 +297,14 @@ std::vector<chl::Event>& chl::StoryChunk::extractEventSeries(std::vector<chl::Ev
     // while StoryChunk is using LogEvent (internal chronolog event representation)
 
     event_series.reserve(event_series.size() + logEvents.size());
-    for(auto logEvent: logEvents)
+    for(auto const& entry: logEvents)
     {
-        event_series.push_back(chl::Event{logEvent.second.eventTime,
-                                          logEvent.second.clientId,
-                                          logEvent.second.eventIndex,
-                                          logEvent.second.logRecord});
+        auto const& event = entry.second;
+        event_series.emplace_back(event.eventTime,
+                                  event.clientId,
+                                  event.eventIndex,
+                                  event.logRecord,
+                                  event.fieldsBlock);
     }
 
     logEvents.clear();
@@ -334,9 +336,12 @@ chl::StoryChunk::copyToEventSeries(std::vector<chl::Event>& event_series, uint64
 
     for(auto iter = range_start; iter != range_end; ++iter)
     {
-        auto& logEvent = (*iter).second;
-        event_series.push_back(
-                chl::Event{logEvent.eventTime, logEvent.clientId, logEvent.eventIndex, logEvent.logRecord});
+        auto const& event = iter->second;
+        event_series.emplace_back(event.eventTime,
+                                  event.clientId,
+                                  event.eventIndex,
+                                  event.logRecord,
+                                  event.fieldsBlock);
     }
 
     return event_series;

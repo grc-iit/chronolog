@@ -38,6 +38,7 @@
 #include <KeeperChunkRetentionStore.h>
 #include <KeeperDataStore.h>
 #include <KeeperDurableWriter.h>
+#include <KeeperRecordingService.h>
 #include <KeeperWal.h>
 #include <StoryChunkExtractionQueue.h>
 #include <StoryIdOf.h>
@@ -511,6 +512,39 @@ TEST_F(KeeperDurableWriterWalTest, LateEventLeavesNoRecordInTheWal)
     EXPECT_EQ(wal->lookupDurable(kStory, identityOf(late)), std::nullopt);
     EXPECT_EQ(ingested(kStory), 0u);
     EXPECT_EQ(window.lowestRegistered(), UINT64_MAX);
+}
+
+TEST_F(KeeperDurableWriterWalTest, InvalidFieldsBlockLeavesNoRecordInTheWal)
+{
+    constexpr uint16_t provider = 31;
+    tl::engine keeper_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    tl::engine client_engine("ofi+sockets://127.0.0.1", THALLIUM_SERVER_MODE, true, 1);
+    chl::KeeperRecordingService::CreateKeeperRecordingService(
+            keeper_engine,
+            provider,
+            ingestion_queue,
+            retention_store,
+            window,
+            [this](chl::ChronicleName const& chronicle, chl::StoryName const& story, chl::LogEvent const& event)
+            { return writer->write(chronicle, story, event); });
+
+    auto event = eventAt(kClockStart);
+    event.fieldsBlock = "\x01"; // version byte without any fields
+    auto const reads_before = clockReads.load();
+    {
+        auto record = client_engine.define("record_event_durable");
+        tl::provider_handle keeper(client_engine.lookup(keeper_engine.self()), provider);
+        int const answer = record.on(keeper)(chl::ChronicleName("chron"), chl::StoryName("story"), event);
+        EXPECT_EQ(answer, chl::CL_ERR_INVALID_ARG);
+    }
+    client_engine.finalize();
+    keeper_engine.finalize();
+
+    EXPECT_EQ(clockReads.load(), reads_before);
+    EXPECT_EQ(wal->stats().events, 0u);
+    EXPECT_EQ(wal->stats().groups, 0u);
+    EXPECT_EQ(wal->lookupDurable(kStory, identityOf(event)), std::nullopt);
+    EXPECT_EQ(ingested(kStory), 0u);
 }
 
 // An admitted durable write holds its window registration while its group's

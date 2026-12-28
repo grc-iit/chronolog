@@ -16,6 +16,7 @@
 #include <chrono_monitor.h>
 #include <chronolog_types.h>
 
+#include <EventFields.h>
 #include <IngestionQueue.h>
 #include <KeeperChunkRetentionStore.h>
 #include <KeeperDataStore.h>
@@ -228,6 +229,28 @@ TEST(KeeperWalReplay, IdsComeFromNames)
     EXPECT_EQ(shipped[0].story_id, hashed);
     ASSERT_EQ(shipped[0].events.size(), 2u);
     for(chl::LogEvent const& event: shipped[0].events) { EXPECT_EQ(event.getStoryId(), hashed); }
+}
+
+TEST(KeeperWalReplay, FieldsBlockSurvivesReplayIntoSealedChunk)
+{
+    ensureLogger();
+    Keeper keeper;
+    chl::StoryId const story_id = chl::storyIdOf("chron", "story");
+    chl::RecoveredStory story = recoveredStory(story_id, true, {kBase, kBase + 1});
+    chl::EventFields fields;
+    fields.kind = "failure";
+    std::string const block = chl::encodeEventFields(fields);
+    ASSERT_FALSE(block.empty());
+    story.events.begin()->second.fieldsBlock = block;
+    chl::RecoveredState state;
+    state.stories.emplace(story_id, std::move(story));
+
+    ASSERT_EQ(keeper.data_store.replayRecoveredEvents(state), 1u);
+    auto const shipped = shipQueued(keeper);
+    ASSERT_EQ(shipped.size(), 1u);
+    ASSERT_EQ(shipped[0].events.size(), 2u);
+    EXPECT_EQ(shipped[0].events[0].fieldsBlock, block);
+    EXPECT_TRUE(shipped[0].events[1].fieldsBlock.empty());
 }
 
 TEST(KeeperWalReplay, NamelessStoryIsNotShipped)

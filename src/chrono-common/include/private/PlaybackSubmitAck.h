@@ -4,11 +4,9 @@
 #include <cstdint>
 namespace chronolog
 {
-// ChronoPlayer's scalar answer to a playback or tail request is the query id
-// it accepted. The clients that can connect (protocol 7, 3.8.0 and later) use
-// query ids 1 to INT32_MAX, so 0 and the signed half of the word are free to
-// say that the player refused the query. A 3.8.0 client takes any answer but
-// its query id as CL_ERR_NO_PLAYERS.
+// ChronoPlayer returns the accepted query id for a playback or tail request.
+// Only protocol 8 clients can connect. They use query ids from 1 to
+// INT32_MAX, so 0 and the negative int32_t values can signal refusal.
 constexpr uint32_t kPlaybackNotServing = 0;
 constexpr uint32_t kPlaybackAtCapacity = static_cast<uint32_t>(static_cast<int32_t>(CL_ERR_RPC_CAPACITY));
 
