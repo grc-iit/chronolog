@@ -362,7 +362,11 @@ static EventPredicate pythonEventPredicate(pybind11::handle value)
                 if(pybind11::isinstance<EventLink>(item))
                 {
                     auto const& link = item.cast<EventLink const&>();
-                    predicate.links.push_back({link.type, link.target});
+                    // Native validation rejects a term with neither type nor target.
+                    if(link.type.empty())
+                        predicate.links.emplace_back();
+                    else
+                        predicate.links.push_back({link.type, link.target});
                 }
                 else if(pybind11::isinstance<EventId>(item))
                     predicate.links.push_back({{}, item.cast<EventId const&>()});
@@ -410,8 +414,8 @@ static constexpr char predicateDoc[] =
         "matches.\n"
         "attributes takes a dict of str to str. Every key and value must match.\n"
         "link_to takes an iterable. Every item must match. An EventLink matches type and target on the same link, "
-        "an EventId matches the target, and a str matches the type. link_to=[A, B] requires a link to A and a link "
-        "to B.\n\n"
+        "an EventId matches the target, and a str matches the type. An EventLink must have a nonempty type. "
+        "link_to=[A, B] requires a link to A and a link to B.\n\n"
         "Wrong types raise TypeError. Unknown keys raise ValueError. The read returns CL_ERR_INVALID_ARG and sends "
         "no request for values that exceed a limit, are empty where a value is required, or are invalid UTF-8.";
 

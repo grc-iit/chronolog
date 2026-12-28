@@ -99,6 +99,18 @@ class PredicateTest(unittest.TestCase):
                 self.assertEqual((result[0], len(result[1])), (CL_SUCCESS, 1))
                 self.assert_predicate(channel, expected)
 
+    def test_event_link_requires_type(self):
+        for read, channel in self.reads():
+            with self.subTest(read=read):
+                before = self.host.command(f"{channel}_predicate")
+                self.assertEqual(read({"link_to": [m.EventLink("", TARGET)]})[0], CL_ERR_INVALID_ARG)
+                self.assertEqual(self.host.command(f"{channel}_predicate"), before)
+
+        for item, link_type in ((TARGET, ""), (m.EventLink("t", TARGET), "t")):
+            with self.subTest(item=item):
+                self.assertEqual(self.replay_info({"link_to": [item]})[0], CL_SUCCESS)
+                self.assert_predicate("replay", pack_predicate(links=((link_type, TARGET),)))
+
     def test_empty_predicates(self):
         for predicate in (None, {}, dict(kinds=[], actors=[], attributes={}, link_to=[], event_ids=[])):
             for read, channel in self.reads():

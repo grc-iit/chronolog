@@ -576,7 +576,7 @@ Every supplied condition must hold. Empty iterables and an empty attribute dict 
 | `kinds` | Iterable of `str` | Any listed kind matches. |
 | `actors` | One `str` or an iterable of `str` | Any listed actor matches. |
 | `attributes` | Dict of `str` to `str` | Every key and value must match a stored attribute. |
-| `link_to` | Iterable of `str`, `EventId` or `EventLink` | Every item must match a stored link. A string gives its type, an `EventId` gives its target, and an `EventLink` gives both on the same link. |
+| `link_to` | Iterable of `str`, `EventId` or `EventLink` | Every item must match a stored link. A string gives its type, an `EventId` gives its target, and an `EventLink` gives both on the same link. An `EventLink` with an empty type returns `CL_ERR_INVALID_ARG`. |
 | `event_ids` | Iterable of `(time, client_id, index)` tuples | Any listed identity matches an event in the story being read. |
 
 An event with a missing field cannot match a condition on that field. An event without fields can
