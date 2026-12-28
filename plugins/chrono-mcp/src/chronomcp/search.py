@@ -26,12 +26,20 @@ index. Replaced rows move to the end after the cut.
 
 The last fifth of the monotonic budget is reserved for looking up direct
 replacements, including in unchosen stories. Lookups cover the range
-from 60 seconds before the oldest kept row (at least zero) to now. A
-self-link is ignored. The search results and found marks survive a failed
-lookup, connection loss during replacement lookup, or its deadline,
-and the lookup frontier is then unknown. Otherwise it is the lowest
-reply frontier, or now when there were no rows to check. A lost
-connection during the search phase raises SearchFailed.
+from 60 seconds before the oldest kept row (at least zero) to now. With
+the default ingest window a record written after its target has a time
+at most 35 s, plus the difference between the keepers' clocks, before
+it; with the window off or with larger bounds a replacement can be
+earlier than the range and be missed. A self-link is ignored. The search
+results and found marks survive a failed lookup, connection loss during
+replacement lookup, or its deadline, and both ends of the checked range
+are then unknown. Otherwise the range starts where the lookups did and
+ends at the lowest reply frontier, and both ends are now when there were
+no rows to check. The range is empty when replacements_checked_through
+is not later than replacements_checked_from: for an answer without rows,
+and when a keeper cannot yet vouch for the time since
+replacements_checked_from. A lost connection during the search phase
+raises SearchFailed.
 
 Started reads retain their slots even after the caller stops waiting.
 Each acquired story has its own token, released independently of caller
@@ -97,6 +105,7 @@ class SearchAnswer:
     results: list[SearchResult]
     searched_from: int
     not_covered: list[tuple[str, str]]
+    replacements_checked_from: int | None
     replacements_checked_through: int | None
     _lower: int = field(repr=False)
     _upper: int = field(repr=False)
@@ -341,7 +350,7 @@ class _Search:
                 row.final = False
         answer = SearchAnswer(
             rows, searched_from, sorted((story, why) for story, reasons in failures.items() for why in reasons),
-            None, lower, upper, query.until is not None,
+            None, None, lower, upper, query.until is not None,
             [gap for story, spans in gaps.items() if story not in failures for gap in spans],
             not chosen or len(failures) < len(chosen), trimmed,
         )
@@ -350,7 +359,7 @@ class _Search:
 
     async def replacements(self, answer: SearchAnswer, stories: list[str], deadline: float, now_ns: int) -> None:
         if not answer.results:
-            answer.replacements_checked_through = now_ns
+            answer.replacements_checked_from = answer.replacements_checked_through = now_ns
             return
 
         targets = {
@@ -380,6 +389,7 @@ class _Search:
 
         await _parallel(stories, find, deadline)
         if len(frontiers) == len(stories):
+            answer.replacements_checked_from = start
             answer.replacements_checked_through = min(frontiers, default=now_ns)
         for target, sources in marks.items():
             targets[target].replaced_by = sorted(sources)

@@ -2223,11 +2223,12 @@ def _finish_search(query: SearchQuery, answer: SearchAnswer, now_ns: int, budget
             kept = copy.copy(answer)
             kept.results = list(answer.results)
             kept.cut(keep)
-        checked = kept.replacements_checked_through
+        since, checked = kept.replacements_checked_from, kept.replacements_checked_through
         return result(
             _search_verdict(kept, query, len(kept.results) < len(answer.results)),
             kept.answer_complete, kept.has_more,
             searched_from=str(kept.searched_from), searched_through=str(kept.searched_through),
+            replacements_checked_from=None if since is None else str(since),
             replacements_checked_through=None if checked is None else str(checked),
             not_covered=[{"story": story, "reason": reason} for story, reason in kept.not_covered],
             events=[rows[id(row)] for row in kept.results],

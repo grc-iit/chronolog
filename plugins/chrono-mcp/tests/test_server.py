@@ -1731,6 +1731,7 @@ def test_shutdown_orphan_retry_cutoff_is_atomic_with_inflight_completion(tmp_pat
 # context_search
 
 _HEAD = ["verdict", "answer_complete", "has_more", "next_cursor", "searched_from", "searched_through",
+         "replacements_checked_from",
          "replacements_checked_through", "not_covered", "events"]
 
 
@@ -1814,7 +1815,8 @@ def test_context_search_result_and_empty_answer_as_a_whole(tmp_path):
     checked = str(cluster.clock.now_ns() - 16 * NS)
     expected = {
         "verdict": "complete", "answer_complete": True, "has_more": False, "next_cursor": None,
-        "searched_from": since, "searched_through": until, "replacements_checked_through": checked,
+        "searched_from": since, "searched_through": until,
+        "replacements_checked_from": str(int(old["time"]) - 60 * NS), "replacements_checked_through": checked,
         "not_covered": [],
         "events": [_row(old, "old", kind="failure", actor_identity="writer-a", attributes={"exit_code": "137"},
                         links=[{"type": "caused_by", "event_id": {"chronicle": "chronolog", **cause}}],
@@ -1826,6 +1828,7 @@ def test_context_search_result_and_empty_answer_as_a_whole(tmp_path):
     assert empty == {
         "verdict": "complete", "answer_complete": True, "has_more": False, "next_cursor": None,
         "searched_from": "0", "searched_through": until,
+        "replacements_checked_from": str(cluster.clock.now_ns()),
         "replacements_checked_through": str(cluster.clock.now_ns()), "not_covered": [], "events": [],
         "json_bytes": empty["json_bytes"],
     }
@@ -1917,15 +1920,17 @@ def test_context_search_byte_cut_keeps_replacement_marks(tmp_path):
     writer = _server(tmp_path, cluster, "writer-a")
 
     async def scenario():
-        await _write(writer, "notes", "older", kind="failure", content="x" * 600)
+        older = await _write(writer, "notes", "older", kind="failure", content="x" * 600)
         cluster.clock.advance(1)
         newest = await _write(writer, "notes", "newest", kind="failure", content="y" * 600)
         cluster.clock.advance(1)
         await _write(writer, "fixes", "fix", kind="fix", links=[{"type": "replaces", "event_id": newest}])
         cluster.clock.advance(60)
-        return newest, await _search(writer, kinds=["failure"], until="now", max_json_bytes=1800)
+        return older, newest, await _search(writer, kinds=["failure"], until="now", max_json_bytes=1800)
 
-    newest, body = _run(scenario())
+    older, newest, body = _run(scenario())
+    # The range is the one that was read, which began before the row the reply dropped.
+    assert body["replacements_checked_from"] == str(int(older["time"]) - 60 * NS)
     assert body["json_bytes"] <= 1800
     assert [event["id"] for event in body["events"]] == [newest]
     assert [key["story"] for key in body["events"][0]["replaced_by"]] == ["fixes"]
@@ -2051,7 +2056,7 @@ def test_context_search_answer_is_the_same_as_when_every_row_was_formatted(monke
                          random.choice("ab"), random.random() < 0.8)
             for index in range(random.randint(0, 12))
         ]
-        answer = SearchAnswer(results, 0, random.choice([[], [("c", "deadline")]]), random.choice([None, 1000]),
+        answer = SearchAnswer(results, 0, random.choice([[], [("c", "deadline")]]), *random.choice([(None, None), (900, 1000)]),
                               0, 100, True, [], True, False)
         answer.cut(limit)
         for row in answer.results:

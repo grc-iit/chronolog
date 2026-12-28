@@ -221,6 +221,7 @@ Answer from the test backend, with `next_cursor`, `json_bytes`, `at`, `content_t
   "has_more": false,
   "searched_from": "108060000000000",
   "searched_through": "108104000000000",
+  "replacements_checked_from": "108040000000000",
   "replacements_checked_through": "108104000000000",
   "not_covered": [],
   "events": [
@@ -257,9 +258,16 @@ limit or the search deadline can cause this even when there are no older matches
 
 To replace an outdated record, put a link of type `replaces` on the new record that points to the old one.
 The old record stays unchanged. Search lists it after unreplaced results and gives the replacements' event ids
-in `replaced_by`. Read a replacement with `event_ids`. `replacements_checked_through` gives the time up to which
-every story of the chronicle was checked for replacements, or null if the check could not finish. This value
-does not change `answer_complete`.
+in `replaced_by`. Read a replacement with `event_ids`. `replacements_checked_from` and
+`replacements_checked_through` give the range of time in which every story of the chronicle was checked for
+replacements. Both are null if the check could not finish. They do not change `answer_complete`. The range
+is empty when `replacements_checked_through` is not later than `replacements_checked_from`: for an answer
+without records, and when a keeper cannot yet vouch for the time since `replacements_checked_from`.
+
+Replacements are looked for from 60 s before the oldest listed record. With the default ingest window, keepers
+refuse events more than 5 s behind or 30 s ahead of their clock, so a record written after its target has a time
+at most 35 s, plus the difference between the keepers' clocks, before it. With the window off, or with larger
+bounds, a replacement can have an earlier time and be missed.
 
 The 3.10.0 server kept fields inside the record's text envelope. Use `context_recall` or search by `event_ids`
 alone for those records. Filters on kind, actor, attributes or links exclude them even when an event id matches.

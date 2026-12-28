@@ -104,6 +104,7 @@ async def test_order_cut_and_exclusive_continuation(h):
         (name, "replaces", nine_a.time - 60 * NS, h.clock.now_ns()) for name in ("a", "b", "fixes")
     ]
     assert set(h.lookups[0][0][2]) == {ten, nine_a, nine_b}
+    assert first.replacements_checked_from == nine_a.time - 60 * NS
     assert first.replacements_checked_through == h.clock.now_ns() - 16 * NS
     assert h.holds("a", "b", "fixes") == {"a": set(), "b": set(), "fixes": set()}
 
@@ -183,6 +184,7 @@ async def test_empty_answer(h, with_stories, closed):
     assert not answer.has_more
     assert h.lookups == []
     assert answer.replacements_checked_through == h.clock.now_ns()
+    assert answer.replacements_checked_from == h.clock.now_ns()
     before = (answer.searched_from, answer.searched_through, answer.answer_complete)
     answer.cut(1)
     assert (answer.searched_from, answer.searched_through, answer.answer_complete) == before
@@ -520,6 +522,7 @@ async def test_replacements_keep_direct_cycles_ignore_self_and_clamp_start(h):
     assert keys(answer) == [b, a]
     assert [r.replaced_by for r in answer.results] == [[a], [b]]
     assert h.lookups[0][0][4] == 0
+    assert answer.replacements_checked_from == 0
     assert answer.answer_complete
 
 
@@ -538,8 +541,31 @@ async def test_replacement_failure_keeps_marks_and_search_coverage(h, monkeypatc
     monkeypatch.setattr(h.backend, "find_links_to", partial)
     answer = await h.run(stories=["s"], since=END - 10)
     assert answer.replacements_checked_through is None
+    assert answer.replacements_checked_from is None
     assert answer.results[0].replaced_by == [fix]
     assert answer.answer_complete and not answer.not_covered
+
+
+@pytest.mark.parametrize("max_results", [1, 2])
+async def test_replacements_are_looked_for_from_a_minute_before_the_oldest_listed_record(h, max_results):
+    await h.stories("s", "fixes")
+    at = END - 100 * NS
+    target = h.event("s", at)
+    near = h.event("fixes", at - 59 * NS, index=1, kind="fix", links=(api.Link("replaces", target),))
+    far = h.event("fixes", at - 61 * NS, index=2, kind="fix", links=(api.Link("replaces", target),))
+    other = h.event("s", at - 70 * NS)
+
+    answer = await h.run(max_results=max_results)
+
+    one = max_results == 1
+    assert keys(answer) == ([target] if one else [other, target])
+    assert answer.results[-1].replaced_by == ([near] if one else sorted([near, far]))
+    assert answer.replacements_checked_from == at - (60 if one else 130) * NS
+    assert {args[4] for args, _ in h.lookups} == {answer.replacements_checked_from}
+    if not one:
+        # A later cut drops the row that widened the range; the range is what was read.
+        answer.cut(1)
+        assert answer.replacements_checked_from == at - 130 * NS
 
 
 async def test_replacement_frontier_uses_slowest_story(h, monkeypatch):
@@ -555,6 +581,21 @@ async def test_replacement_frontier_uses_slowest_story(h, monkeypatch):
     answer = await h.run(stories=["s"], since=END - 10)
     assert answer.replacements_checked_through == END + 1
     assert answer.answer_complete
+
+
+async def test_replacement_frontier_earlier_than_the_range_is_reported_as_it_is(h, monkeypatch):
+    await h.stories("s")
+    target = h.event("s", END - 5)
+    lookup = h.backend.find_links_to
+
+    async def behind(*args, **kwargs):
+        reply = await lookup(*args, **kwargs)
+        return reply._replace(complete_through=target.time - 90 * NS)
+
+    monkeypatch.setattr(h.backend, "find_links_to", behind)
+    answer = await h.run(stories=["s"], since=END - 10)
+    assert answer.replacements_checked_from == target.time - 60 * NS
+    assert answer.replacements_checked_through == target.time - 90 * NS
 
 
 @pytest.mark.parametrize("failure", ["acquire_status", "acquire_exception", "lookup_exception", "lookup_status"])
@@ -596,6 +637,7 @@ async def test_replacement_lost_connection_keeps_marks_and_answer(h, monkeypatch
         assert keys(answer) == [target]
         assert answer.results[0].replaced_by == [fix]
         assert answer.replacements_checked_through is None
+        assert answer.replacements_checked_from is None
         assert answer.answer_complete and not answer.not_covered
         assert h.holds("s", "a", "b") == {"s": {h.backend.client_id}, "a": {h.backend.client_id}, "b": set()}
     finally:
@@ -738,6 +780,7 @@ async def test_replacement_deadline_keeps_marks_and_does_not_wait_for_native_rea
         await h.advance(11)
         answer = await task
         assert answer.replacements_checked_through is None
+        assert answer.replacements_checked_from is None
         assert keys(answer) == [target]
         assert answer.results[0].replaced_by == [fix]
         assert answer.answer_complete

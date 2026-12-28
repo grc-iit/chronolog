@@ -776,8 +776,9 @@ class Scenario:
         # What the answer says it left out comes first: it is the cause of events or marks that are missing.
         require(answer["not_covered"] == [] and not answer["has_more"], f"not covered or cut: {answer}")
         # The replacements were looked up after the search, so the keepers had sealed at least as much.
-        through = answer["replacements_checked_through"]
-        require(through is not None and int(answer["searched_through"]) <= int(through) <= time.time_ns(),
+        since, through = answer["replacements_checked_from"], answer["replacements_checked_through"]
+        require(through is not None and int(answer["searched_through"]) <= int(through) <= time.time_ns()
+                and since is not None and int(since) <= int(through),
                 f"replacements were not checked: {answer}")
         expected = self.expected(filters, stories or STORIES)
         same(expected, answer["events"], f"{server.label}: {filters}",
@@ -895,7 +896,8 @@ class Scenario:
              found, "with keeper 1 stopped")
         require(not answers[1]["events"], f"found what is not there: {answers[1]['events']}")
         require(not any(row["final"] for row in found), "a record of a story not covered is final")
-        require(answers[0]["replacements_checked_through"] is None, "replacements were checked without keeper 1")
+        require(answers[0]["replacements_checked_from"] is None
+                and answers[0]["replacements_checked_through"] is None, "replacements were checked without keeper 1")
 
         self.complete(self.b, failure, wait=30)
 
