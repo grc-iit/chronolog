@@ -603,7 +603,8 @@ class FakeCluster:
                 return CL_ERR_NOT_EXIST, []
             return CL_SUCCESS, list(self._chronicles[chronicle])
 
-    def acquire(self, chronicle: str, story: str, client_id: int) -> int:
+    def acquire(self, chronicle: str, story: str, client_id: int, create: bool = True) -> int:
+        """AcquireStory, or AcquireExistingStory with ``create=False``: only the first adds a missing story."""
         with self._metadata(), self._lock:
             self.acquires += 1
             # Apply a pre-dispatch scripted refusal before touching catalog, roster or holders.
@@ -612,13 +613,24 @@ class FakeCluster:
             scripted = self.acquire_statuses.popleft() if self.acquire_statuses else None
             if scripted is not None and scripted not in (CL_SUCCESS, CL_ERR_OUTCOME_UNCONFIRMED):
                 return scripted
-            if chronicle not in self._chronicles:
+            if chronicle not in self._chronicles or not (create or story in self._chronicles[chronicle]):
                 return CL_ERR_NOT_EXIST
             found = self._chronicles[chronicle].setdefault(story, _Story())
             self._settle()
             found.holders.add(client_id)
             found.no_roster = False
             return CL_SUCCESS if scripted is None else scripted
+
+    def expire_holds(self, chronicle: str, story: str) -> None:
+        """The visor expires every hold of the story; the clients are not told."""
+        with self._lock:
+            self._chronicles[chronicle][story].holders.clear()
+
+    def destroy_story(self, chronicle: str, story: str) -> None:
+        """Another client's DestroyStory of a story nobody holds."""
+        with self._lock:
+            assert not self._chronicles[chronicle][story].holders
+            del self._chronicles[chronicle][story]
 
     def release(self, chronicle: str, story: str, client_id: int) -> int:
         with self._metadata(), self._lock:
@@ -923,8 +935,8 @@ class FakeBackend(Backend):
     def _native_show_stories(self, chronicle: str) -> tuple[int, list[str]]:
         return self.cluster.show_stories(chronicle)
 
-    def _native_acquire(self, chronicle: str, story: str) -> tuple[int, Any]:
-        status = self.cluster.acquire(chronicle, story, self.client_id)
+    def _native_acquire(self, chronicle: str, story: str, create: bool) -> tuple[int, Any]:
+        status = self.cluster.acquire(chronicle, story, self.client_id, create)
         return status, ((chronicle, story) if status == CL_SUCCESS else None)
 
     def _native_release(self, chronicle: str, story: str) -> int:

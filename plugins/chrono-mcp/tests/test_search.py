@@ -121,12 +121,12 @@ async def test_search_retries_capacity_refused_acquire(h, monkeypatch, refused_s
     acquire = h.backend._native_acquire
     refused = False
 
-    def refuse_once(chronicle, story):
+    def refuse_once(chronicle, story, create):
         nonlocal refused
         if not refused and story == refused_story:
             refused = True
             return api.CL_ERR_RPC_CAPACITY, None
-        return acquire(chronicle, story)
+        return acquire(chronicle, story, create)
 
     monkeypatch.setattr(h.backend, "_native_acquire", refuse_once)
     answer = await h.run(stories=["runs"], since=END - 20)
@@ -339,6 +339,47 @@ async def test_refused_acquire_and_missing_story_do_not_create_or_hold_story(h):
     assert [args[1] for args, _ in h.acquires] == ["a"]
     assert h.holds("a") == {"a": set()}
     assert (await h.backend.list_stories("c")).stories == ["a"]
+
+
+def delete_after_listing(h, monkeypatch, *names):
+    """Another client destroys the stories right after the search read the catalog."""
+    listing = h.backend.list_stories
+
+    async def list_then_delete(chronicle):
+        reply = await listing(chronicle)
+        for name in names:
+            h.cluster.destroy_story(chronicle, name)
+        return reply
+
+    monkeypatch.setattr(h.backend, "list_stories", list_then_delete)
+    return listing
+
+
+async def test_story_deleted_before_the_replacement_lookup_stays_deleted(h, monkeypatch):
+    await h.stories("a", "b")
+    match = h.event("a", END - 2)
+    listing = delete_after_listing(h, monkeypatch, "b")
+    answer = await h.run(stories=["a"], since=END - 10)
+    assert (await listing("c")).stories == ["a"]
+    assert keys(answer) == [match]
+    assert answer.not_covered == []
+    assert answer.replacements_checked_from is None
+    assert answer.replacements_checked_through is None
+    assert h.holds("a") == {"a": set()}
+
+
+async def test_chosen_story_deleted_after_the_listing_is_not_found(h, monkeypatch):
+    await h.stories("a", "b")
+    match = h.event("a", END - 2)
+    listing = delete_after_listing(h, monkeypatch, "b")
+    answer = await h.run(since=END - 10)
+    assert (await listing("c")).stories == ["a"]
+    assert keys(answer) == [match]
+    assert answer.not_covered == [("b", "not_found")]
+    assert not answer.answer_complete
+    assert answer.replacements_checked_from is None
+    assert answer.replacements_checked_through is None
+    assert [args[1] for args, _ in h.replays] == ["a"]
 
 
 async def test_uncertain_acquire_is_left_for_the_backend_to_settle(h):

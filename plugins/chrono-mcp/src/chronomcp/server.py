@@ -41,6 +41,7 @@ from chronomcp.backend import (
     CL_ERR_NO_KEEPERS,
     CL_ERR_NO_PLAYERS,
     CL_ERR_NOT_ACQUIRED,
+    CL_ERR_NOT_EXIST,
     CL_ERR_OUTCOME_UNCONFIRMED,
     CL_ERR_QUERY_TIMED_OUT,
     CL_ERR_RPC_CAPACITY,
@@ -2005,14 +2006,18 @@ class ChronologApp:
             if status != CL_SUCCESS:
                 return self._from_status(status, f"no story {story!r} in chronicle {chronicle!r}"), 0
         else:
+            # The acquire asks the visor only for a story not held here. The listing also notices a
+            # story that is gone although an old hold of it is still counted.
             listed = await self.backend.list_stories(chronicle)
             if listed.status != CL_SUCCESS or story not in listed.stories:
                 if listed.status != CL_SUCCESS and verdict_of(listed.status) != "not_found":
                     return self._from_status(listed.status, f"no story {story!r} in chronicle {chronicle!r}"), 0
                 return self._fail("not_found", f"no story {story!r} in chronicle {chronicle!r}"), 0
         acquired = await self.backend.acquire_hold(
-            chronicle, story, on_orphan=self._register_orphan, on_orphan_settled=self._clear_orphan,
+            chronicle, story, create=create, on_orphan=self._register_orphan, on_orphan_settled=self._clear_orphan,
         )
+        if not create and acquired.status == CL_ERR_NOT_EXIST:
+            return self._from_status(acquired.status, f"no story {story!r} in chronicle {chronicle!r}"), 0
         if acquired.status != CL_SUCCESS:
             return self._from_status(acquired.status, f"acquire {chronicle}/{story} refused"), 0
         return None, acquired.token

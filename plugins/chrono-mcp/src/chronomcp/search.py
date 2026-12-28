@@ -17,6 +17,11 @@ A requested story that is not in the chronicle is not covered, whether or
 not it has a predicate, so that a wrong name is noticed.
 Each chosen story is considered once.
 
+A search never creates a story: it acquires only stories that exist. A
+chosen story that the search has to read and that was deleted after the
+catalog was read is not covered, as not_found. Any story deleted before
+its replacement lookup leaves both ends of the checked range unknown.
+
 Coverage extends from the start of the searched range to its first gap
 in any covered story. A complete answer needs an explicit end, the full
 range, no failed stories and no cut. There is more to search if rows were
@@ -223,7 +228,7 @@ class _Search:
         if story in self.holds:
             return CL_SUCCESS
         result = await self.backend.acquire_hold(
-            self.chronicle, story, on_orphan=self.on_orphan, on_orphan_settled=self.on_orphan_settled,
+            self.chronicle, story, create=False, on_orphan=self.on_orphan, on_orphan_settled=self.on_orphan_settled,
         )
         if result.status == CL_SUCCESS:
             self.holds[story] = result.token

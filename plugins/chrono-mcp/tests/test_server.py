@@ -22,6 +22,7 @@ from chronomcp import backend as backend_module
 from chronomcp.backend import (
     CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_RPC_CAPACITY,
+    CL_SUCCESS,
     BackendUnbound,
     Event,
     EventKey,
@@ -177,6 +178,50 @@ def test_create_false_does_not_acquire_a_missing_story(tmp_path):
     assert "notes" in body["message"]
     assert body["session_handle"] is None
     assert cluster.acquires == 0
+
+
+def test_open_without_create_refuses_a_deleted_story_this_server_still_counts_as_held(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", agent="a", create=True))
+        # The visor expires the hold, and then another client deletes the story.
+        cluster.expire_holds("chronolog", "notes")
+        cluster.destroy_story("chronolog", "notes")
+        second = _loads(await app.context_open(name="notes", agent="b", access="read_only"))
+        return first, second, await backend.list_stories("chronolog")
+
+    first, second, listed = _run(scenario())
+    assert first["session_handle"]
+    assert second["verdict"] == "not_found"
+    assert second["message"] == "no story 'notes' in chronicle 'chronolog'"
+    assert second["session_handle"] is None
+    assert list(app._sessions) == [first["session_handle"]]
+    assert backend.held()[("chronolog", "notes")] == 1
+    assert listed == (CL_SUCCESS, [])
+
+
+def test_open_without_create_does_not_bring_back_a_story_deleted_meanwhile(tmp_path, monkeypatch):
+    cluster, backend, app = _make(tmp_path)
+    acquire = backend.acquire_hold
+
+    async def deleted_first(chronicle, story, **options):
+        cluster.destroy_story(chronicle, story)
+        return await acquire(chronicle, story, **options)
+
+    async def scenario():
+        assert await backend.ensure_story("chronolog", "notes") == CL_SUCCESS
+        assert (await backend.acquire("chronolog", "notes")) == CL_SUCCESS
+        assert (await backend.release("chronolog", "notes")) == CL_SUCCESS
+        monkeypatch.setattr(backend, "acquire_hold", deleted_first)
+        body = _loads(await app.context_open(name="notes"))
+        return body, await backend.list_stories("chronolog")
+
+    body, listed = _run(scenario())
+    assert body["verdict"] == "not_found"
+    assert body["message"] == "no story 'notes' in chronicle 'chronolog'"
+    assert listed == (CL_SUCCESS, [])
+    assert app._orphan_holds == {}
 
 
 def test_labels_are_refused_before_any_connection(tmp_path):
@@ -1645,8 +1690,8 @@ def test_cancelled_acquire_with_failed_undo_thread_stays_tracked_as_orphan(tmp_p
                 raise RuntimeError("can't start undo thread")
             return real_start(self)
 
-        def hook_acquire_sync(chronicle, story, attempt=None):
-            status = real_acquire_sync(chronicle, story, attempt)
+        def hook_acquire_sync(chronicle, story, attempt=None, create=True):
+            status = real_acquire_sync(chronicle, story, attempt, create)
             if first_task and not cancel_done.is_set():
                 fail_undo[0] = True
                 loop.call_soon_threadsafe(first_task[0].cancel)
@@ -2215,7 +2260,7 @@ def test_context_search_keeps_an_unsettled_release_as_an_orphan(tmp_path, monkey
         return [(orphan.chronicle, orphan.story) for orphan in app._orphan_holds.values()]
 
     assert _run(scenario()) == [("chronolog", "notes")]
-    assert callbacks == [{"on_orphan": app._register_orphan, "on_orphan_settled": app._clear_orphan}]
+    assert callbacks == [{"create": False, "on_orphan": app._register_orphan, "on_orphan_settled": app._clear_orphan}]
 
 
 def test_context_search_leaves_no_story_acquired_when_the_server_closes(tmp_path, monkeypatch):

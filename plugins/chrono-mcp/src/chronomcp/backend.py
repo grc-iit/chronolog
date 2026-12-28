@@ -852,10 +852,13 @@ class Backend:
                     self._stories[key] = _StoryEntry(StoryState.UNCERTAIN, token=token)
         return status
 
-    async def acquire_hold(self, chronicle: str, story: str, *,
+    async def acquire_hold(self, chronicle: str, story: str, *, create: bool = True,
                            on_orphan: Callable[[str, str, int], None] | None = None,
                            on_orphan_settled: Callable[[int], None] | None = None) -> AcquireResult:
         """Acquire the story, or count one more holder of it, returning ``(status, hold_token)``.
+
+        With ``create=False`` a missing story or chronicle is ``CL_ERR_NOT_EXIST`` and nothing is
+        created; otherwise a missing story is created.
 
         Every context acquires, including read_only. Each acquire gets a unique ownership token that
         ``release_hold`` uses so releasing or retrying one hold can never affect another holder, a
@@ -872,7 +875,7 @@ class Backend:
             self._require_connected_locked()
             attempt = _AcquireAttempt(self._next_token_locked())
         work = asyncio.get_running_loop().run_in_executor(
-            None, self._metadata_call, self._acquire_sync, chronicle, story, attempt)
+            None, self._metadata_call, self._acquire_sync, chronicle, story, attempt, create)
         try:
             status = await asyncio.shield(work)
         except asyncio.CancelledError:
@@ -946,7 +949,8 @@ class Backend:
         status = self._run_release_under_metadata(chronicle, story, token)
         return status in _RELEASE_SETTLED_STATUSES
 
-    def _acquire_sync(self, chronicle: str, story: str, attempt: _AcquireAttempt | None = None) -> int:
+    def _acquire_sync(self, chronicle: str, story: str, attempt: _AcquireAttempt | None = None,
+                      create: bool = True) -> int:
         key = (chronicle, story)
         with self._state_lock:
             self._require_connected_locked()
@@ -991,7 +995,7 @@ class Backend:
                 self._stories[key] = _StoryEntry(StoryState.ACQUIRING, token=attempt.token)
 
         try:
-            status, handle = self._retry_metadata(self._native_acquire, chronicle, story, acquire=attempt)
+            status, handle = self._retry_metadata(self._native_acquire, chronicle, story, create, acquire=attempt)
         except BaseException:
             with self._state_lock:
                 entry = self._stories.get(key)
@@ -1241,7 +1245,7 @@ class Backend:
     def _native_show_stories(self, chronicle: str) -> tuple[int, list[str]]:
         raise NotImplementedError
 
-    def _native_acquire(self, chronicle: str, story: str) -> tuple[int, Any]:
+    def _native_acquire(self, chronicle: str, story: str, create: bool) -> tuple[int, Any]:
         raise NotImplementedError
 
     def _native_release(self, chronicle: str, story: str) -> int:
@@ -1359,8 +1363,9 @@ class ChronologBackend(Backend):
         status, names = self._client.ShowStories(chronicle)
         return int(status), [str(name) for name in names]
 
-    def _native_acquire(self, chronicle: str, story: str) -> tuple[int, Any]:
-        status, handle = self._client.AcquireStory(chronicle, story)
+    def _native_acquire(self, chronicle: str, story: str, create: bool) -> tuple[int, Any]:
+        acquire = self._client.AcquireStory if create else self._client.AcquireExistingStory
+        status, handle = acquire(chronicle, story)
         return int(status), handle
 
     def _native_release(self, chronicle: str, story: str) -> int:

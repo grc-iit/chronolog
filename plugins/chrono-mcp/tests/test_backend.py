@@ -1227,8 +1227,8 @@ def test_acquire_success_without_handle_stays_uncertain_and_unusable():
     drop_once = [True]
 
     class NullHandleOnce(FakeBackend):
-        def _native_acquire(self, chronicle, story):
-            status, handle = super()._native_acquire(chronicle, story)
+        def _native_acquire(self, chronicle, story, create):
+            status, handle = super()._native_acquire(chronicle, story, create)
             if drop_once[0]:
                 drop_once[0] = False
                 return status, None

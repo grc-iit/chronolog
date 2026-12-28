@@ -188,7 +188,8 @@ combined with `start`, `end` or `cursor`.
 
 ### Search across stories
 
-`context_search` opens stories read-only and needs no session or identity. Use it to find records by their fields.
+`context_search` opens stories read-only, never creates a story and needs no session or identity. Use it to find
+records by their fields.
 Use `context_recall` to read a known story and `context_follow` to wait for new records. Search defaults to all
 stories in the server's chronicle. It reads newest first, from `until` (default now) back to `since` (default the
 beginning). Pass `since` when you know the lower bound and want to read less. The search has a 10-second default
@@ -265,9 +266,10 @@ To replace an outdated record, put a link of type `replaces` on the new record t
 The old record stays unchanged. Search lists it after unreplaced results and gives the replacements' event ids
 in `replaced_by`. Read a replacement with `event_ids`. `replacements_checked_from` and
 `replacements_checked_through` give the range of time in which every story of the chronicle was checked for
-replacements. Both are null if the check could not finish. They do not change `answer_complete`. The range
-is empty when `replacements_checked_through` is not later than `replacements_checked_from`: for an answer
-without records, and when a keeper cannot yet vouch for the time since `replacements_checked_from`.
+replacements. Both are null if the check could not finish, for example because a story was deleted meanwhile.
+They do not change `answer_complete`. The range is empty when `replacements_checked_through` is not later than
+`replacements_checked_from`: for an answer without records, and when a keeper cannot yet vouch for the time
+since `replacements_checked_from`.
 
 Replacements are looked for from 60 s before the oldest listed record. With the default
 [ingest window](../user-guide/configuration/server-configuration.md#ingest-window),

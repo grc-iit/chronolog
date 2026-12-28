@@ -20,6 +20,7 @@ from chronomcp.backend import (
     CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_DURABILITY_UNKNOWN,
     CL_ERR_NOT_ACQUIRED,
+    CL_ERR_NOT_EXIST,
     CL_ERR_OUTCOME_UNCONFIRMED,
     CL_ERR_RPC_CAPACITY,
     CL_SUCCESS,
@@ -34,11 +35,12 @@ from chronomcp.backend import (
     Link,
     Position,
     ServiceEndpoint,
+    StoryState,
     WriteResult,
     load_endpoints,
     parse_endpoint,
 )
-from tests.fake_backend import FakeBackend
+from tests.fake_backend import FakeBackend, FakeCluster
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -229,6 +231,11 @@ def _module(calls, *, connect_status=CL_SUCCESS, cluster=None):
             status = cluster.acquire(chronicle, story, process.client_id) if cluster is not None else CL_SUCCESS
             return status, Handle(chronicle, story) if status == CL_SUCCESS else None
 
+        def AcquireExistingStory(self, chronicle, story):
+            calls.append(("AcquireExistingStory", chronicle, story))
+            status = cluster.acquire(chronicle, story, process.client_id, False) if cluster is not None else CL_SUCCESS
+            return status, Handle(chronicle, story) if status == CL_SUCCESS else None
+
         def ReleaseStory(self, chronicle, story):
             calls.append(("ReleaseStory", chronicle, story))
             if cluster is not None:
@@ -372,6 +379,30 @@ def test_calls_and_conversions(portal):
     assert ("TailStory", 9, True, 2, 3, 64) in calls
     assert tail == (CL_SUCCESS, [Event(11, 2, 4, b"t")], Position(11, True, 2, 4), 20, [("svc", "no_answer")])
     assert playback == (CL_SUCCESS, [Event(5, 6, 7, b"\xff\x00")])
+
+
+def test_acquire_hold_without_create_uses_acquire_existing_story(portal):
+    calls = []
+    cluster = FakeCluster()
+    backend = ChronologBackend(_endpoints(portal), module=_module(calls, cluster=cluster))
+
+    async def scenario():
+        assert (await backend.acquire_hold("c", "s", create=False)) == (CL_ERR_NOT_EXIST, 0)
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        assert (await backend.acquire_hold("c", "s", create=False)) == (CL_ERR_NOT_EXIST, 0)
+        assert backend.story_state("c", "s") is StoryState.NONE
+        assert cluster.show_stories("c") == (CL_SUCCESS, [])
+        created = await backend.acquire_hold("c", "s")
+        shared = await backend.acquire_hold("c", "s", create=False)  # held here: no native call
+        assert created.status == shared.status == CL_SUCCESS
+        for hold in (created, shared):
+            assert await backend.release_hold("c", "s", hold.token) == CL_SUCCESS
+        again = await backend.acquire_hold("c", "s", create=False)
+        assert again.status == CL_SUCCESS
+
+    run(scenario())
+    assert [call[0] for call in calls if call[0].startswith("Acquire")] == [
+        "AcquireExistingStory", "AcquireExistingStory", "AcquireStory", "AcquireExistingStory"]
 
 
 def test_released_handle_reads_as_not_acquired(portal):
