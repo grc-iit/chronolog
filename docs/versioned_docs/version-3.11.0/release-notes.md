@@ -34,6 +34,11 @@ An empty tail page can advance. Always resume from the returned position. See [C
 [Python](client/python/api.md#event-predicate) and
 [Filtered read limits](user-guide/architecture/on-demand-tail-read.md#filtered-read-limits).
 
+## Open a story only if it exists
+
+`AcquireExistingStory` in C++ opens a story as `AcquireStory` does, but returns
+`CL_ERR_NOT_EXIST` and creates nothing when the chronicle or the story does not exist.
+
 ## Archive reads start at once
 
 A replay or tail that needs the archive no longer waits up to a second for its read to start (median

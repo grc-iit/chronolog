@@ -599,35 +599,37 @@ int main(int argc, char** argv)
                 {}
             },
             provider));
-    calls.push_back(engine.define(
-            "AcquireStory",
-            [state, mid, roster, clock, protocol, port, provider](thallium::request const& req,
-                                                                  ClientId,
-                                                                  std::string const&,
-                                                                  std::string const& story)
+    auto acquire = [state, mid, roster, clock, protocol, port, provider](std::atomic<unsigned>& count)
+    {
+        return [&count, state, mid, roster, clock, protocol, port, provider](thallium::request const& req,
+                                                                             ClientId,
+                                                                             std::string const&,
+                                                                             std::string const& story)
+        {
+            ++count;
+            if(!gilGateOpen(state, mid))
             {
-                ++state->acquisitions;
-                if(!gilGateOpen(state, mid))
-                {
-                    req.respond(AcquireStoryResponseMsg(CL_ERR_UNKNOWN, 0, {}, ServiceId(), 0));
-                    return;
-                }
-                if(state->delay.load())
-                    margo_thread_sleep(mid, 150);
-                if(state->registryFaithful.load() && state->acquireStatus.load() == CL_SUCCESS && state->roster.load())
-                    ++state->liveAcquisitions;
-                auto assigned = roster;
-                if(clock && state->keeperCount.load() < assigned.size())
-                    assigned.resize(state->keeperCount.load());
-                ServiceId const player =
-                        state->replayEnabled.load() ? ServiceId(protocol, "127.0.0.1", port, provider) : ServiceId();
-                req.respond(AcquireStoryResponseMsg(state->acquireStatus.load(),
-                                                    clock && story != "a" ? 2 : 1,
-                                                    clock || state->roster.load() ? assigned : std::vector<ServiceId>{},
-                                                    player,
-                                                    state->leaseSecs.load()));
-            },
-            provider));
+                req.respond(AcquireStoryResponseMsg(CL_ERR_UNKNOWN, 0, {}, ServiceId(), 0));
+                return;
+            }
+            if(state->delay.load())
+                margo_thread_sleep(mid, 150);
+            if(state->registryFaithful.load() && state->acquireStatus.load() == CL_SUCCESS && state->roster.load())
+                ++state->liveAcquisitions;
+            auto assigned = roster;
+            if(clock && state->keeperCount.load() < assigned.size())
+                assigned.resize(state->keeperCount.load());
+            ServiceId const player =
+                    state->replayEnabled.load() ? ServiceId(protocol, "127.0.0.1", port, provider) : ServiceId();
+            req.respond(AcquireStoryResponseMsg(state->acquireStatus.load(),
+                                                clock && story != "a" ? 2 : 1,
+                                                clock || state->roster.load() ? assigned : std::vector<ServiceId>{},
+                                                player,
+                                                state->leaseSecs.load()));
+        };
+    };
+    calls.push_back(engine.define("AcquireStory", acquire(state->acquisitions), provider));
+    calls.push_back(engine.define("AcquireExistingStory", acquire(state->existingAcquisitions), provider));
     if(write(199, &port, sizeof(port)) != sizeof(port))
         return 4;
     close(199);

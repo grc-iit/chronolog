@@ -50,6 +50,14 @@ std::pair<int, chronolog::StoryHandle*> chronolog::Client::AcquireStory(std::str
     return chronologClientImpl->AcquireStory(chronicle_name, story_name, chronolog::rpc::RpcDeadline::Clock::now());
 }
 
+std::pair<int, chronolog::StoryHandle*> chronolog::Client::AcquireExistingStory(std::string const& chronicle_name,
+                                                                                std::string const& story_name)
+{
+    return chronologClientImpl->AcquireExistingStory(chronicle_name,
+                                                     story_name,
+                                                     chronolog::rpc::RpcDeadline::Clock::now());
+}
+
 int chronolog::Client::ReleaseStory(std::string const& chronicle_name, std::string const& story_name)
 {
     return chronologClientImpl->ReleaseStory(chronicle_name, story_name, chronolog::rpc::RpcDeadline::Clock::now());

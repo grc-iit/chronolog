@@ -299,6 +299,93 @@ TEST_P(ClientMetadataDeadline, RetryThatIsNeverSentKeepsTheUnknownAcquire)
     EXPECT_EQ(CL_SUCCESS, client.ReleaseStory("c", "s"));
     EXPECT_EQ(1u, peer.state().releases.load());
 }
+// AcquireExistingStory sends its own RPC and AcquireStory still sends the old
+// one. Both return a working handle, and while the client holds the story each
+// returns that handle without an RPC.
+TEST_P(ClientMetadataDeadline, AcquireExistingSendsItsOwnRpc)
+{
+    MetadataPeer peer(GetParam());
+    Client client(peer.portal);
+    ASSERT_EQ(CL_SUCCESS, connectReady(client, peer.portal));
+    peer.state().roster = true;
+    auto existing = client.AcquireExistingStory("c", "s");
+    ASSERT_EQ(CL_SUCCESS, existing.first);
+    ASSERT_NE(nullptr, existing.second);
+    EXPECT_EQ(existing, client.AcquireExistingStory("c", "s"));
+    EXPECT_EQ(existing, client.AcquireStory("c", "s"));
+    EXPECT_EQ(1u, peer.state().existingAcquisitions.load());
+    EXPECT_EQ(0u, peer.state().acquisitions.load());
+    EXPECT_EQ(CL_SUCCESS, client.ReleaseStory("c", "s"));
+    auto plain = client.AcquireStory("c", "s");
+    ASSERT_EQ(CL_SUCCESS, plain.first);
+    EXPECT_EQ(plain, client.AcquireExistingStory("c", "s"));
+    EXPECT_EQ(1u, peer.state().existingAcquisitions.load());
+    EXPECT_EQ(1u, peer.state().acquisitions.load());
+    EXPECT_EQ(CL_SUCCESS, client.ReleaseStory("c", "s"));
+    EXPECT_EQ((std::pair<int, StoryHandle*>{CL_ERR_INVALID_ARG, nullptr}), client.AcquireExistingStory("", "s"));
+    EXPECT_EQ((std::pair<int, StoryHandle*>{CL_ERR_INVALID_ARG, nullptr}), client.AcquireExistingStory("c", ""));
+}
+// CL_ERR_NOT_EXIST is a definite answer: no handle, a release is answered
+// "not acquired" locally, and other changes of the names are sent at once.
+TEST_P(ClientMetadataDeadline, AcquireExistingOfAMissingStoryLeavesNothing)
+{
+    MetadataPeer peer(GetParam());
+    Client client(peer.portal);
+    ASSERT_EQ(CL_SUCCESS, connectReady(client, peer.portal));
+    auto context =
+            ChronologClientImpl::GetClientImplInstance(peer.portal, WRITER_MODE, ClientQueryServiceConf{})->context();
+    peer.state().roster = true;
+    peer.state().acquireStatus = CL_ERR_NOT_EXIST;
+    auto missing = client.AcquireExistingStory("c", "s");
+    EXPECT_EQ(CL_ERR_NOT_EXIST, missing.first);
+    EXPECT_EQ(nullptr, missing.second);
+    EXPECT_EQ(0u, context->storyteller->retainedHandleCount());
+    EXPECT_FALSE(context->mutations.unresolved());
+    EXPECT_EQ(CL_ERR_NOT_ACQUIRED, client.ReleaseStory("c", "s"));
+    EXPECT_EQ(0u, peer.state().releases.load());
+    EXPECT_EQ(CL_SUCCESS, client.CreateChronicle("c"));
+    EXPECT_EQ(CL_SUCCESS, client.Disconnect());
+}
+// The reply of an acquire is lost: the outcome is unconfirmed and a destroy of
+// the story is refused. The next acquire, of either kind, is sent and its
+// answer settles the outcome, be it a handle or CL_ERR_NOT_EXIST.
+TEST_P(ClientMetadataDeadline, EitherAcquireSettlesALostReplyOfTheOther)
+{
+    MetadataPeer peer(GetParam());
+    peer.portal.RPC_POLICY.control_ms = 100; // the peer answers a delayed call after 150 ms
+    peer.state().roster = true;
+    Client client(peer.portal);
+    ASSERT_EQ(CL_SUCCESS, connectReady(client, peer.portal));
+    auto acquire = [&](bool existing)
+    { return existing ? client.AcquireExistingStory("c", "s") : client.AcquireStory("c", "s"); };
+    auto sent = [&](bool existing)
+    { return existing ? peer.state().existingAcquisitions.load() : peer.state().acquisitions.load(); };
+    for(auto [lost, settling]: {std::pair{true, true}, {true, false}, {false, true}})
+        for(int answer: {static_cast<int>(CL_SUCCESS), static_cast<int>(CL_ERR_NOT_EXIST)})
+        {
+            SCOPED_TRACE(std::to_string(lost) + " " + std::to_string(settling) + " " + std::to_string(answer));
+            peer.state().delay = true;
+            auto before = sent(lost);
+            auto first = acquire(lost);
+            EXPECT_EQ(CL_ERR_OUTCOME_UNCONFIRMED, first.first);
+            EXPECT_EQ(nullptr, first.second);
+            EXPECT_EQ(before + 1, sent(lost));
+            peer.state().delay = false;
+            EXPECT_EQ(CL_ERR_OUTCOME_UNCONFIRMED, client.DestroyStory("c", "s"));
+            EXPECT_EQ(0u, peer.state().destroys.load());
+            // Past the late answer, so neither slot is still taken by it.
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            peer.state().acquireStatus = answer;
+            before = sent(settling);
+            auto second = acquire(settling);
+            EXPECT_EQ(answer, second.first);
+            EXPECT_EQ(answer == CL_SUCCESS, second.second != nullptr);
+            EXPECT_EQ(before + 1, sent(settling));
+            peer.state().acquireStatus = CL_SUCCESS;
+            EXPECT_EQ(answer == CL_SUCCESS ? CL_SUCCESS : CL_ERR_NOT_ACQUIRED, client.ReleaseStory("c", "s"));
+        }
+    EXPECT_EQ(CL_SUCCESS, client.Disconnect());
+}
 TEST_P(ClientMetadataDeadline, SuccessWithoutRosterDoesNotFabricateHandle)
 {
     MetadataPeer peer(GetParam());

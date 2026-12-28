@@ -53,10 +53,10 @@ protected:
         peer = std::make_unique<test::NativePeer>("ofi+tcp", true);
         state().keeperCount = 1;
     }
-    void connect(uint32_t leaseSecs)
+    void connect(uint32_t leaseSecs, ClientMode mode = WRITER_MODE)
     {
         state().leaseSecs = leaseSecs;
-        owner = ChronologClientImpl::GetClientImplInstance(peer->portal, WRITER_MODE, ClientQueryServiceConf{});
+        owner = ChronologClientImpl::GetClientImplInstance(peer->portal, mode, ClientQueryServiceConf{});
         ASSERT_EQ(CL_SUCCESS, owner->Connect());
     }
     StoryHandle* acquire(std::string const& story)
@@ -189,6 +189,41 @@ TEST_F(ClientLease, NotHeldStoryReturnsNotAcquired)
     EXPECT_EQ(acquires + 1, state().acquisitions.load());
     EXPECT_EQ(CL_SUCCESS, logWhenAdmitted(again, "held again"));
     EXPECT_EQ(CL_SUCCESS, owner->ReleaseStory("chron", "a"));
+    EXPECT_EQ(CL_SUCCESS, owner->Disconnect());
+}
+// The Visor let a story go and another client destroyed it. The client's next
+// AcquireExistingStory asks the Visor and gets CL_ERR_NOT_EXIST: the client has
+// no handle and no reader entry of the story any more. The old pointer refuses
+// writes, and a replay and a release answer "not acquired" without an RPC.
+TEST_F(ClientLease, NotHeldStoryThatIsGoneLeavesNoHandleOrReader)
+{
+    state().replayEnabled = true;
+    connect(3, READER_MODE);
+    auto existing = owner->AcquireExistingStory("chron", "a");
+    ASSERT_EQ(CL_SUCCESS, existing.first);
+    auto old = existing.second;
+    ASSERT_NE(nullptr, old);
+    state().renewNotHeld = true;
+    ASSERT_TRUE(test::until(
+            [&]
+            {
+                uint64_t event_time = 0;
+                return old->log_event("lost", LogEventOptions{}, event_time) == CL_ERR_NOT_ACQUIRED;
+            }));
+    state().renewNotHeld = false;
+    state().acquireStatus = CL_ERR_NOT_EXIST;
+    auto gone = owner->AcquireExistingStory("chron", "a");
+    EXPECT_EQ(CL_ERR_NOT_EXIST, gone.first);
+    EXPECT_EQ(nullptr, gone.second);
+    EXPECT_EQ(2u, state().existingAcquisitions.load());
+    EXPECT_EQ(nullptr, owner->context()->storyteller->findStoryHandle("chron", "a"));
+    std::vector<Event> events;
+    EXPECT_EQ(CL_ERR_NOT_ACQUIRED, owner->replay_story("chron", "a", 1, 2, EventPredicate{}, events));
+    EXPECT_EQ(0u, state().replayCalls.load());
+    uint64_t event_time = 0;
+    EXPECT_EQ(CL_ERR_NOT_ACQUIRED, old->log_event("old pointer", LogEventOptions{}, event_time));
+    EXPECT_EQ(CL_ERR_NOT_ACQUIRED, owner->ReleaseStory("chron", "a"));
+    EXPECT_EQ(0u, state().releases.load());
     EXPECT_EQ(CL_SUCCESS, owner->Disconnect());
 }
 // A story found not held and acquired again gets a new handle. The old

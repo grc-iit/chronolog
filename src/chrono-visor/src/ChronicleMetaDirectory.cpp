@@ -321,21 +321,30 @@ int ChronicleMetaDirectory::destroy_story(std::string const& chronicle_name, con
     }
 }
 
+bool ChronicleMetaDirectory::has_story(std::string const& chronicle_name, std::string const& story_name)
+{
+    std::lock_guard<std::mutex> chronicleMapLock(g_chronicleMetaDirectoryMutex_);
+    auto chronicleMapRecord = chronicleMap_->find(chl::catalogChronicleIdOf(chronicle_name));
+    return chronicleMapRecord != chronicleMap_->end() && chronicleMapRecord->second->hasStory(story_name);
+}
+
 /**
  * Prepare the acquisition of a Story: store a new Story, add no hold
  * @param client_id: ClientID to acquire the Story
  * @param chronicle_name: name of the Chronicle that the Story belongs to
  * @param story_name: name of the Story
  * @param story_id to populate with the story_id assigned to the story
+ * @param create: whether a Story that does not exist is created
  * @return chronolog::CL_SUCCESS if the client may acquire the Story \n
  *         chronolog::CL_ERR_ACQUIRED if the client holds the Story already \n
- *         chronolog::CL_ERR_NOT_EXIST if the Chronicle does not exist \n
+ *         chronolog::CL_ERR_NOT_EXIST if the Chronicle does not exist, or the Story when create is false \n
  *         chronolog::CL_ERR_UNKNOWN otherwise
  */
 int ChronicleMetaDirectory::prepare_acquisition(chl::ClientId const& client_id,
                                                 const std::string& chronicle_name,
                                                 const std::string& story_name,
-                                                StoryId& story_id)
+                                                StoryId& story_id,
+                                                bool create)
 {
     LOG_DEBUG("[ChronicleMetaDirectory] ClientID={} acquiring StoryName={} in ChronicleName={}",
               client_id,
@@ -356,6 +365,13 @@ int ChronicleMetaDirectory::prepare_acquisition(chl::ClientId const& client_id,
     /* A new Story is stored in the catalog before it is added */
     if(!pChronicle->hasStory(story_name))
     {
+        if(!create)
+        {
+            LOG_DEBUG("[ChronicleMetaDirectory] StoryName={} in ChronicleName={} does not exist",
+                      story_name.c_str(),
+                      chronicle_name.c_str());
+            return chronolog::CL_ERR_NOT_EXIST;
+        }
         int stored =
                 store_.insertStory(Chronicle::storyIdOf(chronicle_name, story_name), cid, chronicle_name, story_name);
         if(stored != chronolog::CL_SUCCESS)

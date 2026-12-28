@@ -9,8 +9,12 @@
 //      destroy RPCs to every Grapher; each Grapher's destroy is internally
 //      async (it waits for extraction-queue drain, then deletes files). Poll
 //      until no HDF5 files remain.
+//   4. AcquireExistingStory returns CL_ERR_NOT_EXIST, and ShowStories does not
+//      list the story.
 
 #include "destructive_apis_common.h"
+
+#include <algorithm>
 
 int main(int argc, char** argv)
 {
@@ -69,6 +73,17 @@ int main(int argc, char** argv)
     {
         return fail("Timed out waiting for HDF5 files to be removed for " + chronicle + "/" + story);
     }
+
+    // An acquire that must not create finds no story, and leaves none behind.
+    auto [existing_rc, existing_handle] = client.AcquireExistingStory(chronicle, story);
+    if(existing_rc != chronolog::CL_ERR_NOT_EXIST || existing_handle != nullptr)
+        return fail("AcquireExistingStory after DestroyStory: expected CL_ERR_NOT_EXIST, got rc=" +
+                    std::to_string(existing_rc));
+    auto [show_rc, stories] = client.ShowStories(chronicle);
+    if(show_rc != chronolog::CL_SUCCESS)
+        return fail("ShowStories failed rc=" + std::to_string(show_rc));
+    if(std::find(stories.begin(), stories.end(), story) != stories.end())
+        return fail("ShowStories still lists " + story + " after AcquireExistingStory");
 
     if(client.DestroyChronicle(chronicle) != chronolog::CL_SUCCESS)
         std::cerr << "[destroy-story-test] warning: cleanup DestroyChronicle failed" << std::endl;

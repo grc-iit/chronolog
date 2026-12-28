@@ -79,6 +79,7 @@ private:
         define("CreateChronicle", &ClientPortalService::CreateChronicle);
         define("DestroyChronicle", &ClientPortalService::DestroyChronicle);
         define("AcquireStory", &ClientPortalService::AcquireStory);
+        define("AcquireExistingStory", &ClientPortalService::AcquireExistingStory);
         define("ReleaseStory", &ClientPortalService::ReleaseStory);
         define("DestroyStory", &ClientPortalService::DestroyStory);
         define("ShowChronicles", &ClientPortalService::ShowChronicles);
@@ -108,6 +109,12 @@ private:
     {
         if(auto core = core_.lock())
             core->Dispatch(r, VisorControlAction::Acquire, id, name, story);
+    }
+    void
+    AcquireExistingStory(thallium::request const& r, ClientId id, std::string const& name, std::string const& story)
+    {
+        if(auto core = core_.lock())
+            core->Dispatch(r, VisorControlAction::AcquireExisting, id, name, story);
     }
     void ReleaseStory(thallium::request const& r, ClientId id, std::string const& name, std::string const& story)
     {

@@ -28,6 +28,8 @@ enum class VisorControlAction
     CreateChronicle,
     DestroyChronicle,
     Acquire,
+    // Acquire that creates nothing: CL_ERR_NOT_EXIST for a missing story.
+    AcquireExisting,
     Release,
     DestroyStory,
     ShowChronicles,
@@ -175,6 +177,7 @@ public:
     int DestroyChronicle(ClientId const&, ChronicleName const&);
     int DestroyStory(ClientId const&, std::string const&, std::string const&);
     AcquireStoryResponseMsg AcquireStory(ClientId const&, std::string const&, std::string const&);
+    AcquireStoryResponseMsg AcquireExistingStory(ClientId const&, std::string const&, std::string const&);
     int ReleaseStory(ClientId const&, std::string const&, std::string const&);
     RenewAcquisitionsResponseMsg RenewAcquisitions(ClientId const&, std::vector<StoryId> const&);
     int ShowChronicles(ClientId const&, std::vector<std::string>&);

@@ -85,6 +85,7 @@ MetadataOperationState::Kind ChronologClientImpl::mutationKind(Action action)
     switch(action)
     {
         case Action::AcquireStory:
+        case Action::AcquireExistingStory:
             return Kind::Acquire;
         case Action::ReleaseStory:
             return Kind::Release;
@@ -148,7 +149,7 @@ public:
         // answer) is acquired from the Visor again, and released locally: the
         // Visor has nothing to release.
         bool notHeld =
-                (action_ == Action::AcquireStory || action_ == Action::ReleaseStory) && !retry && owner_->storyteller &&
+                (acquires(action_) || action_ == Action::ReleaseStory) && !retry && owner_->storyteller &&
                 owner_->storyteller->removeNotHeldStoryHandle(chronicle_, story_, action_ == Action::ReleaseStory);
         if(notHeld && owner_->reader)
             owner_->reader->removeStoryReader(chronicle_, story_);
@@ -157,7 +158,7 @@ public:
         // A retried acquire follows one with an unknown outcome, which left no
         // handle; a retried release may follow an acquire whose outcome is
         // unknown, so it asks the Visor whether this client holds the story.
-        if(action_ == Action::AcquireStory && owner_->storyteller && !retry)
+        if(acquires(action_) && owner_->storyteller && !retry)
             if(auto handle = owner_->storyteller->findStoryHandle(chronicle_, story_))
                 return reject(CL_SUCCESS, handle);
         if(action_ == Action::ReleaseStory && !retry &&
@@ -202,7 +203,7 @@ public:
                     // while the client holds nothing.
                     owner_->startRenewal(reply.id, reply.leaseSecs, snapshot_.policy());
                 }
-                else if(action_ == Action::AcquireStory)
+                else if(acquires(action_))
                 {
                     auto const& acquisition = *reply.acquisition;
                     reply.handle = owner_->storyteller->initializeStoryHandle(chronicle_,
@@ -285,9 +286,11 @@ private:
             reply.leaseSecs = result.reply->getLeaseSecs();
             return {CL_SUCCESS, true, std::move(reply)};
         }
-        if(action_ == Action::AcquireStory)
+        if(acquires(action_))
         {
-            auto result = visor.call<AcquireStoryResponseMsg>(ClientRpcProcedures::AcquireStory,
+            auto result = visor.call<AcquireStoryResponseMsg>(action_ == Action::AcquireStory
+                                                                      ? ClientRpcProcedures::AcquireStory
+                                                                      : ClientRpcProcedures::AcquireExistingStory,
                                                               operation,
                                                               attempt,
                                                               native_,
@@ -426,6 +429,14 @@ ChronologClientImpl::AcquireStory(std::string const& c, std::string const& s, Cl
     if(c.empty() || s.empty())
         return {CL_ERR_INVALID_ARG, nullptr};
     auto result = invoke(Action::AcquireStory, c, s, start);
+    return {result.status, result.handle};
+}
+std::pair<int, StoryHandle*>
+ChronologClientImpl::AcquireExistingStory(std::string const& c, std::string const& s, Clock::time_point start)
+{
+    if(c.empty() || s.empty())
+        return {CL_ERR_INVALID_ARG, nullptr};
+    auto result = invoke(Action::AcquireExistingStory, c, s, start);
     return {result.status, result.handle};
 }
 int ChronologClientImpl::ReleaseStory(std::string const& c, std::string const& s, Clock::time_point start)

@@ -32,6 +32,7 @@ struct ClientRpcProcedures
         CreateChronicle,
         DestroyChronicle,
         AcquireStory,
+        AcquireExistingStory,
         ReleaseStory,
         DestroyStory,
         ShowChronicles,

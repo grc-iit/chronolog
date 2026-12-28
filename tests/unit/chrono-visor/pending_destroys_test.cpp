@@ -269,7 +269,8 @@ TEST_P(PendingDestroys, OlderFinishedEntryDoesNotClearANewerRow)
 
 // CL_ERR_DESTROY_PENDING is answered only for a name blocked by rows of
 // unregistered groups: a create of the chronicle and an acquire of its story
-// are refused until the last report, then succeed.
+// are refused until the last report, then succeed. An acquire of the story if
+// it exists is refused too, and then finds none.
 TEST_P(PendingDestroys, RecreateRefusedUntilFinished)
 {
     load();
@@ -282,10 +283,12 @@ TEST_P(PendingDestroys, RecreateRefusedUntilFinished)
     EXPECT_EQ(portal->CreateChronicle(100, "chronicle"), CL_ERR_DESTROY_PENDING);
     EXPECT_EQ(portal->CreateChronicle(200, "chronicle"), CL_ERR_DESTROY_PENDING);
     EXPECT_EQ(portal->AcquireStory(100, "chronicle", "story").getErrorCode(), CL_ERR_DESTROY_PENDING);
+    EXPECT_EQ(portal->AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_DESTROY_PENDING);
     EXPECT_EQ(starts[0].load(), startsBefore);
 
     registerGrapher(2);
     ASSERT_TRUE(reportUntilCleared(2, {story}));
+    EXPECT_EQ(portal->AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_NOT_EXIST);
     EXPECT_EQ(portal->CreateChronicle(100, "chronicle"), CL_SUCCESS);
     EXPECT_EQ(portal->AcquireStory(100, "chronicle", "story").getErrorCode(), CL_SUCCESS);
 }
