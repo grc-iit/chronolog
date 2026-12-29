@@ -1283,12 +1283,6 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
 
-    chronolog::ClientPortalServiceConf portalConf;
-    portalConf.PROTO_CONF = confManager.PORTAL_CONF.PROTO_CONF;
-    portalConf.IP = confManager.PORTAL_CONF.IP;
-    portalConf.PORT = confManager.PORTAL_CONF.PORT;
-    portalConf.PROVIDER_ID = confManager.PORTAL_CONF.PROVIDER_ID;
-
     chronolog::ClientQueryServiceConf queryConf;
     queryConf.PROTO_CONF = confManager.QUERY_CONF.PROTO_CONF;
     queryConf.IP = confManager.QUERY_CONF.IP;
@@ -1296,7 +1290,7 @@ int main(int argc, char** argv)
     queryConf.PROVIDER_ID = confManager.QUERY_CONF.PROVIDER_ID;
 
     std::string const status_key = replay ? "REPLAY_STATUS " : "WRITE_STATUS ";
-    chronolog::Client client(portalConf, queryConf);
+    chronolog::Client client(confManager.PORTAL_CONF, queryConf);
     int ret = client.Connect();
     if(ret != chronolog::CL_SUCCESS)
     {

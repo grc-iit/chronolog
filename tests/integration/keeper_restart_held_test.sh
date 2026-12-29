@@ -6,30 +6,48 @@
 #
 # Two keepers in one recording group, WAL on (deploy_local.sh --wal). Writer A
 # acquires story A and logs an event every INTERVAL_MS, odd calls accepted and
-# even calls durable (durable calls with a 1 s deadline and one attempt). The
-# client sends an event to keeper (time % 2) of the story's keeper list, so
-# each keeper gets the events of one parity of the event time. The scenario:
+# even calls durable (accepted calls with a deadline of WRITER_APPEND_MS,
+# durable calls with a 1 s deadline and one attempt). The client sends an
+# event to keeper (time % 2) of the story's keeper list, so each keeper gets
+# the events of one parity of the event time. The scenario:
 #
 #   - PRE_SECS of writes, with a replay of A after a few seconds so the player
 #     has a client of both keepers before the kill;
-#   - keeper 2 is killed with SIGKILL; DOWN_SECS later it is restarted with
-#     deploy_local.sh --restart-keeper 2, which reuses its conf and WAL;
-#     while it is down, writer B acquires story B and writes the same way;
+#   - keeper 2 is killed with SIGKILL; at least DOWN_SECS later it is
+#     restarted with deploy_local.sh --restart-keeper 2, which reuses its conf
+#     and WAL; while it is down, writer B acquires story B and writes the same
+#     way;
 #   - POST_SECS of writes once writer A's events reach keeper 2 again; then
 #     both writers stop writing and keep holding their stories;
 #   - HOT_WAIT_SECS after the last event, a replay of each story; then both
 #     writers release their stories, and the archive is read with h5dump.
 #
+# Which keeper a call goes to is chance, and over ofi+tcp a call to the dead
+# keeper blocks until its deadline, so only some 20 calls fit into DOWN_SECS
+# and all may pick one keeper. Keeper 2 therefore stays down until writer A's
+# output shows, for calls started more than 1 s after the kill, a success at
+# keeper 1, a failed durable call and a failed accepted call, but at most
+# DOWN_MAX_SECS. A run that reaches this limit goes on; if one of the three is
+# still missing, check 1 fails and names it. The writers have a shorter append
+# deadline than the client's default of 5 s so that more calls fit in. The
+# limit comes from the grapher: once its timeline has moved past the events
+# keeper 2 recovers from its WAL, no sooner than G_ACCEPT_SECS after their
+# time, merging them changes its acceptance window, and check 3 relies on that
+# window. The oldest of these events is from about PRE_SECS before the kill
+# and arrives a few seconds after the restart.
+#
 # Checks, per protocol:
 #
 #   1. While keeper 2 is down only its events fail: writer A's calls succeed
-#      at keeper 1's time parity and fail at keeper 2's, no call takes over
-#      5 s, every failure the clients log names keeper 2, and nothing fails
-#      once keeper 2 is back. Story B can be acquired while keeper 2 is down.
+#      at keeper 1's time parity and fail at keeper 2's, no call takes
+#      longer than WRITER_APPEND_MS (plus 0.5 s), every failure the clients
+#      log names keeper 2, and nothing fails once keeper 2 is back. Story B
+#      can be acquired while keeper 2 is down.
 #      Writer A's durable calls to keeper 2 in that time return
 #      CL_ERR_DURABILITY_UNKNOWN (or succeed once it is restarted), since
 #      keeper 2 had answered them before the kill, and its accepted calls to
-#      keeper 2 fail.
+#      keeper 2 fail. At least one call of each mode must have failed before
+#      the restart.
 #   2. The client reconnects: after the restart, accepted and durable events of
 #      keeper 2's parity succeed, and nothing fails after that.
 #   3. A replay of A while its post-restart events are on the keepers only
@@ -92,11 +110,16 @@ STORY_A=HeldStoryA
 STORY_B=HeldStoryB
 
 INTERVAL_MS=100
+# RpcPolicy.append_ms of the writers: the deadline of an accepted call
+WRITER_APPEND_MS=2000
 # a durable call's whole budget is DURABLE_ATTEMPTS x DURABLE_TIMEOUT_MS
 DURABLE_TIMEOUT_MS=1000
 DURABLE_ATTEMPTS=1
 PRE_SECS=15
+# keeper 2 is down for at least DOWN_SECS, and until writer A's calls have
+# shown what the checks need, but at most DOWN_MAX_SECS
 DOWN_SECS=20
+DOWN_MAX_SECS=35
 POST_SECS=30
 RECONNECT_DEADLINE=90
 ARCHIVE_DEADLINE=240
@@ -176,11 +199,25 @@ acked_ids() {
         "\$2 == \"CL_SUCCESS\" && ($2) { print \$3, \$4, \$5 }" | sort -u
 }
 
+# Counts writer A's calls that started more than 1 s after the kill and have
+# ended by now: K1_UP successes at keeper 1's parity, DURABLE_FAILED and
+# ACCEPTED_FAILED calls with any code but CL_SUCCESS. Called only while keeper
+# 2 is down; the wait for the restart and the checks both use the last counts.
+count_down_calls() {
+    read -r K1_UP DURABLE_FAILED ACCEPTED_FAILED < <(events "$RUN_DIR/writerA.out" |
+        awk -v kill="$KILL_NS" -v p="$K2_PARITY" 'NF == 7 && $6 > kill + 1e9 {
+                if($2 != "CL_SUCCESS") failed[$1]++
+                else if($7 != p) up++ }
+            END { print up + 0, failed["durable"] + 0, failed["accepted"] + 0 }')
+}
+
 # writer <label> <story> <query port>: starts a looping writer in the background
 start_writer() {
     local conf="$RUN_DIR/$1_client_conf.json"
     jq --arg proto "$PROTO" --arg log "$RUN_DIR/$1.client.log" --argjson port "$3" \
+        --argjson append_ms "$WRITER_APPEND_MS" \
         '(.. | objects | select(has("protocol_conf")) | .protocol_conf) |= $proto |
+         .chrono_client.RpcPolicy.append_ms = $append_ms |
          .chrono_client.ClientQueryService.rpc.service_base_port = $port |
          .chrono_client.Monitoring.monitor.file = $log |
          .chrono_client.Monitoring.monitor.filesize = 104857600' "$CLIENT_CONF" > "$conf" || return 1
@@ -218,6 +255,9 @@ run_scenario() {
     mkdir -p "$RUN_DIR"
     WRITER_PIDS=""
     KILL_NS=0
+    K1_UP=0
+    DURABLE_FAILED=0
+    ACCEPTED_FAILED=0
     RESTART_NS=0
     K2_PARITY=""
     say "=== protocol $PROTO (files in $RUN_DIR) ==="
@@ -294,7 +334,16 @@ run_scenario() {
     else
         bad "$PROTO: acquire of $STORY_B while keeper 2 was down did not succeed within ${acquire_secs}s: $(head -1 "$RUN_DIR/writerB.out")"
     fi
-    while [ $((($(now_ns) - KILL_NS) / 1000000000)) -lt $DOWN_SECS ]; do sleep 0.5; done
+    local down_ms
+    while :; do
+        down_ms=$((($(now_ns) - KILL_NS) / 1000000))
+        count_down_calls
+        [ $down_ms -ge $((DOWN_MAX_SECS * 1000)) ] && break
+        [ $down_ms -ge $((DOWN_SECS * 1000)) ] && [ "$K1_UP" -gt 0 ] &&
+            [ "$DURABLE_FAILED" -gt 0 ] && [ "$ACCEPTED_FAILED" -gt 0 ] && break
+        sleep 0.5
+    done
+    say "keeper 2 was down for $down_ms ms (at least ${DOWN_SECS}s, at most ${DOWN_MAX_SECS}s): $K1_UP of writer A's calls succeeded at keeper 1, $DURABLE_FAILED durable and $ACCEPTED_FAILED accepted call(s) failed"
 
     # the restarted keeper writes a new log; keep the old one apart
     mkdir -p "$RUN_DIR/keeper2-before-restart"
@@ -335,19 +384,15 @@ run_scenario() {
     say "writer A: $(grep -c '^EVENT' "$RUN_DIR/writerA.out") calls, writer B: $(grep -c '^EVENT' "$RUN_DIR/writerB.out") calls; codes A: $(events "$RUN_DIR/writerA.out" | awk '{ c[$1 " " $2]++ } END { for(k in c) printf "%s=%d ", k, c[k] }')"
 
     # -------------------------------------------- failures while down ----
-    local k1_up_while_down k2_up_while_down fails_outside longest_call
+    local k2_up_while_down fails_outside longest_call
     # Over ofi+tcp an accepted call to the dead keeper ends at the client's
-    # append deadline (RpcPolicy.append_ms), so that plus a little is the
+    # append deadline (WRITER_APPEND_MS), so that plus a little is the
     # limit on a call; over ofi+sockets it fails at once. A call that started
     # less than that before the restart may be answered by the restarted
     # keeper, so only calls that started before settled_ns must have failed.
-    local append_ms call_limit_ms settled_ns
-    append_ms=$(jq -r '.chrono_client.RpcPolicy.append_ms // 5000' "$CLIENT_CONF" 2> /dev/null)
-    case "$append_ms" in '' | *[!0-9]*) append_ms=5000 ;; esac
-    call_limit_ms=$((append_ms + 500))
+    local call_limit_ms settled_ns
+    call_limit_ms=$((WRITER_APPEND_MS + 500))
     settled_ns=$((RESTART_NS - call_limit_ms * 1000000))
-    k1_up_while_down=$(events "$RUN_DIR/writerA.out" | awk -v kill="$KILL_NS" -v restart="$RESTART_NS" -v p="$K2_PARITY" \
-        '$2 == "CL_SUCCESS" && $6 > kill + 1e9 && $6 < restart && $7 != p' | wc -l)
     k2_up_while_down=$(events "$RUN_DIR/writerA.out" | awk -v kill="$KILL_NS" -v settled="$settled_ns" -v p="$K2_PARITY" \
         '$2 == "CL_SUCCESS" && $6 > kill + 1e9 && $6 < settled && $7 == p' | wc -l)
     # the longest any call of writer A took from the kill on, in ms: a call
@@ -366,12 +411,25 @@ run_scenario() {
         sed -n 's/.*ServiceId{[^:]*:[^:]*:\([0-9]*\):.*/\1/p' | sort | uniq -c)
     log_k2=$(echo "$log_ports" | awk -v k2="$k2_port" 'NF == 2 && $2 == k2 { n += $1 } END { print n + 0 }')
     log_other=$(echo "$log_ports" | awk -v k2="$k2_port" 'NF == 2 && $2 != k2 { n += $1 } END { print n + 0 }')
-    if [ "$a_fails" -gt 0 ] && [ "$k1_up_while_down" -gt 0 ] && [ "$k2_up_while_down" -eq 0 ] &&
+    # The client logs a failed call only when no reply came, so without a line
+    # about keeper 1 the log shows that no call went there only if it has a line
+    # about keeper 2 for every failed call.
+    local k1_note=""
+    if [ "$K1_UP" -eq 0 ]; then
+        if [ "$log_other" -gt 0 ]; then
+            k1_note=" (calls to keeper 1 failed)"
+        elif [ "$log_k2" -ge $((a_fails + b_fails)) ]; then
+            k1_note=" (no call of A went to keeper 1)"
+        else
+            k1_note=" (some failed calls are not in the client log)"
+        fi
+    fi
+    if [ "$a_fails" -gt 0 ] && [ "$K1_UP" -gt 0 ] && [ "$k2_up_while_down" -eq 0 ] &&
        [ "$fails_outside" -eq 0 ] && [ "$longest_call" -le "$call_limit_ms" ] &&
        [ "$log_k2" -ge $((a_fails + b_fails)) ] && [ "$log_other" -eq 0 ]; then
-        ok "$PROTO: down: only keeper 2's events failed: $a_fails failed call(s) of writer A and $b_fails of writer B, all between the kill and the reconnect, while $k1_up_while_down of A's events reached keeper 1; the longest call took ${longest_call} ms (limit ${call_limit_ms}); the clients logged $log_k2 failure(s), all for keeper 2 (port $k2_port)"
+        ok "$PROTO: down: only keeper 2's events failed: $a_fails failed call(s) of writer A and $b_fails of writer B, all between the kill and the reconnect, while $K1_UP of A's events reached keeper 1; the longest call took ${longest_call} ms (limit ${call_limit_ms}); the clients logged $log_k2 failure(s), all for keeper 2 (port $k2_port)"
     else
-        bad "$PROTO: down: $a_fails failed call(s) of A ($fails_outside outside the down time) and $b_fails of B; while keeper 2 was down $k1_up_while_down of A's events reached keeper 1 and $k2_up_while_down succeeded at keeper 2's parity; the longest call of A took ${longest_call} ms (limit ${call_limit_ms}); client failure log lines per keeper port: $(echo $log_ports)"
+        bad "$PROTO: down: $a_fails failed call(s) of A ($fails_outside outside the down time) and $b_fails of B; while keeper 2 was down $K1_UP of A's events reached keeper 1$k1_note and $k2_up_while_down succeeded at keeper 2's parity; the longest call of A took ${longest_call} ms (limit ${call_limit_ms}); client failure log lines per keeper port: $(echo $log_ports)"
     fi
     say "$PROTO: codes of the failed calls: $(cat "$RUN_DIR"/writer[AB].out | sed -n 's/^EVENT //p' |
         awk '$2 != "CL_SUCCESS" { c[$1 " " $2]++ } END { for(k in c) printf "%s=%d ", k, c[k] }')"
@@ -401,10 +459,15 @@ run_scenario() {
         '$1 == "accepted" && $6 < settled && $2 == "CL_SUCCESS"' | wc -l)
     down_summary=$(echo "$down_calls" | awk -v restart="$RESTART_NS" \
         'NF { c[$1 " " $2 " " (($6 > restart) ? "after" : "before")]++ } END { for(k in c) printf "%s=%d, ", k, c[k] }')
-    if [ "$durable_down" -gt 0 ] && [ "$durable_bad" -eq 0 ] && [ "$accepted_down" -gt 0 ] && [ "$accepted_bad" -eq 0 ]; then
+    # one call of each mode must have started and ended before the restart; the
+    # other counts include calls the restarted keeper may have answered
+    local not_tested=""
+    [ "$DURABLE_FAILED" -gt 0 ] || not_tested="; no durable call failed before the restart"
+    [ "$ACCEPTED_FAILED" -gt 0 ] || not_tested="$not_tested; no accepted call failed before the restart"
+    if [ -z "$not_tested" ] && [ "$durable_down" -gt 0 ] && [ "$durable_bad" -eq 0 ] && [ "$accepted_down" -gt 0 ] && [ "$accepted_bad" -eq 0 ]; then
         ok "$PROTO: codes: writer A's $durable_down durable call(s) to keeper 2 between the kill and the reconnect returned CL_ERR_DURABILITY_UNKNOWN or, when it could have ended after the restart, CL_SUCCESS, and its $accepted_down accepted call(s) to keeper 2 before the restart failed (mode code before/after the restart: ${down_summary%, })"
     else
-        bad "$PROTO: codes: of writer A's $durable_down durable call(s) to keeper 2 between the kill and the reconnect, $durable_bad returned neither CL_ERR_DURABILITY_UNKNOWN nor a CL_SUCCESS that could have ended after the restart; $accepted_bad of its $accepted_down accepted call(s) to keeper 2 before the restart succeeded (mode code before/after the restart: ${down_summary%, })"
+        bad "$PROTO: codes: of writer A's $durable_down durable call(s) to keeper 2 between the kill and the reconnect, $durable_bad returned neither CL_ERR_DURABILITY_UNKNOWN nor a CL_SUCCESS that could have ended after the restart; $accepted_bad of its $accepted_down accepted call(s) to keeper 2 before the restart succeeded$not_tested (mode code before/after the restart: ${down_summary%, })"
     fi
 
     # ------------------------------------------------------ hot replay ----
