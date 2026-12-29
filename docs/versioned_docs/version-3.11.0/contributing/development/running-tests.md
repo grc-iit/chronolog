@@ -390,7 +390,7 @@ WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/rpc_bulk_timeout_test.sh        # ~1 min, expect 70/70
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
-  tests/integration/rpc_deadline_matrix_test.sh     # ~5 min, expect 138/138
+  tests/integration/rpc_deadline_matrix_test.sh     # ~5 min, expect 144/144
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   tests/integration/rpc_lifecycle_deadline_test.sh  # ~2 min, expect 2/2 (one per protocol in PROTOCOLS)
 WORK_DIR=~/chronolog-install/chronolog \
