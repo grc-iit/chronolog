@@ -110,7 +110,8 @@ def test_a_sample_is_not_durable_and_the_story_is_acquired_once(recorder, stored
         recorder.append("run-a-1", "run.sample", {"step": step}, {"run": "a-1"})
     assert [row["durability"] for row in stored()] == ["Accepted", "Accepted"]
     assert [row["call"] for row in stored(calls=True)] == ["CreateChronicle", "AcquireStory"]
-    assert stored(calls=True)[0]["endpoints"] == [["ofi+tcp", "127.0.0.1", 5555, 55], ["ofi+tcp", "127.0.0.1", 5557, 57]]
+    assert stored(calls=True)[0]["endpoints"] == [["ofi+tcp", "127.0.0.1", 5555, 55],
+                                                  ["ofi+tcp", "127.0.0.1", 5557, 57]]
 
 
 def test_a_refused_write_raises_and_the_next_one_works(recorder):

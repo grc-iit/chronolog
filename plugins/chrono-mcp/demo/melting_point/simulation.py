@@ -46,7 +46,7 @@ def find_lammps(python):
     """Find the program and the copper model in the Python environment that holds the LAMMPS package."""
     try:
         found = subprocess.run([python, "-I", "-c", LOCATE], capture_output=True, text=True, timeout=60)
-    except OSError as error:
+    except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"cannot run {python}: {error}") from error
     if found.returncode:
         raise RuntimeError(f"{python} has no LAMMPS package. Install it there with: pip install lammps mpich")
@@ -150,6 +150,6 @@ def energy_trend(samples, cells=CELLS):
 
 
 def outcome(trend, threshold):
-    if trend is None or abs(trend) <= threshold:
+    if trend is None or not abs(trend) > threshold:  # True for a trend that is not a number, too.
         return "undecided"
     return "freezes" if trend < 0 else "melts"

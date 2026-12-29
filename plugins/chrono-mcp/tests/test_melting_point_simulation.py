@@ -116,8 +116,8 @@ def test_trend_is_per_cell_and_ignores_the_first_8_ps():
 
 
 def test_outcome():
-    assert [outcome(trend, 0.02) for trend in (-0.03, -0.02, None, 0.02, 0.03)] == [
-        "freezes", "undecided", "undecided", "undecided", "melts"]
+    assert [outcome(trend, 0.02) for trend in (-0.03, -0.02, None, float("nan"), 0.02, 0.03)] == [
+        "freezes", "undecided", "undecided", "undecided", "undecided", "melts"]
 
 
 def test_find_lammps_names_what_is_missing(tmp_path):
