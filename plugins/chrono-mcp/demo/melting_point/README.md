@@ -108,3 +108,4 @@ takes the same `--lammps-python`.
 | `prompts.py` | what the agents and the auditor are told |
 | `check.py` | the checks |
 | `reference.py`, `reference.json` | the reference runs |
+| `compare.py` | agents that share their records against agents that do not |
