@@ -29,7 +29,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Annotated, Any, Callable, Iterable, TextIO
+from typing import Annotated, Any, Awaitable, Callable, Iterable, TextIO
 
 from pydantic import BeforeValidator, WithJsonSchema
 
@@ -2332,7 +2332,7 @@ def _runtime_parameters(schema: dict) -> dict:
 _CLIENT_ORDERING_ARGUMENT = "wait_for_previous"
 
 
-def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
+def _checked_tool_call(app: ChronologApp, tool: Any) -> Callable[[dict[str, Any]], Awaitable[str]]:
     """Validate raw arguments against the published schema before binding the call."""
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
@@ -2347,7 +2347,7 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
     known = list(tool.parameters.get("properties") or {})
     validator = Draft202012Validator(_runtime_parameters(tool.parameters))
 
-    async def call(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
+    async def call(arguments_to_validate: dict[str, Any]) -> str:
         # Only a boolean is the client's argument; any other value is refused like any unknown argument.
         if reject_unknown and isinstance(arguments_to_validate.get(_CLIENT_ORDERING_ARGUMENT), bool):
             arguments_to_validate = {
@@ -2390,21 +2390,32 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
             parsed = metadata.arg_model.model_validate(arguments_to_validate)
         except ValidationError as exc:
             return fail(_argument_error(exc))
-        arguments = parsed.model_dump_one_level()
-        arguments.update(arguments_to_pass_directly or {})
-        if fn_is_async:
-            return await fn(**arguments)
-        return fn(**arguments)
+        return await tool.fn(**parsed.model_dump_one_level())
 
-    # FastMCP builds the schemas from the registered signatures.
-    object.__setattr__(metadata, "call_fn_with_arg_validation", call)
+    return call
 
 
 def build_mcp(app: ChronologApp):
     """A ``FastMCP("chronolog")`` whose tools call ``app``. Importing ``mcp`` stays inside this function."""
     from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp.exceptions import ToolError
 
-    mcp = FastMCP(
+    checked_calls = {}
+
+    class Server(FastMCP):
+        async def call_tool(self, name, arguments, context=None):
+            if name not in checked_calls:
+                if context is None:
+                    return await super().call_tool(name, arguments)
+                return await super().call_tool(name, arguments, context)
+
+            call, convert_result = checked_calls[name]
+            try:
+                return convert_result(await call(arguments))
+            except Exception as error:
+                raise ToolError(f"Error executing tool {name}: {error}") from error
+
+    mcp = Server(
         "chronolog",
         instructions="ChronoLog context tools. The server starts without a running stack; "
                      "tools return verdict unbound until it is connected. instance_control action=up "
@@ -2573,7 +2584,7 @@ def build_mcp(app: ChronologApp):
                                           on_last_detach, idle_grace_s)
 
     for tool in mcp._tool_manager.list_tools():
-        _answer_invalid_arguments(app, tool)
+        checked_calls[tool.name] = (_checked_tool_call(app, tool), tool.fn_metadata.convert_result)
     return mcp
 
 
