@@ -189,7 +189,11 @@ def _check_audit(campaign, reference):
     if conclusion is None or conclusion.problem:
         return ["there is no usable conclusion to compare the auditor's answer with"]
     found = []
-    if (answer["low_k"], answer["high_k"]) != (conclusion.low, conclusion.high):
+    low, high = conclusion.low, conclusion.high
+    if low <= answer["low_k"] < answer["high_k"] <= high:
+        # The auditor may have found a narrower range in the findings than the agents concluded.
+        low, high = answer["low_k"], answer["high_k"]
+    else:
         found.append(f"the auditor says {answer['low_k']:g} to {answer['high_k']:g} K, "
                      f"the conclusion says {conclusion.low:g} to {conclusion.high:g} K")
     ends = {"freezes": False, "melts": False}
@@ -200,11 +204,11 @@ def _check_audit(campaign, reference):
             found.append(f"the auditor names {name}, which nobody ran")
         elif finding is None:
             found.append(f"the auditor names {name}, which has no finding")
-        elif not (finding.outcome == "freezes" and finding.temperature <= conclusion.low
-                  or finding.outcome == "melts" and finding.temperature >= conclusion.high):
+        elif not (finding.outcome == "freezes" and finding.temperature <= low
+                  or finding.outcome == "melts" and finding.temperature >= high):
             found.append(f"the auditor names {name}, which does not support the range: "
                          f"{finding.outcome} at {finding.temperature:g} K")
-        elif finding.temperature in (conclusion.low, conclusion.high):
+        elif finding.temperature in (low, high):
             ends[finding.outcome] = True
     found += [f"the auditor names no run that {end} at an end of the range" for end, named in ends.items() if not named]
     return found

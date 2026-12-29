@@ -261,6 +261,29 @@ def test_the_auditor_may_name_a_run_by_its_story():
     assert problems(campaign, REFERENCE)["audit"] == []
 
 
+@pytest.mark.parametrize("low,high,runs,right", [
+    (1300, 1350, ["agent-b-2", "agent-c-1"], True),
+    (1300, 1350, ["agent-b-2", "agent-c-1", "agent-a-1"], True),  # froze below the range
+    (1300, 1350, ["agent-c-2", "agent-c-1"], False),  # no run at the lower end
+    (1300, 1350, ["agent-b-2"], False),
+    (1310, 1350, ["agent-b-2", "agent-c-1"], False),  # nobody ran 1310 K
+    (1325, 1350, ["agent-a-2", "agent-c-1"], False),  # undecided at 1325 K
+    (1300, 1450, ["agent-b-2", "agent-b-1"], False),  # not inside the conclusion
+    (1350, 1300, ["agent-b-2", "agent-c-1"], False),
+])
+def test_the_auditor_may_narrow_the_range_with_findings_for_both_ends(low, high, runs, right):
+    campaign = good()
+    audit_text(json.dumps({"low_k": low, "high_k": high, "runs": runs}))(campaign)
+    assert (problems(campaign, REFERENCE)["audit"] == []) == right
+
+
+def test_a_narrower_range_needs_a_finding_for_the_run_at_its_end():
+    campaign = good()
+    campaign["records"].remove(about(campaign, "agent-b-2"))
+    audit_text('{"low_k": 1300, "high_k": 1350, "runs": ["agent-b-2", "agent-c-1"]}')(campaign)
+    assert "the auditor names agent-b-2, which has no finding" in problems(campaign, REFERENCE)["audit"]
+
+
 @pytest.mark.parametrize("attributes,reason", [
     ({"run": "agent-a-1", "outcome": "freezes"}, "has no temperature_k"),
     ({"run": "agent-a-1", "temperature_k": "1250 K", "outcome": "freezes"}, "temperature_k is not a number: '1250 K'"),

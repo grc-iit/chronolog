@@ -35,7 +35,8 @@ finding it rests on. If it improves on an earlier conclusion, add a link of type
 
 Goal: a range at most 80 K wide, where a run at low_k froze and a run at high_k melted. Use only the runs of this \
 project, not values you know for copper. As soon as the project has a conclusion with such a range, whoever wrote it, \
-you are done: start no run, call no more tools and answer.
+start no more runs. If one of your own runs has no finding yet, let it end or stop it, read its samples and write its \
+finding. Then you are done: call no more tools and answer.
 
 If list_my_runs shows runs that you do not remember, you were interrupted: continue from them and from your records. \
 When you are done, answer with the range and the runs that show it."""
