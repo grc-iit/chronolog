@@ -121,14 +121,20 @@ def start(fake, tmp_path, monkeypatch):
     monkeypatch.setenv("CLIO_AGENT_HOME", "/somewhere/else")
     monkeypatch.setenv("OPENAI_API_KEY", "secret")
 
-    def launch():
+    def launch(**options):
         opened.append(ClioSessions(fake.python, tmp_path / "home", tmp_path / "work", model_url="http://127.0.0.1:9/v1",
-                                   model="a-model", context_window=131072, tag="tag-1"))
+                                   model="a-model", context_window=131072, tag="tag-1", **options))
         return opened[-1]
     (tmp_path / "work").mkdir()
     yield launch
     for sessions in opened:
         sessions.close()
+
+
+def test_the_thinking_level_is_passed_to_clio(start, fake):
+    start(thinking="low")
+    [server] = fake.seen("server")
+    assert server["environment"]["CLIO_LM_THINKING_LEVEL"] == "low"
 
 
 def test_the_server_gets_only_the_listed_environment(start, fake, tmp_path):

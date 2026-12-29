@@ -78,7 +78,8 @@ plugins/chrono-mcp/demo/melting_point/demo.py \
 The demo starts a CLIO server of its own and keeps its data, about 3 GB, in
 `--clio-home`. It does not touch the CLIO desktop app or its settings. The
 agents get the tools of `chronolog-mcp` and the four run tools; CLIO's tools
-for files, programs and the web are denied.
+for files, programs and the web are denied. `--thinking LEVEL` sets how much the
+model thinks, if it has such levels.
 
 ### With ChronoLog in containers
 
@@ -161,7 +162,8 @@ What changed between the rounds, and why:
 - **After round 2** the task told them to write the finding of their own last
   run before they stop. Four runs had been left without one. The `audit` check
   began to accept a narrower range inside the conclusion. The model was
-  updated to a newer release, and its server got other settings. So round 3 does not show which of the changes helped.
+  updated to a newer release, and its server got other settings. So round 3
+  does not show which of the changes helped.
 
 In the wrong campaign of round 2 an agent had the samples of a run that melted
 and wrote that it froze. Another agent and the auditor noticed.

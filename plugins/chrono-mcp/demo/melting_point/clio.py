@@ -111,7 +111,7 @@ def toolset_problems(export, servers):
 class ClioSessions:
     """Agents as conversations of one CLIO server. The server's home is kept, because a new one takes minutes."""
 
-    def __init__(self, python, home, work, *, model_url, model, context_window, tag):
+    def __init__(self, python, home, work, *, model_url, model, context_window, tag, thinking=None):
         self.python = python
         self.work = Path(work)
         self._servers, self._ids, self._problems, self._ended, self._exports = {}, {}, {}, set(), {}
@@ -131,6 +131,8 @@ class ClioSessions:
             # Otherwise CLIO may offer a search for tools in place of the servers' tools.
             "CLIO_TOOLS_DEFERRAL": "false", CHILD_TAG: tag,
         }
+        if thinking:
+            self.env["CLIO_LM_THINKING_LEVEL"] = thinking
         port = free_port()
         self.url = f"http://127.0.0.1:{port}"
         self.log = self.work / "clio-server.log"

@@ -243,7 +243,8 @@ def stored_records(stack, chronicles, work):
 def make_sessions(args, stack, directory, reference):
     if args.agent == "clio":
         return clio.ClioSessions(args.clio_python, args.clio_home, directory, model_url=args.model_url,
-                                 model=args.model, context_window=args.context_window, tag=stack.env[CHILD_TAG])
+                                 model=args.model, context_window=args.context_window, tag=stack.env[CHILD_TAG],
+                                 thinking=args.thinking)
     return ScriptedSessions(stack.python, directory, reference["threshold"], stack.env)
 
 
@@ -341,6 +342,8 @@ def options(description):
     parser.add_argument("--model-url", metavar="URL", help="base URL of an OpenAI-compatible server, for --agent clio")
     parser.add_argument("--model", help="the model's name on that server")
     parser.add_argument("--context-window", type=int, default=131072, help="tokens (default: %(default)s)")
+    parser.add_argument("--thinking", metavar="LEVEL",
+                        help="how much the model thinks, such as low or high (default: the model's own)")
     parser.add_argument("--clio-python", type=Path, default=clio.PYTHON, help="CLIO's own Python")
     parser.add_argument("--clio-home", type=Path, default=clio.HOME,
                         help="CLIO's data for the demo, about 3 GB, kept between runs (default: %(default)s)")
