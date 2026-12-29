@@ -2749,10 +2749,9 @@ def test_the_tools_are_callable_through_mcp(tree):
     mcp = build_mcp(app)
 
     async def scenario():
-        content = await mcp.call_tool("instance_control", {"action": "up", "name": "default", "create": True})
+        reply = await mcp.call_tool("instance_control", {"action": "up", "name": "default", "create": True})
         await app.shutdown()
-        return content
+        return reply
 
-    content = _bounded(scenario())
-    blocks = content[0] if isinstance(content, tuple) else content
-    assert json.loads(blocks[0].text)["verdict"] == "ready"
+    reply = _bounded(scenario())
+    assert json.loads(reply.content[0].text)["verdict"] == "ready"

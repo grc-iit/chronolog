@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import anyio.lowlevel
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from .demo import CHILD_TAG
 from .run import Agent, _EndAgent, _RunStop, _SYSTEM_PROMPT, _TURN_LIMIT, _json, _list_tools, _stdio, _tool_call
@@ -48,7 +48,6 @@ async def _serve(args):
     calls = Path(args.calls)
     log = Path(args.log)
     lock = asyncio.Lock()
-    server = Server("demo")
 
     def record(value):
         with calls.open("a", encoding="utf-8") as stream:
@@ -60,21 +59,22 @@ async def _serve(args):
         functions = [tool["function"] for tool in tools]
         schemas = {tool["name"]: tool["parameters"] for tool in functions}
 
-        @server.list_tools()
-        async def list_tools():
-            return [Tool(name=tool["name"], description=tool["description"], inputSchema=tool["parameters"],
-                         _meta={"anthropic/maxResultSizeChars": 200000})
-                    for tool in functions]
+        async def list_tools(_context, _params):
+            return ListToolsResult(tools=[
+                Tool(name=tool["name"], description=tool["description"], input_schema=tool["parameters"],
+                     _meta={"anthropic/maxResultSizeChars": 200000})
+                for tool in functions
+            ])
 
         failure = None
         refused = False
 
         def tool_error(message):
-            return CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+            return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)])
 
-        @server.call_tool(validate_input=False)
-        async def call_tool(name, arguments):
+        async def call_tool(_context, params):
             nonlocal failure, refused
+            name, arguments = params.name, params.arguments or {}
             async with lock:
                 if failure is not None:
                     return tool_error(failure)
@@ -96,22 +96,12 @@ async def _serve(args):
                     return tool_error(failure)
                 await anyio.lowlevel.checkpoint_if_cancelled()
                 record({"ended": detail})
-                return CallToolResult(isError=detail["wrong"],
+                return CallToolResult(is_error=detail["wrong"],
                                       content=[TextContent(type="text", text=detail["result"])])
 
-        async with stdio_server() as (read, write):
-            send, receive = anyio.create_memory_object_stream(0)
-            async with read, write, send, receive, anyio.create_task_group() as group:
-
-                async def forward():
-                    async for message in read:
-                        await send.send(message)
-                    # Cancel handlers even when the MCP SDK waits for them at EOF.
-                    group.cancel_scope.cancel()
-
-                group.start_soon(forward)
-                await server.run(receive, write, server.create_initialization_options())
-                group.cancel_scope.cancel()
+        server = Server("demo", on_list_tools=list_tools, on_call_tool=call_tool)
+        async with stdio_server() as (read, write), read, write:
+            await server.run(read, write, server.create_initialization_options())
 
 
 def _launch_options(program, model, config, directory):

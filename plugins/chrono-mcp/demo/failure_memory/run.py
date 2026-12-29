@@ -17,8 +17,8 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
-from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS, PaginatedRequestParams
 
 from .audit import ERROR_ATTRIBUTE, StoredRecord, load_records, submission_measures, wrong_complete
 from .demo import positive_seconds
@@ -194,7 +194,7 @@ async def _mcp_request(request, timeout):
         return await asyncio.wait_for(request, timeout)
     except asyncio.TimeoutError as error:
         raise _EndAgent("tool_timeout", "MCP request timed out") from error
-    except McpError as error:
+    except MCPError as error:
         if error.error.code == INVALID_PARAMS:
             raise _WrongCall(str(error)) from error
         raise _EndAgent("server_error", str(error)) from error
@@ -207,11 +207,12 @@ async def _list_tools(client, args):
     tools = []
     page = await _mcp_request(client.list_tools(), args.tool_timeout)
     while True:
-        tools.extend(_function(tool.name, tool.description or "", tool.inputSchema) for tool in page.tools
+        tools.extend(_function(tool.name, tool.description or "", tool.input_schema) for tool in page.tools
                      if tool.name not in hidden)
-        if page.nextCursor is None:
+        if page.next_cursor is None:
             break
-        page = await _mcp_request(client.list_tools(cursor=page.nextCursor), args.tool_timeout)
+        page = await _mcp_request(client.list_tools(params=PaginatedRequestParams(cursor=page.next_cursor)),
+                                  args.tool_timeout)
     tools.append(_function("submit_job", "Submit an assigned job to the simulated scheduler.", _SUBMIT_SCHEMA))
     return tools
 
@@ -349,7 +350,7 @@ async def _dispatch(name, arguments, schema, agent, client, args, log):
     else:
         text = reply.model_dump_json(by_alias=True, exclude_none=True)
     body = _tool_body(text)
-    return text, body, body.get("verdict") == "invalid_argument" or reply.isError
+    return text, body, body.get("verdict") == "invalid_argument" or reply.is_error
 
 
 async def _tool_call(detail, argument_error, agent, client, schemas, args, log, *, started=None):

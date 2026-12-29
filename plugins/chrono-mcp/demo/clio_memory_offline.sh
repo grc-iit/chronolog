@@ -428,7 +428,7 @@ printf "%s\n" "{\"type\":\"session\",\"id\":\"$id\"}"
 '
 install=$root/home/chronolog-install/chronolog
 mkdir -p "$install/venv/bin" "$install/venv/lib"
-printf '%s\n' 'mcp 1.26.0' >"$install/venv/.chronolog-mcp-complete"
+printf '%s\n' 'mcp 2.3.0' >"$install/venv/.chronolog-mcp-complete"
 printf '%s\n' '#!/bin/bash' 'exec /usr/bin/python3 "$@"' >"$install/venv/bin/python"
 chmod +x "$install/venv/bin/python"
 command mv "$install/bin/chronolog-instance" "$install/bin/chronolog-instance.real"
@@ -470,7 +470,7 @@ demo_out=$(
 ) || rc=$?
 assert_eq "venv staging status" 0 "$rc"
 assert_eq "venv staging result" "PASS clio-memory" "$(printf '%s\n' "$demo_out" | tail -n 1)"
-if [ "$(cat "$install/venv/.chronolog-mcp-complete")" != "mcp 1.26.0" ] \
+if [ "$(cat "$install/venv/.chronolog-mcp-complete")" != "mcp 2.3.0" ] \
     || [ ! -x "$install/venv/bin/python" ]; then
     fail "source venv was removed or changed"
 fi

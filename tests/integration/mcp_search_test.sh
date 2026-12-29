@@ -42,8 +42,9 @@
 #
 # Interpreter: the servers run with the one that bin/chronolog-mcp names, the
 # Python of the Spack view the client module was built for. The program without
-# MCP and the 3.10.0 server use the same one. PYTHON (default /usr/bin/python3)
-# only drives them; it needs pidfd support and no packages.
+# MCP uses the same interpreter. The 3.10.0 server uses a separate venv built
+# with that interpreter. PYTHON (default /usr/bin/python3) drives the test.
+# It needs pidfd support and no packages.
 #
 # WORK_DIR must be a Debug install made with --with-mcp: the player logs where
 # its events came from with LOG_DEBUG, which other build types leave out. The
@@ -51,8 +52,10 @@
 #
 # The 3.10.0 server is commit 187e1bc4, taken from this repository's history
 # with git archive. It runs with the new client module, because all parts of a
-# deployment have to be of one version. OLD_MCP_SRC=<dir with chronomcp/>
-# replaces it in a tree without history.
+# deployment have to be of one version. uv installs the old server's locked
+# dependencies in the run directory. OLD_MCP_SRC=<dir with chronomcp/>
+# overrides the source. When the commit is unavailable, that directory must
+# be beside the 3.10.0 pyproject.toml and uv.lock.
 #
 # The script takes /tmp/chronolog-daemons.lock itself; set DAEMONS_LOCK= if the
 # caller holds it. Lock timeout exits 75. It refuses to start while any

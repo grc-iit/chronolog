@@ -1255,7 +1255,7 @@ def test_cli_reconcile_margin_flag_and_validation():
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
-def test_fastmcp_exposes_remember_and_reconcile_tools(tmp_path):
+def test_mcp_exposes_remember_and_reconcile_tools(tmp_path):
     from chronomcp.server import build_mcp
 
     _cluster, _backend, app = _make(tmp_path)
@@ -1264,19 +1264,19 @@ def test_fastmcp_exposes_remember_and_reconcile_tools(tmp_path):
     async def scenario():
         tools = {t.name for t in await mcp.list_tools()}
         assert {"context_remember", "context_reconcile"} <= tools
-        opened_blocks, _ = await mcp.call_tool("context_open", {"name": "notes", "create": True})
-        opened = _loads(opened_blocks[0].text)
-        rem_blocks, _ = await mcp.call_tool("context_remember", {
+        opened_reply = await mcp.call_tool("context_open", {"name": "notes", "create": True})
+        opened = _loads(opened_reply.content[0].text)
+        rem_reply = await mcp.call_tool("context_remember", {
             "session_handle": opened["session_handle"],
             "operation_id": "mcp-1",
             "content": "via-mcp",
         })
-        rem = _loads(rem_blocks[0].text)
-        rec_blocks, _ = await mcp.call_tool("context_reconcile", {
+        rem = _loads(rem_reply.content[0].text)
+        rec_reply = await mcp.call_tool("context_reconcile", {
             "session_handle": opened["session_handle"],
             "operation_ids": ["mcp-1"],
         })
-        rec = _loads(rec_blocks[0].text)
+        rec = _loads(rec_reply.content[0].text)
         return rem, rec
 
     rem, rec = _run(scenario())
