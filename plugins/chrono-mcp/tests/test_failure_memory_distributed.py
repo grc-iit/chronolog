@@ -190,7 +190,7 @@ def prove(tmp_path, change=None, *, arm="search", scripted=True, gaps=()):
     rows, text = write_run(trial), logs()
     if change:
         change(trial, rows, text)
-    stand_in = SimpleNamespace(logs=text.__getitem__, read_back=lambda sent: (rows, list(gaps)))
+    stand_in = SimpleNamespace(logs=text.__getitem__, read_back=lambda chronicle: (rows, list(gaps)))
     return distributed.proof(trial, run_row(arm), CHRONICLE, stand_in, SERVERS, scripted)
 
 
@@ -385,17 +385,18 @@ def test_records_of_a_model_that_makes_mistakes():
     (record, stored), = distributed.sent_records(agent)
     assert (record.event_id, record.kind, stored) == (event(1, client=8), "note", "durable")
     assert record.actor == 'agent-context/v1:["failure-memory-1-A","é"]'
-    assert distributed.unanswered_writes(agent) == 0
+    assert distributed.unanswered_writes(agent) == set()
     # The server does not know the outcome of one write, also when asked again, and another got no answer in time.
     agent["tool_calls"] += [remember("6", UNKNOWN), remember("6", UNKNOWN), remember("7", UNKNOWN),
                             {"name": "context_remember", "arguments": {}, "error": "MCP request timed out"}]
     assert len(distributed.sent_records(agent)) == 1
-    assert distributed.unanswered_writes(agent) == 3
+    write = (CHRONICLE, "run-notes", record.actor)
+    assert distributed.unanswered_writes(agent) == {(*write, "6"), (*write, "7")}
     # A retry tells that the write of one of them was acknowledged later.
     agent["tool_calls"].append(remember("7", acknowledged(7)))
     assert [record.event_id for record, _ in distributed.sent_records(agent)] == [
         event(1, client=8), event(7, client=8)]
-    assert distributed.unanswered_writes(agent) == 2
+    assert distributed.unanswered_writes(agent) == {(*write, "6")}
 
 
 def add_calls(trial, label, *calls):
@@ -405,26 +406,39 @@ def add_calls(trial, label, *calls):
     path.write_text(json.dumps(agent))
 
 
-CUT = {"name": "context_remember", "arguments": {}, "error": "MCP request timed out"}
-
-
-@pytest.mark.parametrize("calls,stamps,message", [
-    ([], [1], "was read but not sent"),
-    ([remember("1", REFUSED)], [1], "was read but not sent"),
-    ([CUT], [1], None),
-    ([remember("1", UNKNOWN)], [1], None),
-    ([CUT], [1, 1], "1 records were read twice"),
-    ([CUT], [1, 2], "was read but not sent"),
+@pytest.mark.parametrize("calls,changes,unexpected", [
+    ([], [{}], 1),
+    ([remember("1", REFUSED)], [{}], 1),
+    ([remember("1", None)], [{}], 0),
+    ([remember("1", UNKNOWN)], [{}], 0),
+    ([remember("1", UNKNOWN)], [{"story": "other-notes"}], 1),
+    ([remember("1", UNKNOWN)], [{"actor": "someone else"}], 1),
+    ([remember("1", UNKNOWN)], [{"operation_id": "other"}], 1),
+    ([remember("1", UNKNOWN)], [{}, {}], 1),
 ])
-def test_only_a_write_with_an_unknown_outcome_may_be_stored(tmp_path, calls, stamps, message):
+def test_only_a_matching_unanswered_write_may_explain_an_extra_record(tmp_path, calls, changes, unexpected):
     def change(trial, rows, _text):
-        add_calls(trial, "C", *calls)
-        rows += [dict(rows[-1], id=[CHRONICLE, "run-notes", NOW - stamp * SECOND, 8, 0]) for stamp in stamps]
+        add_calls(trial, "A", *calls)
+        for index, fields in enumerate(changes):
+            key = event(NOW - SECOND + index, story=fields.get("story", "run-notes"), client=8)
+            rows.append(dict(rows[-1], id=list(key), actor=fields.get("actor", rows[-1]["actor"]),
+                             operation_id=fields.get("operation_id", "1")))
 
     lines, problems = prove(tmp_path, change, scripted=False)
-    assert problems and all(message in problem for problem in problems) if message else problems == [], problems
-    excused = "  1 more came from a write without an answer" in lines
-    assert excused == (message is None or "twice" in message), lines
+    assert len(problems) == unexpected
+    assert all("was read but not sent" in problem for problem in problems)
+    assert ("  1 more came from a write without an answer" in lines) == (unexpected < len(changes))
+
+
+def test_extra_copy_of_an_acknowledged_write_is_reported(tmp_path):
+    def change(trial, rows, _text):
+        add_calls(trial, "A", remember("1", acknowledged(NOW - SECOND, "ram_only_may_vanish")), remember("2", None))
+        row = dict(rows[-1], id=list(event(NOW - SECOND, client=8)), kind="note", attributes={},
+                   content="", operation_id="1")
+        rows.extend([row, dict(row, id=list(event(NOW, client=8)))])
+
+    _, problems = prove(tmp_path, change, scripted=False)
+    assert problems == [f"record {event(NOW, client=8)} was read but not sent"]
 
 
 def test_a_write_that_need_not_be_durable_is_read_back_too(tmp_path):
@@ -616,12 +630,16 @@ ClientPortalServiceConf = ClientQueryServiceConf = lambda *_: None
 class Client:
     def __init__(self, *_): pass
     def Connect(self): return 0
+    def ShowStories(self, chronicle):
+        assert chronicle == "failure-memory-test"
+        return 0, ["run-notes", "field-notes"]
     def AcquireStory(self, *_):
         self.answers = list(ANSWERS)
         return 0, None
     def ReleaseStory(self, *_): pass
     def Disconnect(self): pass
     def ReplayStoryInfo(self, chronicle, story, start, end):
+        assert start == 0 and end == 5
         status, through = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         found = [SimpleNamespace(time=lambda stamp=stamp: stamp, client_id=lambda: 7, index=lambda: 0, links=list,
                                  kind=lambda: "note", actor=lambda: "a", attributes=dict,
@@ -631,12 +649,27 @@ class Client:
 """
 
 
+def test_cluster_read_back_requests_the_whole_chronicle_up_to_now(tmp_path, monkeypatch):
+    monkeypatch.setattr(distributed, "HOME", str(tmp_path))
+    monkeypatch.setattr(distributed.time, "time_ns", lambda: NOW)
+    work = tmp_path / "work"
+    work.mkdir()
+    cluster = distributed.Cluster(str(tmp_path / "install"), work)
+
+    def read(command, _label, **_options):
+        assert command[-4:] == [CHRONICLE, str(NOW), str(distributed.READ_WAIT), "1"]
+        return "[[], []]"
+
+    monkeypatch.setattr(distributed, "output", read)
+    assert cluster.read_back(CHRONICLE) == [[], []]
+
+
 @pytest.mark.parametrize("answers,found,gap", [
     ("0/5", [1, 3, 4], None),
     ("0/2 0/4 0/5", [1, 3, 4], None),
     ("-24/0 0/5", [1, 3, 4], None),
-    ("0/2", [1], "the read of run-notes returned 0 and covers 1-5 only to 2, held back by keeper-2 (CLAIM)"),
-    ("-16/5", [1, 3, 4], "the read of run-notes returned -16 and covers 1-5 only to 5, held back by keeper-2 (CLAIM)"),
+    ("0/2", [1], "the read of run-notes returned 0 and covers 0-5 only to 2, held back by keeper-2 (CLAIM)"),
+    ("-16/5", [1, 3, 4], "the read of run-notes returned -16 and covers 0-5 only to 5, held back by keeper-2 (CLAIM)"),
 ])
 def test_a_read_back_waits_until_it_covers_its_range(tmp_path, answers, found, gap):
     """A keeper answers a read before it has put the newest records into the story. The reply tells how far it goes."""
@@ -651,9 +684,8 @@ def read_events(tmp_path, answers):
     rpc = {"rpc": dict.fromkeys(("protocol_conf", "service_ip", "service_base_port", "service_provider_id"))}
     (tmp_path / "conf.json").write_text(json.dumps(
         {"chrono_client": {"VisorClientPortalService": rpc, "ClientQueryService": rpc}}))
-    ranges = [[CHRONICLE, story, 1, 5] for story in ("run-notes", "field-notes")]
     reply = subprocess.run(
-        [sys.executable, "-c", distributed.READ_EVENTS, str(tmp_path / "conf.json"), json.dumps(ranges), "0.3", "0.01"],
+        [sys.executable, "-c", distributed.READ_EVENTS, str(tmp_path / "conf.json"), CHRONICLE, "5", "0.3", "0.01"],
         env={"PYTHONPATH": os.pathsep.join((str(tmp_path), str(DEMO.parent / "src"))), "ANSWERS": answers}, capture_output=True, text=True, timeout=20)
     assert reply.returncode == 0, reply.stderr
     return json.loads(reply.stdout)

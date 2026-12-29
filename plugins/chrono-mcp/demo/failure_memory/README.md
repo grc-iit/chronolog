@@ -118,7 +118,8 @@ The same `--runs`, `--seed`, `--temperature` and `--keep` options apply.
 
 Each container run also checks that A, B and C's servers ran on the required
 hosts, exactly one keeper logged each durable record A stored, acknowledged
-records read back as sent (with no extra records except unanswered writes),
+records read back as sent (including their content and content type), each
+extra record matches a distinct unanswered write by story, actor and operation ID,
 and no search claimed completeness while a matching record was missing. For the
 scripted model it also requires all jobs to complete, no known failure to be
 repeated with search, B and C in search runs to find all three failures A

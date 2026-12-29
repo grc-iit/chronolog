@@ -36,7 +36,7 @@ All runs use the same deployment. Each has its own chronicle, and its MCP server
 Every run must pass these checks, whatever the model does:
   - The MCP servers of A, B and C ran on three hosts, none beside a keeper or a player.
   - One keeper logged each record that A stored as durable.
-  - All records with an acknowledgement are read back as they were sent, and no others but unanswered writes.
+  - Acknowledged records read back as sent, and each extra record matches a different unanswered write.
   - No search said that its answer is complete when a matching record was missing.
 At least one pair of runs must count too, by the rule of demo.py.
 What the agents did is a result: the table shows it, and the lines below the table say how many searches B and C made,
@@ -124,18 +124,22 @@ client = chronolog.Client(chronolog.ClientPortalServiceConf(*rpc("VisorClientPor
                           chronolog.ClientQueryServiceConf(*rpc("ClientQueryService")))
 if int(client.Connect()) != 0:
     sys.exit("Connect failed")
-rows, gaps, limit = [], [], time.monotonic() + float(sys.argv[3])
-for chronicle, story, start, end in json.loads(sys.argv[2]):
+chronicle, start, end = sys.argv[2], 0, int(sys.argv[3])
+status, stories = client.ShowStories(chronicle)
+if int(status) != 0:
+    sys.exit(f"ShowStories returned {int(status)}")
+rows, gaps, limit = [], [], time.monotonic() + float(sys.argv[4])
+for story in stories:
     status, handle = client.AcquireStory(chronicle, story)
     if int(status) != 0:
         sys.exit(f"AcquireStory returned {int(status)}")
-    # A read can miss acknowledged records that are younger than its complete_through.
+    # Wait for the replay frontier to cover the full interval.
     while True:
         status, events, through, holding_back = client.ReplayStoryInfo(chronicle, story, start, end)
         covered = int(status) == 0 and through >= end
         if covered or time.monotonic() > limit:
             break
-        time.sleep(float(sys.argv[4]))
+        time.sleep(float(sys.argv[5]))
     if not covered:
         behind = ", ".join(f"{keeper or 'the archive'} ({reason})" for keeper, reason in holding_back) or "nobody"
         gaps.append(f"the read of {story} returned {int(status)} and covers {start}-{end} only to {through}, "
@@ -151,7 +155,7 @@ for chronicle, story, start, end in json.loads(sys.argv[2]):
         rows.append({"id": [chronicle, story, event.time, event.client_id, event.index],
                      "kind": event.fields.kind, "actor": event.fields.actor, "attributes": event.fields.attributes,
                      "links": event.fields.links, "content": body.data, "content_encoding": body.encoding,
-                     "content_type": body.content_type})
+                     "content_type": body.content_type, "operation_id": body.op})
     client.ReleaseStory(chronicle, story)
 client.Disconnect()
 print(json.dumps([rows, gaps]))
@@ -273,20 +277,15 @@ class Cluster:
             demo.check_interrupt()
         print(f"The keepers freed the loader's failure records after {time.monotonic() - started:.0f} s", flush=True)
 
-    def read_back(self, sent):
-        """Read the whole range of the sent records with the Python client where no agent's MCP server ran.
+    def read_back(self, chronicle):
+        """Read every story up to the current time where no agent's MCP server ran.
 
         Return the records and a line for each story whose range the last read did not cover.
         """
-        spans = {}
-        for chronicle, story, stamp, _, _ in (record.event_id for record in sent):
-            low, high = spans.get((chronicle, story), (stamp, stamp))
-            spans[chronicle, story] = min(low, stamp), max(high, stamp)
-        ranges = [[*names, low, high + 1] for names, (low, high) in spans.items()]
         library = f"{self.install}/lib"
         text = output(in_container(
             READER, f"{self.install}/venv/bin/python", "-c", READ_EVENTS,
-            f"{self.run}/conf/default-chrono-client-conf.json", json.dumps(ranges), str(READ_WAIT), "1",
+            f"{self.run}/conf/default-chrono-client-conf.json", chronicle, str(time.time_ns()), str(READ_WAIT), "1",
             options=["--env", f"PYTHONPATH={library}", "--env", f"LD_LIBRARY_PATH={library}"],
         ), "field reader", timeout=900)  # one read can block for 180 s
         return json.loads(text.splitlines()[-1])
@@ -388,6 +387,11 @@ def transcript(trial, row, label):
     return json.loads((trial / row["agents"][label]["transcript"]).read_text(encoding="utf-8"))
 
 
+def _session_actor(agent, session):
+    identity = json.dumps([agent["identity"], session["agent"]], ensure_ascii=False, separators=(",", ":"))
+    return f"agent-context/v1:{identity}"
+
+
 def sent_records(agent):
     """The acknowledged records in an agent's transcript, as the server was asked to store them, and how it did."""
     sessions, records = {}, {}
@@ -398,25 +402,48 @@ def sent_records(agent):
         elif call["name"] == "context_remember" and body.get("original_ack_received") is True and body.get("receipt"):
             session = sessions.get(call["arguments"].get("session_handle"))
             if session:
-                identity = json.dumps([agent["identity"], session["agent"]], ensure_ascii=False, separators=(",", ":"))
-                record = dict(call["arguments"], chronicle=session["chronicle"], actor=f"agent-context/v1:{identity}")
+                record = dict(call["arguments"], chronicle=session["chronicle"], actor=_session_actor(agent, session))
                 record = StoredRecord.from_receipt(record, body["receipt"], call["finished_at_ns"])
                 records.setdefault(record.event_id, (record, body["stored"]))
     return list(records.values())
 
 
 def unanswered_writes(agent):
-    """How many writes of an agent have an unknown outcome. Each of them may have stored a record."""
-    unknown, acknowledged = set(), set()
+    """Identify writes with an unknown outcome by chronicle, story, actor and operation id."""
+    sessions, unknown, acknowledged = {}, set(), set()
     for call in agent["tool_calls"]:
-        if call["name"] == "context_remember" and not call.get("wrong"):
-            body = call.get("body") or {"stored": "unknown"}  # no answer arrived
-            write = str([call["arguments"].get(name) for name in ("session_handle", "operation_id")])
+        if call.get("wrong"):
+            continue
+        body = call.get("body") or {}
+        if call["name"] == "context_open" and body.get("verdict") == "open":
+            sessions[body["session_handle"]] = body
+        elif call["name"] == "context_remember":
+            args = call["arguments"]
+            session = sessions.get(args.get("session_handle"))
+            operation = args.get("operation_id")
+            if not session or not isinstance(operation, str) or not operation:
+                continue
+            write = session["chronicle"], session["story"], _session_actor(agent, session), operation
             if body.get("original_ack_received"):
                 acknowledged.add(write)
-            elif body.get("stored") == "unknown":
+            elif not body or body.get("stored") == "unknown":
                 unknown.add(write)
-    return len(unknown - acknowledged)
+    return unknown - acknowledged
+
+
+def matched_extras(sent, rows, unanswered):
+    """Match at most one unacknowledged event to each write."""
+    remaining = set(unanswered)
+    wanted = {record.event_id for record in sent}
+    read = {tuple(row["id"]): row for row in rows}
+    matched = set()
+    for key in sorted(read.keys() - wanted):
+        row = read[key]
+        write = (*key[:2], row["actor"], row.get("operation_id"))
+        if write in remaining:
+            remaining.remove(write)
+            matched.add(key)
+    return matched
 
 
 def _show_field(name, value):
@@ -429,18 +456,13 @@ def _show_field(name, value):
     return repr(value)
 
 
-def compare_fields(sent, rows, unanswered=0):
-    """Name each record that is missing, unexpected or has a field other than the one that was sent.
-
-    As many records as there are unanswered writes may be there without having been acknowledged.
-    """
+def compare_fields(sent, rows, *, matched=frozenset()):
+    """Name each missing, unexpected or changed record."""
     read = {tuple(row["id"]): row for row in rows}
     wanted = {record.event_id: record for record in sent}
     problems = [f"{len(rows) - len(read)} records were read twice"] if len(read) != len(rows) else []
     problems += [f"record {key} was not read back" for key in sorted(wanted.keys() - read.keys())]
-    unsent = sorted(read.keys() - wanted.keys())
-    if len(unsent) > unanswered:
-        problems += [f"record {key} was read but not sent" for key in unsent]
+    problems += [f"record {key} was read but not sent" for key in sorted(read.keys() - wanted.keys() - matched)]
     for key in sorted(wanted.keys() & read.keys()):
         row = dict(read[key], links=[(kind, tuple(target)) for kind, target in read[key]["links"]])
         content = row["content"]
@@ -638,11 +660,12 @@ def proof(trial, row, chronicle, cluster, servers, scripted):
                 unscripted.append("B's search did not read records from both the keepers and the archive")
 
     sent = [record for records in stored.values() for record, _ in records] + load_records(trial / "loader.jsonl")
-    (rows, gaps), unanswered = cluster.read_back(sent), sum(map(unanswered_writes, agents.values()))
-    unsent = {tuple(event["id"]) for event in rows} - {record.event_id for record in sent}
-    if 0 < len(unsent) <= unanswered:
-        lines.append(f"  {len(unsent)} more came from a write without an answer")
-    differences = compare_fields(sent, rows, unanswered)
+    rows, gaps = cluster.read_back(chronicle)
+    unanswered = set().union(*(unanswered_writes(agent) for agent in agents.values()))
+    matched = matched_extras(sent, rows, unanswered)
+    if matched:
+        lines.append(f"  {len(matched)} more came from a write without an answer")
+    differences = compare_fields(sent, rows, matched=matched)
     lines.append(f"  Read back on {READER}: {len(sent)} records. "
                  f"{len(differences)} differences in {', '.join(FIELDS)}.")
     return lines, problems + gaps + differences + (unscripted if scripted else [])
