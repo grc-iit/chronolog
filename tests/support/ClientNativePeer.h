@@ -62,6 +62,8 @@ struct PeerState
     std::atomic<bool> blockSequences{false}, dropSequences{false}, dropPayloads{false}, shortPayloads{false};
     std::atomic<int> acquireStatus{0}, recordStatus{0}, recordDelayMs{0};
     std::atomic<unsigned> connects{0}, disconnects{0}, acquisitions{0}, destroys{0}, records{0};
+    // AcquireExistingStory requests; acquisitions counts AcquireStory alone
+    std::atomic<unsigned> existingAcquisitions{0};
     std::atomic<unsigned> storyGeneration{1}, destroyedGeneration{0}, eventCount{0};
     // record_event_durable: the status it answers, how many requests to leave
     // unanswered, and the names of the last one

@@ -80,6 +80,10 @@
       "description": "Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN."
     },
     {
+      "name": "context_search",
+      "description": "Search the records of a chronicle's stories by exact field values."
+    },
+    {
       "name": "context_checkpoint",
       "description": "Save processed follow tokens in the state file and return a checkpoint_id."
     },

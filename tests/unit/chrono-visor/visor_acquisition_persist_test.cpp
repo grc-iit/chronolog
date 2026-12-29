@@ -6,6 +6,7 @@
 #include "admin_test_fixture.h"
 
 #include <algorithm>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,47 @@ class VisorAcquisitions: public AcquisitionPersistence
 
 class VisorClients: public AcquisitionPersistence
 {
+};
+
+// AcquireExistingStory. The budget and the slots are large enough that no
+// call here fails for want of either.
+class VisorAcquireExisting: public AcquisitionPersistence
+{
+protected:
+    RpcTimeoutPolicy fixturePolicy() const override
+    {
+        RpcTimeoutPolicy policy;
+        policy.control_ms = 5000;
+        policy.attempt_ms = 5000;
+        return policy;
+    }
+    std::size_t fixtureCapacity() const override { return 32; }
+    std::vector<std::string> stories(VisorClientPortal& portal, std::string const& chronicle)
+    {
+        std::vector<std::string> out;
+        portal.ShowStories(100, chronicle, out);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+    int sent()
+    {
+        int total = 0;
+        for(int i = 0; i < 5; ++i)
+            total += starts[i].load() + stops[i].load() + storyDestroys[i].load() + chronicleDestroys[i].load();
+        return total;
+    }
+    void makeStory(VisorClientPortal& portal, std::string const& name)
+    {
+        ASSERT_EQ(portal.AcquireStory(100, "chronicle", name).getErrorCode(), CL_SUCCESS);
+        ASSERT_EQ(portal.ReleaseStory(100, "chronicle", name), CL_SUCCESS);
+    }
+};
+
+// The same with no recording group registered.
+class VisorAcquireExistingNoGroup: public VisorAcquireExisting
+{
+protected:
+    bool registerAtSetUp() const override { return false; }
 };
 
 // The acquisition row is in the store before any start is sent. The grapher
@@ -419,5 +461,248 @@ TEST_P(VisorClients, ConnectAgainAfterRestartIsAccepted)
     EXPECT_FALSE(hasClient(store->rows(), 500));
 }
 
+// A missing story and a missing chronicle answer CL_ERR_NOT_EXIST: no row is
+// written, nothing is sent to the grapher, keepers or player, the client holds
+// nothing and the names are not listed, also once a new portal has loaded the
+// catalog.
+TEST_P(VisorAcquireExisting, MissingNamesCreateNothing)
+{
+    {
+        VisorClientPortal portal(store);
+        load(portal);
+        attach(portal);
+        makeStory(portal, "kept");
+        auto const changes = store->log().size();
+        auto const messages = sent();
+        for(auto const& [chronicle, story]:
+            {std::pair<std::string, std::string>{"chronicle", "missing"}, {"missing", "story"}})
+        {
+            auto reply = portal.AcquireExistingStory(100, chronicle, story);
+            EXPECT_EQ(reply.getErrorCode(), CL_ERR_NOT_EXIST);
+            EXPECT_TRUE(reply.getKeepers().empty());
+            EXPECT_EQ(portal.ReleaseStory(100, chronicle, story), CL_ERR_NOT_EXIST);
+        }
+        EXPECT_EQ(store->log().size(), changes);
+        EXPECT_EQ(sent(), messages);
+        EXPECT_EQ(stories(portal, "chronicle"), (std::vector<std::string>{"kept"}));
+        EXPECT_EQ(portal.AcquireExistingStory(100, "", "story").getErrorCode(), CL_ERR_INVALID_ARG);
+        EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "").getErrorCode(), CL_ERR_INVALID_ARG);
+        EXPECT_EQ(portal.AcquireExistingStory(999, "chronicle", "kept").getErrorCode(), CL_ERR_NO_CONNECTION);
+        EXPECT_EQ(portal.AcquireExistingStory(999, "chronicle", "missing").getErrorCode(), CL_ERR_NO_CONNECTION);
+    }
+    VisorClientPortal restarted(store);
+    load(restarted);
+    restarted.core()->registry = registry;
+    std::vector<std::string> chronicles;
+    ASSERT_EQ(restarted.ShowChronicles(100, chronicles), CL_SUCCESS);
+    EXPECT_EQ(chronicles, (std::vector<std::string>{"chronicle"}));
+    EXPECT_EQ(stories(restarted, "chronicle"), (std::vector<std::string>{"kept"}));
+    EXPECT_EQ(restarted.AcquireExistingStory(100, "chronicle", "missing").getErrorCode(), CL_ERR_NOT_EXIST);
+    EXPECT_EQ(restarted.AcquireExistingStory(100, "chronicle", "kept").getErrorCode(), CL_SUCCESS);
+    EXPECT_EQ(stories(restarted, "chronicle"), (std::vector<std::string>{"kept"}));
+}
+
+// An existing story is acquired as by AcquireStory, over the visor's RPC: the
+// recording starts, the acquisition is stored, and the reply has the keepers,
+// the player and the lease. The holder's repeated acquire, of either kind, gets
+// the same reply and writes nothing. The hold blocks another client's destroy,
+// and its release stops the recording.
+TEST_P(VisorAcquireExisting, ExistingStoryIsAcquiredAsByAcquireStory)
+{
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal, true);
+    connect(portal, 200);
+    auto const plain = portal.AcquireStory(100, "chronicle", "story");
+    ASSERT_EQ(plain.getErrorCode(), CL_SUCCESS);
+    ASSERT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_SUCCESS);
+    auto const startsBefore = starts[0].load();
+    auto const stopsBefore = stops[0].load();
+
+    tl::engine client(protocol, THALLIUM_CLIENT_MODE);
+    tl::provider_handle visor(client.lookup(portal.core()->engine->self()), 40);
+    auto acquire = client.define("AcquireExistingStory");
+    AcquireStoryResponseMsg const reply =
+            acquire.on(visor)(ClientId{100}, std::string("chronicle"), std::string("story"));
+    ASSERT_EQ(reply.getErrorCode(), CL_SUCCESS);
+    auto const sameReply = [&](AcquireStoryResponseMsg const& other)
+    {
+        EXPECT_EQ(other.getErrorCode(), CL_SUCCESS);
+        EXPECT_EQ(other.getStoryId(), storyId);
+        EXPECT_EQ(other.getLeaseSecs(), portal.core()->leaseSecs);
+        EXPECT_TRUE(other.getPlayer() == service(5));
+        EXPECT_EQ(other.getKeepers().size(), 3u);
+    };
+    sameReply(plain);
+    sameReply(reply);
+    EXPECT_EQ(starts[0].load(), startsBefore + 1);
+    auto const rows = store->rows();
+    ASSERT_NE(findAcquisition(rows, storyId, 100), nullptr);
+    EXPECT_EQ(findAcquisition(rows, storyId, 100)->lease_secs, portal.core()->leaseSecs);
+    EXPECT_NE(findRecording(rows, storyId), nullptr);
+
+    auto const changes = store->log().size();
+    sameReply(portal.AcquireExistingStory(100, "chronicle", "story"));
+    sameReply(portal.AcquireStory(100, "chronicle", "story"));
+    EXPECT_EQ(store->log().size(), changes);
+    EXPECT_EQ(starts[0].load(), startsBefore + 1);
+
+    AcquireStoryResponseMsg const missing =
+            acquire.on(visor)(ClientId{100}, std::string("chronicle"), std::string("missing"));
+    EXPECT_EQ(missing.getErrorCode(), CL_ERR_NOT_EXIST);
+
+    EXPECT_EQ(portal.DestroyStory(200, "chronicle", "story"), CL_ERR_ACQUIRED);
+    EXPECT_EQ(portal.ReleaseStory(100, "chronicle", "story"), CL_SUCCESS);
+    EXPECT_EQ(stops[0].load(), stopsBefore + 1);
+    EXPECT_TRUE(store->rows().acquisitions.empty());
+}
+
+// A grapher did not confirm the destroy of a story, then of a chronicle. An
+// AcquireExistingStory sends the destroy again: while it stays unconfirmed the
+// answer is the one of AcquireStory, and once it is confirmed the name is gone
+// and the answer is CL_ERR_NOT_EXIST.
+TEST_P(VisorAcquireExisting, PendingDestroyIsFinishedFirst)
+{
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal);
+    makeStory(portal, "story");
+    destroyReplies[0] = CL_ERR_UNKNOWN;
+    EXPECT_EQ(portal.DestroyStory(100, "chronicle", "story"), CL_ERR_OUTCOME_UNCONFIRMED);
+    auto const startsBefore = starts[0].load();
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_OUTCOME_UNCONFIRMED);
+    EXPECT_EQ(storyDestroys[0].load(), 2);
+    destroyReplies[0] = CL_SUCCESS;
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_NOT_EXIST);
+    EXPECT_EQ(storyDestroys[0].load(), 3);
+    EXPECT_EQ(findStory(store->rows(), "chronicle", "story"), nullptr);
+    EXPECT_TRUE(stories(portal, "chronicle").empty());
+
+    makeStory(portal, "story");
+    auto const startsAgain = starts[0].load();
+    destroyReplies[0] = CL_ERR_UNKNOWN;
+    EXPECT_EQ(portal.DestroyChronicle(100, "chronicle"), CL_ERR_OUTCOME_UNCONFIRMED);
+    destroyReplies[0] = CL_SUCCESS;
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_NOT_EXIST);
+    EXPECT_EQ(chronicleDestroys[0].load(), 2);
+    EXPECT_TRUE(store->rows().chronicles.empty());
+    EXPECT_TRUE(store->rows().stories.empty());
+    EXPECT_EQ(startsAgain, startsBefore + 1);
+    EXPECT_EQ(starts[0].load(), startsAgain);
+}
+
+// A grapher did not confirm the destroy of a chronicle. A story the chronicle
+// never had is CL_ERR_NOT_EXIST, and the destroy is not sent again.
+TEST_P(VisorAcquireExisting, MissingStoryDoesNotResendTheChroniclesDestroy)
+{
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal);
+    makeStory(portal, "story");
+    destroyReplies[0] = CL_ERR_UNKNOWN;
+    EXPECT_EQ(portal.DestroyChronicle(100, "chronicle"), CL_ERR_OUTCOME_UNCONFIRMED);
+    auto const messages = sent();
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "missing").getErrorCode(), CL_ERR_NOT_EXIST);
+    EXPECT_EQ(sent(), messages);
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_OUTCOME_UNCONFIRMED);
+    EXPECT_EQ(chronicleDestroys[0].load(), 2);
+}
+
+// With no recording group a missing name is still CL_ERR_NOT_EXIST, and an
+// existing story is CL_ERR_NO_KEEPERS, as for AcquireStory.
+TEST_P(VisorAcquireExistingNoGroup, MissingNameIsAnsweredBeforeNoKeepers)
+{
+    storeStory("chronicle", "story");
+    VisorClientPortal portal(store);
+    load(portal);
+    portal.core()->registry = registry;
+    connect(portal, 100);
+    EXPECT_EQ(portal.AcquireExistingStory(100, "missing", "story").getErrorCode(), CL_ERR_NOT_EXIST);
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "missing").getErrorCode(), CL_ERR_NOT_EXIST);
+    EXPECT_EQ(portal.AcquireExistingStory(100, "chronicle", "story").getErrorCode(), CL_ERR_NO_KEEPERS);
+    EXPECT_EQ(portal.AcquireStory(100, "chronicle", "missing").getErrorCode(), CL_ERR_NO_KEEPERS);
+    EXPECT_EQ(stories(portal, "chronicle"), (std::vector<std::string>{"story"}));
+    EXPECT_TRUE(store->rows().acquisitions.empty());
+}
+
+// One client destroys a story while another acquires it if it exists. In each
+// round either the destroy succeeded, the acquire got CL_ERR_NOT_EXIST and the
+// story is absent, or the destroy was refused and the story is held.
+TEST_P(VisorAcquireExisting, ConcurrentDestroyAndAcquireAgree)
+{
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal);
+    connect(portal, 200);
+    // The destroy is under way for a while, so an acquire can meet it.
+    destroyDelays[0] = 3;
+    for(int round = 0; round < 60; ++round)
+    {
+        ASSERT_NO_FATAL_FAILURE(makeStory(portal, "story"));
+        std::promise<void> go;
+        auto ready = go.get_future().share();
+        // One of the two starts up to 2 ms ahead, in turn.
+        auto const lead = std::chrono::microseconds((round % 5) * 500);
+        auto destroyed = std::async(std::launch::async,
+                                    [&, ready]
+                                    {
+                                        ready.wait();
+                                        std::this_thread::sleep_for(round % 2 ? lead : 0us);
+                                        return portal.DestroyStory(100, "chronicle", "story");
+                                    });
+        auto acquired = std::async(std::launch::async,
+                                   [&, ready]
+                                   {
+                                       ready.wait();
+                                       std::this_thread::sleep_for(round % 2 ? 0us : lead);
+                                       return portal.AcquireExistingStory(200, "chronicle", "story").getErrorCode();
+                                   });
+        go.set_value();
+        auto const destroy = destroyed.get();
+        auto const acquire = acquired.get();
+        auto const rows = store->rows();
+        if(destroy == CL_SUCCESS)
+        {
+            ASSERT_EQ(acquire, CL_ERR_NOT_EXIST) << "round " << round;
+            ASSERT_TRUE(stories(portal, "chronicle").empty()) << "round " << round;
+            ASSERT_EQ(findStory(rows, "chronicle", "story"), nullptr) << "round " << round;
+            ASSERT_TRUE(rows.acquisitions.empty()) << "round " << round;
+        }
+        else
+        {
+            ASSERT_EQ(destroy, CL_ERR_ACQUIRED) << "round " << round;
+            ASSERT_EQ(acquire, CL_SUCCESS) << "round " << round;
+            ASSERT_NE(findAcquisition(rows, storyId, 200), nullptr) << "round " << round;
+            ASSERT_EQ(portal.ReleaseStory(200, "chronicle", "story"), CL_SUCCESS) << "round " << round;
+        }
+    }
+}
+
+// The client gave up on an AcquireExistingStory that waited at the visor, and
+// its release of the story ran first: the acquire does nothing.
+TEST_P(VisorAcquireExisting, OvertakenByTheSameClientsReleaseDoesNothing)
+{
+    VisorClientPortal portal(store);
+    load(portal);
+    attach(portal);
+    makeStory(portal, "story");
+    auto const startsBefore = starts[0].load();
+    auto core = portal.core();
+    auto const existing = VisorControlAction::AcquireExisting;
+    auto const acquire = core->arrive(existing, 100, "chronicle", "story");
+    auto const release = core->arrive(VisorControlAction::Release, 100, "chronicle", "story");
+    auto const deadline = rpc::RpcDeadline::after(5s);
+    EXPECT_EQ(core->Execute(VisorControlAction::Release, 100, "chronicle", "story", 0, 3, deadline, release)->status,
+              CL_ERR_NOT_ACQUIRED);
+    EXPECT_EQ(core->Execute(existing, 100, "chronicle", "story", 0, 3, deadline, acquire)->status,
+              CL_ERR_OUTCOME_UNCONFIRMED);
+    EXPECT_EQ(starts[0].load(), startsBefore);
+    core->depart(existing, 100, "chronicle", "story");
+    core->depart(VisorControlAction::Release, 100, "chronicle", "story");
+    EXPECT_TRUE(core->arrivalEntries.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(Native, VisorAcquireExisting, ::testing::Values("ofi+sockets", "ofi+tcp"));
+INSTANTIATE_TEST_SUITE_P(Native, VisorAcquireExistingNoGroup, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Native, VisorAcquisitions, ::testing::Values("ofi+sockets", "ofi+tcp"));
 INSTANTIATE_TEST_SUITE_P(Native, VisorClients, ::testing::Values("ofi+sockets", "ofi+tcp"));

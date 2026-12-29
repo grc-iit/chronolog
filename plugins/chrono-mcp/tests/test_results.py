@@ -241,6 +241,13 @@ def test_format_event_compact_and_full_views():
     )
 
 
+def test_format_event_shows_the_chronicle_of_a_link_that_has_one():
+    event_id = {"story": "notes", "time": "1", "client_id": "2", "index": "3"}
+    links = [{"type": "a", "event_id": {"chronicle": "other", **event_id}}, {"type": "b", "event_id": event_id}]
+    for view in ("compact", "full"):
+        assert format_event("notes", 9, 1, 0, FakeDecoded(links=links), view=view)["links"] == links
+
+
 def test_format_event_opaque_and_invalid_view():
     opaque = FakeDecoded(
         version=None,

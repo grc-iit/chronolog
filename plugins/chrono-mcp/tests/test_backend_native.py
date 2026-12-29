@@ -12,6 +12,7 @@ import os
 import socket
 import sys
 import types
+from typing import NamedTuple
 
 import pytest
 
@@ -19,6 +20,7 @@ from chronomcp.backend import (
     CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_DURABILITY_UNKNOWN,
     CL_ERR_NOT_ACQUIRED,
+    CL_ERR_NOT_EXIST,
     CL_ERR_OUTCOME_UNCONFIRMED,
     CL_ERR_RPC_CAPACITY,
     CL_SUCCESS,
@@ -28,11 +30,17 @@ from chronomcp.backend import (
     ConfigError,
     Endpoints,
     Event,
+    EventKey,
+    Fields,
+    Link,
     Position,
     ServiceEndpoint,
+    StoryState,
+    WriteResult,
     load_endpoints,
     parse_endpoint,
 )
+from tests.fake_backend import FakeBackend, FakeCluster
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -48,9 +56,58 @@ class _Reason(enum.Enum):
     CLAIM = 6
 
 
+class _EventId(NamedTuple):
+    chronicle: str
+    story: str
+    time: int
+    client_id: int
+    index: int
+
+
+class _EventLink(NamedTuple):
+    type: str
+    target: _EventId
+
+
+class _FoundLink(NamedTuple):
+    source: _EventId
+    type: str
+    target: _EventId
+
+
+def _to_native_link(link):
+    return _EventLink(link.type, _EventId(*link.target))
+
+
+def _from_native_link(link):
+    assert isinstance(link, _EventLink) and isinstance(link.target, _EventId)
+    return Link(link.type, EventKey(*link.target))
+
+
+def _from_native_predicate(predicate):
+    if not isinstance(predicate, dict) or isinstance(predicate.get("link_to"), (str, bytes)):
+        return predicate
+    try:
+        items = iter(predicate.get("link_to"))
+    except TypeError:
+        return predicate
+    terms = []
+    for item in items:
+        if isinstance(item, _EventLink):
+            terms.append(_from_native_link(item))
+        elif isinstance(item, _EventId):
+            terms.append(Link("", EventKey(*item)))
+        elif isinstance(item, str):
+            terms.append(Link(item, None))
+        else:
+            raise TypeError("link_to requires EventLink, EventId or str")
+    return {**predicate, "link_to": terms}
+
+
 class _NativeEvent:
-    def __init__(self, time, client_id, index, record):
+    def __init__(self, time, client_id, index, record, fields=None):
         self._values = (time, client_id, index, record)
+        self._fields = Fields() if fields is None else fields
 
     def time(self):
         return self._values[0]
@@ -64,6 +121,18 @@ class _NativeEvent:
     def log_record_bytes(self):
         return self._values[3]
 
+    def kind(self):
+        return self._fields.kind
+
+    def actor(self):
+        return self._fields.actor
+
+    def attributes(self):
+        return dict(self._fields.attributes)
+
+    def links(self):
+        return [_to_native_link(link) for link in self._fields.links]
+
 
 class _TailPosition:
     def __init__(self):
@@ -75,13 +144,17 @@ class _Options:
         self.durability, self.timeout_ms, self.attempts = "accepted", 10000, 3
 
 
-def _module(calls, *, connect_status=CL_SUCCESS):
+def _module(calls, *, connect_status=CL_SUCCESS, cluster=None):
     module = types.ModuleType("stand_in_py_chronolog_client")
     module.Durability = types.SimpleNamespace(Accepted="accepted", Durable="durable")
     module.LogEventOptions = _Options
     module.TailPosition = _TailPosition
     module.EventList = list
     module.HoldingBackReason = _Reason
+    module.EventId = _EventId
+    module.EventLink = _EventLink
+    module.FoundLink = _FoundLink
+    process = FakeBackend(cluster) if cluster is not None else None
 
     class StoryReleasedError(RuntimeError):
         pass
@@ -100,11 +173,22 @@ def _module(calls, *, connect_status=CL_SUCCESS):
     class Handle:
         released = False
 
-        def log_event(self, record, options):
+        def __init__(self, chronicle, story):
+            self.chronicle = chronicle
+            self.story = story
+
+        def append_event(self, record, kind="", actor="", attributes=None, links=None, options=None):
             if Handle.released:
                 raise StoryReleasedError("ended")
-            calls.append(("log_event", record, options.durability, options.timeout_ms, options.attempts))
-            return (CL_ERR_DURABILITY_UNKNOWN, 77)
+            calls.append(("append_event", record, options.durability, options.timeout_ms, options.attempts))
+            if cluster is None:
+                status, timestamp, index = CL_ERR_DURABILITY_UNKNOWN, 77, 4
+            else:
+                data = record.encode("utf-8") if isinstance(record, str) else record
+                fields = Fields(kind, actor, attributes, tuple(_from_native_link(link) for link in links or ()))
+                status, timestamp, _, index = cluster.write(process, self.chronicle, self.story, data,
+                                                            options.durability, fields)
+            return types.SimpleNamespace(status=status, outcome=None, timestamp=timestamp, event_index=index)
 
         def playback(self, n, events):
             if Handle.released:
@@ -120,13 +204,23 @@ def _module(calls, *, connect_status=CL_SUCCESS):
 
         def Connect(self):
             calls.append(("Connect",))
+            if cluster is not None:
+                status, process.client_id = cluster.connect()
+                return status
             return connect_status
+
+        def client_id(self):
+            return process.client_id if cluster is not None else 12
 
         def Disconnect(self):
             calls.append(("Disconnect",))
+            if cluster is not None:
+                return cluster.disconnect(process.client_id)
             return CL_SUCCESS
 
         def CreateChronicle(self, chronicle):
+            if cluster is not None:
+                return cluster.create_chronicle(chronicle)
             return CL_SUCCESS
 
         def ShowStories(self, chronicle):
@@ -134,24 +228,51 @@ def _module(calls, *, connect_status=CL_SUCCESS):
 
         def AcquireStory(self, chronicle, story):
             calls.append(("AcquireStory", chronicle, story))
-            return (CL_SUCCESS, Handle())
+            status = cluster.acquire(chronicle, story, process.client_id) if cluster is not None else CL_SUCCESS
+            return status, Handle(chronicle, story) if status == CL_SUCCESS else None
+
+        def AcquireExistingStory(self, chronicle, story):
+            calls.append(("AcquireExistingStory", chronicle, story))
+            status = cluster.acquire(chronicle, story, process.client_id, False) if cluster is not None else CL_SUCCESS
+            return status, Handle(chronicle, story) if status == CL_SUCCESS else None
 
         def ReleaseStory(self, chronicle, story):
             calls.append(("ReleaseStory", chronicle, story))
+            if cluster is not None:
+                return cluster.release(chronicle, story, process.client_id)
             return CL_SUCCESS
 
-        def ReplayStoryInfo(self, chronicle, story, start, end):
+        def ReplayStoryInfo(self, chronicle, story, start, end, predicate=None):
             calls.append(("ReplayStoryInfo", chronicle, story, start, end))
+            if cluster is not None:
+                status, events, through, holding = cluster.replay(
+                    process.client_id, chronicle, story, start, end, _from_native_predicate(predicate))
+                return status, [_NativeEvent(*event) for event in events], through, holding
             return (CL_SUCCESS, [_NativeEvent(10, 2, 3, b"r")], 9, [("svc", _Reason.CLAIM), ("", _Reason.NO_ROSTER)])
 
-        def TailStory(self, chronicle, story, position, max_events):
+        def TailStory(self, chronicle, story, position, max_events, predicate=None):
             calls.append(("TailStory", position.time, position.has_id, position.client_id, position.index,
                           max_events))
             following = _TailPosition()
+            if cluster is not None:
+                after = Position(position.time, position.has_id, position.client_id, position.index)
+                status, events, next_pos, frontier, holding = cluster.tail(
+                    process.client_id, chronicle, story, after, max_events, _from_native_predicate(predicate))
+                following.time, following.has_id, following.client_id, following.index = next_pos
+                info = types.SimpleNamespace(status=status, next=following, frontier=frontier, holding_back=holding)
+                return status, [_NativeEvent(*event) for event in events], info
             following.time, following.has_id, following.client_id, following.index = 11, True, 2, 4
             info = types.SimpleNamespace(status=CL_SUCCESS, next=following, frontier=20,
                                          holding_back=[("svc", _Reason.NO_ANSWER)])
             return (CL_SUCCESS, [_NativeEvent(11, 2, 4, b"t")], info)
+
+        def FindLinksTo(self, chronicle, story, targets, type, start, end):
+            calls.append(("FindLinksTo", chronicle, story, targets, type, start, end))
+            assert all(isinstance(target, _EventId) for target in targets)
+            status, links, through, holding = cluster.find_links_to(
+                process.client_id, chronicle, story, tuple(EventKey(*target) for target in targets), type, start, end)
+            return status, [_FoundLink(_EventId(*link.source), link.type, _EventId(*link.target))
+                            for link in links], through, holding
 
     module.Client = Client
     return module
@@ -250,14 +371,38 @@ def test_calls_and_conversions(portal):
         return written, accepted, replay, tail, playback
 
     written, accepted, replay, tail, playback = run(scenario())
-    assert written == (CL_ERR_DURABILITY_UNKNOWN, 77)
-    assert ("log_event", "rec", "durable", 500, 2) in calls
-    assert ("log_event", b"raw", "accepted", 10000, 3) in calls
+    assert written == accepted == WriteResult(CL_ERR_DURABILITY_UNKNOWN, 77, 12, 4)
+    assert ("append_event", "rec", "durable", 500, 2) in calls
+    assert ("append_event", b"raw", "accepted", 10000, 3) in calls
     assert replay == (CL_SUCCESS, [Event(10, 2, 3, b"r")], 9, [("svc", "claim"), ("", "no_roster")])
     assert ("ReplayStoryInfo", "c", "s", 1, 100) in calls
     assert ("TailStory", 9, True, 2, 3, 64) in calls
     assert tail == (CL_SUCCESS, [Event(11, 2, 4, b"t")], Position(11, True, 2, 4), 20, [("svc", "no_answer")])
     assert playback == (CL_SUCCESS, [Event(5, 6, 7, b"\xff\x00")])
+
+
+def test_acquire_hold_without_create_uses_acquire_existing_story(portal):
+    calls = []
+    cluster = FakeCluster()
+    backend = ChronologBackend(_endpoints(portal), module=_module(calls, cluster=cluster))
+
+    async def scenario():
+        assert (await backend.acquire_hold("c", "s", create=False)) == (CL_ERR_NOT_EXIST, 0)
+        assert await backend.ensure_story("c", "s") == CL_SUCCESS
+        assert (await backend.acquire_hold("c", "s", create=False)) == (CL_ERR_NOT_EXIST, 0)
+        assert backend.story_state("c", "s") is StoryState.NONE
+        assert cluster.show_stories("c") == (CL_SUCCESS, [])
+        created = await backend.acquire_hold("c", "s")
+        shared = await backend.acquire_hold("c", "s", create=False)  # held here: no native call
+        assert created.status == shared.status == CL_SUCCESS
+        for hold in (created, shared):
+            assert await backend.release_hold("c", "s", hold.token) == CL_SUCCESS
+        again = await backend.acquire_hold("c", "s", create=False)
+        assert again.status == CL_SUCCESS
+
+    run(scenario())
+    assert [call[0] for call in calls if call[0].startswith("Acquire")] == [
+        "AcquireExistingStory", "AcquireExistingStory", "AcquireStory", "AcquireExistingStory"]
 
 
 def test_released_handle_reads_as_not_acquired(portal):
@@ -266,7 +411,7 @@ def test_released_handle_reads_as_not_acquired(portal):
     backend = ChronologBackend(_endpoints(portal), module=module)
     run(backend.acquire("c", "s"))
     module.Handle.released = True
-    assert run(backend.write("c", "s", "x")) == (CL_ERR_NOT_ACQUIRED, 0)
+    assert run(backend.write("c", "s", "x")) == WriteResult(CL_ERR_NOT_ACQUIRED, 0)
     assert run(backend.playback("c", "s", 1)) == (CL_ERR_NOT_ACQUIRED, [])
 
 
@@ -323,13 +468,13 @@ def test_native_write_and_playback_retries_stay_tied_to_original_handle(portal):
             self.writes = 0
             self.playbacks = 0
 
-        def log_event(self, record, options):
+        def append_event(self, record, kind="", actor="", attributes=None, links=None, options=None):
             self.writes += 1
             if self.released:
                 raise module.StoryReleasedError("ended")
             if self.hid == 1 and self.writes == 1:
-                return (CL_ERR_RPC_CAPACITY, 0)
-            return (CL_SUCCESS, 100 + self.hid)
+                return types.SimpleNamespace(status=CL_ERR_RPC_CAPACITY, outcome=None, timestamp=0, event_index=0)
+            return types.SimpleNamespace(status=CL_SUCCESS, outcome=None, timestamp=100 + self.hid, event_index=1)
 
         def playback(self, n, events):
             self.playbacks += 1
@@ -368,7 +513,7 @@ def test_native_write_and_playback_retries_stay_tied_to_original_handle(portal):
 
     async def scenario():
         assert await backend.acquire("c", "s") == CL_SUCCESS  # handle 1
-        assert await backend.write("c", "s", "x", deadline=now[0] + 5) == (CL_ERR_NOT_ACQUIRED, 0)
+        assert await backend.write("c", "s", "x", deadline=now[0] + 5) == WriteResult(CL_ERR_NOT_ACQUIRED, 0)
         assert handles[1].writes == 0  # replacement handle 2 was never written to
         assert await backend.playback("c", "s", 1, deadline=now[0] + 5) == (CL_ERR_NOT_ACQUIRED, [])
         assert handles[2].playbacks == 0  # replacement handle 3 was never played back
@@ -464,3 +609,52 @@ def test_null_field_in_client_config_is_refused(tmp_path, field):
 def test_non_ascii_digits_are_refused(text):
     with pytest.raises(ConfigError):
         parse_endpoint(text, DEFAULT_QUERY, "CHRONOLOG_QUERY")
+
+
+def test_native_write_keeps_client_id_when_append_clears_it(portal, monkeypatch):
+    module = _module([])
+    client_id = 123
+
+    def append(*args, **kwargs):
+        nonlocal client_id
+        client_id = 0
+        return types.SimpleNamespace(status=CL_ERR_DURABILITY_UNKNOWN, outcome="unconfirmed",
+                                     timestamp=99, event_index=7)
+
+    monkeypatch.setattr(module.Handle, "append_event", append)
+    monkeypatch.setattr(module.Client, "client_id", lambda self: client_id)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+    assert run(backend.acquire("c", "s")) == CL_SUCCESS
+    assert run(backend.write("c", "s", "x")) == WriteResult(CL_ERR_DURABILITY_UNKNOWN, 99, 123, 7)
+
+
+@pytest.mark.parametrize("status", [CL_ERR_RPC_CAPACITY, CL_ERR_OUTCOME_UNCONFIRMED])
+def test_native_write_hides_identity_for_other_statuses(portal, monkeypatch, status):
+    module = _module([])
+
+    def append(*args, **kwargs):
+        return types.SimpleNamespace(status=status, outcome=None, timestamp=99, event_index=7)
+
+    monkeypatch.setattr(module.Handle, "append_event", append)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+    assert run(backend.acquire("c", "s")) == CL_SUCCESS
+    assert run(backend.write("c", "s", "x")) == WriteResult(status, 0)
+
+
+@pytest.mark.parametrize("error", [ValueError("unknown predicate key"), TypeError("attributes must be a dict")])
+def test_native_read_preserves_predicate_errors(portal, monkeypatch, error):
+    module = _module([])
+
+    def refuse(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(module.Client, "ReplayStoryInfo", refuse)
+    monkeypatch.setattr(module.Client, "TailStory", refuse)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+    assert run(backend.acquire("c", "s")) == CL_SUCCESS
+    predicate = {"attributes": 1}
+    for read in (backend.replay("c", "s", 0, 100, predicate=predicate),
+                 backend.tail("c", "s", Position.from_start(), 1, predicate=predicate)):
+        with pytest.raises(type(error)) as raised:
+            run(read)
+        assert raised.value is error

@@ -18,6 +18,8 @@ CL_SUCCESS = 0
 GIL_GATE_TICKS = 8
 RACE_ROUNDS = 10
 CL_ERR_UNKNOWN = -1
+CL_ERR_NOT_EXIST = -3
+CL_ERR_NOT_ACQUIRED = -5
 CL_ERR_DEADLINE_EXCEEDED = -22
 # RpcTimeoutPolicy{}.control_ms; the binding waits at most this long for its
 # handle lock in ReleaseStory.
@@ -224,9 +226,14 @@ def check_released(handle, label):
           "%s: playback changed the list to %d events" % (label, len(events)))
 
 
-def release_during_acquire_reply(host, client, rounds):
+def acquire_count(host, method):
+    # The fake visor counts the RPCs of the two calls apart.
+    return int(host.command("acquisitions").split()[("AcquireStory", "AcquireExistingStory").index(method) + 1])
+
+
+def release_during_acquire_reply(host, client, rounds, method):
     # Thread B calls ReleaseStory once the fake peer has received thread A's
-    # AcquireStory and is still delaying the reply. The release completes
+    # acquire (`method`) and is still delaying the reply. The release completes
     # after the acquire, so it returns CL_SUCCESS and ends the handle A got.
     # A's handle then raises instead of touching the freed native handle.
     #
@@ -242,13 +249,13 @@ def release_during_acquire_reply(host, client, rounds):
     try:
         for round_index in range(rounds):
             story = "race%d" % round_index
-            label = "race round %d" % round_index
-            base = int(host.command("acquisitions").split()[1])
+            label = "%s race round %d" % (method, round_index)
+            base = acquire_count(host, method)
             released = []
 
             def release():
                 deadline = time.monotonic() + 3
-                while int(host.command("acquisitions").split()[1]) == base:
+                while acquire_count(host, method) == base:
                     if time.monotonic() >= deadline:
                         released.append("acquire never reached the peer")
                         return
@@ -257,7 +264,7 @@ def release_during_acquire_reply(host, client, rounds):
 
             releaser = threading.Thread(target=release)
             releaser.start()
-            acquired = client.AcquireStory("chron", story)
+            acquired = getattr(client, method)("chron", story)
             releaser.join(timeout=10)
             check(not releaser.is_alive(), "%s: release did not finish" % label)
             check(released == [CL_SUCCESS], "%s: release returned %r" % (label, released))
@@ -428,16 +435,46 @@ def reacquire_and_failed_release(host, client):
 
 
 def check_null_client_rejected():
-    # Client.AcquireStory takes the Client by shared_ptr, which pybind fills
-    # with null for None. It must raise TypeError, not dereference it.
+    # The acquire calls take the Client by shared_ptr, which pybind fills
+    # with null for None. They must raise TypeError, not dereference it.
+    for method in ("AcquireStory", "AcquireExistingStory"):
+        try:
+            got = getattr(m.Client, method)(None, "chron", "a")
+        except TypeError:
+            continue
+        except Exception as exc:
+            check(False, "%s(None, ...) raised %r, want TypeError" % (method, exc))
+            continue
+        check(False, "%s(None, ...) returned %r, want TypeError" % (method, got))
+
+
+def acquire_existing(host, client):
+    # A story that exists: the reply is awaited without the GIL, the call sends
+    # its own RPC, and the handle works until the story is released. A story
+    # that does not exist gives CL_ERR_NOT_EXIST and None, and nothing is held.
+    before = [acquire_count(host, method) for method in ("AcquireStory", "AcquireExistingStory")]
+    acquired = stall(host, "metadata_delay 1", "metadata_delay 0", "AcquireExistingStory",
+                     lambda: client.AcquireExistingStory("chron", "existing"))
+    # The calls below are not gated.
+    check(host.command("gil_gate 0 0") == "OK", "existing: clearing gil_gate failed")
+    if isinstance(acquired, tuple) and len(acquired) == 2 and acquired[0] == CL_SUCCESS and acquired[1] is not None:
+        stamped = acquired[1].log_event("existing")
+        check(type(stamped) is int and stamped != 0, "existing: log_event returned %r" % (stamped,))
+        status = client.ReleaseStory("chron", "existing")
+        check(status == CL_SUCCESS, "existing: release returned %r" % (status,))
+        check_released(acquired[1], "existing: released handle")
+    else:
+        check(False, "AcquireExistingStory returned %r" % (acquired,))
+    check(host.command("acquire_status %d" % CL_ERR_NOT_EXIST) == "OK", "acquire_status failed")
     try:
-        got = m.Client.AcquireStory(None, "chron", "a")
-    except TypeError:
-        return
-    except Exception as exc:
-        check(False, "AcquireStory(None, ...) raised %r, want TypeError" % (exc,))
-        return
-    check(False, "AcquireStory(None, ...) returned %r, want TypeError" % (got,))
+        missing = client.AcquireExistingStory("chron", "missing")
+    finally:
+        check(host.command("acquire_status 0") == "OK", "clearing acquire_status failed")
+    check(missing == (CL_ERR_NOT_EXIST, None), "AcquireExistingStory of a missing story returned %r" % (missing,))
+    status = client.ReleaseStory("chron", "missing")
+    check(status == CL_ERR_NOT_ACQUIRED, "missing: release returned %r, want CL_ERR_NOT_ACQUIRED" % (status,))
+    after = [acquire_count(host, method) for method in ("AcquireStory", "AcquireExistingStory")]
+    check(after == [before[0], before[1] + 2], "acquire RPCs went from %r to %r" % (before, after))
 
 
 def main():
@@ -537,6 +574,8 @@ def main():
                        lambda: client.DestroyStory("chron", "a"))
         check(status == CL_SUCCESS, "DestroyStory returned %r" % (status,))
 
+        acquire_existing(host, client)
+
         # The overlap calls below are not gated. A second Client constructed
         # while this one is still closing gets CL_ERR_RPC_CAPACITY, so these
         # run on the connected client before Disconnect.
@@ -569,7 +608,8 @@ def main():
             handle = None
             check(host.command("record_delay_ms 0") == "OK", "record_delay_ms 0 failed")
 
-        release_during_acquire_reply(host, client, RACE_ROUNDS)
+        for method in ("AcquireStory", "AcquireExistingStory"):
+            release_during_acquire_reply(host, client, RACE_ROUNDS, method)
         release_behind_durable_write(host, client)
         huge_durable_budget_waits(host, client)
         reacquire_and_failed_release(host, client)

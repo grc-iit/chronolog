@@ -74,6 +74,7 @@ struct PortalWork final: rpc::OwnedRpcWork<std::shared_ptr<VisorControlReply>>
                                                              : ConnectResponseMsg(reply->status, ClientId{0}));
                     break;
                 case VisorControlAction::Acquire:
+                case VisorControlAction::AcquireExisting:
                     rpc::respond(*request, reply->acquisition);
                     break;
                 case VisorControlAction::ShowChronicles:
@@ -379,6 +380,7 @@ orderedKey(VisorControlAction action, ClientId client, std::string const& chroni
         case VisorControlAction::DestroyChronicle:
             return VisorClientPortal::Core::RequestKey{client, chronicle, ""};
         case VisorControlAction::Acquire:
+        case VisorControlAction::AcquireExisting:
         case VisorControlAction::Release:
         case VisorControlAction::DestroyStory:
             return VisorClientPortal::Core::RequestKey{client, chronicle, story};
@@ -691,10 +693,19 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
                 r->status = CL_ERR_CHRONICLE_EXISTS;
             break;
         case VisorControlAction::Acquire:
+        case VisorControlAction::AcquireExisting:
         {
             if(chronicle.empty() || story.empty())
             {
                 r->status = CL_ERR_INVALID_ARG;
+                break;
+            }
+            // AcquireExisting of a missing name needs no keepers, and sends no
+            // pending destroy of the chronicle again.
+            if(action == VisorControlAction::AcquireExisting && clients.get_client_info(client) &&
+               !directory.has_story(chronicle, story))
+            {
+                r->status = CL_ERR_NOT_EXIST;
                 break;
             }
             if(!registry->is_running())
@@ -716,7 +727,11 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
             r->status = finishDestruction(chronicle, story);
             if(r->status != CL_SUCCESS)
                 break;
-            r->status = directory.prepare_acquisition(client, chronicle, story, id);
+            // AcquireExisting ends here if the destroy finished above removed
+            // the story. operationMutex is held until the hold is taken, so no
+            // other destroy runs in between.
+            r->status =
+                    directory.prepare_acquisition(client, chronicle, story, id, action == VisorControlAction::Acquire);
             // The client already holds the story: an earlier acquire whose reply
             // it did not get. Answer with the story's current recording, as a
             // second client would get, so the client can settle that outcome.
@@ -990,7 +1005,8 @@ std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Execute(VisorControl
     }
     if(action == VisorControlAction::Connect && r->status == CL_SUCCESS)
         leases.addClient(client, leaseSecs);
-    if(action == VisorControlAction::Acquire && r->status != CL_SUCCESS)
+    if((action == VisorControlAction::Acquire || action == VisorControlAction::AcquireExisting) &&
+       r->status != CL_SUCCESS)
         r->acquisition = AcquireStoryResponseMsg(r->status, id, {});
     return r;
 }
@@ -1018,6 +1034,11 @@ int VisorClientPortal::DestroyStory(ClientId const& c, std::string const& n, std
 AcquireStoryResponseMsg VisorClientPortal::AcquireStory(ClientId const& c, std::string const& n, std::string const& s)
 {
     return core_->Invoke(VisorControlAction::Acquire, c, n, s)->acquisition;
+}
+AcquireStoryResponseMsg
+VisorClientPortal::AcquireExistingStory(ClientId const& c, std::string const& n, std::string const& s)
+{
+    return core_->Invoke(VisorControlAction::AcquireExisting, c, n, s)->acquisition;
 }
 int VisorClientPortal::ReleaseStory(ClientId const& c, std::string const& n, std::string const& s)
 {

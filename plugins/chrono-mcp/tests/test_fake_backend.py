@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from chronomcp import backend as backend_module
 from chronomcp.backend import (
     CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_DURABILITY_UNKNOWN,
@@ -66,15 +67,15 @@ def test_events_are_stamped_from_the_host_clock_and_never_repeat():
 def test_host_clock_offset_moves_the_stamp_and_the_keeper_refuses_it():
     cluster, backend = opened()
     backend.host_offset_ns = -3600 * NS
-    assert write(backend) == (CL_ERR_EVENT_TOO_LATE, 0)
+    assert write(backend) == (CL_ERR_EVENT_TOO_LATE, 0, 0, 0)
     backend.host_offset_ns = 29 * NS
     assert write(backend).status == CL_SUCCESS
     backend.host_offset_ns = 31 * NS
-    assert write(backend) == (CL_ERR_EVENT_TOO_EARLY, 0)
+    assert write(backend) == (CL_ERR_EVENT_TOO_EARLY, 0, 0, 0)
     assert len(cluster.stored("c", "s")) == 1
     # stamps stay increasing in one process, so a refused stamp ahead of the clock carries on
     backend.host_offset_ns = 0
-    assert write(backend) == (CL_ERR_EVENT_TOO_EARLY, 0)
+    assert write(backend) == (CL_ERR_EVENT_TOO_EARLY, 0, 0, 0)
 
 
 def test_a_new_process_stamps_from_the_clock_again():
@@ -130,7 +131,7 @@ def test_land_pending_lands_every_landing_event_at_once():
 def test_outcome_unconfirmed_returns_no_time_and_may_land(lands):
     cluster, backend = opened()
     cluster.script_write(status=CL_ERR_OUTCOME_UNCONFIRMED, lands_after_s=5 if lands else None)
-    assert write(backend, "maybe", durability="accepted") == (CL_ERR_OUTCOME_UNCONFIRMED, 0)
+    assert write(backend, "maybe", durability="accepted") == (CL_ERR_OUTCOME_UNCONFIRMED, 0, 0, 0)
     cluster.clock.advance(cluster.lag_s + 6)
     replay = run(backend.replay("c", "s", 0, END))
     assert [e.record for e in replay.events] == ([b"maybe"] if lands else [])
@@ -157,7 +158,7 @@ def test_keeper_that_does_not_answer_makes_replay_and_playback_partial():
 def test_scripted_rejection_stores_nothing():
     cluster, backend = opened()
     cluster.script_write(status=-99)
-    assert write(backend) == (-99, 0)
+    assert write(backend) == (-99, 0, 0, 0)
     assert cluster.stored("c", "s") == []
 
 
@@ -525,7 +526,8 @@ def test_scripted_acquire_success_keeps_holder_and_writes_work():
     assert write(backend, "ok").status == CL_SUCCESS
 
 
-def test_scripted_acquire_pre_dispatch_refusal_changes_no_catalog_roster_or_holders():
+def test_scripted_acquire_pre_dispatch_refusal_changes_no_catalog_roster_or_holders(monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster = FakeCluster()
     writer = FakeBackend(cluster)
     reader = FakeBackend(cluster)
@@ -547,7 +549,8 @@ def test_scripted_acquire_pre_dispatch_refusal_changes_no_catalog_roster_or_hold
 
 
 @pytest.mark.parametrize("status", [CL_ERR_RPC_CAPACITY, CL_ERR_DEADLINE_EXCEEDED])
-def test_scripted_release_pre_dispatch_refusal_keeps_holder(status):
+def test_scripted_release_pre_dispatch_refusal_keeps_holder(status, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend = opened()
     cluster.release_statuses.append(status)
     assert run(backend.release("c", "s")) == status

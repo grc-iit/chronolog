@@ -1,4 +1,4 @@
-"""ChronoLog MCP server: open, close, list, status, recall, latest, follow, checkpoint, remember, and reconcile.
+"""ChronoLog MCP server: open, close, list, status, recall, latest, follow, search, checkpoint, remember, and reconcile.
 
 ``FastMCP("chronolog")`` serves stdio and streamable HTTP. The process starts without a ChronoLog
 stack; a tool whose backend is not connected returns verdict ``unbound``. Writable opens need
@@ -15,9 +15,11 @@ import argparse
 import asyncio
 import concurrent.futures
 import contextlib
+import copy
 import fcntl
 import functools
 import ipaddress
+import itertools
 import math
 import os
 import pathlib
@@ -39,6 +41,7 @@ from chronomcp.backend import (
     CL_ERR_NO_KEEPERS,
     CL_ERR_NO_PLAYERS,
     CL_ERR_NOT_ACQUIRED,
+    CL_ERR_NOT_EXIST,
     CL_ERR_OUTCOME_UNCONFIRMED,
     CL_ERR_QUERY_TIMED_OUT,
     CL_ERR_RPC_CAPACITY,
@@ -51,9 +54,10 @@ from chronomcp.backend import (
     describe,
     verdict_of,
 )
+from chronomcp.envelope import decode
 from chronomcp.follow import Gathered, Sub, follow as follow_stories, shape_follow
 from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S, resolved_portal
-from chronomcp.reads import latest as read_latest, recall as read_recall
+from chronomcp.reads import _TIMED_OUT, _bounded, latest as read_latest, recall as read_recall
 from chronomcp.remember import (
     DEFAULT_MAX_READ_CALLS,
     DEFAULT_RECONCILE_MARGIN_S,
@@ -67,13 +71,20 @@ from chronomcp.results import (
     MAX_JSON_BYTES,
     MIN_JSON_BYTES,
     bound,
+    event_id_json,
     finalize_result,
+    fit_groups,
+    format_event,
     json_size,
     result,
 )
+from chronomcp.search import SearchAnswer, SearchFailed, SearchResult, search
+from chronomcp.search_query import SearchQuery, parse_search, short_repr
 from chronomcp.state import State, StateError, processed_key
 from chronomcp.tokens import context_id, decode_follow, decode_ref, encode_checkpoint, encode_ref
 
+# Stories a search verdict names; not_covered lists them all.
+_NAMED_STORIES = 5
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -330,6 +341,7 @@ class ChronologApp:
         self.shutdown_retry_pause_s = shutdown_retry_pause_s
         self._stderr = stderr
         self._monotonic = monotonic or time.monotonic
+        self._wall_ns = wall_ns or time.time_ns
         self._lock = threading.Lock()
         self._sessions: dict[str, _Session] = {}
         self._orphan_holds: dict[int, _OrphanHold] = {}
@@ -1123,6 +1135,42 @@ class ChronologApp:
         return self._ok("ok", chronicle=chronicle, stories=stories)
 
     @_context_tool
+    async def context_search(self, chronicle: str | None = None, stories: list | None = None,
+                             kinds: list | None = None, actors: list | None = None,
+                             attributes: dict | None = None, link_to: list | None = None,
+                             event_ids: list | None = None, since: _TimeArg = None, until: _UntilArg = None,
+                             max_results: int = 20, max_json_bytes: int | None = None,
+                             view: str = "compact") -> str:
+        """Search every story of a chronicle. Needs no session, identity or writable state.
+
+        A call that did not search answers answer_complete false, unlike the other tools: agents check
+        that field before they conclude that nothing exists.
+        """
+        deadline = self._tool_deadline()
+        now_ns = self._wall_ns()
+        try:
+            query = parse_search(
+                chronicle, stories, kinds, actors, attributes, link_to, event_ids, since, until, max_results,
+                max_json_bytes, view, default_chronicle=self.chronicle, now_ns=now_ns,
+            )
+        except ValueError as exc:
+            return self._search_fail("invalid_argument", str(exc), max_json_bytes)
+        try:
+            # A connect that outlives the deadline is left running; a later tool finds its connection.
+            if await _bounded(self._connect(), deadline) is _TIMED_OUT:
+                return self._search_refused(CL_ERR_DEADLINE_EXCEEDED, query.chronicle, max_json_bytes)
+            answer = await search(self.backend, query, deadline=deadline, now_ns=now_ns,
+                                  on_orphan=self._register_orphan, on_orphan_settled=self._clear_orphan)
+        except BackendUnbound as exc:
+            return self._search_fail("unbound", str(exc), max_json_bytes)
+        except SearchFailed as exc:
+            if exc.text == describe(exc.status):
+                return self._search_refused(exc.status, query.chronicle, max_json_bytes)
+            return self._search_fail(verdict_of(exc.status), exc.text, max_json_bytes)
+        budget = self.max_json_bytes if query.max_json_bytes is None else query.max_json_bytes
+        return _finish_search(query, answer, now_ns, budget)
+
+    @_context_tool
     async def context_status(self, session_handle: str | None = None, agent: str | None = None) -> str:
         """Sessions, unresolved ids, endpoints, and the state file path."""
         if agent is not None:
@@ -1406,11 +1454,7 @@ class ChronologApp:
                                kind: str | None = None, links: list[dict[str, Any]] | None = None,
                                durability: str = "durable", trace_id: str | None = None,
                                span_id: str | None = None, resend_after_absent: bool = False) -> str:
-        """Store one memory with two-point state fsync and per-(agent, story) serialization.
-
-        Live write receipts carry ``story`` and ``time`` with nullable ``client_id`` and ``index``
-        (``None`` on live writes).
-        """
+        """Store one memory with two-point state fsync and per-(agent, story) serialization."""
         return await self._remember.context_remember(
             session_handle, operation_id, content, content_type, attributes, kind, links,
             durability, trace_id, span_id, resend_after_absent,
@@ -1962,14 +2006,18 @@ class ChronologApp:
             if status != CL_SUCCESS:
                 return self._from_status(status, f"no story {story!r} in chronicle {chronicle!r}"), 0
         else:
+            # The acquire asks the visor only for a story not held here. The listing also notices a
+            # story that is gone although an old hold of it is still counted.
             listed = await self.backend.list_stories(chronicle)
             if listed.status != CL_SUCCESS or story not in listed.stories:
                 if listed.status != CL_SUCCESS and verdict_of(listed.status) != "not_found":
                     return self._from_status(listed.status, f"no story {story!r} in chronicle {chronicle!r}"), 0
                 return self._fail("not_found", f"no story {story!r} in chronicle {chronicle!r}"), 0
         acquired = await self.backend.acquire_hold(
-            chronicle, story, on_orphan=self._register_orphan, on_orphan_settled=self._clear_orphan,
+            chronicle, story, create=create, on_orphan=self._register_orphan, on_orphan_settled=self._clear_orphan,
         )
+        if not create and acquired.status == CL_ERR_NOT_EXIST:
+            return self._from_status(acquired.status, f"no story {story!r} in chronicle {chronicle!r}"), 0
         if acquired.status != CL_SUCCESS:
             return self._from_status(acquired.status, f"acquire {chronicle}/{story} refused"), 0
         return None, acquired.token
@@ -2086,6 +2134,113 @@ class ChronologApp:
             return self._fail("not_found", message)
         return self._fail(verdict, f"{describe(status)}; {message}")
 
+    def _search_fail(self, verdict: str, message: str | Callable[[Callable[[str], str]], str],
+                     max_json_bytes: Any = None) -> str:
+        """``_fail`` for context_search, whose failed call is not a complete answer.
+
+        The call's byte limit holds when it is valid. A message with names is a function of how to
+        show a name: they are whole unless the answer would not fit, and then cut.
+        """
+        try:
+            budget = bound(max_json_bytes, MIN_JSON_BYTES, MAX_JSON_BYTES, "max_json_bytes")
+        except ValueError:
+            budget = self.max_json_bytes
+
+        def answer(show: Callable[[str], str]) -> str:
+            text = message if isinstance(message, str) else message(show)
+            return finalize_result(result(verdict, False, message=text, session_handle=None), budget)
+
+        whole = answer(repr)
+        return whole if len(whole.encode("utf-8")) <= budget else answer(short_repr)
+
+    def _search_refused(self, status: int, chronicle: str, max_json_bytes: Any) -> str:
+        """``_from_status`` for context_search."""
+        verdict = verdict_of(status)
+        prefix = "" if verdict == "not_found" else f"{describe(status)}; "
+        return self._search_fail(verdict, lambda show: f"{prefix}chronicle {show(chronicle)}", max_json_bytes)
+
+
+def _search_row(chronicle: str, row: SearchResult, view: str) -> dict[str, Any]:
+    decoded = decode(row.event)
+    out = format_event(row.story, row.event.time, row.event.client_id, row.event.index, decoded, view,
+                       token_story=context_id(chronicle, row.story))
+    # In every view: a failure's fix is an attribute.
+    out["attributes"] = decoded.attributes
+    out["story"] = row.story
+    out["final"] = row.final
+    out["replaced_by"] = [
+        {"chronicle": key.chronicle, **event_id_json(key.story, key.time, key.client_id, key.index)}
+        for key in row.replaced_by
+    ]
+    return out
+
+
+def _search_verdict(answer: SearchAnswer, query: SearchQuery, byte_cut: bool) -> str:
+    """Name what is missing, so that the verdict alone never reads as "there is nothing"."""
+    if answer.answer_complete:
+        return "complete"
+    parts = []
+    if answer.not_covered:
+        named = [f"{story} ({reason})" for story, reason in answer.not_covered[:_NAMED_STORIES]]
+        more = len(answer.not_covered) - len(named)
+        if more:
+            named.append(f"and {more} more stories")
+        parts.append(", ".join(named))
+    if answer.has_more:
+        cut = byte_cut or len(answer.results) >= query.max_results
+        parts.append(f"{'results cut at' if cut else 'not searched before'} {answer.searched_from}")
+    if not parts:
+        return f"complete through {answer.searched_through}"
+    return "incomplete: " + "; ".join(parts)
+
+
+def _search_rows(chronicle: str, results: list[SearchResult], view: str, budget: int) -> dict[int, dict[str, Any]]:
+    """Format rows by ``id``, newest time group first, until they exceed ``budget``.
+
+    The newest group is always formatted whole.
+
+    No answer holds an older group, and decoding its records, which may be very large, would block
+    the event loop past the deadline.
+    """
+    rows: dict[int, dict[str, Any]] = {}
+    size = 0
+    newest = sorted(results, key=lambda row: row.event.time, reverse=True)
+    for position, (_, group) in enumerate(itertools.groupby(newest, key=lambda row: row.event.time)):
+        for row in group:
+            rows[id(row)] = _search_row(chronicle, row, view)
+            size += json_size(rows[id(row)])
+            # An older group over the budget is never delivered, not even in part: fit_groups cuts between groups.
+            if position and size > budget:
+                break
+        if size > budget:
+            break
+    return rows
+
+
+def _finish_search(query: SearchQuery, answer: SearchAnswer, now_ns: int, budget: int) -> str:
+    """Shape the answer, cutting whole time groups until it fits ``budget``."""
+    rows = _search_rows(query.chronicle, answer.results, query.view, budget)
+
+    def finalize(keep: int) -> dict[str, Any]:
+        kept = answer
+        if keep and keep < len(answer.results):
+            # cut() drops rows, so each trial cuts a copy.
+            kept = copy.copy(answer)
+            kept.results = list(answer.results)
+            kept.cut(keep)
+        since, checked = kept.replacements_checked_from, kept.replacements_checked_through
+        return result(
+            _search_verdict(kept, query, len(kept.results) < len(answer.results)),
+            kept.answer_complete, kept.has_more,
+            searched_from=str(kept.searched_from), searched_through=str(kept.searched_through),
+            replacements_checked_from=None if since is None else str(since),
+            replacements_checked_through=None if checked is None else str(checked),
+            not_covered=[{"story": story, "reason": reason} for story, reason in kept.not_covered],
+            events=[rows[id(row)] for row in kept.results],
+        )
+
+    return fit_groups([rows[id(row)] for row in answer.results if id(row) in rows], budget, finalize)
+
 
 def _recovery_story(chronicle: str, story: str) -> str:
     """State contexts are keyed by agent and story. The story slot carries the chronicle too."""
@@ -2172,30 +2327,69 @@ def _runtime_parameters(schema: dict) -> dict:
     return runtime
 
 
+# Gemini CLI adds this boolean to the schema of every tool it offers its model and sends it on to the MCP server:
+# it asks the client to finish the earlier calls of the turn first. It means nothing to the server.
+_CLIENT_ORDERING_ARGUMENT = "wait_for_previous"
+
+
 def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
     """Validate raw arguments against the published schema before binding the call."""
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
 
     metadata = tool.fn_metadata
+    search_tool = tool.name == "context_search"
+    remember_tool = tool.name == "context_remember"
+    reject_unknown = search_tool or remember_tool
+    if reject_unknown:
+        # Dropping an argument can broaden a search or lose a fact from a write.
+        tool.parameters["additionalProperties"] = False
+    known = list(tool.parameters.get("properties") or {})
     validator = Draft202012Validator(_runtime_parameters(tool.parameters))
 
     async def call(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
+        # Only a boolean is the client's argument; any other value is refused like any unknown argument.
+        if reject_unknown and isinstance(arguments_to_validate.get(_CLIENT_ORDERING_ARGUMENT), bool):
+            arguments_to_validate = {
+                name: value for name, value in arguments_to_validate.items() if name != _CLIENT_ORDERING_ARGUMENT
+            }
+
+        def fail(message):
+            if search_tool:
+                limit = arguments_to_validate.get("max_json_bytes")
+                if isinstance(limit, float) and limit.is_integer():
+                    # The integer schema accepts 1024.0, and binding makes it 1024.
+                    limit = int(limit)
+                return app._search_fail("invalid_argument", message, limit)
+            return app._fail("invalid_argument", message(short_repr) if callable(message) else message)
+
         errors = []
+        unknown = []
         for error in validator.iter_errors(arguments_to_validate):
-            if error.validator == "required":
+            if reject_unknown and error.validator == "additionalProperties" and not error.absolute_path:
+                unknown = [name for name in arguments_to_validate if name not in known]
+            elif error.validator == "required":
                 errors.append(error.message)
             else:
                 field = ".".join(str(part) for part in error.absolute_path) or "arguments"
                 errors.append(f"{field}: does not match the tool schema")
+        if unknown:
+            def message(show):
+                named = f"unknown arguments: {', '.join(map(show, unknown))}; {tool.name} has {', '.join(known)}"
+                details = "; ".join([named, *errors])
+                if remember_tool:
+                    return f"{details}. Put extra facts in attributes."
+                return details
+
+            return fail(message)
         if errors:
-            return app._fail("invalid_argument", "; ".join(errors))
+            return fail("; ".join(errors))
 
         # Bind defaults without FastMCP's preprocessing, which can parse schema-valid strings as JSON.
         try:
             parsed = metadata.arg_model.model_validate(arguments_to_validate)
         except ValidationError as exc:
-            return app._fail("invalid_argument", _argument_error(exc))
+            return fail(_argument_error(exc))
         arguments = parsed.model_dump_one_level()
         arguments.update(arguments_to_pass_directly or {})
         if fn_is_async:
@@ -2237,6 +2431,33 @@ def build_mcp(app: ChronologApp):
     async def context_list(chronicle: str | None = None) -> str:
         """List stories in a chronicle. Metadata only."""
         return await app.context_list(chronicle)
+
+    @mcp.tool()
+    async def context_search(chronicle: str | None = None, stories: list[str] | None = None,
+                             kinds: list[str] | None = None, actors: list[str] | None = None,
+                             attributes: dict[str, Any] | None = None, link_to: list[dict[str, Any]] | None = None,
+                             event_ids: list[dict[str, Any]] | None = None, since: _TimeArg = None,
+                             until: _UntilArg = None, max_results: int = 20, max_json_bytes: int | None = None,
+                             view: str = "compact") -> str:
+        """Search all agents' records, newest first, before trying a job or a fix. Give at least one filter.
+
+        Exact matches. Attributes are text (137 finds "137").
+        actors takes the whole actor value from a result.
+        link_to is [{type, event_id}], either part optional.
+        Verdict "complete": no matching record in the requested range is missing.
+        "complete through <time>": only records at or after <time> may be missing.
+        An empty incomplete result proves nothing. Check not_covered.
+        A nonempty replaced_by marks old advice (listed last); read the replacement.
+        replacements_checked_through null: checking for replacements failed.
+        If has_more, continue with until=searched_from.
+        3.10.0 records match only event_ids.
+
+        since and until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now" (until only).
+        """
+        return await app.context_search(
+            chronicle, stories, kinds, actors, attributes, link_to, event_ids, since, until, max_results,
+            max_json_bytes, view,
+        )
 
     @mcp.tool()
     async def context_status(session_handle: str | None = None, agent: str | None = None) -> str:
@@ -2299,8 +2520,16 @@ def build_mcp(app: ChronologApp):
         Ids are retained for up to 10,000 operations per agent and story. Unresolved records are
         always kept; an id no longer retained is treated as new.
 
-        Live receipts include story and time; client_id and index are nullable (null on live
-        writes) and are populated when read back or reported LANDED by context_reconcile.
+        kind (at most 64 bytes), attributes (at most 64, keys of 1 to 256 bytes) and links (at most
+        16, types of 1 to 64 bytes) are stored as event fields, 64 KiB together. An attribute value
+        that is not text is stored as its JSON text. A link is {type, event_id}; its event_id is
+        {story, time, client_id, index} and may name a chronicle, by default the session's. trace_id and
+        span_id are stored as the searchable attributes of these names.
+        Use kind "failure" for failures and a link of type "replaces" to mark an outdated record.
+
+        receipt is the event id. An unknown outcome has one when the event's identity is known,
+        which does not mean that the event is stored. client_id and index are null only for an
+        operation recorded by 3.10.0.
         """
         return await app.context_remember(
             session_handle, operation_id, content, content_type, attributes, kind, links,
@@ -2310,7 +2539,11 @@ def build_mcp(app: ChronologApp):
     @mcp.tool()
     async def context_reconcile(session_handle: str, operation_ids: list[str] | None = None,
                                 max_read_calls: int = DEFAULT_MAX_READ_CALLS) -> str:
-        """Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN."""
+        """Resolve uncertain writes to LANDED, ABSENT, or UNKNOWN.
+
+        event_id is the write's event id when it is known, also for UNKNOWN. at and landed are set
+        only with the full id of a LANDED write.
+        """
         return await app.context_reconcile(session_handle, operation_ids, max_read_calls)
 
     # Instance tools

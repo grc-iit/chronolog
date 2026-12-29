@@ -116,10 +116,12 @@ def event_id_json(story: str, time: int, client_id: int, index: int) -> dict[str
 
 
 def _link_json(link: dict[str, Any]) -> dict[str, Any]:
+    """Format a link. Its event_id has a chronicle unless a record of 3.10.0 stored it without one."""
     eid = link["event_id"]
+    chronicle = {"chronicle": eid["chronicle"]} if "chronicle" in eid else {}
     return {
         "type": link["type"],
-        "event_id": event_id_json(eid["story"], eid["time"], eid["client_id"], eid["index"]),
+        "event_id": {**chronicle, **event_id_json(eid["story"], eid["time"], eid["client_id"], eid["index"])},
     }
 
 
@@ -133,7 +135,7 @@ def format_event(
     *,
     token_story: str | None = None,
 ) -> dict[str, Any]:
-    """Format a decoded envelope record as compact or full event JSON.
+    """Format a decoded event as compact or full event JSON.
 
     `decoded` is duck-typed to `envelope.decode` output:
     version, op, kind, actor, content_type, encoding, data, attributes,
@@ -264,23 +266,29 @@ def _clean(meta: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def finalize_result(payload: dict[str, Any], max_json_bytes: int | None = None) -> str:
+def finalize_result(payload: dict[str, Any], max_json_bytes: int | None = None, *, one_time: bool = False) -> str:
     """Serialize payload with an exact json_bytes, flagging a result that exceeds max_json_bytes.
 
     This does not trim events: trimming after the caller computed cursor, has_more, completion or
     follow tokens would leave them pointing past events the caller never receives. Use fit_result
     or fit_follow to choose the events. A result over budget with one event (top level or under
     pages[i].events) or none is flagged json_overrun; with two or more events it raises ValueError.
+
+    one_time is for a result whose cut keeps the events of one time together: it may also exceed the
+    budget with several top-level events, but only when all of them have the same time.
     """
     out = _clean(_isolated_result(payload))
     size = _measure_with_json_bytes(out)
     if max_json_bytes is None or size <= max_json_bytes:
         return compact(out)
     count = _event_count(out)
-    if count >= 2:
+    group = one_time and count >= 2 and len({event["id"]["time"] for event in out.get("events", [])}) == 1
+    if count >= 2 and not group:
         raise ValueError(f"{count} events exceed max_json_bytes; select them with fit_result or fit_follow")
     if count == 0 or _measure_with_json_bytes(_without_events(out)) > max_json_bytes:
         out["json_overrun"] = "metadata exceeds max_json_bytes"
+    elif group:
+        out["json_overrun"] = "events of one time exceed max_json_bytes"
     else:
         out["json_overrun"] = "single event exceeds max_json_bytes"
     _measure_with_json_bytes(out)
@@ -336,6 +344,35 @@ def fit_result(
             return finalize_result(build(k), max_json_bytes)
     # Nothing fits: one event goes whole and finalize_result flags the cause.
     return finalize_result(build(min(n, 1)), max_json_bytes)
+
+
+def fit_groups(
+    events: Sequence[dict[str, Any]],
+    max_json_bytes: int,
+    finalize: Callable[[int], dict[str, Any]],
+) -> str:
+    """Serialize the newest whole time groups that fit max_json_bytes.
+
+    events are the candidates, in any order. finalize(k) returns the whole result, events included,
+    for the newest k, where k always ends a time group. When not even the newest group fits, it is
+    delivered whole and flagged json_overrun.
+    """
+    if not events:
+        return finalize_result(finalize(0), max_json_bytes)
+    newest = sorted(events, key=lambda event: int(event["id"]["time"]), reverse=True)
+    added = _list_bytes(newest)
+    borders = [k for k in range(1, len(newest) + 1)
+               if k == len(newest) or newest[k]["id"]["time"] != newest[k - 1]["id"]["time"]]
+    for k in reversed(borders):
+        # The events alone are a lower bound, so most borders need no result built.
+        if added[k] > max_json_bytes:
+            continue
+        meta = finalize(k)
+        meta["events"] = []
+        meta["json_bytes"] = 0
+        if _wire_size(json_size(meta) + added[k]) <= max_json_bytes:
+            return finalize_result(finalize(k), max_json_bytes)
+    return finalize_result(finalize(borders[0]), max_json_bytes, one_time=True)
 
 
 def fit_follow(

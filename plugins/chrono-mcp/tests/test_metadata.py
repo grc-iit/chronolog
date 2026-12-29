@@ -181,6 +181,7 @@ def test_package_metadata_uses_bsd_2_clause_and_ships_root_license():
         "context_checkpoint",
         "context_remember",
         "context_reconcile",
+        "context_search",
         "instance_list",
         "instance_control",
     ):

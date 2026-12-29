@@ -67,13 +67,17 @@ public:
                                    chronolog::ClientId const& requester_client_id,
                                    std::vector<std::pair<StoryId, std::string>>& stories_to_auto_release);
 
+    bool has_story(std::string const& chronicle_name, std::string const& story_name);
+
     // The first step of an acquire: stores a new story's row and reports its
     // id. Adds no hold. CL_ERR_ACQUIRED when the client holds the story
-    // already, CL_ERR_NOT_EXIST when the chronicle does not exist.
+    // already, CL_ERR_NOT_EXIST when the chronicle does not exist. Without
+    // `create` a missing story is CL_ERR_NOT_EXIST too, and nothing is stored.
     int prepare_acquisition(chronolog::ClientId const& client_id,
                             const std::string& chronicle_name,
                             const std::string& story_name,
-                            StoryId&);
+                            StoryId&,
+                            bool create = true);
 
     // Commits the client's acquisition row, on the recording group the story
     // is started on, and then adds the hold. CL_ERR_UNKNOWN when the commit

@@ -146,7 +146,7 @@ Client.ShowChronicles() -> tuple[int, list[str]]
 
 ```python
 Client.AcquireStory(chronicle_name: str,
-                    story_name: str) -> tuple[int, StoryHandle]
+                    story_name: str) -> tuple[int, StoryHandle | None]
 ```
 
 - Open the story `story_name` inside `chronicle_name` for data access. If the story does not exist it is created.
@@ -154,6 +154,14 @@ Client.AcquireStory(chronicle_name: str,
 - Returns `-3` (`CL_ERR_NOT_EXIST`) if the chronicle does not exist.
 - Returns `CL_ERR_DESTROY_PENDING` (-30) while a [pending destroy](../../user-guide/architecture/chronovisor.md#pending-destroys) blocks the chronicle or story name.
 - If the connection lease expired and the visor returns `CL_ERR_NO_CONNECTION`, call `Disconnect()`, then `Connect()` and acquire the stories again. See [Leases and visor restart](../../user-guide/architecture/chronovisor.md#leases-and-visor-restart).
+
+```python
+Client.AcquireExistingStory(chronicle_name: str,
+                            story_name: str) -> tuple[int, StoryHandle | None]
+```
+
+- Open a story that must already exist. Returns `(-3, None)` (`CL_ERR_NOT_EXIST`) if the chronicle or the story does not exist, and creates nothing.
+- Otherwise it behaves as `AcquireStory`. After either of the two returned `-23` (`CL_ERR_OUTCOME_UNCONFIRMED`), calling either again settles the outcome.
 
 ```python
 Client.ReleaseStory(chronicle_name: str,

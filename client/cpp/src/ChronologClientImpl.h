@@ -30,6 +30,8 @@ public:
     int CreateChronicle(std::string const&, Clock::time_point = Clock::now());
     int DestroyChronicle(std::string const&, Clock::time_point = Clock::now());
     std::pair<int, StoryHandle*> AcquireStory(std::string const&, std::string const&, Clock::time_point = Clock::now());
+    std::pair<int, StoryHandle*>
+    AcquireExistingStory(std::string const&, std::string const&, Clock::time_point = Clock::now());
     int ReleaseStory(std::string const&, std::string const&, Clock::time_point = Clock::now());
     int DestroyStory(std::string const&, std::string const&, Clock::time_point = Clock::now());
     std::pair<int, std::vector<std::string>> ShowChronicles(Clock::time_point = Clock::now());
@@ -77,6 +79,7 @@ private:
         CreateChronicle,
         DestroyChronicle,
         AcquireStory,
+        AcquireExistingStory,
         ReleaseStory,
         DestroyStory,
         ShowChronicles,
@@ -111,6 +114,10 @@ private:
                        Client::EventCallback const* callback,
                        Invoke&& invoke);
     static MetadataOperationState::Kind mutationKind(Action);
+    static bool acquires(Action action)
+    {
+        return action == Action::AcquireStory || action == Action::AcquireExistingStory;
+    }
     static std::mutex factoryMutex_;
     static std::weak_ptr<ClientRpcContext> instance_;
     std::shared_ptr<ClientRpcContext> context_;

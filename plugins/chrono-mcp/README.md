@@ -20,8 +20,8 @@ tools/deploy/local_single_user_deploy.sh -b
 tools/deploy/local_single_user_deploy.sh -i --with-mcp
 ```
 
-`--with-mcp` installs `chronolog-mcp` and its dependencies into the install tree (Python 3.10 or later, `mcp` 1.x)
-and needs network access. `CHRONOLOG_MCP=1` does the same. The launcher is
+`--with-mcp` installs `chronolog-mcp` and its dependencies into the install tree (Python 3.10 or later, `mcp` 1.x).
+It needs [`uv`](https://docs.astral.sh/uv/) on `PATH` or in `~/.local/bin`, and network access. `CHRONOLOG_MCP=1` does the same. The launcher is
 `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. If the dependencies are missing,
 the launcher prints `chronolog-mcp: MCP dependencies are not installed. Reinstall with local_single_user_deploy.sh --install --with-mcp` and exits with status 1.
 
@@ -139,17 +139,18 @@ Add to your Antigravity MCP configuration (`~/.gemini/antigravity/mcp_config.jso
 
 ## Tools
 
-The server registers twelve tools. Ten are context tools and two are instance tools. Every name and argument
+The server registers thirteen tools. Eleven are context tools and two are instance tools. Every name and argument
 below is taken from `src/chronomcp/server.py`.
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
 | `context_open` | `name` or `ref_token`, `agent="self"`, `create=false`, `access="read_write"`, `resume=false`, `checkpoint_id` | Opens a context on a story. `create=true` creates the chronicle and story. Both access modes acquire the story; `read_only` refuses writes. Returns `session_handle` and the operation ids this agent and story left unresolved. Opening a context that is already open in this server returns its session; `resume=true` then moves it forward to the saved position, never back, and `checkpoint_id` is refused with `invalid_argument` (close the context first). |
-| `context_remember` | `session_handle`, `operation_id`, `content`, `content_type`, `attributes`, `kind`, `links`, `durability="durable"`, `trace_id`, `span_id`, `resend_after_absent=false` | Stores one memory. Returns `operation_id`, `stored` (`durable`, `ram_only_may_vanish`, `rejected` or `unknown`), `outcome` and `receipt` (`{story, time, client_id, index}`, null when nothing was acknowledged). `time` is a decimal string. `client_id` and `index` are null on a live write. Reuse the `operation_id` when retrying; reusing it with other content is rejected before the write is sent. This server retains operation ids for up to 10,000 operations per agent and story. Unresolved records are always kept; an id no longer retained is treated as new and its write is sent. |
+| `context_remember` | `session_handle`, `operation_id`, `content`, `content_type`, `attributes`, `kind`, `links`, `durability="durable"`, `trace_id`, `span_id`, `resend_after_absent=false` | Stores one memory. Returns `operation_id`, `stored` (`durable`, `ram_only_may_vanish`, `rejected` or `unknown`), `outcome` and `receipt` (`{story, time, client_id, index}` when known, including on an unknown outcome). Check `stored` to learn whether the event was stored. `time`, `client_id` and `index` are decimal strings for new writes. A receipt for an operation first written by the 3.10.0 server keeps `client_id` and `index` null. Reuse the `operation_id` when retrying; reusing it with other content is rejected before the write is sent. This server retains operation ids for up to 10,000 operations per agent and story. Unresolved records are always kept; an id no longer retained is treated as new and its write is sent. |
 | `context_recall` | `session_handle`, `cursor`, `start`, `end`, `since`, `until` (also `"now"`), `max_events=50`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | Returns events in writer-time order, a page at a time, over `[start, end)` or `[since, until)`. `start` and `end` take the event token returned as `at`; an int64 or RFC 3339 string is refused. `since` and `until` take writer time. With neither `end` nor `until`, a frontier past 0 pins the first page to that frontier. Frontier 0 returns no events. With the ingest window off, an omitted end means now. `until="now"` reads past the frontier. |
 | `context_latest` | `session_handle`, `n=10`, `before`, `until`, `max_json_bytes`, `max_read_calls=32`, `view="compact"` | The last `n` events before a bound, oldest first, with `as_of` and `selection_complete`. `before` takes the event token returned as `at`; an int64 or RFC 3339 string is refused. `until` takes the same writer-time forms as in `context_recall`. Omitting `until` and passing `"now"` both read up to now when `before` is absent. Passing `until`, including `"now"`, together with `before` is refused. |
 | `context_follow` | `subscriptions=[{session_handle, from}]`, `timeout_s=10` (at most 60), `max_events=50`, `max_json_bytes`, `view="compact"` | Waits on several contexts under one deadline and returns the events past each position, with a `next_follow_token` per context. `max_events` applies to each subscription; `max_json_bytes` is one budget for the whole result, shared by the subscriptions in order. It never claims completeness. A tail call in flight at the deadline finishes first (up to 5 s on a stalled keeper), so a call can run up to about 5 s past `timeout_s`. |
 | `context_reconcile` | `session_handle`, `operation_ids`, `max_read_calls=32` | Gives LANDED, ABSENT or UNKNOWN for each operation id. Pass every id whose outcome you have not seen. |
+| `context_search` | `chronicle=None`, `stories=None`, `kinds=None`, `actors=None`, `attributes=None`, `link_to=None`, `event_ids=None`, `since=None`, `until=None`, `max_results=20`, `max_json_bytes=None`, `view="compact"` | Searches every story in the chronicle when `stories` is omitted. At least one field filter is required. Reads newest first; `since` narrows the range but is optional. Reports coverage and replacements. |
 | `context_checkpoint` | `session_handle` (optional), `processed` | Saves processed follow tokens in the state file and returns a `checkpoint_id` for `context_open(resume=true)` or `context_open(checkpoint_id=...)`. |
 | `context_close` | `session_handle` | Releases the story and writes the state already recorded. A `read_only` context writes nothing. |
 | `context_list` | `chronicle` (default `--chronicle`) | Lists the stories of a chronicle with a `ref_token` per story. Metadata only. |
@@ -163,9 +164,10 @@ Each entry is `{keeper, reason}`. The reasons are `no_answer`, `mode_off`, `rest
 reason `claim`; results leave `claim` entries out, so an entry that remains holds the read back. An entry names
 its keeper, except `no_roster` and `archive_unreadable`, which have `keeper` null because no keeper is named.
 
-Default result size is 50 events and 24 KiB of JSON. A single event larger than the budget is delivered whole and
-flagged `json_overrun`. The `compact` view returns `id`, `at`, `content_type`, `content`, `kind`, `actor` and
-`links`. The `full` view adds `attributes`, `trace_id`, `span_id`, `operation_id` and a per-event `follow_token`.
+For recall, latest and follow, the default JSON budget is 24 KiB. Recall and follow default to 50 events.
+A single event larger than the budget is delivered whole and flagged `json_overrun`. The `compact` view
+returns `id`, `at`, `content_type`, `content`, `kind`, `actor` and `links`. The `full` view adds `attributes`,
+`trace_id`, `span_id`, `operation_id` and a per-event `follow_token`.
 Arguments that are lists (`subscriptions`, `operation_ids`, `processed`) must be JSON arrays. A string that
 contains a JSON array is refused.
 
@@ -179,6 +181,120 @@ above 2^53, and every current nanosecond time is above that. A time before 1970 
 the value is inside int64; `1600-01-01T00:00:00Z` is rejected. `since` and `until` cannot be
 combined with `start`, `end` or `cursor`.
 
+### Search across stories
+
+`context_search` opens stories read-only, never creates a story and needs no session or identity. Use it to find
+records by their fields.
+Use `context_recall` to read a known story and `context_follow` to wait for new records. Search defaults to all
+stories in the server's chronicle. It reads newest first, from `until` (default now) back to `since` (default the
+beginning). Pass `since` when you know the lower bound and want to read less. The search has a 10-second default
+time limit. It defaults to 20 results and uses the server's JSON budget unless you pass `max_json_bytes`.
+Events at the same time stay together when either limit is reached. The compact view includes `attributes`,
+`story`, `final` and `replaced_by` along with the usual fields.
+
+Give at least one of `kinds`, `actors`, `attributes`, `link_to` or `event_ids`. All filters given must hold.
+`kinds`, `actors` and `event_ids` match any of their values. Every attribute and every `link_to` entry must match.
+Pass `link_to` as `[{type, event_id}]`. Each entry gives a `type`, an `event_id` or both. If both are present,
+the same link must match both. Matching uses whole values, with no word or substring search and no case folding.
+On write and on search, the server converts non-text attributes to compact JSON text. For example, `137` becomes
+`"137"`.
+For `actors`, copy the whole `actor` value from a result. The server writes it as
+`agent-context/v1:["<identity>","<agent>"]`.
+
+Example call for a recorded solver failure.
+
+```json
+{
+  "stories": ["jobs"],
+  "kinds": ["failure"],
+  "actors": ["agent-context/v1:[\"team/main\",\"self\"]"],
+  "attributes": {"error.type": "out_of_memory", "exit_code": 137},
+  "since": "108060000000000"
+}
+```
+
+Answer from the test backend, with `next_cursor`, `json_bytes`, `at`, `content_type`, `links` and `story` omitted.
+
+```json
+{
+  "verdict": "complete through 108104000000000",
+  "answer_complete": false,
+  "has_more": false,
+  "searched_from": "108060000000000",
+  "searched_through": "108104000000000",
+  "replacements_checked_from": "108040000000000",
+  "replacements_checked_through": "108104000000000",
+  "not_covered": [],
+  "events": [
+    {
+      "id": {"story": "jobs", "time": "108100000000000", "client_id": "1001", "index": "0"},
+      "content": {
+        "encoding": "utf8",
+        "data": "Solver job 482 ran out of memory. It completed when rerun with --mem=64G."
+      },
+      "kind": "failure",
+      "actor": "agent-context/v1:[\"team/main\",\"self\"]",
+      "attributes": {
+        "app": "solver", "partition": "gpu", "error.type": "out_of_memory", "fix": "--mem=64G", "exit_code": "137"
+      },
+      "final": true,
+      "replaced_by": []
+    }
+  ]
+}
+```
+
+- `complete` means no matching record in the requested range is missing. `answer_complete` is true only if
+  `until` was given, every chosen story was read for the whole range, all of it is final, and nothing was cut off.
+- `complete through <time>` means only records at or after that time may still appear. Without `until`, the
+  newest seconds are still open and `answer_complete` stays false. An event marked `final` is below its story's
+  frontier, so no earlier record can still appear there.
+- `incomplete: ...` means the search left out stories or part of the requested time range. `not_covered` names
+  each story that could not be covered and gives a reason. `searched_from` and `searched_through` bound coverage
+  for the covered stories. An empty result says nothing about the stories or time left out.
+
+When `has_more` is true, earlier time in the requested range remains to be searched. A result limit, JSON size
+limit or the search deadline can cause this even when there are no older matches. Continue with exclusive
+`until` set to the previous `searched_from`. A search always returns `next_cursor: null`.
+
+To replace an outdated record, put a link of type `replaces` on the new record that points to the old one.
+The old record stays unchanged. Search lists it after unreplaced results and gives the replacements' event ids
+in `replaced_by`. Read a replacement with `event_ids`. `replacements_checked_from` and
+`replacements_checked_through` give the range of time in which every story of the chronicle was checked for
+replacements. Both are null if the check could not finish, for example because a story was deleted meanwhile.
+They do not change `answer_complete`. The range is empty when `replacements_checked_through` is not later than
+`replacements_checked_from`: for an answer without records, and when a keeper cannot yet vouch for the time
+since `replacements_checked_from`.
+
+Replacements are looked for from 60 s before the oldest listed record. With the default ingest window, keepers
+refuse events more than 5 s behind or 30 s ahead of their clock, so a record written after its target has a time
+at most 35 s, plus the difference between the keepers' clocks, before it. With the window off, or with larger
+bounds, a replacement can have an earlier time and be missed.
+
+The 3.10.0 server kept fields inside the record's text envelope. Use `context_recall` or search by `event_ids`
+alone for those records. Filters on kind, actor, attributes or links exclude them even when an event id matches.
+
+`context_remember` limits event fields to 64 bytes for kind, 256 bytes for actor, 64 attributes with keys of
+1 to 256 bytes, and 16 links with types of 1 to 64 bytes. The encoded fields together can use at most 64 KiB.
+A kind or link type starting with `chronolog.` is refused. The `trace_id` and `span_id` arguments become
+searchable attributes of the same names and count toward the 64. If you also give one as an attribute, both
+values must agree.
+
+`context_remember` refuses a call with unknown arguments: nothing is stored, and the corrected call can use the
+same `operation_id`. Put extra facts in `attributes`.
+
+Write each link as `{type, event_id}`. The id is `{story, time, client_id, index}` and may include `chronicle`,
+which defaults to the session's chronicle. The story must be nonempty and the time must be positive. Pass
+`time`, `client_id` and `index` as decimal strings. The maximum is 2^32 - 1 for `index` and 2^64 - 1 for the
+other two. Search includes `chronicle` in the ids it returns in `replaced_by`.
+
+Use `kind="failure"` for a failure record. Set the `app`, `partition` and `error.type` attributes from what the
+scheduler or program reported. Put the agent's proposed fix in the `fix` attribute. In the content, say what
+ran, what happened and how you checked the fix. Set `error.type` to `out_of_memory`, `time_limit`,
+`wrong_module`, `partition_limit`, `missing_file` or `other`. Optional attributes include `session_id`,
+`campaign_id`, `workflow_id`, `task_id`, `slurm_job_id` and `git_commit`. The server does not enforce this
+convention.
+
 ## Old tools and new tools
 
 Version 3.x has no aliases for the old tool names. A client that calls an old name gets an unknown-tool error.
@@ -190,9 +306,8 @@ Version 3.x has no aliases for the old tool names. A client that calls an old na
 | `retrieve_interaction` (`chronicle_name`, `story_name`, `start_time`, `end_time`) | `context_recall` (`session_handle`, `since`, `until`, ...) or `context_latest` (`n`) | Times are writer time, passed as strings: a decimal string of nanoseconds or RFC 3339. Results are paged JSON with `answer_complete`, not a text file. |
 | `stop_chronolog` | `context_close` (`session_handle`) | Releases the story. The server keeps running; `instance_control` manages the deployment. |
 
-`context_remember` takes `kind` and `links` in place of the old free-text fields. A `kind` that starts with
-`chronolog.` is refused, because that prefix is reserved. `links` records provenance as `[{type, event_id}]`, at most 16 entries, and each link has exactly those two keys. `event_id` is `{story, time, client_id, index}`, where `time`, `client_id` and `index` are decimal strings (`index` at most 4294967295, the others at most 2^64-1). A live receipt has `client_id` and `index` null, so it cannot supply an `event_id`. The old text output file of `retrieve_interaction` has no 3.x counterpart; write the paged
-results to a file in the client if one is needed.
+The old text output file of `retrieve_interaction` has no 3.x counterpart. Write the paged results to a file in
+the client if one is needed.
 
 ## Guarantees and their limits
 
@@ -293,9 +408,8 @@ PATH="$install/bin:$PATH" flock -w 7200 /tmp/chronolog-daemons.lock \
 `--daemon-lock ""` also skips the demo's lock acquisition for callers that already hold a daemon lock.
 
 The planner stores five decisions and the observer checks a complete recall and a time window.
-Live receipts have null `client_id` and `index`, so the demo matches story and time from each receipt
-and checks the text. It uses the full event IDs from the first complete recall to check the window,
-the full deployment restart, and recovery after killing and restarting the keeper.
+Each receipt must name the recalled event, and the text must match. The demo uses the full event ids from the
+first complete recall to check the window, the full deployment restart, and recovery after the keeper restarts.
 
 `since` and `until` are strings: a decimal string of int64 nanoseconds (the form a
 receipt's `time` uses), or RFC 3339. `until` also takes `"now"`. A JSON integer above 2^53 is refused.
@@ -351,14 +465,13 @@ The script prints the wait, the budget, and the number of attempts.
 The checker reads both sessions' tool-result ledgers. Session 1 must store `clio-memory-1`,
 `clio-memory-2`, and `clio-memory-3` durably, with distinct ids of the form
 `{story, time, client_id, index}`. Session 2 must have one complete recall of those three texts.
-A live receipt leaves `client_id` and `index` null; the checker then matches `story` and `time`
-and keeps the ids from the recall. When a receipt already names `client_id` and `index`, those
-fields must equal the recalled event. The last line is `PASS clio-memory` or `FAIL <reason>`.
+The receipt ids must match the recalled ids, and the recalled texts must match the three facts.
+The last line is `PASS clio-memory` or `FAIL <reason>`.
 The deployment is stopped on every exit. Ctrl-C, SIGTERM, or SIGHUP, including during the stop,
 lets the stop run to completion and ends with `FAIL` and the signal name. Ctrl-C during the
 deploy takes effect when `chronolog-instance up` returns.
 
 ## Documentation
 
-- Server reference for the release: [docs/versioned_docs/version-3.10.0/plugins/chrono-mcp.md](../../docs/versioned_docs/version-3.10.0/plugins/chrono-mcp.md)
+- Server reference for the release: [docs/versioned_docs/version-3.11.0/plugins/chrono-mcp.md](../../docs/versioned_docs/version-3.11.0/plugins/chrono-mcp.md)
 - Agent skill: `skills/chronolog/SKILL.md`

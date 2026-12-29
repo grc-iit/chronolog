@@ -315,7 +315,19 @@ int main(int argc, char** argv)
         }
         else if(cmd == "acquisitions")
         {
-            std::cout << "ACQ " << peer.state().acquisitions.load() << std::endl;
+            std::cout << "ACQ " << peer.state().acquisitions.load() << " " << peer.state().existingAcquisitions.load()
+                      << std::endl;
+        }
+        else if(cmd == "acquire_status")
+        {
+            int status = 0;
+            if(!(in >> status))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            peer.state().acquireStatus = status;
+            std::cout << "OK" << std::endl;
         }
         else if(cmd == "metadata_delay" || cmd == "delay_connect" || cmd == "delay_disconnect")
         {

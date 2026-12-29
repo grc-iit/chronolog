@@ -14,12 +14,24 @@ import sys
 import textwrap
 import threading
 import time
+from random import Random
 
 import pytest
 
-from chronomcp.backend import CL_ERR_DEADLINE_EXCEEDED, CL_ERR_RPC_CAPACITY
-from chronomcp.tokens import decode_ref, encode_ref
-from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
+from chronomcp import backend as backend_module
+from chronomcp.backend import (
+    CL_ERR_DEADLINE_EXCEEDED,
+    CL_ERR_RPC_CAPACITY,
+    CL_SUCCESS,
+    BackendUnbound,
+    Event,
+    EventKey,
+    Fields,
+    ListResult,
+)
+from chronomcp.results import finalize_result, result
+from chronomcp.tokens import decode_ref, encode_at, encode_ref
+from tests.fake_backend import NS, FakeBackend, FakeCluster, bind_fake, open_state
 
 PLUGIN = pathlib.Path(__file__).resolve().parents[1]
 LABEL_NOTE = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
@@ -166,6 +178,50 @@ def test_create_false_does_not_acquire_a_missing_story(tmp_path):
     assert "notes" in body["message"]
     assert body["session_handle"] is None
     assert cluster.acquires == 0
+
+
+def test_open_without_create_refuses_a_deleted_story_this_server_still_counts_as_held(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+
+    async def scenario():
+        first = _loads(await app.context_open(name="notes", agent="a", create=True))
+        # The visor expires the hold, and then another client deletes the story.
+        cluster.expire_holds("chronolog", "notes")
+        cluster.destroy_story("chronolog", "notes")
+        second = _loads(await app.context_open(name="notes", agent="b", access="read_only"))
+        return first, second, await backend.list_stories("chronolog")
+
+    first, second, listed = _run(scenario())
+    assert first["session_handle"]
+    assert second["verdict"] == "not_found"
+    assert second["message"] == "no story 'notes' in chronicle 'chronolog'"
+    assert second["session_handle"] is None
+    assert list(app._sessions) == [first["session_handle"]]
+    assert backend.held()[("chronolog", "notes")] == 1
+    assert listed == (CL_SUCCESS, [])
+
+
+def test_open_without_create_does_not_bring_back_a_story_deleted_meanwhile(tmp_path, monkeypatch):
+    cluster, backend, app = _make(tmp_path)
+    acquire = backend.acquire_hold
+
+    async def deleted_first(chronicle, story, **options):
+        cluster.destroy_story(chronicle, story)
+        return await acquire(chronicle, story, **options)
+
+    async def scenario():
+        assert await backend.ensure_story("chronolog", "notes") == CL_SUCCESS
+        assert (await backend.acquire("chronolog", "notes")) == CL_SUCCESS
+        assert (await backend.release("chronolog", "notes")) == CL_SUCCESS
+        monkeypatch.setattr(backend, "acquire_hold", deleted_first)
+        body = _loads(await app.context_open(name="notes"))
+        return body, await backend.list_stories("chronolog")
+
+    body, listed = _run(scenario())
+    assert body["verdict"] == "not_found"
+    assert body["message"] == "no story 'notes' in chronicle 'chronolog'"
+    assert listed == (CL_SUCCESS, [])
+    assert app._orphan_holds == {}
 
 
 def test_labels_are_refused_before_any_connection(tmp_path):
@@ -420,7 +476,8 @@ def test_idle_close_zero_disables_expiry(tmp_path):
     assert backend.held()[("chronolog", "notes")] == 1
 
 
-def test_close_reports_a_refused_release_and_a_later_close_settles(tmp_path):
+def test_close_reports_a_refused_release_and_a_later_close_settles(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -566,6 +623,56 @@ def test_status_rejects_an_invalid_agent_filter(tmp_path):
     assert empty["verdict"] == "invalid_argument"
     assert good["verdict"] == "ok"
     assert [item["agent"] for item in good["sessions"]] == ["self"]
+
+
+@pytest.mark.parametrize("count", [1, 10])
+async def test_persistent_release_refusal_bounds_context_close(tmp_path, count):
+    cluster, backend, app = _make(tmp_path)
+    handles = [
+        _loads(await app.context_open(name=f"story-{i}", create=True))["session_handle"] for i in range(count)
+    ]
+    cluster.release_statuses.extend([CL_ERR_RPC_CAPACITY] * 1000)
+    try:
+        started = time.monotonic()
+        for handle in handles:
+            assert _loads(await app.context_close(session_handle=handle))["verdict"] == "unavailable"
+        assert time.monotonic() - started < 0.25 * count + 0.5
+        assert cluster.releases >= 3 * count
+        assert all(backend.story_state("chronolog", f"story-{i}") == "uncertain" for i in range(count))
+    finally:
+        await app.shutdown(budget_s=0)
+
+
+@pytest.mark.parametrize("count", [1, 10])
+async def test_shutdown_owns_retries_when_all_releases_are_refused(tmp_path, monkeypatch, count):
+    cluster, backend, app = _make(tmp_path)
+    stories = [f"story-{i}" for i in range(count)]
+    for story in stories:
+        assert _loads(await app.context_open(name=story, create=True))["verdict"] == "open"
+
+    releases = []
+    attempts = []
+    release_hold = backend.release_hold_sync
+
+    def track(chronicle, story, token, **kwargs):
+        status = release_hold(chronicle, story, token, **kwargs)
+        if status is not None:
+            attempts.append(story)
+        return status
+
+    def refuse(chronicle, story):
+        releases.append(story)
+        return CL_ERR_RPC_CAPACITY
+
+    monkeypatch.setattr(backend, "release_hold_sync", track)
+    monkeypatch.setattr(backend, "_native_release", refuse)
+    app.shutdown_retry_pause_s = 0.01
+    await asyncio.wait_for(app.shutdown(budget_s=0.4), timeout=1.0)
+    assert releases == attempts
+    assert releases[:count] == stories
+    assert len(releases) > count
+    assert backend.state == "closed"
+    assert all(not _holders(cluster, "chronolog", story) for story in stories)
 
 
 def test_shutdown_releases_every_session_and_flushes_state(tmp_path):
@@ -790,6 +897,7 @@ def test_fastmcp_registers_chronolog_tools(tmp_path):
         "context_checkpoint",
         "context_remember",
         "context_reconcile",
+        "context_search",
         "instance_list",
         "instance_control",
     }
@@ -969,7 +1077,8 @@ def test_http_stop_closes_sessions_and_flushes_state(tmp_path, mode):
     assert body["unresolved"] == ["op-1"]
 
 
-def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path):
+def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -1001,7 +1110,8 @@ def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path):
     assert _holders(cluster, "chronolog", "notes") == set()
 
 
-def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path):
+def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -1026,7 +1136,8 @@ def test_retrying_old_close_does_not_touch_newer_uncertain_release(tmp_path):
     assert _holders(cluster, "chronolog", "notes") == set()
 
 
-def test_reopening_same_context_after_refused_close_does_not_reuse_unsettled_session(tmp_path):
+def test_reopening_same_context_after_refused_close_does_not_reuse_unsettled_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
     cluster, backend, app = _make(tmp_path)
 
     async def scenario():
@@ -1579,8 +1690,8 @@ def test_cancelled_acquire_with_failed_undo_thread_stays_tracked_as_orphan(tmp_p
                 raise RuntimeError("can't start undo thread")
             return real_start(self)
 
-        def hook_acquire_sync(chronicle, story, attempt=None):
-            status = real_acquire_sync(chronicle, story, attempt)
+        def hook_acquire_sync(chronicle, story, attempt=None, create=True):
+            status = real_acquire_sync(chronicle, story, attempt, create)
             if first_task and not cancel_done.is_set():
                 fail_undo[0] = True
                 loop.call_soon_threadsafe(first_task[0].cancel)
@@ -1660,3 +1771,538 @@ def test_shutdown_orphan_retry_cutoff_is_atomic_with_inflight_completion(tmp_pat
 
     calls = _run(asyncio.wait_for(scenario(), timeout=5.0))
     assert calls == ["notes", "other", "notes"]
+
+
+# context_search
+
+_HEAD = ["verdict", "answer_complete", "has_more", "next_cursor", "searched_from", "searched_through",
+         "replacements_checked_from",
+         "replacements_checked_through", "not_covered", "events"]
+
+
+def _server(tmp_path, cluster, identity):
+    from chronomcp.server import ChronologApp
+
+    app = ChronologApp(FakeBackend(cluster), identity=identity, chronicle="chronolog", home=tmp_path,
+                       idle_close_s=0.0, work_dir=str(tmp_path / "work"), wall_ns=cluster.clock.now_ns)
+    bind_fake(app)
+    return app
+
+
+async def _write(app, story, operation_id, **fields):
+    opened = json.loads(await app.context_open(name=story, create=True))
+    written = json.loads(await app.context_remember(
+        opened["session_handle"], operation_id, fields.pop("content", operation_id), **fields))
+    assert written["verdict"] == "durable", written
+    await app.context_close(opened["session_handle"])
+    return written["receipt"]
+
+
+async def _seed(cluster, app, story, *times, record=b"record", kind="failure"):
+    """Store events with chosen times, which a write through the server cannot choose."""
+    opened = json.loads(await app.context_open(name=story, create=True, access="read_only"))
+    await app.context_close(opened["session_handle"])
+    for index, at in enumerate(times):
+        stored = cluster._chronicles["chronolog"][story]
+        cluster._store(stored, Event(at, 7, len(stored.events) + index, record, Fields(kind)), "keeper-1")
+
+
+async def _search(app, **arguments):
+    raw = await app.context_search(**arguments)
+    body = json.loads(raw)
+    assert body["json_bytes"] == len(raw.encode("utf-8"))
+    return body
+
+
+def _held(cluster):
+    return {(chronicle, story): set(found.holders) for chronicle, stories in cluster._chronicles.items()
+            for story, found in stories.items() if found.holders}
+
+
+def _row(receipt, operation_id, *, kind, actor_identity, attributes, links, replaced_by, final=True):
+    story, at = receipt["story"], receipt["time"]
+    client, index = receipt["client_id"], receipt["index"]
+    return {
+        "id": receipt,
+        "at": encode_at(f"chronolog/{story}", int(at), int(client), int(index)),
+        "content_type": "text/plain; charset=utf-8",
+        "content": {"encoding": "utf8", "data": operation_id},
+        "kind": kind,
+        "actor": f'agent-context/v1:["{actor_identity}","self"]',
+        "links": links,
+        "attributes": attributes,
+        "story": story,
+        "final": final,
+        "replaced_by": replaced_by,
+    }
+
+
+def test_context_search_result_and_empty_answer_as_a_whole(tmp_path):
+    cluster = FakeCluster()
+    writer = _server(tmp_path, cluster, "writer-a")
+    reader = _server(tmp_path, cluster, "writer-b")
+
+    async def scenario():
+        cause = await _write(writer, "runs", "cause")
+        cluster.clock.advance(1)
+        old = await _write(writer, "notes", "old", kind="failure", attributes={"exit_code": 137},
+                           links=[{"type": "caused_by", "event_id": cause}])
+        cluster.clock.advance(1)
+        fix = await _write(writer, "fixes", "new", kind="fix",
+                           links=[{"type": "replaces", "event_id": old}])
+        cluster.clock.advance(60)
+        since, until = str(int(cause["time"])), str(int(fix["time"]) + 1)
+        found = await _search(reader, kinds=["failure"], since=since, until=until)
+        empty = await _search(reader, kinds=["nothing"], until=until)
+        return cause, old, fix, since, until, found, empty
+
+    cause, old, fix, since, until, found, empty = _run(scenario())
+    checked = str(cluster.clock.now_ns() - 16 * NS)
+    expected = {
+        "verdict": "complete", "answer_complete": True, "has_more": False, "next_cursor": None,
+        "searched_from": since, "searched_through": until,
+        "replacements_checked_from": str(int(old["time"]) - 60 * NS), "replacements_checked_through": checked,
+        "not_covered": [],
+        "events": [_row(old, "old", kind="failure", actor_identity="writer-a", attributes={"exit_code": "137"},
+                        links=[{"type": "caused_by", "event_id": {"chronicle": "chronolog", **cause}}],
+                        replaced_by=[{"chronicle": "chronolog", **fix}])],
+    }
+    expected["json_bytes"] = found["json_bytes"]
+    assert list(found) == [*_HEAD, "json_bytes"]
+    assert found == expected
+    assert empty == {
+        "verdict": "complete", "answer_complete": True, "has_more": False, "next_cursor": None,
+        "searched_from": "0", "searched_through": until,
+        "replacements_checked_from": str(cluster.clock.now_ns()),
+        "replacements_checked_through": str(cluster.clock.now_ns()), "not_covered": [], "events": [],
+        "json_bytes": empty["json_bytes"],
+    }
+    assert _held(cluster) == {}
+
+
+def test_context_search_full_view_and_event_ids_pass_back(tmp_path):
+    cluster = FakeCluster()
+    writer = _server(tmp_path, cluster, "writer-a")
+
+    async def scenario():
+        old = await _write(writer, "notes", "old", kind="failure", trace_id="t")
+        cluster.clock.advance(1)
+        await _write(writer, "fixes", "new", kind="fix", links=[{"type": "replaces", "event_id": old}])
+        cluster.clock.advance(60)
+        first = (await _search(writer, kinds=["failure"], view="full"))["events"][0]
+        again = (await _search(writer, event_ids=first["replaced_by"]))["events"]
+        return first, again
+
+    first, again = _run(scenario())
+    assert (first["trace_id"], first["operation_id"]) == ("t", "old")
+    assert "follow_token" in first
+    assert [event["content"]["data"] for event in again] == ["new"]
+
+
+def test_context_search_finds_another_identity_and_turns_final(tmp_path):
+    cluster = FakeCluster()
+    writer = _server(tmp_path, cluster, "writer-a")
+    reader = _server(tmp_path, cluster, "writer-b")
+
+    async def scenario():
+        cause = await _write(writer, "runs", "cause")
+        cluster.clock.advance(20)
+        wrote = await _write(writer, "notes", "op", kind="failure", attributes={"exit_code": 137},
+                             links=[{"type": "caused_by", "event_id": cause}])
+        filters = [{"kinds": ["failure"]}, {"attributes": {"exit_code": "137"}},
+                   {"link_to": [{"type": "caused_by", "event_id": cause}]}]
+        # A write is stamped with the clock's time, and until (now) is exclusive.
+        cluster.clock.advance(1)
+        early = [await _search(reader, **one) for one in filters]
+        cluster.clock.advance(30)
+        late = [await _search(reader, **one) for one in filters]
+        return wrote, early, late
+
+    wrote, early, late = _run(scenario())
+    for body in early:
+        assert [(e["id"], e["final"]) for e in body["events"]] == [(wrote, False)]
+        assert body["answer_complete"] is False
+        assert body["verdict"] == f"complete through {body['searched_through']}"
+    for body in late:
+        assert [(e["id"], e["final"]) for e in body["events"]] == [(wrote, True)]
+
+
+def test_context_search_until_searched_from_gives_every_match_once_under_a_byte_limit(tmp_path):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+    now = cluster.clock.now_ns()
+    times = [now - 100 * NS, now - 101 * NS, now - 102 * NS]
+
+    async def scenario():
+        await _seed(cluster, app, "a", times[0], times[1], times[1], times[2], record=b"x" * 300)
+        await _seed(cluster, app, "b", times[1], times[2], record=b"y" * 300)
+        pages = []
+        until = None
+        while True:
+            page = await _search(app, kinds=["failure"], until=until, since=str(now - 200 * NS),
+                                 max_json_bytes=2048)
+            pages.append(page)
+            if not page["has_more"]:
+                return pages
+            until = page["searched_from"]
+            assert len(pages) < 10
+
+    pages = _run(scenario())
+    ids = [tuple(event["id"].values()) for page in pages for event in page["events"]]
+    assert len(ids) == len(set(ids)) == 6
+    # The four events of one time cannot be split, so their page alone is over the limit and says so.
+    assert [len(page["events"]) for page in pages] == [1, 3, 2]
+    assert "json_overrun" not in pages[0] and pages[1]["json_overrun"] == "events of one time exceed max_json_bytes"
+    for page in pages[:-1]:
+        assert page["answer_complete"] is False
+        assert page["verdict"].startswith("incomplete: results cut at ")
+        assert page["searched_from"] == page["events"][-1]["id"]["time"]
+    assert all(page["json_bytes"] <= 2048 for page in (pages[0], pages[2]))
+
+
+def test_context_search_byte_cut_keeps_replacement_marks(tmp_path):
+    cluster = FakeCluster()
+    writer = _server(tmp_path, cluster, "writer-a")
+
+    async def scenario():
+        older = await _write(writer, "notes", "older", kind="failure", content="x" * 600)
+        cluster.clock.advance(1)
+        newest = await _write(writer, "notes", "newest", kind="failure", content="y" * 600)
+        cluster.clock.advance(1)
+        await _write(writer, "fixes", "fix", kind="fix", links=[{"type": "replaces", "event_id": newest}])
+        cluster.clock.advance(60)
+        return older, newest, await _search(writer, kinds=["failure"], until="now", max_json_bytes=1800)
+
+    older, newest, body = _run(scenario())
+    # The range is the one that was read, which began before the row the reply dropped.
+    assert body["replacements_checked_from"] == str(int(older["time"]) - 60 * NS)
+    assert body["json_bytes"] <= 1800
+    assert [event["id"] for event in body["events"]] == [newest]
+    assert [key["story"] for key in body["events"][0]["replaced_by"]] == ["fixes"]
+    assert (body["has_more"], body["answer_complete"], body["searched_from"]) == (True, False, newest["time"])
+
+
+def test_context_search_max_results_cut_and_metadata_overrun(tmp_path):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+    now = cluster.clock.now_ns()
+
+    async def scenario():
+        await _seed(cluster, app, "a", now - 100 * NS, now - 101 * NS)
+        cut = await _search(app, kinds=["failure"], until="now", max_results=1)
+        empty = await _search(app, kinds=["failure"], stories=[f"missing-{i}-{'m' * 60}" for i in range(20)],
+                              max_json_bytes=1024)
+        return cut, empty
+
+    cut, empty = _run(scenario())
+    assert cut["verdict"] == f"incomplete: results cut at {cut['searched_from']}"
+    assert empty["events"] == []
+    assert empty["json_overrun"] == "metadata exceeds max_json_bytes"
+    assert empty["verdict"].startswith("incomplete: ") and "(not_found)" in empty["verdict"]
+    assert "and 15 more stories" in empty["verdict"]
+    assert empty["not_covered"][0]["reason"] == "not_found"
+    assert len(empty["not_covered"]) == 20
+
+
+def test_context_search_names_a_missing_story_that_no_event_id_names(tmp_path):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+
+    async def scenario():
+        receipt = await _write(app, "a", "op", kind="failure")
+        cluster.clock.advance(60)
+        return await _search(app, stories=["a", "missing"], event_ids=[receipt], until="now")
+
+    body = _run(scenario())
+    assert [event["content"]["data"] for event in body["events"]] == ["op"]
+    assert body["not_covered"] == [{"story": "missing", "reason": "not_found"}]
+    assert body["answer_complete"] is False
+    assert body["verdict"] == "incomplete: missing (not_found)"
+
+
+def test_context_search_refusal_keeps_the_byte_limit_of_the_call(tmp_path):
+    app = _server(tmp_path, FakeCluster(), "writer-a")
+    name = "c" * 1400
+
+    async def scenario():
+        cut = await _search(app, kinds=["failure"], chronicle=name, max_json_bytes=1024)
+        whole = await _search(app, kinds=["failure"], chronicle=name)
+        return cut, whole
+
+    cut, whole = _run(scenario())
+    assert cut["verdict"] == whole["verdict"] == "not_found"
+    assert cut["json_bytes"] <= 1024 and "json_overrun" not in cut
+    assert "c" * 64 in cut["message"] and name not in cut["message"]
+    # A name is cut only when the message would not fit.
+    assert name in whole["message"]
+
+
+def test_context_search_does_not_decode_records_that_cannot_fit(tmp_path, monkeypatch):
+    from chronomcp import server
+
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+    now = cluster.clock.now_ns()
+    decoded = []
+    real = server.decode
+    monkeypatch.setattr(server, "decode", lambda event: decoded.append(event.time) or real(event))
+
+    async def scenario():
+        newest = now - 100 * NS
+        await _seed(cluster, app, "a", newest, newest, *(now - (101 + i) * NS for i in range(30)),
+                    record=b"x" * 4096)
+        return await _search(app, kinds=["failure"], until="now", max_results=50, max_json_bytes=1024)
+
+    body = _run(scenario())
+    assert [int(e["id"]["time"]) for e in body["events"]] == [now - 100 * NS] * 2
+    assert body["json_overrun"] == "events of one time exceed max_json_bytes"
+    assert decoded == [now - 100 * NS] * 2
+
+
+def test_context_search_stops_inside_an_older_group_that_cannot_fit(tmp_path, monkeypatch):
+    from chronomcp import server
+
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+    now = cluster.clock.now_ns()
+    newest, older = now - 100 * NS, now - 101 * NS
+    decoded = []
+    real = server.decode
+    monkeypatch.setattr(server, "decode", lambda event: decoded.append(event.time) or real(event))
+
+    async def scenario():
+        await _seed(cluster, app, "a", newest)
+        await _seed(cluster, app, "b", older, older, older, older, record=b"x" * 4096)
+        return await _search(app, kinds=["failure"], until="now", max_json_bytes=2048)
+
+    body = _run(scenario())
+    assert [int(e["id"]["time"]) for e in body["events"]] == [newest]
+    assert "json_overrun" not in body
+    assert decoded == [newest, older]
+
+
+def test_context_search_answer_is_the_same_as_when_every_row_was_formatted(monkeypatch):
+    from chronomcp import server
+    from chronomcp.search import SearchAnswer, SearchResult
+    from chronomcp.search_query import parse_search
+
+    def every_row(chronicle, results, view, budget):
+        return {id(row): server._search_row(chronicle, row, view) for row in results}
+
+    random = Random(5)
+    seen = set()
+    for _ in range(600):
+        limit = random.randint(1, 14)
+        budget = random.choice([1024, 2000, 4000, 8000, 100000])
+        query = parse_search("chronolog", None, ["failure"], None, None, None, None, None, "100", limit, budget,
+                             random.choice(["compact", "full"]), default_chronicle=None, now_ns=1000)
+        results = [
+            SearchResult(Event(random.randint(1, 6), 7, index, b"x" * random.choice([0, 20, 300, 1500, 9000])),
+                         random.choice("ab"), random.random() < 0.8)
+            for index in range(random.randint(0, 12))
+        ]
+        answer = SearchAnswer(results, 0, random.choice([[], [("c", "deadline")]]), *random.choice([(None, None), (900, 1000)]),
+                              0, 100, True, [], True, False)
+        answer.cut(limit)
+        for row in answer.results:
+            if random.random() < 0.3:
+                row.replaced_by = [EventKey("chronolog", "fixes", 50, 7, 0)]
+        answer.results.sort(key=lambda row: bool(row.replaced_by))
+        new = server._finish_search(query, answer, 1000, budget)
+        with monkeypatch.context() as old:
+            old.setattr(server, "_search_rows", every_row)
+            assert server._finish_search(query, answer, 1000, budget) == new
+        body = json.loads(new)
+        seen.add((body.get("json_overrun"), len(body["events"]) < len(answer.results)))
+    # Everything fits, a cut, and a newest group over the limit with and without older rows.
+    assert {(None, False), (None, True), ("single event exceeds max_json_bytes", True),
+            ("events of one time exceed max_json_bytes", True)} <= seen
+
+
+def test_context_search_answers_within_its_deadline_and_names_what_is_missing(tmp_path, monkeypatch):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+    app.timeout_s = 0.3
+
+    async def scenario():
+        await _write(app, "notes", "op", kind="failure")
+
+        async def never(*args, **kwargs):
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(app.backend, "replay", never)
+        started = time.monotonic()
+        body = await _search(app, kinds=["failure"])
+        return body, time.monotonic() - started
+
+    body, elapsed = _run(scenario())
+    assert elapsed < 2
+    assert body["events"] == []
+    assert body["not_covered"] == [{"story": "notes", "reason": "deadline"}]
+    assert body["has_more"] is True
+    assert body["verdict"].startswith("incomplete: notes (deadline); not searched before ")
+
+
+def test_context_search_answers_within_its_deadline_while_connecting(tmp_path, monkeypatch):
+    app = _server(tmp_path, FakeCluster(), "writer-a")
+    app.timeout_s = 0.3
+    release = threading.Event()
+    monkeypatch.setattr(app, "_connect_leased", lambda own: release.wait(30))
+
+    async def scenario():
+        started = time.monotonic()
+        body = await _search(app, kinds=["failure"])
+        elapsed = time.monotonic() - started
+        release.set()
+        return body, elapsed
+
+    body, elapsed = _run(scenario())
+    assert elapsed < 2
+    assert (body["verdict"], body["answer_complete"]) == ("timeout", False)
+
+
+def test_context_search_on_a_read_only_server(tmp_path):
+    cluster = FakeCluster()
+    writer = _server(tmp_path, cluster, "writer-a")
+    reader = _server(tmp_path, cluster, None)
+
+    async def scenario():
+        await _write(writer, "notes", "op", kind="failure")
+        cluster.clock.advance(1)
+        return await _search(reader, kinds=["failure"])
+
+    assert [e["content"]["data"] for e in _run(scenario())["events"]] == ["op"]
+    assert _held(cluster) == {}
+
+
+def test_context_search_refusals_leave_no_hold(tmp_path):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+
+    async def scenario():
+        await _write(app, "notes", "op", kind="failure")
+        acquired = cluster.acquires
+        refused = [
+            await _search(app),
+            await _search(app, kinds=["failure"], view="wide"),
+            await _search(app, kinds=["failure"], chronicle="absent"),
+        ]
+        cluster.portal_up = False
+        down = _server(tmp_path / "other", cluster, None)
+        refused.append(await _search(down, kinds=["failure"]))
+        return acquired, refused
+
+    acquired, refused = _run(scenario())
+    assert [body["verdict"] for body in refused] == ["invalid_argument", "invalid_argument", "not_found", "unbound"]
+    assert "at least one of" in refused[0]["message"]
+    assert refused[1]["message"] == "view must be compact or full"
+    assert "absent" in refused[2]["message"]
+    for body in refused:
+        assert "events" not in body and body["session_handle"] is None
+        assert body["answer_complete"] is False
+    assert cluster.acquires == acquired
+    assert _held(cluster) == {}
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["refused listing", "lost connection"])
+def test_context_search_that_failed_is_not_complete(tmp_path, monkeypatch, lost):
+    app = _server(tmp_path, FakeCluster(), "writer-a")
+
+    async def failing(chronicle):
+        if lost:
+            raise BackendUnbound("the connection is gone")
+        return ListResult(CL_ERR_RPC_CAPACITY, [])
+
+    monkeypatch.setattr(app.backend, "list_stories", failing)
+    body = _run(_search(app, kinds=["failure"]))
+    assert body["verdict"] == ("unbound" if lost else "unavailable")
+    assert body["answer_complete"] is False
+
+
+def test_context_search_leaves_a_session_on_the_same_story_working(tmp_path):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+
+    async def scenario():
+        opened = json.loads(await app.context_open(name="notes", create=True))
+        handle = opened["session_handle"]
+        await app.context_remember(handle, "one", "one", kind="failure")
+        cluster.clock.advance(1)
+        found = await _search(app, kinds=["failure"])
+        written = json.loads(await app.context_remember(handle, "two", "two", kind="failure"))
+        cluster.clock.advance(20)
+        recalled = json.loads(await app.context_recall(handle))
+        return found, written, recalled
+
+    found, written, recalled = _run(scenario())
+    assert len(found["events"]) == 1
+    assert written["verdict"] == "durable"
+    assert len(recalled["events"]) == 2
+    assert set(_held(cluster)) == {("chronolog", "notes")}
+
+
+def test_context_search_keeps_an_unsettled_release_as_an_orphan(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_module, "METADATA_RETRY_S", 0.01)
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+    callbacks = []
+    acquire = app.backend.acquire_hold
+
+    async def record(chronicle, story, **options):
+        callbacks.append(options)
+        return await acquire(chronicle, story, **options)
+
+    async def scenario():
+        await _write(app, "notes", "op", kind="failure")
+        monkeypatch.setattr(app.backend, "acquire_hold", record)
+        cluster.release_statuses.append(CL_ERR_RPC_CAPACITY)
+        await _search(app, kinds=["failure"])
+        return [(orphan.chronicle, orphan.story) for orphan in app._orphan_holds.values()]
+
+    assert _run(scenario()) == [("chronolog", "notes")]
+    assert callbacks == [{"create": False, "on_orphan": app._register_orphan, "on_orphan_settled": app._clear_orphan}]
+
+
+def test_context_search_leaves_no_story_acquired_when_the_server_closes(tmp_path, monkeypatch):
+    cluster = FakeCluster()
+    app = _server(tmp_path, cluster, "writer-a")
+
+    async def scenario():
+        await _write(app, "notes", "op", kind="failure")
+        reading, resume = asyncio.Event(), asyncio.Event()
+        replay = app.backend.replay
+
+        async def gated(*args, **kwargs):
+            reading.set()
+            await resume.wait()
+            return await replay(*args, **kwargs)
+
+        monkeypatch.setattr(app.backend, "replay", gated)
+        searching = asyncio.ensure_future(_search(app, kinds=["failure"]))
+        await asyncio.wait([searching, asyncio.ensure_future(reading.wait())], return_when=asyncio.FIRST_COMPLETED)
+        assert reading.is_set(), searching.result()
+        assert set(_held(cluster)) == {("chronolog", "notes")}
+        shutting = asyncio.ensure_future(app.shutdown(budget_s=1))
+        await asyncio.sleep(0.1)
+        resume.set()
+        await shutting
+        body = await searching
+        after = await _search(app, kinds=["failure"])
+        return body, after
+
+    body, after = _run(scenario())
+    assert body["verdict"] != "complete"
+    assert after["verdict"] == "unbound"
+    assert _held(cluster) == {}
+
+
+def test_only_events_of_one_time_may_exceed_the_budget_together():
+    rows = [{"id": {"time": "5"}, "data": "x" * 100}, {"id": {"time": "5"}, "data": "y" * 100}]
+    payload = result("ok", True, events=rows)
+    with pytest.raises(ValueError):
+        finalize_result(payload, 100)
+    assert json.loads(finalize_result(payload, 1024, one_time=True))["events"] == rows
+    over = json.loads(finalize_result(payload, 200, one_time=True))
+    assert over["json_overrun"] == "events of one time exceed max_json_bytes"
+    with pytest.raises(ValueError):
+        finalize_result(result("ok", True, events=[rows[0], {"id": {"time": "6"}}]), 100, one_time=True)

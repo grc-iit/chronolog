@@ -25,6 +25,8 @@ from chronomcp.state import (
     identity_hash,
     state_directory,
 )
+from tests import data_3_10_0
+from tests.fake_backend import FAKE_DEPLOYMENT
 
 
 # The key every State these tests open is bound to, as a connected server's would be. An unbound
@@ -44,13 +46,14 @@ def _bound_open(monkeypatch):
     monkeypatch.setattr(State, "open", staticmethod(open_bound))
 
 
-def _op(name, outcome="unknown", floor=0, time=None, client_id=None, digest=None):
+def _op(name, outcome="unknown", floor=0, time=None, client_id=None, digest=None, index=None):
     return {
         "op": name,
         "digest": digest if digest is not None else "d-" + name,
         "outcome": outcome,
         "time": time,
         "client_id": client_id,
+        "index": index,
         "floor": floor,
         "deployment": DEPLOYMENT,
     }
@@ -113,14 +116,18 @@ def test_record_unknown_then_outcome_survives_reopen(tmp_path):
         "outcome": "unknown",
         "time": None,
         "client_id": None,
+        "index": None,
         "floor": floor,
     }
     event_time = (1 << 62) + 99
     client_id = (1 << 64) - 1
-    finished = state.record_outcome("self", "notes", "turn-1", "durable", time=event_time, client_id=client_id)
+    index = (1 << 32) - 1
+    finished = state.record_outcome(
+        "self", "notes", "turn-1", "durable", time=event_time, client_id=client_id, index=index)
     assert finished["outcome"] == "durable"
     assert finished["time"] == event_time
     assert finished["client_id"] == client_id
+    assert finished["index"] == index
     assert finished["floor"] == floor
     assert finished["digest"] == "digest-1"
     state.close()
@@ -491,9 +498,34 @@ def test_resend_after_absent_replaces_the_absent_op(tmp_path):
         resent = state.record_unknown("self", "notes", "turn-1", "digest-1", floor=11, resend_after_absent=True)
         assert resent == {
             "op": "turn-1", "digest": "digest-1", "outcome": "unknown",
-            "time": None, "client_id": None, "floor": 11,
+            "time": None, "client_id": None, "index": None, "floor": 11,
         }
         assert len(state.operations("self", "notes")) == 1
+    finally:
+        state.close()
+
+
+def test_resend_replaces_the_digest_of_an_operation_of_3_10_0(tmp_path):
+    """The old digest identifies the operation, and the same sync stores the new one."""
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "turn-1", "old", floor=4)
+        with pytest.raises(StateError, match="operation already recorded$"):
+            state.record_unknown("self", "notes", "turn-1", "new", floor=9, resend_after_absent=True, old_digest="old")
+        state.record_outcome("self", "notes", "turn-1", "absent", time=3, client_id=2, index=1)
+        for old_digest in (None, "other"):
+            with pytest.raises(StateError, match="different digest"):
+                state.record_unknown("self", "notes", "turn-1", "new", floor=9, resend_after_absent=True,
+                                     old_digest=old_digest)
+        with pytest.raises(StateError, match="operation already recorded$"):
+            state.record_unknown("self", "notes", "turn-1", "new", floor=9, old_digest="old")
+        assert state.operation("self", "notes", "turn-1")["digest"] == "old"
+        state.record_unknown("self", "notes", "turn-1", "new", floor=9, resend_after_absent=True, old_digest="old")
+        resent = {"op": "turn-1", "digest": "new", "outcome": "unknown", "time": None, "client_id": None,
+                  "index": None, "floor": 9}
+        assert state.operations("self", "notes") == [resent]
+        written = json.loads(state.path.read_text(encoding="utf-8"))["contexts"]["self"]["notes"]["operations"]
+        assert written == [{**resent, "deployment": DEPLOYMENT}]
     finally:
         state.close()
 
@@ -538,6 +570,89 @@ def test_record_outcome_is_final_and_keeps_a_recorded_time(tmp_path):
         assert state.operation("self", "notes", "turn-2")["outcome"] == "landed"
     finally:
         state.close()
+
+
+def test_recorded_index_cannot_change_while_the_outcome_is_unknown(tmp_path):
+    state = State.open("agent", home=tmp_path)
+    try:
+        state.record_unknown("self", "notes", "turn-1", "digest-1", floor=1)
+        state.record_outcome("self", "notes", "turn-1", "unknown", time=50, client_id=7, index=0)
+        for index in (None, 1):
+            with pytest.raises(StateError, match="recorded index cannot change"):
+                state.record_outcome("self", "notes", "turn-1", "unknown", time=50, client_id=7, index=index)
+        with pytest.raises(StateError, match="index is outside uint32"):
+            state.record_outcome("self", "notes", "turn-1", "durable", time=50, client_id=7, index=1 << 32)
+        assert state.operation("self", "notes", "turn-1")["index"] == 0
+    finally:
+        state.close()
+
+
+def _write_state(home, text):
+    directory = state_directory("team/planner", home)
+    directory.mkdir(parents=True)
+    os.chmod(directory, 0o700)
+    path = directory / "state.json"
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def test_a_state_file_of_3_10_0_is_kept_with_unknown_indexes(tmp_path):
+    before = json.loads(data_3_10_0.STATE)
+    assert before["version"] == 2
+    path = _write_state(tmp_path, data_3_10_0.STATE)
+    state = State.open("team/planner", home=tmp_path)
+    try:
+        state.bind(FAKE_DEPLOYMENT)
+        operations = before["contexts"]["self"]["chronolog/notes"]["operations"]
+        assert len(operations) == 19
+        assert state.operations("self", "chronolog/notes") == [
+            {**{key: value for key, value in item.items() if key != "deployment"}, "index": None}
+            for item in operations]
+        written = json.loads(path.read_text(encoding="utf-8"))
+        assert written["version"] == 3
+        assert written["frontiers"] == before["frontiers"]
+        assert written["contexts"]["self"]["chronolog/notes"]["operations"] == [
+            {**item, "index": None} for item in operations]
+    finally:
+        state.close()
+
+
+def test_a_version_2_file_keeps_the_deployment_of_each_record(tmp_path):
+    context = {"operations": [{"op": "o", "digest": "d", "outcome": "durable", "time": 1, "client_id": 2, "floor": 0,
+                               "deployment": "mine"}],
+               "processed": {"time": 4}, "deployment": "mine"}
+    checkpoint = {"contexts": [{"agent": "self", "story": "notes", "position": {"time": 4}}], "deployment": "mine"}
+    path = _write_state(tmp_path, json.dumps({
+        "version": 2, "contexts": {"self": {"notes": context}},
+        "frontiers": {"notes": {"value": 9, "seen_at": 1, "deployment": "mine"}}, "checkpoints": {"k": checkpoint}}))
+    state = State.open("team/planner", home=tmp_path)
+    try:
+        state.bind("mine")
+        assert state.operation("self", "notes", "o")["outcome"] == "durable"
+        assert state.processed("self", "notes") == {"time": 4}
+        assert state.frontier("notes") == {"value": 9, "seen_at": 1}
+        assert state.checkpoint("k") == {"contexts": checkpoint["contexts"]}
+        assert json.loads(path.read_text(encoding="utf-8"))["version"] == 3
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize(("version", "change"), [
+    (3, {"index": "1"}), (3, {"index": True}), (3, {"index": -1}), (3, {"index": 1 << 32}), (3, None),
+    (2, {"index": 1}),
+], ids=["text", "bool", "negative", "over uint32", "missing", "not in version 2"])
+def test_a_bad_index_is_a_corrupt_file(tmp_path, version, change):
+    operation = _op("turn-1")
+    del operation["index"]
+    operation.update(change or {})
+    text = json.dumps({
+        "version": version, "frontiers": {}, "checkpoints": {},
+        "contexts": {"self": {"notes": {"operations": [operation], "processed": None, "deployment": None}}}})
+    path = _write_state(tmp_path, text)
+    with pytest.raises(StateError, match="corrupt"):
+        State.open("team/planner", home=tmp_path)
+    assert path.read_text(encoding="utf-8") == text
 
 
 def test_close_rejects_later_reads_and_waits_for_an_in_flight_write(tmp_path):

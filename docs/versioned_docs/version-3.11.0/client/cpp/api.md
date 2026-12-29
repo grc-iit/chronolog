@@ -123,6 +123,15 @@ std::pair<int, StoryHandle*> Client::AcquireStory(
 - If the connection lease expired and the visor returns `CL_ERR_NO_CONNECTION`, call `Disconnect()`, then `Connect()` and acquire the stories again. See [Leases and visor restart](../../user-guide/architecture/chronovisor.md#leases-and-visor-restart).
 
 ```cpp
+std::pair<int, StoryHandle*> Client::AcquireExistingStory(
+    std::string const& chronicle_name,
+    std::string const& story_name);
+```
+
+- Open a story that must already exist. Returns `{CL_ERR_NOT_EXIST, nullptr}` if the chronicle or the story does not exist, and creates nothing.
+- Otherwise it behaves as `AcquireStory`. After either of the two returned `CL_ERR_OUTCOME_UNCONFIRMED` (-23), calling either again [settles the outcome](error-codes.md#unconfirmed-metadata-changes).
+
+```cpp
 int Client::ReleaseStory(std::string const& chronicle_name,
                          std::string const& story_name);
 ```

@@ -322,6 +322,12 @@ public:
     // The returned raw handle follows the lifetime/synchronization rules on StoryHandle.
     std::pair<int, StoryHandle*> AcquireStory(std::string const& chronicle_name, std::string const& story_name);
 
+    // AcquireStory for a story that must exist: CL_ERR_NOT_EXIST, a null
+    // handle and nothing created when the chronicle or the story does not.
+    // Otherwise it is AcquireStory, and each settles an unconfirmed call of
+    // the other.
+    std::pair<int, StoryHandle*> AcquireExistingStory(std::string const& chronicle_name, std::string const& story_name);
+
     int ReleaseStory(std::string const& chronicle_name, std::string const& story_name);
 
     int DestroyStory(std::string const& chronicle_name, std::string const& story_name);

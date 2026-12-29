@@ -2138,6 +2138,8 @@ def test_an_admitted_down_is_issued_when_the_server_shuts_down(tree, interrupt_d
     backend._native_disconnect = slow_disconnect
 
     async def scenario():
+        # Python 3.10 runs this scenario in a child task of wait_for.
+        test_tasks = asyncio.all_tasks()
         await _control(app, "up")
         entered, gate = asyncio.Event(), asyncio.Event()
         drain = app._remember.drain
@@ -2158,7 +2160,7 @@ def test_an_admitted_down_is_issued_when_the_server_shuts_down(tree, interrupt_d
             running.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await running
-            tasks = asyncio.all_tasks() - {asyncio.current_task()}
+            tasks = asyncio.all_tasks() - test_tasks
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

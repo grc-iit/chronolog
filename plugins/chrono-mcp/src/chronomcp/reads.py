@@ -230,7 +230,7 @@ def _verdict(complete: bool, holding: list[dict[str, str | None]], *, special: s
 
 def _format_rows(story: str, events: list[Event], view: str, context: str) -> list[dict[str, Any]]:
     return [
-        format_event(story, event.time, event.client_id, event.index, decode(event.record), view, token_story=context)
+        format_event(story, event.time, event.client_id, event.index, decode(event), view, token_story=context)
         for event in events
     ]
 
