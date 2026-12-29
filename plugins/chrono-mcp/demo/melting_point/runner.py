@@ -103,9 +103,16 @@ class Runs:
             run.stop()
             run.thread.join()
 
+    def show_active(self, run, samples):
+        """Tell the driver, which may end an agent's session during a run."""
+        new = self.directory / "active.json.new"
+        new.write_text(json.dumps({"run": run, "samples": samples}), encoding="utf-8")
+        new.replace(self.directory / "active.json")
+
     def finished(self, run):
         """Save a run and let the agent start the next one."""
         with self._lock:
+            (self.directory / "active.json").unlink(missing_ok=True)
             with (self.directory / "runs.jsonl").open("a", encoding="utf-8") as out:
                 out.write(json.dumps(run.fields) + "\n")
             self._active = None
@@ -178,6 +185,7 @@ class _Run:
                 self._append("run.sample", sample, {})
                 self.fields["samples"].append(sample)
                 self.fields["simulated_ps"] = sample["time_ps"]
+                self.runs.show_active(self.fields["run"], len(self.fields["samples"]))
         finally:
             simulation.stop()
         return simulation.status, simulation.error_type, simulation.error

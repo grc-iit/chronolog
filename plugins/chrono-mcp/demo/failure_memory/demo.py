@@ -463,8 +463,8 @@ class DaemonsLeft(RuntimeError):
 
 
 @contextmanager
-def private_directory():
-    work = Path(tempfile.mkdtemp(prefix="chronolog-failure-memory-", dir="/tmp"))
+def private_directory(prefix="chronolog-failure-memory-"):
+    work = Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
     keep = False
     try:
         yield work

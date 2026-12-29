@@ -137,6 +137,17 @@ def test_the_answer_and_the_saved_run(runs, recorder, tmp_path):
     assert line["records"][0]["event"] == status["start_event"]
 
 
+def test_the_driver_can_see_the_active_run(runs, tmp_path):
+    runs.submit_run(1333)
+    deadline = time.monotonic() + 5
+    while not (tmp_path / "active.json").exists() or json.loads(
+            (tmp_path / "active.json").read_text()) != {"run": "agent-a-1", "samples": 3}:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    runs.stop_run("agent-a-1")
+    assert not (tmp_path / "active.json").exists()
+
+
 def test_each_run_has_its_own_seed(runs):
     for _ in range(2):
         runs.submit_run(1300)

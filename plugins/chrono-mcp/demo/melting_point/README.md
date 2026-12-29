@@ -1,0 +1,109 @@
+# Copper melting point demo
+
+Three agents look for the melting point of a copper model. They start real
+LAMMPS simulations, and ChronoLog is the only place where they can see each
+other's work. When they are done, a fourth agent that saw none of it has to
+name the range and the runs behind it from the records alone. A script then
+compares the result with reference runs that were made beforehand.
+
+The simulations, their data, ChronoLog and its MCP server are real. The
+agents are scripts that follow a fixed rule. They check that the parts work
+together; they say nothing about how a model does.
+The demo looks for a range at most 80 K wide. It does not measure a precise
+melting point, and the answer is for this copper model, not for real copper.
+
+## How it works
+
+```
+ agent-a, agent-b, agent-c                    auditor (new, can only read)
+   |  chronolog-mcp, own identity               |  chronolog-mcp
+   |  submit_run, run_status,                   |
+   |  stop_run, list_my_runs                    |
+   v                                            v
+ runner ---> LAMMPS          ChronoLog: visor, 2 keepers, grapher, player
+   |                            ^
+   +-- run.start, samples, end -+
+```
+
+- A run holds a box of 6,144 copper atoms, half solid and half liquid, at one
+  temperature. Below the melting point the liquid freezes and the energy
+  falls. Above it the solid melts and the energy rises.
+- Each agent may make 4 runs, one at a time. The runner writes every run to a
+  ChronoLog story of its own: `run.start`, a `run.sample` every 2 ps and
+  `run.end`. Starts and ends are durable.
+- The agents write to the story `campaign`: a `plan` before a run, a
+  `finding` after it (`freezes`, `melts` or `undecided`) with a link to the
+  run, and a `conclusion` with links to the findings that support it.
+- After its first finding, agent B's session is ended in the middle of its
+  next run. The run goes on. A new session with the same identity has to
+  continue from the records.
+
+## Run it
+
+Install ChronoLog with MCP support as described in the
+[failure memory demo](../failure_memory/README.md#run-on-one-host). Install
+LAMMPS and an MPI library into a Python environment of their own; the
+package includes the copper model:
+
+```sh
+python3 -m venv ~/lammps
+~/lammps/bin/pip install lammps mpich
+export WORK_DIR="$HOME/chronolog-install/chronolog"
+plugins/chrono-mcp/demo/melting_point/demo.py \
+    --lammps-python ~/lammps/bin/python --keep ~/melting-runs
+```
+
+Use a Linux Python with pidfd support, such as `/usr/bin/python3`. The demo
+starts a ChronoLog deployment of its own in a private directory under `/tmp`
+and removes it at the end. It takes the ChronoLog daemon lock, so no other
+ChronoLog daemon may run on the host. Three simulations with 4 threads each
+run at the same time.
+
+`--seed N` changes the seeds of the simulations. `--keep DIR` saves each
+finished campaign in DIR with the logs of its programs. The exit code is 0
+only if every check below holds.
+
+## Checks
+
+`demo.py` prints them at the end. `check.py campaign.json` repeats them for a
+saved campaign.
+
+| Check | It holds when |
+| --- | --- |
+| `range` | the last conclusion is 1 to 80 K wide and overlaps the reference range |
+| `findings` | the last finding of each run is `undecided` or agrees with the run's energy trend |
+| `links` | each conclusion links to a finding that froze at its lower end and one that melted at its upper end, and each finding links to its run |
+| `audit` | the auditor gives the same range, names a run for both ends, and every run it names supports the range |
+| `sharing` | some run lies in a range that its agent knew only from another agent's finding, and the agent had read that finding before |
+| `resume` | agent B went on after its session was ended and did not repeat a run it had finished |
+| `durable` | every record that ChronoLog acknowledged as durable is read back unchanged |
+
+A finding or conclusion that a later record replaces does not count.
+
+## The reference
+
+`reference.json` holds 15 runs: five temperatures with three seeds each, for
+100 ps in a larger box (20,736 atoms). `reference.py` makes them again and
+takes the same `--lammps-python`.
+
+- The energy trend is the slope of the potential energy after the first 8 ps,
+  divided by the number of unit cells in the cross-section of the box. The
+  surface between solid and liquid grows with that number, so runs in boxes
+  of different size can be compared.
+- A trend counts when it is larger than twice the spread between seeds. A
+  demo run has a smaller box and scatters more, so its threshold is 1.5 times
+  as large. Smaller trends are `undecided`.
+- The reference range goes from the highest temperature up to which every run
+  froze to the lowest temperature from which every run melted.
+
+## Files
+
+| File | Content |
+| --- | --- |
+| `demo.py` | starts everything, ends B's session, prints the checks |
+| `runner.py`, `simulation.py`, `in.copper` | the four run tools, and LAMMPS |
+| `recorder.py` | the process that writes the runs to ChronoLog |
+| `scripted.py` | the agents and the auditor |
+| `prompts.py` | what the agents and the auditor are told |
+| `check.py` | the checks |
+| `reference.py`, `reference.json` | the reference runs |

@@ -324,7 +324,7 @@ class FakeServer:
         self.asked.append((tool, arguments))
         page = {"verdict": "ok", "answer_complete": True, "has_more": False, "next_cursor": None}
         if tool == "context_list":
-            return {**page, "stories": ["campaign", "run-a-1"]}
+            return {**page, "stories": [{"name": name, "ref_token": "r1." + name} for name in ("campaign", "run-a-1")]}
         if tool == "context_open":
             return {**page, "verdict": "open", "session_handle": "h-" + arguments["name"]}
         if tool == "context_close":

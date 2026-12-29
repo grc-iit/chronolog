@@ -376,6 +376,9 @@ The [failure memory demo](demo/failure_memory/README.md) compares agents
 that can and cannot search shared ChronoLog memory while completing
 simulated jobs.
 
+The [copper melting point demo](demo/melting_point/README.md) lets three
+agents share real LAMMPS runs and findings through ChronoLog.
+
 `demo/agent_memory.py` runs on Linux against a local ChronoLog installation built with `--with-mcp`.
 It uses the installed Python environment and runs without a model.
 

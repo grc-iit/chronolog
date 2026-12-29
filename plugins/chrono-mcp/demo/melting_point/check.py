@@ -334,7 +334,8 @@ def measures(campaign, reference):
 def read_records(server, chronicle):
     """Every record of a chronicle, read through the MCP server that serves it."""
     records = []
-    for story in _expect(server.call("context_list", chronicle=chronicle), "ok", chronicle)["stories"]:
+    listed = _expect(server.call("context_list", chronicle=chronicle), "ok", chronicle)
+    for story in (entry["name"] for entry in listed["stories"]):
         handle = _expect(server.call("context_open", name=story, access="read_only", create=False),
                          "open", story)["session_handle"]
         until = str(time.time_ns())
