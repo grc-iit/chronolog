@@ -21,6 +21,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import INVALID_PARAMS
 
 from .audit import ERROR_ATTRIBUTE, StoredRecord, load_records, submission_measures, wrong_complete
+from .demo import positive_seconds
 from .transport import command
 
 
@@ -540,13 +541,6 @@ async def _run(args, session_factory, stop):
         await _write_json_line(args.out, summary, stop)
 
 
-def _seconds(value):
-    seconds = float(value)
-    if seconds <= 0 or not math.isfinite(seconds):
-        raise argparse.ArgumentTypeError("must be a positive finite number of seconds")
-    return seconds
-
-
 def _endpoint(base):
     parts = urlsplit(base)
     if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -570,15 +564,15 @@ def main(argv=None, *, session_factory=None, stop=None):
     parser.add_argument("--token-limit", type=int, default=400000,
                         help="total reported input and output tokens per agent")
     parser.add_argument("--max-tokens", type=int, default=4096, help="maximum output tokens per request")
-    parser.add_argument("--model-timeout", type=_seconds, default=300)
-    parser.add_argument("--tool-timeout", type=_seconds, default=90)
+    parser.add_argument("--model-timeout", type=positive_seconds, default=300)
+    parser.add_argument("--tool-timeout", type=positive_seconds, default=90)
     parser.add_argument("--chronicle", default="chronolog", help="the MCP servers' default chronicle")
     parser.add_argument("--server-command", type=shlex.split,
                         default="chronolog-mcp --transport stdio --identity {identity} --chronicle {chronicle}",
                         help="stdio server command with {identity} and optional {chronicle} placeholders")
     parser.add_argument("--loader-log", type=Path, help="JSON lines with background records and their write receipts")
     parser.add_argument("--between", type=shlex.split, help="command to run after A and before B and C")
-    parser.add_argument("--between-timeout", type=_seconds, default=300)
+    parser.add_argument("--between-timeout", type=positive_seconds, default=300)
     args = parser.parse_args(argv)
     if args.cli_program:
         args.temperature = None

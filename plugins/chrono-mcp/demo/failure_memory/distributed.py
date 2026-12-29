@@ -67,7 +67,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(HERE.parent))
 
 from failure_memory import demo
-from failure_memory.audit import StoredRecord, load_records
+from failure_memory.audit import StoredRecord, _event_id, load_records
 from failure_memory.background import DEFAULT_COUNT
 
 
@@ -635,7 +635,7 @@ def proof(trial, row, chronicle, cluster, servers, scripted):
         # A refused search has a body, but it searched nothing.
         searches = [call for call in agents[label]["tool_calls"]
                     if call["name"] == "context_search" and (call.get("body") or {}).get("searched_from")]
-        found = {(chronicle, event["id"]["story"], *(int(event["id"][key]) for key in ("time", "client_id", "index")))
+        found = {_event_id(event["id"], call["arguments"].get("chronicle") or chronicle)
                  for call in searches for event in call["body"].get("events") or ()}
         missed = sum(record.event_id not in found for record in learned)
         lines.append(f"  {label}'s answered searches: {len(searches)}, with {len(learned) - missed} of A's "

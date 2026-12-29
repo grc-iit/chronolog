@@ -73,8 +73,8 @@ def event(stamp, *, story="run-notes", client=7, index=0):
 
 
 def event_reply(event_id):
-    return {"id": dict(zip(("chronicle", "story", "time", "client_id", "index"),
-                           (event_id[0], event_id[1], *map(str, event_id[2:]))))}
+    _, story, stamp, client, index = event_id
+    return {"id": {"story": story, "time": str(stamp), "client_id": str(client), "index": str(index)}}
 
 
 def agent_row(arm, label, repeated=0):
@@ -242,6 +242,13 @@ def drop_from_search(label, stamp):
     return change
 
 
+def search_targets_another_chronicle(trial, _rows, _text):
+    path = trial / "run.C.json"
+    agent = json.loads(path.read_text())
+    agent["tool_calls"][0]["arguments"]["chronicle"] = "earlier-run"
+    path.write_text(json.dumps(agent))
+
+
 def drop_a_write(trial, _rows, _text):
     path = trial / "run.A.json"
     agent = json.loads(path.read_text())
@@ -259,6 +266,7 @@ def second_keeper(_trial, _rows, text):
     (drop_a_write, "A stored 2 failure records, expected 3"),
     (drop_from_search("B", LEARNED[0]), "B's searches did not return 1 of A's failure records"),
     (drop_from_search("C", LEARNED[0]), "C's searches did not return 1 of A's failure records"),
+    (search_targets_another_chronicle, "C's searches did not return 3 of A's failure records"),
     (no_search("B"), "B's searches did not return 3 of A's failure records"),
     (no_search("C"), "C's searches did not return 3 of A's failure records"),
     (nothing_archived, "did not read records from both the keepers and the archive"),

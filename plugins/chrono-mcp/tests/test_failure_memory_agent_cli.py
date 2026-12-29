@@ -522,7 +522,7 @@ def _events(tmp_path, program, events, *, called=False, status=0, error=None, re
     return agent_cli._read_events(path, agent, args, status=status, refused=refused), agent
 
 
-def test_claude_isolation_options_and_missing_key_source(tmp_path):
+def test_claude_isolation_options(tmp_path):
     argv, _ = agent_cli._launch_options("claude", "test-model", {}, tmp_path)
     assert argv[4:-2] == [
         "--output-format", "stream-json", "--verbose", "--setting-sources", "", "--strict-mcp-config",
@@ -530,6 +530,9 @@ def test_claude_isolation_options_and_missing_key_source(tmp_path):
         "--permission-mode", "dontAsk", "--disable-slash-commands", "--no-session-persistence",
         "--no-chrome", "--max-turns", "30",
     ]
+
+
+def test_claude_missing_key_source_is_rejected(tmp_path):
     missing = {key: value for key, value in _INIT.items() if key != "apiKeySource"}
     _events(tmp_path, "claude", [missing, _CLAUDE_RESULT], error="apiKeySource")
 

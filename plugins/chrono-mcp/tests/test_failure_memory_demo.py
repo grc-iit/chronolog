@@ -68,14 +68,29 @@ def test_table_from_run_lines(search_repeated, wrong, early, expected):
         assert "1 wrong complete answer" in table
 
 
-def test_halves_and_chronicles():
+def test_loader_halves_partition_the_records_evenly():
     first, second = loader.halves(42, 2000)
     assert first + second == list(background.records(42))
     assert len(first) == len(second) == 1001
+
+
+def test_loader_halves_include_the_same_stories():
+    first, second = loader.halves(42, 2000)
     assert {row["story"] for row in first} == {row["story"] for row in second}
+
+
+def test_first_loader_half_includes_a_failure():
+    first, _ = loader.halves(42, 2000)
     assert any(row["kind"] == "failure" for row in first)
+
+
+def test_run_plan_alternates_arm_order():
     plan = list(demo.run_plan(2, 42))
     assert [row[:2] for row in plan] == [("search", 42), ("no-search", 42), ("no-search", 43), ("search", 43)]
+
+
+def test_run_plan_gives_each_trial_its_own_chronicle():
+    plan = list(demo.run_plan(2, 42))
     assert len({row[2] for row in plan}) == 4
     assert {row[2] for row in plan}.isdisjoint(row[2] for row in demo.run_plan(2, 42))
 
