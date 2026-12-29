@@ -1333,6 +1333,11 @@ class ChronologApp:
             for item in subscriptions:
                 if not isinstance(item, dict):
                     raise ValueError("each subscription must be an object with session_handle")
+                # A token under another name would be dropped, and the wait would start at now.
+                unknown = next((name for name in item if name not in ("session_handle", "from")), None)
+                if unknown is not None:
+                    raise ValueError(f"unknown field {unknown!r}: a subscription is {{session_handle, from}}; "
+                                     "pass a next_follow_token as from")
                 handle = item.get("session_handle")
                 if not isinstance(handle, str) or not handle:
                     raise ValueError("session_handle must be a string")
@@ -2506,6 +2511,12 @@ def build_mcp(app: ChronologApp):
     async def context_follow(subscriptions: list, timeout_s: float = 10, max_events: int = DEFAULT_MAX_EVENTS,
                              max_json_bytes: int | None = None, view: str = "compact") -> str:
         """Wait for new events on one or more open contexts. Never complete; resume with next_follow_token.
+
+        A subscription is {session_handle, from}. from is "now" (the default), "beginning", or the
+        next_follow_token of an earlier follow of that context. "now" leaves out events stored before
+        this call, also those that came after your last read. To miss nothing, pass "beginning" the
+        first time and then each next_follow_token. followed_from says where the wait began, in
+        nanoseconds; 0 is the beginning.
 
         max_events applies to each subscription; max_json_bytes is one budget for the whole result.
         """

@@ -137,6 +137,56 @@ def test_bad_follow_arguments_send_no_tail(tmp_path):
     assert cluster.read_calls["tail"] == before
 
 
+@pytest.mark.parametrize("extra", ["next_follow_token", "story", "since"])
+def test_an_unknown_subscription_field_is_refused(tmp_path, extra):
+    """An agent that passes its token in the wrong field must not silently start at now."""
+    cluster, _backend, app, _clock = _make(tmp_path)
+    handle = _run(_open(app))
+    before = cluster.read_calls["tail"]
+    token = encode_follow("chronolog/notes", 1, False, 0, 0)
+    body = _loads(_run(app.context_follow([{"session_handle": handle, extra: token}])))
+    assert body["verdict"] == "invalid_argument"
+    assert repr(extra) in body["message"]
+    assert "pass a next_follow_token as from" in body["message"]
+    assert cluster.read_calls["tail"] == before
+
+
+def test_each_page_says_where_the_wait_began(tmp_path):
+    cluster, backend, app, _clock = _make(tmp_path)
+    notes, other, third = (_run(_open(app, name)) for name in ("notes", "other", "third"))
+    assert _write(backend, "notes", "old").status == CL_SUCCESS
+    _seal(cluster)
+    now = cluster.frontier("chronolog", "notes")
+    token = encode_follow("chronolog/third", 1234, False, 0, 0)
+    body = _loads(_run(app.context_follow([
+        {"session_handle": notes}, {"session_handle": other, "from": "beginning"},
+        {"session_handle": third, "from": token},
+    ], timeout_s=1)))
+    assert body["idle"] is True
+    assert _page(body, notes)["followed_from"] == str(now)
+    assert _page(body, other)["followed_from"] == "0"
+    assert _page(body, third)["followed_from"] == "1234"
+
+
+def test_an_idle_wait_from_now_says_that_older_events_are_left_out(tmp_path):
+    """An event stored between the last read and the follow is not reported, so the answer must say so."""
+    cluster, backend, app, _clock = _make(tmp_path)
+    handle = _run(_open(app))
+    assert _write(backend, "notes", "missed").status == CL_SUCCESS
+    _seal(cluster)
+    idle = _loads(_run(app.context_follow([{"session_handle": handle}], timeout_s=1)))
+    assert idle["idle"] is True
+    assert "stored before followed_from" in idle["message"] and '"beginning"' in idle["message"]
+    resumed = _loads(_run(app.context_follow(
+        [{"session_handle": handle, "from": _page(idle, handle)["next_follow_token"]}], timeout_s=1,
+    )))
+    assert resumed["idle"] is True
+    assert "message" not in resumed
+    everything = _loads(_run(app.context_follow([{"session_handle": handle, "from": "beginning"}], timeout_s=1)))
+    assert _texts(_page(everything, handle)) == ["missed"]
+    assert "message" not in everything
+
+
 def test_idle_return_uses_the_shared_deadline(tmp_path):
     """No events: one deadline, the default 10 s, and no wall-clock wait."""
     cluster, _backend, app, clock = _make(tmp_path)
@@ -830,6 +880,7 @@ def test_unavailable_now_start_keeps_other_events_and_can_be_retried(tmp_path, m
     assert page["start_unavailable"] is True
     assert page["start_error"]
     assert page["next_follow_token"] == "now"
+    assert "followed_from" not in page
 
     def read_alpha(origin):
         return _page(_loads(_run(app.context_follow(
