@@ -175,11 +175,23 @@ of the time goes to the model, and the simulations take about twice as long as
 without it, because both share the host. The agents' reads and writes in
 ChronoLog add up to less than 20 seconds per campaign in round 3.
 
-An agent can miss a record between two calls. `context_follow` begins at the
-present unless a subscription has a `from`, and no agent ever gave one. In
+In these nine campaigns an agent could miss a record between two calls.
+`context_follow` begins at the present unless a subscription has a `from`, and
+no agent ever gave one, because the tool's description did not mention it. In
 round 3, seed 3, agent C read the story, missed a finding that was stored just
 then, was told three times that nothing new had come, and ran a temperature
 that the finding had already ruled out.
+
+Two later campaigns with seed 1 used a `chronolog-mcp` whose description
+explains `from`. The agents then gave one in every subscription:
+
+| Campaign | Checks | Range | Runs | Repeats | Time |
+| --- | --- | --- | --- | --- | --- |
+| `--thinking low` | 6 of 7 | 1300 to 1350 K | 5 | 1 | 16 minutes |
+| ChronoLog in seven containers | 7 of 7 | 1306 to 1350 K | 9 | 3 | 27 minutes |
+
+The first one failed `resume`: the goal was reached before agent B started a
+second run, so its session was never ended.
 
 ## The reference
 
