@@ -64,6 +64,27 @@ run at the same time.
 finished campaign in DIR with the logs of its programs. The exit code is 0
 only if every check below holds.
 
+### With ChronoLog in containers
+
+`distributed.py` runs the same campaign with ChronoLog on seven containers.
+The simulations, the agents and the model stay on the host. The MCP servers
+of the three agents and of the auditor each run in another container, none of
+them beside a keeper, and the host reaches them over HTTP. The data of the
+simulations goes to ChronoLog through a process in the visor's container.
+
+Start the containers and install ChronoLog in them as
+`../failure_memory/distributed.py --help` says, from this checkout. Then run,
+in the shell that holds the daemon lock:
+
+```sh
+uv sync --frozen --project plugins/chrono-mcp
+plugins/chrono-mcp/demo/melting_point/distributed.py \
+    --lammps-python ~/lammps/bin/python --keep ~/melting-runs
+```
+
+The options for the agents and the model are those of `demo.py`. The script
+leaves the containers up.
+
 ## Checks
 
 `demo.py` prints them at the end. `check.py campaign.json` repeats them for a
@@ -93,6 +114,10 @@ Three campaigns on one host on 2026-12-28, each with 7 of 7 checks:
 
 The reference range is 1310 to 1340 K. No campaign ran a temperature twice.
 
+With ChronoLog in seven containers on the same host, the campaign with seed 1
+on 2026-12-29 took 6 runs and 5 minutes, found 1306 to 1350 K and passed all
+7 checks.
+
 ## The reference
 
 `reference.json` holds 15 runs: five temperatures with three seeds each, for
@@ -120,4 +145,5 @@ takes the same `--lammps-python`.
 | `prompts.py` | what the agents and the auditor are told |
 | `check.py` | the checks |
 | `reference.py`, `reference.json` | the reference runs |
+| `distributed.py` | runs the campaign with ChronoLog in containers |
 | `compare.py` | agents that share their records against agents that do not |
