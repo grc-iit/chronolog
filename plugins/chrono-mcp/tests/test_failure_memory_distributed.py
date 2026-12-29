@@ -720,12 +720,12 @@ def test_archive_wait_needs_every_keeper_to_free_the_record():
 
 @pytest.mark.parametrize("change,message", [
     ({}, None),
-    ({"failure-memory-no-search-C": None}, "'C': ['c1', 'unknown']"),
-    ({"failure-memory-search-B": None}, "'B': ['c5', 'unknown']"),
-    ({f"failure-memory-{arm}-C": None for arm in demo.ARMS}, "'C': ['unknown']"),
-    ({"failure-memory-no-search-A": {"c4", "c5"}}, "the agents' MCP servers ran on"),
-    ({"failure-memory-no-search-A": {"c1"}}, "the agents' MCP servers ran on"),
-    ({"failure-memory-search-C": {"c5"}, "failure-memory-no-search-C": {"c5"}}, "the agents' MCP servers ran on"),
+    ({"failure-memory-no-search-C": None}, "C's MCP server expected on c1, ran on c1, unknown"),
+    ({"failure-memory-search-B": None}, "B's MCP server expected on c5, ran on c5, unknown"),
+    ({f"failure-memory-{arm}-C": None for arm in demo.ARMS}, "C's MCP server expected on c1, ran on unknown"),
+    ({"failure-memory-no-search-A": {"c4", "c5"}}, "A's MCP server expected on c4, ran on c4, c5"),
+    ({"failure-memory-no-search-A": {"c1"}}, "A's MCP server expected on c4, ran on c1, c4"),
+    ({"failure-memory-search-C": {"c5"}, "failure-memory-no-search-C": {"c5"}}, "C's MCP server expected on c1, ran on c5"),
     *(({f"failure-memory-{arm}-C": {host} for arm in demo.ARMS}, f"beside a keeper or a player on {host}")
       for host in ("c2", "c3", "c6", "c7")),
 ])
@@ -734,11 +734,21 @@ def test_host_list(change, message):
     servers = {identity: hosts for identity, hosts in {**SERVERS, **change}.items() if hosts}
     lines, problems = distributed.host_lines(distributed.ROLES, servers, rows)
     if message:
-        assert message in problems[0]
+        assert any(message in problem for problem in problems)
     else:
         assert problems == []
         assert lines == ["Host names", "  visor c1", "  keeper c2, c3", "  grapher c4, c5", "  player c6, c7",
                          "  MCP server of agent A c4", "  MCP server of agent B c5", "  MCP server of agent C c1"]
+
+
+def test_host_list_reports_swapped_agent_hosts():
+    rows = [run_row()]
+    servers = dict(SERVERS, **{"failure-memory-search-A": {"c5"}, "failure-memory-search-B": {"c4"}})
+    _, problems = distributed.host_lines(distributed.ROLES, servers, rows)
+    assert problems == [
+        "agent A's MCP server expected on c4, ran on c5",
+        "agent B's MCP server expected on c5, ran on c4",
+    ]
 
 
 def wrong_answer(rows):
@@ -764,7 +774,8 @@ def early_end(rows):
     (unfinished_job, [], SERVERS, 1, "no-search, seed 42: B completed 2 of 3 jobs"),
     (early_end, [], SERVERS, 1, " search, seed 42: A=output_limit"),
     (None, ["a field differs"], SERVERS, 1, "Check failed: search, seed 42: a field differs"),
-    *((None, [], dict(SERVERS, **{f"failure-memory-{arm}-B": {"c4"}}), 1, "Check failed: the agents' MCP servers ran")
+    *((None, [], dict(SERVERS, **{f"failure-memory-{arm}-B": {"c4"}}), 1,
+       "Check failed: agent B's MCP server expected on c5, ran on c4, c5")
       for arm in demo.ARMS),
 ])
 def test_exit_status(tmp_path, monkeypatch, capsys, change, proof, servers, code, message):

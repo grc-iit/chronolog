@@ -34,7 +34,7 @@ five runs per arm among them. Without a model the script plays the agents, in on
 All runs use the same deployment. Each has its own chronicle, and its MCP servers are gone before the next run starts.
 
 Every run must pass these checks, whatever the model does:
-  - The MCP servers of A, B and C ran on three hosts, none beside a keeper or a player.
+  - Each agent's MCP server ran on its assigned host.
   - One keeper logged each record that A stored as durable.
   - Acknowledged records read back as sent, and each extra record matches a different unanswered write.
   - No search said that its answer is complete when a matching record was missing.
@@ -596,9 +596,8 @@ def host_lines(daemons, servers, rows):
         reported = [servers.get(row["agents"][label]["identity"], {"unknown"}) for row in rows]
         agents[label] = sorted(set().union(*reported))
     names = [host for hosts in agents.values() for host in hosts]
-    problems = []
-    if not len(names) == len(set(names)) == len(AGENTS) or "unknown" in names:
-        problems.append(f"the agents' MCP servers ran on {agents}")
+    problems = [f"agent {label}'s MCP server expected on {expected}, ran on {', '.join(agents[label]) or 'unknown'}"
+                for label, expected in AGENTS.items() if agents[label] != [expected]]
     beside = sorted({*ROLES["keeper"], *ROLES["player"]} & set(names))
     if beside:
         problems.append(f"an agent's MCP server ran beside a keeper or a player on {', '.join(beside)}")
