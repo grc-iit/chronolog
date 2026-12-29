@@ -1,0 +1,397 @@
+"""Check the check of the melting point demo: one campaign that passes, and one planted defect at a time."""
+
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+DEMO = Path(__file__).resolve().parents[1] / "demo"
+sys.path.insert(0, str(DEMO))
+
+from melting_point.check import CHECKS, measures, problems, read_records
+from melting_point.prompts import auditor_answer
+
+
+REFERENCE = {"low_k": 1310, "high_k": 1340, "threshold": 0.02}
+SECOND = 10**9
+PASSED = {name: [] for name in CHECKS}
+
+
+class Campaign:
+    """Build a campaign file the way the demo saves one."""
+
+    def __init__(self):
+        self.at = 1000 * SECOND
+        self.data = {"arm": "shared", "seed": 1, "chronicles": {f"agent-{name}": "melting" for name in "abc"},
+                     "records": [], "runs": [], "calls": [], "answers": {}, "sessions": [], "interrupted": None,
+                     "technical": []}
+
+    def tick(self, seconds=1):
+        self.at += int(seconds * SECOND)
+        return self.at
+
+    def store(self, story, kind, attributes, links=(), actor="runner"):
+        event = {"story": story, "time": str(self.tick()), "client_id": "7", "index": str(len(self.data["records"]))}
+        self.data["records"].append({
+            "id": event, "content": {"encoding": "utf8", "data": "{}"}, "kind": kind, "actor": actor,
+            "attributes": dict(attributes), "links": [dict(link) for link in links], "chronicle": "melting"})
+        return {"chronicle": "melting", **event}
+
+    def call(self, agent, session, tool, arguments, answer):
+        self.data["calls"].append({"agent": agent, "session": session, "tool": tool, "started_at_ns": self.tick(),
+                                   "finished_at_ns": self.tick(), "arguments": arguments, "answer": answer})
+
+    def run(self, agent, session, temperature, trend, *, state="completed"):
+        number = 1 + sum(run["agent"] == agent for run in self.data["runs"])
+        name = f"{agent}-{number}"
+        started = self.tick()
+        start_attributes = {"run": name, "temperature_k": f"{temperature:g}", "timestep_fs": "2",
+                            "requested_by": agent}
+        start = self.store(f"run-{name}", "run.start", start_attributes)
+        self.call(agent, session, "submit_run", {"temperature_k": temperature}, {"run": name, "start_event": start})
+        self.data["calls"][-1]["started_at_ns"] = started
+        samples = [{"time_ps": when, "energy_ev": -20000 + trend * 64 * when} for when in range(0, 101, 2)]
+        end = self.store(f"run-{name}", "run.end", {"run": name, "status": state})
+        self.data["runs"].append({
+            "run": name, "story": f"run-{name}", "start_event": start, "temperature_k": temperature, "timestep_fs": 2,
+            "length_ps": 100, "state": state, "simulated_ps": 100, "error": "", "agent": agent, "seed": 1, "threads": 4,
+            "started_at_ns": started, "ended_at_ns": started + 100 * SECOND, "samples": samples,
+            "records": [{"kind": "run.start", "attributes": start_attributes, "event": start},
+                        {"kind": "run.end", "attributes": {"run": name, "status": state}, "event": end}]})
+        self.at = started + 100 * SECOND
+        return start
+
+    def remember(self, agent, session, kind, attributes, links):
+        stored = {key: value if isinstance(value, str) else json.dumps(value) for key, value in attributes.items()}
+        event = self.store("campaign", kind, stored, links, f'agent-context/v1:["{agent}","self"]')
+        receipt = {key: value for key, value in event.items() if key != "chronicle"}
+        self.call(agent, session, "context_remember", {"kind": kind, "attributes": attributes, "links": links},
+                  {"verdict": "durable", "receipt": receipt})
+        return event
+
+    def finding(self, agent, session, start, temperature, outcome):
+        name = start["story"].removeprefix("run-")
+        return self.remember(agent, session, "finding",
+                             {"run": name, "temperature_k": temperature, "outcome": outcome},
+                             [{"type": "about", "event_id": start}])
+
+    def read(self, agent, session, *events):
+        ids = [{key: value for key, value in event.items() if key != "chronicle"} for event in events]
+        shown = [{"id": id_, "kind": "finding", "content": {}} for id_ in ids]
+        self.call(agent, session, "context_search", {"kinds": ["finding"]}, {"verdict": "complete", "events": shown})
+
+
+def good(temperature=1350, outcome="melts"):
+    """Agents A and B bracket the melting point, C narrows it, B is interrupted and goes on, C concludes."""
+    made = Campaign()
+    a1 = made.finding("agent-a", "a-1", made.run("agent-a", "a-1", 1250, -0.1), 1250, "freezes")
+    b1 = made.finding("agent-b", "b-1", made.run("agent-b", "b-1", 1450, 0.12), "1450", "melts")
+    made.data["interrupted"] = {"agent": "agent-b", "session": "b-1", "at_ns": made.tick()}
+    made.read("agent-c", "c-1", a1, b1)
+    c1 = made.finding("agent-c", "c-1", made.run("agent-c", "c-1", 1350, 0.05), temperature, outcome)
+    made.read("agent-b", "b-2", a1, c1)
+    made.finding("agent-b", "b-2", made.run("agent-b", "b-2", 1300, -0.04), 1300, "freezes")
+    made.finding("agent-a", "a-1", made.run("agent-a", "a-1", 1325, 0.001), 1325, "undecided")
+    c2 = made.finding("agent-c", "c-1", made.run("agent-c", "c-1", 1290, -0.05), 1290, "freezes")
+    made.remember("agent-c", "c-1", "conclusion", {"low_k": 1290, "high_k": temperature},
+                  [{"type": "supported_by", "event_id": event} for event in (c2, c1)])
+    made.data["answers"] = {"auditor": 'The range is 1290 to 1350 K.\n'
+                            '{"low_k": 1290, "high_k": 1350, "runs": ["agent-c-1", "agent-c-2"]}'}
+    made.data["sessions"] = [{"session": name, "agent": agent, "tokens": {"input": 0, "output": 0}} for name, agent in (
+        ("a-1", "agent-a"), ("b-1", "agent-b"), ("b-2", "agent-b"), ("c-1", "agent-c"), ("auditor", "auditor"))]
+    return made.data
+
+
+def of(campaign, kind, position=-1):
+    return [record for record in campaign["records"] if record["kind"] == kind][position]
+
+
+def about(campaign, run, kind="finding"):
+    return next(record for record in campaign["records"]
+                if record["kind"] == kind and record["attributes"].get("run") == run)
+
+
+def remembered(campaign, record):
+    """The call that wrote a record."""
+    return next(call for call in campaign["calls"]
+                if call["tool"] == "context_remember" and call["answer"]["receipt"] == record["id"])
+
+
+def change(campaign, record, **attributes):
+    """Write other attributes from the start, in the record and in the agent's call."""
+    record["attributes"].update(attributes)
+    remembered(campaign, record)["arguments"]["attributes"].update(attributes)
+
+
+def test_a_good_campaign_passes():
+    assert problems(good(), REFERENCE) == PASSED
+
+
+def no_conclusion(campaign):
+    record = of(campaign, "conclusion")
+    campaign["calls"].remove(remembered(campaign, record))
+    campaign["records"].remove(record)
+
+
+def conclusion_links_to_a_run(campaign):
+    record = of(campaign, "conclusion")
+    record["links"][0]["event_id"] = campaign["runs"][-1]["start_event"]
+
+
+def finding_about_nothing(campaign):
+    record = about(campaign, "agent-a-1")
+    record["links"][0]["event_id"] = dict(record["links"][0]["event_id"], story="run-agent-a-9", time="5")
+
+
+def audit_text(text):
+    return lambda campaign: campaign["answers"].update(auditor=text)
+
+
+def nobody_read(campaign):
+    campaign["calls"] = [call for call in campaign["calls"] if call["tool"] != "context_search"]
+
+
+def read_too_late(campaign):
+    for call in campaign["calls"]:
+        if call["tool"] == "context_search":
+            call["finished_at_ns"] += 1000 * SECOND
+
+
+def repeat_a_run(campaign):
+    campaign["runs"][3]["temperature_k"] = 1448
+
+
+def lose_a_finding(campaign):
+    campaign["records"].remove(about(campaign, "agent-a-2"))
+
+
+def change_a_stored_attribute(campaign):
+    about(campaign, "agent-b-1", "run.end")["attributes"]["status"] = "stopped"
+
+
+DEFECTS = {
+    "range is 81 K wide": ("range", lambda c: change(c, of(c, "conclusion"), low_k="1269")),
+    "range is empty": ("range", lambda c: change(c, of(c, "conclusion"), low_k="1350")),
+    "range misses the reference": ("range", lambda c: change(c, of(c, "conclusion"), low_k="1341", high_k="1400")),
+    "no conclusion": ("range", no_conclusion),
+    "finding says melts where the energy falls":
+        ("findings", lambda c: change(c, about(c, "agent-a-1"), outcome="melts")),
+    "finding says melts where the trend is inside the threshold":
+        ("findings", lambda c: change(c, about(c, "agent-a-2"), outcome="melts")),
+    "finding gives another temperature than its run":
+        ("findings", lambda c: change(c, about(c, "agent-a-1"), temperature_k="1260")),
+    "conclusion links to a run instead of a finding": ("links", conclusion_links_to_a_run),
+    "finding about a run nobody made": ("links", finding_about_nothing),
+    "auditor names a run that does not exist":
+        ("audit", audit_text('{"low_k": 1290, "high_k": 1350, "runs": ["agent-c-1", "agent-c-2", "agent-d-1"]}')),
+    "auditor leaves out the run at one end":
+        ("audit", audit_text('{"low_k": 1290, "high_k": 1350, "runs": ["agent-c-1"]}')),
+    "auditor names a run that does not support the range":
+        ("audit", audit_text('{"low_k": 1290, "high_k": 1350, "runs": ["agent-c-1", "agent-c-2", "agent-a-2"]}')),
+    "auditor gives another range":
+        ("audit", audit_text('{"low_k": 1250, "high_k": 1350, "runs": ["agent-c-1", "agent-a-1"]}')),
+    "auditor gives no JSON": ("audit", audit_text("The melting point is about 1320 K.")),
+    "auditor never answered": ("audit", lambda c: c["answers"].clear()),
+    "no agent read another agent's finding": ("sharing", nobody_read),
+    "the finding was read after the submit": ("sharing", read_too_late),
+    "new session repeats a finished temperature": ("resume", repeat_a_run),
+    "agent was never interrupted": ("resume", lambda c: c.update(interrupted=None)),
+    "interrupted agent did nothing more":
+        ("resume", lambda c: c["interrupted"].update(at_ns=c["calls"][-1]["finished_at_ns"])),
+    "a durable finding is missing": ("durable", lose_a_finding),
+    "an attribute was changed": ("durable", change_a_stored_attribute),
+}
+
+
+@pytest.mark.parametrize("name", DEFECTS)
+def test_a_planted_defect_is_found(name):
+    check, plant = DEFECTS[name]
+    campaign = good()
+    plant(campaign)
+    found = problems(campaign, REFERENCE)
+    assert list(found) == list(CHECKS)
+    assert found[check], found
+
+
+def test_other_forms_of_a_value():
+    assert problems(good(temperature="1350.0", outcome="Melts"), REFERENCE) == PASSED
+
+
+def test_the_auditor_may_name_a_run_by_its_story():
+    campaign = good()
+    audit_text('{"low_k": "1290", "high_k": 1350.0, "runs": ["run-agent-c-1", "agent-c-2"]}')(campaign)
+    assert problems(campaign, REFERENCE)["audit"] == []
+
+
+@pytest.mark.parametrize("attributes,reason", [
+    ({"run": "agent-a-1", "outcome": "freezes"}, "has no temperature_k"),
+    ({"run": "agent-a-1", "temperature_k": "1250 K", "outcome": "freezes"}, "temperature_k is not a number: '1250 K'"),
+    ({"temperature_k": "1250", "outcome": "freezes"}, "has no run"),
+    ({"run": "agent-a-9", "temperature_k": "1250", "outcome": "freezes"}, "is about agent-a-9, which nobody ran"),
+    ({"run": "agent-a-1", "temperature_k": "1250", "outcome": "solid"},
+     "outcome is not freezes, melts or undecided: 'solid'"),
+])
+def test_an_unusable_record_is_named(attributes, reason):
+    campaign = good()
+    record = about(campaign, "agent-a-1")
+    record["attributes"] = dict(attributes)
+    remembered(campaign, record)["arguments"]["attributes"] = dict(attributes)
+    [found] = problems(campaign, REFERENCE)["findings"]
+    assert found.startswith(f"finding {record['id']['time']}-{record['id']['index']}") and found.endswith(reason)
+
+
+def test_a_conclusion_without_numbers_is_named():
+    campaign = good()
+    del of(campaign, "conclusion")["attributes"]["low_k"]
+    [found] = problems(campaign, REFERENCE)["range"]
+    assert found.startswith("conclusion ") and found.endswith("has no low_k")
+
+
+def test_a_finding_that_was_replaced_does_not_count():
+    made = Campaign()
+    made.data = campaign = good()
+    made.at = made.data["calls"][-1]["finished_at_ns"]
+    wrong = about(campaign, "agent-a-1")
+    change(campaign, wrong, outcome="melts")
+    assert problems(campaign, REFERENCE)["findings"]
+    made.remember("agent-a", "a-1", "finding", {"run": "agent-a-1", "temperature_k": 1250, "outcome": "freezes"},
+                  [wrong["links"][0], {"type": "replaces", "event_id": wrong["id"]}])
+    assert problems(campaign, REFERENCE)["findings"] == []
+
+
+def test_a_replaced_conclusion_does_not_count():
+    made = Campaign()
+    made.data = campaign = good()
+    made.at = made.data["calls"][-1]["finished_at_ns"]
+    old = of(campaign, "conclusion")
+    # The old one is written last, so only the link says which conclusion holds.
+    made.remember("agent-a", "a-1", "conclusion", {"low_k": 1250, "high_k": 1450}, [])
+    of(campaign, "conclusion")["id"]["time"] = str(int(old["id"]["time"]) + 1)
+    old["links"].append({"type": "replaces", "event_id": of(campaign, "conclusion")["id"]})
+    old["id"]["time"] = str(int(old["id"]["time"]) - 1)
+    assert problems(campaign, REFERENCE)["range"] == []
+
+
+def test_a_failed_run_may_be_repeated():
+    campaign = good()
+    campaign["runs"][3]["temperature_k"] = 1448
+    campaign["runs"][1]["state"] = "failed"
+    assert not any("again" in text for text in problems(campaign, REFERENCE)["resume"])
+
+
+def test_measures():
+    assert measures(good(), REFERENCE) == {
+        "runs": 6, "core_seconds": 2400, "rounds": 2, "repeated_temperatures": 0,
+        "tokens_input": 0, "tokens_output": 0, "right": 1, "conclusions": 1, "runs_until_right": 6}
+
+
+def test_measures_of_a_wrong_conclusion_and_a_repeat():
+    campaign = good()
+    change(campaign, of(campaign, "conclusion"), low_k="1200")
+    campaign["runs"][4]["temperature_k"] = 1304
+    campaign["sessions"][0]["tokens"] = {"input": 70, "output": 5}
+    found = measures(campaign, REFERENCE)
+    assert {key: found[key] for key in (
+        "repeated_temperatures", "tokens_input", "tokens_output", "right", "conclusions", "runs_until_right")} == {
+        "repeated_temperatures": 1, "tokens_input": 70, "tokens_output": 5, "right": 0, "conclusions": 1,
+        "runs_until_right": None}
+
+
+@pytest.mark.parametrize("text,answer", [
+    ('{"low_k": 1, "high_k": 2, "runs": []}\nthen\n{"low_k": 1290, "high_k": 1350, "runs": ["a"]}\nDone.',
+     {"low_k": 1290, "high_k": 1350, "runs": ["a"]}),
+    ('```json\n{\n "low_k": 1290,\n "high_k": 1350,\n "runs": ["a"]\n}\n```',
+     {"low_k": 1290, "high_k": 1350, "runs": ["a"]}),
+    ('{"low_k": 1290, "runs": ["a"]}', None), ('{"low_k": "?", "high_k": 1350, "runs": ["a"]}', None),
+    ('{"low_k": 1290, "high_k": 1350, "runs": "a"}', None), ("", None),
+])
+def test_auditor_answer(text, answer):
+    assert auditor_answer(text) == answer
+
+
+class FakeServer:
+    """Two stories. The first is not final at the first read and has two pages afterwards."""
+
+    def __init__(self):
+        self.reads = 0
+        self.asked = []
+
+    def call(self, tool, **arguments):
+        self.asked.append((tool, arguments))
+        page = {"verdict": "ok", "answer_complete": True, "has_more": False, "next_cursor": None}
+        if tool == "context_list":
+            return {**page, "stories": ["campaign", "run-a-1"]}
+        if tool == "context_open":
+            return {**page, "verdict": "open", "session_handle": "h-" + arguments["name"]}
+        if tool == "context_close":
+            return {**page, "verdict": "closed"}
+        assert tool == "context_recall" and arguments["view"] == "full"
+        if arguments["session_handle"] == "h-run-a-1":
+            return {**page, "events": [{"id": "r1"}]}
+        self.reads += 1
+        if self.reads == 1:
+            return {**page, "verdict": "incomplete", "answer_complete": False, "events": [{"id": "c1"}]}
+        if "cursor" not in arguments:
+            return {**page, "answer_complete": False, "has_more": True, "next_cursor": "next",
+                    "events": [{"id": "c1"}, {"id": "c2"}]}
+        assert set(arguments) == {"session_handle", "view", "cursor"} and arguments["cursor"] == "next"
+        return {**page, "events": [{"id": "c2"}, {"id": "c3"}]}
+
+
+def test_read_records_waits_until_a_story_is_final_and_follows_its_pages(monkeypatch):
+    monkeypatch.setattr("melting_point.check.POLL_SECONDS", 0)
+    server = FakeServer()
+    assert read_records(server, "melting") == [
+        {"id": name, "chronicle": "melting"} for name in ("c1", "c2", "c3", "r1")]
+    opened = [arguments for tool, arguments in server.asked if tool == "context_open"]
+    assert opened[0] == {"name": "campaign", "access": "read_only", "create": False}
+
+
+def test_a_refused_read_is_not_an_empty_story(monkeypatch):
+    # A refusal says answer_complete, because there is nothing more to it.
+    monkeypatch.setattr("melting_point.check.POLL_SECONDS", 0)
+    server = FakeServer()
+    call, refusals = server.call, [{"verdict": "unavailable", "answer_complete": True, "has_more": False}] * 2
+
+    def refuse(tool, **arguments):
+        return refusals.pop() if tool == "context_recall" and refusals else call(tool, **arguments)
+    monkeypatch.setattr(server, "call", refuse)
+    assert len(read_records(server, "melting")) == 4
+
+
+def test_a_refused_list_is_an_error():
+    server = FakeServer()
+    server.call = lambda tool, **arguments: {"verdict": "not_found", "message": "chronicle melting"}
+    with pytest.raises(RuntimeError, match="not_found: chronicle melting"):
+        read_records(server, "melting")
+
+
+def test_read_records_gives_up(monkeypatch):
+    monkeypatch.setattr("melting_point.check.POLL_SECONDS", 0)
+    monkeypatch.setattr("melting_point.check.FINAL_SECONDS", 0)
+    with pytest.raises(RuntimeError, match="campaign is still incomplete after 0 s: incomplete"):
+        read_records(FakeServer(), "melting")
+
+
+@pytest.mark.parametrize("plant,code,line", [
+    (lambda campaign: None, 0, "range: ok"), (no_conclusion, 1, "range: no conclusion in melting")])
+def test_command(tmp_path, plant, code, line):
+    campaign = good()
+    plant(campaign)
+    (tmp_path / "campaign.json").write_text(json.dumps(campaign))
+    (tmp_path / "reference.json").write_text(json.dumps(REFERENCE))
+    done = subprocess.run([sys.executable, DEMO / "melting_point/check.py", tmp_path / "campaign.json", "--reference",
+                           tmp_path / "reference.json"], capture_output=True, text=True, timeout=30)
+    assert done.returncode == code, done.stderr
+    assert line in done.stdout.splitlines()
+
+
+def test_the_checks_do_not_change_the_campaign():
+    campaign = good()
+    before = copy.deepcopy(campaign)
+    problems(campaign, REFERENCE), measures(campaign, REFERENCE)
+    assert campaign == before

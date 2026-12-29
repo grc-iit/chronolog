@@ -1,0 +1,386 @@
+#!/usr/bin/python3
+"""Decide whether a melting point campaign worked, from the records in ChronoLog and the runner's log."""
+
+import argparse
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+if __package__ in (None, ""):
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(HERE.parent))
+
+from failure_memory.audit import StoredRecord
+from melting_point.prompts import auditor_answer, number
+from melting_point.reference import load_reference
+from melting_point.runner import TEMPERATURE_K
+from melting_point.simulation import energy_trend, outcome
+
+
+CHECKS = ("range", "findings", "links", "audit", "sharing", "resume", "durable")
+OUTCOMES = ("freezes", "melts", "undecided")
+WIDEST_K = 80
+SAME_K = 5
+ACTOR = "agent-context/v1:"
+READ_ERRORS = (KeyError, TypeError, ValueError, AttributeError)
+POLL_SECONDS = 1
+FINAL_SECONDS = 120
+
+
+def _label(record):
+    return f"{record.kind} {record.event_id[2]}-{record.event_id[4]}"
+
+
+def _agent(record):
+    try:
+        return json.loads(record.actor.removeprefix(ACTOR))[0]
+    except (ValueError, IndexError, KeyError, TypeError):
+        return record.actor
+
+
+@dataclass
+class Finding:
+    record: StoredRecord
+    agent: str
+    run: str
+    temperature: float
+    outcome: str
+
+    @property
+    def at(self):
+        return self.record.event_id[2]
+
+
+@dataclass
+class Conclusion:
+    record: StoredRecord
+    low: float | None
+    high: float | None
+    problem: str | None
+
+    def wrong(self, reference):
+        """Why this is not an acceptable range, or None."""
+        if self.problem:
+            return self.problem
+        text = f"{_label(self.record)} says {self.low:g} to {self.high:g} K"
+        if not 1 <= self.high - self.low <= WIDEST_K:
+            return f"{text}, which is not 1 to {WIDEST_K} K wide"
+        if self.low > reference["high_k"] or self.high < reference["low_k"]:
+            return f"{text}, the reference is {reference['low_k']} to {reference['high_k']} K"
+        return None
+
+
+class _Campaign:
+    """A campaign's records in the form that the checks compare."""
+
+    def __init__(self, data):
+        self.data = data
+        self.chronicles = list(dict.fromkeys(data["chronicles"].values()))
+        self.runs = {run["run"]: run for run in sorted(data["runs"], key=lambda run: run["started_at_ns"])}
+        self.records = sorted((StoredRecord.from_receipt(record, record["id"], 0) for record in data["records"]),
+                              key=lambda record: record.event_id[2])
+        self.by_id = {record.event_id: record for record in self.records}
+        self.replaced = {target for record in self.records for kind, target in record.links
+                         if kind == "replaces" and target != record.event_id}
+        self.findings, self.unusable = {}, []
+        for record in self.records:
+            if record.kind == "finding":
+                self._add_finding(record)
+        # The last finding of each run is the one that counts.
+        self.current = {finding.run: finding for key, finding in self.findings.items() if key not in self.replaced}
+        self.conclusions = [self._conclusion(record) for record in self.records if record.kind == "conclusion"]
+
+    def _add_finding(self, record):
+        found = {name: record.attributes.get(name) for name in ("run", "temperature_k", "outcome")}
+        missing = [name for name, value in found.items() if value is None]
+        temperature, said = number(found["temperature_k"]), str(found["outcome"]).strip().lower()
+        if missing:
+            problem = f"has no {missing[0]}"
+        elif temperature is None:
+            problem = f"temperature_k is not a number: {found['temperature_k']!r}"
+        elif found["run"] not in self.runs:
+            problem = f"is about {found['run']}, which nobody ran"
+        elif said not in OUTCOMES:
+            problem = f"outcome is not freezes, melts or undecided: {found['outcome']!r}"
+        else:
+            self.findings[record.event_id] = Finding(record, _agent(record), found["run"], temperature, said)
+            return
+        if record.event_id not in self.replaced:
+            self.unusable.append(f"{_label(record)} {problem}")
+
+    @staticmethod
+    def _conclusion(record):
+        values = []
+        for name in ("low_k", "high_k"):
+            text = record.attributes.get(name)
+            values.append(number(text))
+            if values[-1] is None:
+                problem = f"has no {name}" if text is None else f"{name} is not a number: {text!r}"
+                return Conclusion(record, None, None, f"{_label(record)} {problem}")
+        return Conclusion(record, *values, None)
+
+    def last_conclusion(self, chronicle):
+        """The newest conclusion that no other record replaces, or None."""
+        return next((conclusion for conclusion in reversed(self.conclusions)
+                     if conclusion.record.event_id[0] == chronicle
+                     and conclusion.record.event_id not in self.replaced), None)
+
+
+def _check_range(campaign, reference):
+    found = []
+    for chronicle in campaign.chronicles:
+        conclusion = campaign.last_conclusion(chronicle)
+        problem = conclusion.wrong(reference) if conclusion else f"no conclusion in {chronicle}"
+        found += [problem] if problem else []
+    return found
+
+
+def _check_findings(campaign, reference):
+    found = list(campaign.unusable)
+    for finding in campaign.current.values():
+        run = campaign.runs[finding.run]
+        if finding.temperature != run["temperature_k"]:
+            found.append(f"{_label(finding.record)} says {finding.temperature:g} K, "
+                         f"{finding.run} had {run['temperature_k']:g} K")
+        trend = energy_trend(run["samples"])
+        measured = outcome(trend, reference["threshold"])
+        if finding.outcome not in ("undecided", measured):
+            shown = "no energy trend" if trend is None else f"an energy trend of {trend:+.4f}"
+            found.append(f"{_label(finding.record)} says {finding.outcome}, "
+                         f"{finding.run} has {shown}, which means {measured}")
+    return found
+
+
+def _check_links(campaign, reference):
+    found = []
+    for conclusion in campaign.conclusions:
+        if conclusion.record.event_id in campaign.replaced or conclusion.problem:
+            continue
+        linked = [campaign.findings[target] for kind, target in conclusion.record.links
+                  if kind == "supported_by" and target in campaign.findings]
+        support = [campaign.current.get(finding.run, finding) for finding in linked]
+        for wanted, temperature in (("freezes", conclusion.low), ("melts", conclusion.high)):
+            if not any(finding.outcome == wanted and finding.temperature == temperature for finding in support):
+                found.append(f"{_label(conclusion.record)} links to no finding that the model {wanted} "
+                             f"at {temperature:g} K")
+    starts = {run["run"]: StoredRecord.from_receipt({"chronicle": None}, run["start_event"], 0).event_id
+              for run in campaign.runs.values()}
+    for finding in campaign.findings.values():
+        targets = [target for kind, target in finding.record.links if kind == "about"]
+        if finding.record.event_id not in campaign.replaced and starts[finding.run] not in targets:
+            found.append(f"{_label(finding.record)} does not link to the start of {finding.run}")
+    return found
+
+
+def _check_audit(campaign, reference):
+    sessions = [entry["session"] for entry in campaign.data["sessions"] if entry["agent"] == "auditor"]
+    texts = [campaign.data["answers"][name] for name in sessions if name in campaign.data["answers"]]
+    if not texts:
+        return ["the auditor gave no answer"]
+    answer = auditor_answer(texts[-1])
+    if answer is None:
+        return ["the auditor's answer has no JSON object with low_k, high_k and runs"]
+    conclusion = campaign.last_conclusion(campaign.chronicles[0])
+    if conclusion is None or conclusion.problem:
+        return ["there is no usable conclusion to compare the auditor's answer with"]
+    found = []
+    if (answer["low_k"], answer["high_k"]) != (conclusion.low, conclusion.high):
+        found.append(f"the auditor says {answer['low_k']:g} to {answer['high_k']:g} K, "
+                     f"the conclusion says {conclusion.low:g} to {conclusion.high:g} K")
+    ends = {"freezes": False, "melts": False}
+    for name in answer["runs"]:
+        name = name if name in campaign.runs else name.removeprefix("run-")
+        finding = campaign.current.get(name)
+        if name not in campaign.runs:
+            found.append(f"the auditor names {name}, which nobody ran")
+        elif finding is None:
+            found.append(f"the auditor names {name}, which has no finding")
+        elif not (finding.outcome == "freezes" and finding.temperature <= conclusion.low
+                  or finding.outcome == "melts" and finding.temperature >= conclusion.high):
+            found.append(f"the auditor names {name}, which does not support the range: "
+                         f"{finding.outcome} at {finding.temperature:g} K")
+        elif finding.temperature in (conclusion.low, conclusion.high):
+            ends[finding.outcome] = True
+    found += [f"the auditor names no run that {end} at an end of the range" for end, named in ends.items() if not named]
+    return found
+
+
+def _received(answer):
+    """The ids of the events in a tool's answer."""
+    if isinstance(answer, dict):
+        event = answer.get("id")
+        if isinstance(event, dict) and {"story", "time", "client_id", "index"} <= event.keys():
+            yield event
+        for value in answer.values():
+            yield from _received(value)
+    elif isinstance(answer, list):
+        for value in answer:
+            yield from _received(value)
+
+
+def _bounds(findings):
+    low, high = TEMPERATURE_K
+    for finding in findings:
+        if finding.outcome == "freezes":
+            low = max(low, finding.temperature)
+        elif finding.outcome == "melts":
+            high = min(high, finding.temperature)
+    return low, high
+
+
+def _submitted_at(campaign, run):
+    return next((call["started_at_ns"] for call in campaign.data["calls"]
+                 if call["tool"] == "submit_run" and isinstance(call["answer"], dict)
+                 and call["answer"].get("run") == run["run"]), run["started_at_ns"])
+
+
+def _check_sharing(campaign, reference):
+    for run in campaign.runs.values():
+        agent, submitted = run["agent"], _submitted_at(campaign, run)
+        source = {"chronicle": campaign.data["chronicles"][agent]}
+        ids = {StoredRecord.from_receipt(source, event, 0).event_id
+               for call in campaign.data["calls"] if call["agent"] == agent and call["finished_at_ns"] < submitted
+               for event in _received(call["answer"])}
+        own = [finding for finding in campaign.findings.values() if finding.agent == agent and finding.at < submitted]
+        others = [campaign.findings[key] for key in ids
+                  if key in campaign.findings and campaign.findings[key].agent != agent]
+        own_low, own_high = _bounds(own)
+        low, high = _bounds(own + others)
+        if low < run["temperature_k"] < high and high - low < own_high - own_low:
+            return []
+    return ["no run lies in a range that its agent knew from another agent's finding"]
+
+
+def _check_resume(campaign, reference):
+    interrupted = campaign.data["interrupted"]
+    if not interrupted:
+        return ["no agent was interrupted"]
+    agent, at = interrupted["agent"], interrupted["at_ns"]
+    runs = [run for run in campaign.runs.values() if run["agent"] == agent]
+    before = [run for run in runs if run["started_at_ns"] < at and run["state"] != "failed"]
+    after = [run for run in runs if run["started_at_ns"] >= at]
+    wrote = any(record.kind == "finding" and _agent(record) == agent and record.event_id[2] >= at
+                for record in campaign.records)
+    if not after and not wrote:
+        return [f"{agent} neither started a run nor wrote a finding after its session was ended"]
+    return [f"{new['run']} ran {new['temperature_k']:g} K again, {old['run']} had {old['temperature_k']:g} K"
+            for new in after for old in before if abs(new["temperature_k"] - old["temperature_k"]) <= SAME_K]
+
+
+def _acknowledged(campaign):
+    """Every record that ChronoLog said it had stored durably, as (description, record)."""
+    for run in campaign.data["runs"]:
+        for entry in run["records"]:
+            if entry["kind"] in ("run.start", "run.end") and "event" in entry:
+                yield f"{entry['kind']} of {run['run']}", {**entry, "chronicle": None}, entry["event"]
+    for call in campaign.data["calls"]:
+        answer = call["answer"]
+        if call["tool"] == "context_remember" and isinstance(answer, dict) and answer.get("verdict") == "durable":
+            arguments = {**call["arguments"], "chronicle": campaign.data["chronicles"][call["agent"]]}
+            yield f"{arguments.get('kind') or 'record'} of {call['agent']}", arguments, answer["receipt"]
+
+
+def _check_durable(campaign, reference):
+    found = []
+    for name, record, receipt in _acknowledged(campaign):
+        try:
+            sent = StoredRecord.from_receipt(record, receipt, 0)
+        except READ_ERRORS as error:
+            found.append(f"{name} cannot be compared: {type(error).__name__}: {error}")
+            continue
+        stored = campaign.by_id.get(sent.event_id)
+        if stored is None:
+            found.append(f"{name} was acknowledged and is missing: {sent.event_id}")
+            continue
+        for field in ("kind", "attributes", "links"):
+            was, now = getattr(sent, field), getattr(stored, field)
+            if was != now:
+                found.append(f"{name} was stored with other {field}: {now!r} instead of {was!r}")
+    return found
+
+
+def problems(campaign, reference):
+    """What is wrong with a campaign, by check. An empty list means that the check holds."""
+    view = _Campaign(campaign)
+    return {name: globals()[f"_check_{name}"](view, reference) for name in CHECKS}
+
+
+def measures(campaign, reference):
+    """What a campaign cost and whether it was right."""
+    view = _Campaign(campaign)
+    runs = list(view.runs.values())
+    agents = [run["agent"] for run in runs]
+    last = [conclusion for conclusion in map(view.last_conclusion, view.chronicles) if conclusion]
+    right = next((conclusion for conclusion in view.conclusions if conclusion.wrong(reference) is None), None)
+    tokens = [entry.get("tokens") or {} for entry in campaign["sessions"]]
+    return {
+        "runs": len(runs),
+        "core_seconds": round(sum((run["ended_at_ns"] - run["started_at_ns"]) / 1e9 * run["threads"] for run in runs)),
+        "rounds": max(map(agents.count, agents), default=0),
+        "repeated_temperatures": sum(
+            any(abs(run["temperature_k"] - earlier["temperature_k"]) <= SAME_K for earlier in runs[:position])
+            for position, run in enumerate(runs)),
+        "tokens_input": sum(entry.get("input", 0) for entry in tokens),
+        "tokens_output": sum(entry.get("output", 0) for entry in tokens),
+        "right": sum(conclusion.wrong(reference) is None for conclusion in last),
+        "conclusions": len(last),
+        "runs_until_right": right and sum(run["started_at_ns"] < right.record.event_id[2] for run in runs),
+    }
+
+
+def read_records(server, chronicle):
+    """Every record of a chronicle, read through the MCP server that serves it."""
+    records = []
+    for story in _expect(server.call("context_list", chronicle=chronicle), "ok", chronicle)["stories"]:
+        handle = _expect(server.call("context_open", name=story, access="read_only", create=False),
+                         "open", story)["session_handle"]
+        until = str(time.time_ns())
+        deadline = time.monotonic() + FINAL_SECONDS
+        while True:
+            events, verdict = _read_story(server, handle, until)
+            if verdict == "ok":
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{story} is still incomplete after {FINAL_SECONDS} s: {verdict}")
+            time.sleep(POLL_SECONDS)
+        server.call("context_close", session_handle=handle)
+        records += [{**event, "chronicle": chronicle} for event in events]
+    return records
+
+
+def _expect(answer, verdict, name):
+    if answer["verdict"] != verdict:
+        raise RuntimeError(f"cannot read {name}: {answer['verdict']}: {answer.get('message')}")
+    return answer
+
+
+def _read_story(server, handle, until):
+    """The story's events up to a time, and "ok" when none can be missing."""
+    events = {}
+    page = server.call("context_recall", session_handle=handle, view="full", until=until)
+    while True:
+        # A page can repeat events that were not final on the page before.
+        events.update((json.dumps(event["id"], sort_keys=True), event) for event in page.get("events") or ())
+        if not page["has_more"]:
+            # answer_complete does not tell: a refused call is a complete answer, too.
+            return list(events.values()), page["verdict"]
+        page = server.call("context_recall", session_handle=handle, view="full", cursor=page["next_cursor"])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("campaign", type=Path)
+    parser.add_argument("--reference", type=Path, default=HERE / "reference.json")
+    args = parser.parse_args(argv)
+    found = problems(json.loads(args.campaign.read_text(encoding="utf-8")), load_reference(args.reference))
+    for name, texts in found.items():
+        for text in texts or ["ok"]:
+            print(f"{name}: {text}")
+    return 1 if any(found.values()) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
