@@ -135,16 +135,13 @@ def _lines(path):
     return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
 
 
-def _in_second_run(work, sessions, session):
-    """Whether the agent has written a finding and is now in the middle of a later run."""
+def _in_a_run(work):
+    """Whether the agent that gets interrupted is in the middle of a run."""
     try:
         active = json.loads((work / INTERRUPTED / "active.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return False
-    return (active["run"] != f"{INTERRUPTED}-1" and active["samples"] >= SAMPLES_BEFORE_INTERRUPTION
-            and any(call["tool"] == "context_remember" and call["arguments"].get("kind") == "finding"
-                    and isinstance(call["answer"], dict) and call["answer"].get("verdict") == "durable"
-                    for call in sessions.calls(session)))
+    return active["samples"] >= SAMPLES_BEFORE_INTERRUPTION
 
 
 def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, timeout=2400):
@@ -181,8 +178,7 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
                     shown.add(run["run"])
                     print(f"  {run['run']}: {run['temperature_k']:g} K, {run['state']}", flush=True)
         session = current[INTERRUPTED]
-        if interrupt and campaign["interrupted"] is None and session in running and _in_second_run(
-                work, sessions, session):
+        if interrupt and campaign["interrupted"] is None and session in running and _in_a_run(work):
             sessions.end(session)
             campaign["interrupted"] = {"agent": INTERRUPTED, "session": session, "at_ns": time.time_ns()}
             print(f"  {INTERRUPTED}: session ended during a run; a new one goes on", flush=True)

@@ -38,7 +38,7 @@ class FakeSessions:
 
     def __init__(self, polls=2, on_poll=lambda sessions, name: None):
         self.default, self.on_poll = polls, on_poll
-        self.starts, self.left, self.ended, self.findings, self.reasons = [], {}, [], set(), {}
+        self.starts, self.left, self.ended, self.reasons = [], {}, [], {}
 
     def start(self, agent, servers, prompt):
         name = f"{agent}-session-{1 + sum(entry['agent'] == agent for entry in self.starts)}"
@@ -58,8 +58,7 @@ class FakeSessions:
         self.ended.append(session)
 
     def calls(self, session):
-        call = {"tool": "context_remember", "arguments": {"kind": "finding"}, "answer": {"verdict": "durable"}}
-        return [call] if session in self.findings else []
+        return []
 
     def answer(self, session):
         return f"answer of {session}"

@@ -78,8 +78,7 @@ def test_the_servers_run_in_their_containers_and_end_there(place, cluster, tmp_p
 
     def on_poll(made, name):
         if name == "agent-b-session-1":
-            made.findings.add(name)
-            active.write_text(json.dumps({"run": "agent-b-2", "samples": 3}))
+            active.write_text(json.dumps({"run": "agent-b-1", "samples": 3}))
         elif "agent-b-session-2" in made.left:
             made.left[name] = 1
 

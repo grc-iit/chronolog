@@ -109,7 +109,7 @@ def test_all_servers_are_gone_afterwards(stack, started, tmp_path):
             os.kill(row["pid"], 0)
 
 
-def test_b_is_interrupted_during_its_second_run(stack, started, tmp_path):
+def test_b_is_interrupted_during_its_first_run(stack, started, tmp_path):
     active = tmp_path / "campaign/agent-b/active.json"
     seen = []
 
@@ -117,20 +117,17 @@ def test_b_is_interrupted_during_its_second_run(stack, started, tmp_path):
         if name != "agent-b-session-1":
             sessions.left[name] = 2 if "agent-b-session-2" not in sessions.left else 0
             return
-        # Each step gives one more reason to interrupt; only the last one completes them.
-        steps = [None, {"run": "agent-b-1", "samples": 9}, {"run": "agent-b-2", "samples": 2},
-                 {"run": "agent-b-2", "samples": 3}]
-        step = min(len(seen), 4)
+        # The run has to be under way for some time before the session is ended.
+        steps = [None, {"run": "agent-b-1", "samples": 0}, {"run": "agent-b-1", "samples": 2},
+                 {"run": "agent-b-1", "samples": 3}]
+        step = steps[len(seen)]
         seen.append(step)
-        if step < 4:
-            if steps[step]:
-                active.write_text(json.dumps(steps[step]))
-        else:
-            sessions.findings.add(name)
+        if step:
+            active.write_text(json.dumps(step))
 
     sessions = FakeSessions(None, on_poll)
     made = campaign(sessions, stack, tmp_path, interrupt=True, timeout=20)
-    assert sessions.ended == ["agent-b-session-1"] and len(seen) == 5
+    assert sessions.ended == ["agent-b-session-1"] and len(seen) == 4
     assert (made["interrupted"]["agent"], made["interrupted"]["session"]) == ("agent-b", "agent-b-session-1")
     first, second = [entry for entry in sessions.starts if entry["agent"] == "agent-b"]
     assert second["prompt"] == AGENT_PROMPT
@@ -143,7 +140,7 @@ def test_b_is_interrupted_during_its_second_run(stack, started, tmp_path):
     assert made["technical"] == []
 
 
-def test_no_second_run_means_no_interruption(stack, tmp_path):
+def test_no_run_means_no_interruption(stack, tmp_path):
     made = campaign(FakeSessions(), stack, tmp_path, interrupt=True)
     assert made["interrupted"] is None and made["technical"] == []
 

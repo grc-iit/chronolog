@@ -35,9 +35,8 @@ melting point, and the answer is for this copper model, not for real copper.
 - The agents write to the story `campaign`: a `plan` before a run, a
   `finding` after it (`freezes`, `melts` or `undecided`) with a link to the
   run, and a `conclusion` with links to the findings that support it.
-- After its first finding, agent B's session is ended in the middle of its
-  next run. The run goes on. A new session with the same identity has to
-  continue from the records.
+- Agent B's session is ended in the middle of its first run. The run goes on.
+  A new session with the same identity has to continue from the records.
 
 ## Run it
 
@@ -191,7 +190,8 @@ explains `from`. The agents then gave one in every subscription:
 | ChronoLog in seven containers | 7 of 7 | 1306 to 1350 K | 9 | 3 | 27 minutes |
 
 The first one failed `resume`: the goal was reached before agent B started a
-second run, so its session was never ended.
+second run, so its session was never ended. Until then the demo ended it in
+the second run; now it does so in the first.
 
 ## The reference
 
