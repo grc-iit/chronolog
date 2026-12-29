@@ -615,33 +615,46 @@ def test_restarted_stdio_server_is_rejected(tmp_path):
     assert raised.value.reason == "server_error"
 
 
+def _demo_call_events(program, started, replied):
+    if program == "claude":
+        uses = [{"type": "tool_use", "id": ident, "name": "mcp__demo__context_open"} for ident in started]
+        results = [{"type": "tool_result", "tool_use_id": ident} for ident in (*replied, "non-demo")]
+        return [_INIT, {"type": "assistant", "message": {"id": "assistant", "model": "test-model", "content": uses}},
+                {"type": "user", "message": {"content": results}}, _CLAUDE_RESULT]
+
+    def event(kind, ident, server="demo"):
+        return {"type": f"item.{kind}", "item": {"id": ident, "type": "mcp_tool_call", "server": server}}
+
+    return [*(event("started", ident) for ident in started), *(event("completed", ident) for ident in replied),
+            event("completed", "non-demo", "codex"), _CODEX_RESULT]
+
+
+@pytest.mark.parametrize("program", ["claude", "codex"])
+def test_demo_calls_must_have_replies(tmp_path, program):
+    events = _demo_call_events(program, ("first", "second", "second"), ("first",))
+    _events(tmp_path, program, events, called=True, reason="server_error", error="1 demo call.*without a reply")
+
+
+@pytest.mark.parametrize("program", ["claude", "codex"])
+def test_duplicate_demo_replies_count_once(tmp_path, program):
+    events = _demo_call_events(program, ("first",), ("first", "first"))
+    reason, _ = _events(tmp_path, program, events, called=True)
+    assert reason == "jobs_completed"
+
+
 @pytest.mark.parametrize("program", ["claude", "codex"])
 def test_finished_demo_calls_cannot_be_missing_from_call_file(tmp_path, program):
-    if program == "claude":
-        ids = ("first", "second", "non-demo")
-        uses = [{"type": "tool_use", "id": ident, "name": name} for ident, name in zip(
-            ids, ("mcp__demo__context_open", "mcp__demo__context_open", "other"),
-        )]
-        results = [{"type": "tool_result", "tool_use_id": ident} for ident in ids]
-
-        def events(replies):
-            return [_INIT, {"type": "assistant", "message": {"id": "assistant", "model": "test-model",
-                                                            "content": uses}},
-                    {"type": "user", "message": {"content": replies}}, _CLAUDE_RESULT]
-    else:
-        results = [{"type": "item.completed", "item": {"id": ident, "type": "mcp_tool_call", "server": server}}
-                   for ident, server in (("first", "demo"), ("second", "demo"), ("non-demo", "codex"))]
-
-        def events(replies):
-            return [*replies, _CODEX_RESULT]
-
-    first, second, other = results
-    reason, _ = _events(tmp_path, program, events([first, first, other]), called=True)
+    events = _demo_call_events(program, ("first", "second"), ("first", "second"))
+    _events(tmp_path, program, events, called=True, reason="server_error", error="more finished demo calls")
+    reason, _ = _events(tmp_path, program, events, called=True, refused=True)
     assert reason == "jobs_completed"
-    extra = events([first, second, other])
-    _events(tmp_path, program, extra, called=True, reason="server_error", error="more finished demo calls")
-    reason, _ = _events(tmp_path, program, extra, called=True, refused=True)
-    assert reason == "jobs_completed"
+
+
+def test_claude_turn_limit_can_leave_a_demo_call_open(tmp_path):
+    events = _demo_call_events("claude", ("first", "second"), ("first",))
+    events[-1] = dict(_CLAUDE_RESULT, subtype="error_max_turns", is_error=True)
+    reason, _ = _events(tmp_path, "claude", events, called=True)
+    assert reason == "turn_limit"
 
 
 @pytest.mark.parametrize("tail", [b'{"type":"result"', b'unreadable event\n'])

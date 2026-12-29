@@ -275,9 +275,11 @@ def _read_events(path, agent, args, *, timed_out=False, status=0, stderr="", ref
                 if (item_type in {"command_execution", "file_change", "web_search"}
                         or item_type == "mcp_tool_call" and item["server"] not in {"demo", "codex"}):
                     failure = failure or f"Codex used {item_type} ({item.get('server', 'outside the demo')})"
-                if (kind == "item.completed" and item_type == "mcp_tool_call"
+                if (kind in {"item.started", "item.completed"} and item_type == "mcp_tool_call"
                         and item["server"] == "demo" and item.get("id")):
-                    demo_replies.add(item["id"])
+                    demo_tool_uses.add(item["id"])
+                    if kind == "item.completed":
+                        demo_replies.add(item["id"])
                 if item_type == "error":
                     item_error = _event_error(item) or item_error or "Codex reported a tool error"
             elif kind == "turn.completed":
@@ -334,6 +336,9 @@ def _read_events(path, agent, args, *, timed_out=False, status=0, stderr="", ref
         _model_error("Claude output has no tool list")
     if not terminal:
         _model_error("CLI output has no completed result")
+    missing = len(demo_tool_uses - demo_replies)
+    if missing and not limited:
+        raise _EndAgent("server_error", f"{args.cli_program} left {missing} demo call(s) without a reply")
     if limited or (refused and remaining):
         return "turn_limit"
     # A CLI that leaves jobs open gets no reminder.
