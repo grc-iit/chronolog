@@ -303,6 +303,22 @@ def test_the_exit_code_says_whether_every_check_holds(finished, capsys):
     assert "6 of 7 checks hold" in capsys.readouterr().out
 
 
+def test_the_logs_of_the_chronolog_servers_are_kept(finished, tmp_path, monkeypatch):
+    from test_melting_point_check import REFERENCE, good
+
+    @contextmanager
+    def deployment(install, work):
+        log = work / "monitor" / "chrono-keeper-1.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("a warning")
+        yield SimpleNamespace(env={}, install=install, work=work)
+        log.unlink()  # cleaning the deployment removes its logs
+    monkeypatch.setattr(demo, "deployment", deployment)
+    assert finished(good(), REFERENCE) == 0
+    [kept] = (tmp_path / "keep").glob("*/monitor/chrono-keeper-1.log")
+    assert kept.read_text() == "a warning"
+
+
 def test_an_unfinished_campaign_is_not_a_success(finished, capsys):
     from test_melting_point_check import REFERENCE, good
     campaign = dict(good(), unfinished=["agent-b-session-2 did not finish in 2400 s"])

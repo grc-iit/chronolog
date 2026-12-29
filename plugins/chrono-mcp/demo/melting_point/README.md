@@ -61,8 +61,8 @@ ChronoLog daemon may run on the host. Three simulations with 4 threads each
 run at the same time.
 
 `--seed N` changes the seeds of the simulations. `--keep DIR` saves each
-finished campaign in DIR with the logs of its programs. The exit code is 0
-only if every check below holds.
+finished campaign in DIR with the logs of its programs, and the logs of the
+ChronoLog servers. The exit code is 0 only if every check below holds.
 
 ### With ChronoLog in containers
 

@@ -261,7 +261,13 @@ def on_this_host(args):
     with daemon_lock(), private_directory("chronolog-melting-point-") as work:
         print(f"Private deployment in {work}", flush=True)
         with deployment(install, work / "instance") as stack:
-            yield Host(stack), work
+            try:
+                yield Host(stack), work
+            finally:
+                # Leaving the deployment deletes the logs of its servers.
+                logs = work / "instance" / "monitor"
+                if args.keep and logs.is_dir():
+                    shutil.copytree(logs, args.keep / work.name / "monitor")
 
 
 def run_campaigns(args, plan, reference, place):
