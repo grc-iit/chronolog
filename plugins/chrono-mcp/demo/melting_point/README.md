@@ -7,8 +7,9 @@ name the range and the runs behind it from the records alone. A script then
 compares the result with reference runs that were made beforehand.
 
 The simulations, their data, ChronoLog and its MCP server are real. The
-agents are scripts that follow a fixed rule. They check that the parts work
-together; they say nothing about how a model does.
+agents are either scripts that follow a fixed rule (the default) or a model
+that [CLIO Agent](https://github.com/iowarp/clio-agent) runs. The scripts
+check that the parts work together; they say nothing about how a model does.
 The demo looks for a range at most 80 K wide. It does not measure a precise
 melting point, and the answer is for this copper model, not for real copper.
 
@@ -103,7 +104,7 @@ takes the same `--lammps-python`.
 | `demo.py` | starts everything, ends B's session, prints the checks |
 | `runner.py`, `simulation.py`, `in.copper` | the four run tools, and LAMMPS |
 | `recorder.py` | the process that writes the runs to ChronoLog |
-| `scripted.py` | the agents and the auditor |
+| `scripted.py`, `clio.py` | the agents without a model, and with one |
 | `prompts.py` | what the agents and the auditor are told |
 | `check.py` | the checks |
 | `reference.py`, `reference.json` | the reference runs |

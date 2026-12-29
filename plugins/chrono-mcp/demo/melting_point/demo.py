@@ -24,9 +24,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(HERE.parent))
 
 from failure_memory.demo import (
-    CHILD_TAG, PROBES, Stopped, check_interrupt, child, daemon_lock, deployment, free_port,
+    CHILD_TAG, PROBES, Stopped, check_interrupt, check_model, child, daemon_lock, deployment, free_port,
     private_directory, retire_run_children, signal_handlers, wait_child,
 )
+from melting_point import clio
 from melting_point.check import CHECKS, measures, problems, read_records
 from melting_point.prompts import AGENT_PROMPT, AGENTS, AUDIT_PROMPT
 from melting_point.reference import load_reference
@@ -224,6 +225,9 @@ def stored_records(stack, chronicles, work):
 
 
 def make_sessions(args, stack, directory, reference):
+    if args.agent == "clio":
+        return clio.ClioSessions(args.clio_python, args.clio_home, directory, model_url=args.model_url,
+                                 model=args.model, context_window=args.context_window, tag=stack.env[CHILD_TAG])
     return ScriptedSessions(stack.install / "venv/bin/python", directory, reference["threshold"], stack.env)
 
 
@@ -238,6 +242,10 @@ def run_campaigns(args, plan, reference):
     install = Path(os.environ["WORK_DIR"]).resolve()
     required_programs(install)
     find_lammps(args.lammps_python)
+    if args.agent == "clio":
+        if not os.access(args.clio_python, os.X_OK):
+            raise RuntimeError(f"{args.clio_python} is missing. Install CLIO, or name its Python with --clio-python.")
+        check_model(args.model_url, args.model, 300, 2000)
     campaigns = []
     with daemon_lock(), private_directory("chronolog-melting-point-") as work:
         print(f"Private deployment in {work}", flush=True)
@@ -292,10 +300,18 @@ def print_campaign(campaign, reference):
 
 def options(description):
     parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--agent", choices=("scripted", "clio"), default="scripted",
+                        help="fixed rules (default), or a model that CLIO runs")
     parser.add_argument("--lammps-python", type=Path, default=os.environ.get("LAMMPS_PYTHON"),
                         help="Python of the environment that has LAMMPS (default: $LAMMPS_PYTHON)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--keep", type=Path, metavar="DIR", help="save each finished campaign and its logs in DIR")
+    parser.add_argument("--model-url", metavar="URL", help="base URL of an OpenAI-compatible server, for --agent clio")
+    parser.add_argument("--model", help="the model's name on that server")
+    parser.add_argument("--context-window", type=int, default=131072, help="tokens (default: %(default)s)")
+    parser.add_argument("--clio-python", type=Path, default=clio.PYTHON, help="CLIO's own Python")
+    parser.add_argument("--clio-home", type=Path, default=clio.HOME,
+                        help="CLIO's data for the demo, about 3 GB, kept between runs (default: %(default)s)")
     return parser
 
 
@@ -318,6 +334,10 @@ def execute(args, plan, finish):
 def check_options(parser, args):
     if not args.lammps_python:
         parser.error("--lammps-python or LAMMPS_PYTHON must name the Python that has LAMMPS")
+    if args.agent == "clio" and not (args.model_url and args.model):
+        parser.error("--agent clio needs --model-url and --model")
+    if args.agent != "clio" and (args.model_url or args.model):
+        parser.error("--model-url and --model need --agent clio")
     if not os.environ.get("WORK_DIR"):
         parser.error("set WORK_DIR to a ChronoLog installation made with --with-mcp")
 
