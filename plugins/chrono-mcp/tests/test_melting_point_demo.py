@@ -148,12 +148,24 @@ def test_no_second_run_means_no_interruption(stack, tmp_path):
     assert made["interrupted"] is None and made["technical"] == []
 
 
-def test_a_timeout_ends_the_sessions_and_is_technical(stack, tmp_path):
+def test_a_timeout_ends_the_sessions_and_is_the_agents_failure(stack, tmp_path):
     sessions = FakeSessions(None)
     made = campaign(sessions, stack, tmp_path, timeout=0.2, audit=True)
     assert sorted(sessions.ended) == [f"agent-{name}-session-1" for name in "abc"]
-    assert made["technical"] == ["the agents did not finish in 0.2 s"]
+    assert made["technical"] == []
+    assert made["unfinished"] == [f"agent-{name}-session-1 did not finish in 0.2 s" for name in "abc"]
     assert not any(entry["agent"] == "auditor" for entry in sessions.starts)
+
+
+def test_an_auditor_that_does_not_finish_fails_the_campaign(stack, tmp_path, monkeypatch):
+    monkeypatch.setattr(demo, "AUDIT_SECONDS", 0.2)
+
+    def on_poll(sessions, name):
+        if name == "auditor-session-1":
+            sessions.left[name] = None
+
+    made = campaign(FakeSessions(2, on_poll), stack, tmp_path, audit=True)
+    assert (made["technical"], made["unfinished"]) == ([], ["auditor-session-1 did not finish in 0.2 s"])
 
 
 def test_a_session_can_make_the_campaign_technical(stack, tmp_path):
@@ -288,6 +300,15 @@ def test_the_exit_code_says_whether_every_check_holds(finished, capsys):
     campaign["interrupted"] = None
     assert finished(campaign, REFERENCE) == 1
     assert "6 of 7 checks hold" in capsys.readouterr().out
+
+
+def test_an_unfinished_campaign_is_not_a_success(finished, capsys):
+    from test_melting_point_check import REFERENCE, good
+    campaign = dict(good(), unfinished=["agent-b-session-2 did not finish in 2400 s"])
+    assert finished(campaign, REFERENCE) == 1
+    shown = capsys.readouterr().out
+    assert "This campaign failed: agent-b-session-2 did not finish in 2400 s" in shown
+    assert "does not count" not in shown
 
 
 def test_a_technical_campaign_is_not_a_success(finished, capsys):

@@ -21,7 +21,7 @@ def test_order_alternates():
 
 
 def one(arm, seed, runs, right, **values):
-    return {"arm": arm, "seed": seed, "technical": [], "ranges": 1 if arm == "shared" else 3, "runs": runs,
+    return {"arm": arm, "seed": seed, "technical": [], "unfinished": [], "ranges": 1 if arm == "shared" else 3, "runs": runs,
             "right": right, "conclusions": right, "runs_until_right": runs if right else None,
             "core_seconds": 400 * runs, "rounds": 2, "repeated_temperatures": 0, "tokens_input": 1000, "tokens_output": 10, **values}
 
@@ -49,6 +49,19 @@ def test_a_technical_campaign_removes_its_pair_and_is_named():
     text = table(rows)
     assert "Sharing saved 12 of 24 runs." in text
     assert "Seed 2 is left out: separate: agent-b-session-1: web_search was offered" in text
+
+
+def test_an_unfinished_campaign_stays_and_counts_as_not_right():
+    rows = pairs(5)
+    rows[0]["unfinished"] = ["agent-b-session-2 did not finish in 2400 s"]
+    text = table(rows)
+    assert "Sharing used 30 fewer of 60 runs, but was right less often." in text
+    assert "Seed 1 failed: shared: agent-b-session-2 did not finish in 2400 s" in text
+
+
+def test_a_saved_campaign_tells_whether_it_finished():
+    assert row(good(), REFERENCE)["unfinished"] == []
+    assert row(dict(good(), unfinished=["late"]), REFERENCE)["unfinished"] == ["late"]
 
 
 def test_a_pair_with_one_campaign_is_left_out():

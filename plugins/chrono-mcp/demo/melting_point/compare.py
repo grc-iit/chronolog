@@ -33,6 +33,7 @@ def plan(pairs, seed):
 
 def row(campaign, reference):
     return {"arm": campaign["arm"], "seed": campaign["seed"], "technical": campaign["technical"],
+            "unfinished": campaign.get("unfinished", []),
             "ranges": len(set(campaign["chronicles"].values())), **measures(campaign, reference)}
 
 
@@ -54,13 +55,15 @@ def table(rows):
             lines.append(f"Seed {seed} is left out: {'; '.join(reasons)}")
         else:
             good.append(seed)
+            lines += [f"Seed {seed} failed: {arm}: {reason}" for arm in ARMS for reason in found[arm, seed]["unfinished"]]
     if not good:
         return "\n".join([*lines, "There is no complete pair to compare."])
 
     shared, separate = (sum(found[arm, seed]["runs"] for seed in good) for arm in ARMS)
-    # A campaign of three separate agents counts as right when one of them is.
-    less_right = (sum(found["shared", seed]["right"] > 0 for seed in good)
-                  < sum(found["separate", seed]["right"] > 0 for seed in good))
+    # A campaign of three separate agents counts as right when one of them is. An unfinished campaign never does.
+    shared_right, separate_right = (sum(found[arm, seed]["right"] > 0 and not found[arm, seed]["unfinished"]
+                                        for seed in good) for arm in ARMS)
+    less_right = shared_right < separate_right
     if shared >= separate:
         lines.append("Sharing did not save runs" + (", and was right less often." if less_right else "."))
     elif less_right:

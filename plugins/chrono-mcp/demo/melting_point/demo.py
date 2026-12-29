@@ -131,7 +131,7 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
     name = f"melting-{uuid4().hex[:12]}"
     chronicles = {agent: name if arm == "shared" else f"{name}-{agent}" for agent in AGENTS}
     campaign = {"arm": arm, "seed": seed, "chronicles": chronicles, "records": [], "runs": [], "calls": [],
-                "answers": {}, "sessions": [], "interrupted": None, "technical": []}
+                "answers": {}, "sessions": [], "interrupted": None, "technical": [], "unfinished": []}
     owners, current, runners, memories, shown = {}, {}, {}, {}, set()
 
     def start(agent, servers, prompt):
@@ -140,13 +140,14 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
         return session
 
     def wait(names, seconds, watch=lambda running: None):
-        """Wait for sessions; names can change meanwhile. False when the time was not enough."""
+        """Wait for sessions; names can change meanwhile. False when the time was not enough for all of them."""
         deadline = time.monotonic() + seconds
         while running := [session for session in names() if sessions.running(session)]:
             check_interrupt()
             if time.monotonic() >= deadline:
                 for session in running:
                     sessions.end(session)
+                    campaign["unfinished"].append(f"{session} did not finish in {seconds:g} s")
                 return False
             watch(running)
             time.sleep(POLL_SECONDS)
@@ -178,16 +179,13 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
         for agent in AGENTS:
             current[agent] = start(agent, {"chronolog": memories[agent][1], "lammps": runners[agent][1]}, AGENT_PROMPT)
         in_time = wait(current.values, timeout, watch)
-        if not in_time:
-            campaign["technical"].append(f"the agents did not finish in {timeout:g} s")
         for process, _ in (*runners.values(), *memories.values()):
             stop(process)
         watch([])
         if audit and in_time:
             memory, url = servers.memory("auditor", chronicles[AGENTS[0]], identity=False)
             session = start("auditor", {"chronolog": url}, AUDIT_PROMPT)
-            if not wait(lambda: [session], AUDIT_SECONDS):
-                campaign["technical"].append(f"the auditor did not finish in {AUDIT_SECONDS} s")
+            wait(lambda: [session], AUDIT_SECONDS)
             stop(memory)
     campaign["runs"] = sorted((run for agent in AGENTS for run in _lines(work / agent / "runs.jsonl")),
                               key=lambda run: run["started_at_ns"])
@@ -293,9 +291,12 @@ def print_campaign(campaign, reference):
         print(f"{name.replace('_', ' ')}: {value}")
     for text in campaign["technical"]:
         print(f"This campaign does not count: {text}")
+    unfinished = campaign.get("unfinished", [])
+    for text in unfinished:
+        print(f"This campaign failed: {text}")
     holding = sum(not texts for texts in found.values())
     print(f"{holding} of {len(CHECKS)} checks hold")
-    return holding == len(CHECKS) and not campaign["technical"]
+    return holding == len(CHECKS) and not campaign["technical"] and not unfinished
 
 
 def options(description):
