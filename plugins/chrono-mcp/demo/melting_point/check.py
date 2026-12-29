@@ -292,7 +292,9 @@ def _acknowledged(campaign):
     for run in campaign.data["runs"]:
         for entry in run["records"]:
             if entry["kind"] in ("run.start", "run.end") and "event" in entry:
-                yield f"{entry['kind']} of {run['run']}", {**entry, "chronicle": None}, entry["event"]
+                # The recorder writes the content as JSON text.
+                sent = {**entry, "chronicle": None, "content": json.dumps(entry["content"])}
+                yield f"{entry['kind']} of {run['run']}", sent, entry["event"]
     for call in campaign.data["calls"]:
         answer = call["answer"]
         if call["tool"] == "context_remember" and isinstance(answer, dict) and answer.get("verdict") == "durable":
@@ -312,7 +314,7 @@ def _check_durable(campaign, reference):
         if stored is None:
             found.append(f"{name} was acknowledged and is missing: {sent.event_id}")
             continue
-        for field in ("kind", "attributes", "links"):
+        for field in ("kind", "content", "attributes", "links"):
             was, now = getattr(sent, field), getattr(stored, field)
             if was != now:
                 found.append(f"{name} was stored with other {field}: {now!r} instead of {was!r}")

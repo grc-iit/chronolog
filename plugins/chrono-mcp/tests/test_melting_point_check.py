@@ -34,10 +34,10 @@ class Campaign:
         self.at += int(seconds * SECOND)
         return self.at
 
-    def store(self, story, kind, attributes, links=(), actor="runner"):
+    def store(self, story, kind, attributes, links=(), actor="runner", content="{}"):
         event = {"story": story, "time": str(self.tick()), "client_id": "7", "index": str(len(self.data["records"]))}
         self.data["records"].append({
-            "id": event, "content": {"encoding": "utf8", "data": "{}"}, "kind": kind, "actor": actor,
+            "id": event, "content": {"encoding": "utf8", "data": content}, "kind": kind, "actor": actor,
             "attributes": dict(attributes), "links": [dict(link) for link in links], "chronicle": "melting"})
         return {"chronicle": "melting", **event}
 
@@ -51,25 +51,29 @@ class Campaign:
         started = self.tick()
         start_attributes = {"run": name, "temperature_k": f"{temperature:g}", "timestep_fs": "2",
                             "requested_by": agent}
-        start = self.store(f"run-{name}", "run.start", start_attributes)
+        settings, result = {"temperature_k": float(temperature), "cells": [8, 8, 24]}, {"simulated_ps": 100.0, "error": ""}
+        start = self.store(f"run-{name}", "run.start", start_attributes, content=json.dumps(settings))
         self.call(agent, session, "submit_run", {"temperature_k": temperature}, {"run": name, "start_event": start})
         self.data["calls"][-1]["started_at_ns"] = started
         samples = [{"time_ps": when, "energy_ev": -20000 + trend * 64 * when} for when in range(0, 101, 2)]
-        end = self.store(f"run-{name}", "run.end", {"run": name, "status": state})
+        end = self.store(f"run-{name}", "run.end", {"run": name, "status": state}, content=json.dumps(result))
         self.data["runs"].append({
             "run": name, "story": f"run-{name}", "start_event": start, "temperature_k": temperature, "timestep_fs": 2,
             "length_ps": 100, "state": state, "simulated_ps": 100, "error": "", "agent": agent, "seed": 1, "threads": 4,
             "started_at_ns": started, "ended_at_ns": started + 100 * SECOND, "samples": samples,
-            "records": [{"kind": "run.start", "attributes": start_attributes, "event": start},
-                        {"kind": "run.end", "attributes": {"run": name, "status": state}, "event": end}]})
+            "records": [{"kind": "run.start", "content": settings, "attributes": start_attributes, "event": start},
+                        {"kind": "run.end", "content": result, "attributes": {"run": name, "status": state},
+                         "event": end}]})
         self.at = started + 100 * SECOND
         return start
 
     def remember(self, agent, session, kind, attributes, links):
         stored = {key: value if isinstance(value, str) else json.dumps(value) for key, value in attributes.items()}
-        event = self.store("campaign", kind, stored, links, f'agent-context/v1:["{agent}","self"]')
+        text = f"A {kind} of {agent}, 1 \u00b1 0.1"
+        event = self.store("campaign", kind, stored, links, f'agent-context/v1:["{agent}","self"]', text)
         receipt = {key: value for key, value in event.items() if key != "chronicle"}
-        self.call(agent, session, "context_remember", {"kind": kind, "attributes": attributes, "links": links},
+        self.call(agent, session, "context_remember",
+                  {"kind": kind, "content": text, "attributes": attributes, "links": links},
                   {"verdict": "durable", "receipt": receipt})
         return event
 
@@ -173,6 +177,10 @@ def change_a_stored_attribute(campaign):
     about(campaign, "agent-b-1", "run.end")["attributes"]["status"] = "stopped"
 
 
+def change_a_stored_text(kind):
+    return lambda campaign: of(campaign, kind)["content"].update(data="something else")
+
+
 DEFECTS = {
     "range is 81 K wide": ("range", lambda c: change(c, of(c, "conclusion"), low_k="1269")),
     "range is empty": ("range", lambda c: change(c, of(c, "conclusion"), low_k="1350")),
@@ -204,6 +212,8 @@ DEFECTS = {
         ("resume", lambda c: c["interrupted"].update(at_ns=c["calls"][-1]["finished_at_ns"])),
     "a durable finding is missing": ("durable", lose_a_finding),
     "an attribute was changed": ("durable", change_a_stored_attribute),
+    "the text of a finding was changed": ("durable", change_a_stored_text("finding")),
+    "the data of a run's start was changed": ("durable", change_a_stored_text("run.start")),
 }
 
 
