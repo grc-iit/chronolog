@@ -22,6 +22,7 @@ BUSY_SECONDS = 10
 CANCEL_SECONDS = 60
 STOP_SECONDS = 20
 POLL_SECONDS = 1
+OVER = ("idle", "cancelled", "error")
 
 # What an agent needs from each server. Without these a campaign says nothing about the model.
 NEEDED = {
@@ -72,10 +73,11 @@ def tool_calls(export, agent):
           for event in _events(export, "tool.call.started", "tool.call.completed")}
     calls = []
     for record in export.get("tool_records") or ():
-        times = [at[event] for event in record["event_ids"] if event in at]
+        times = [at[event] for event in record.get("event_ids") or () if event in at]
         if len(times) < 2:
-            continue  # The session was ended before the answer came.
-        answer = record["output"]
+            continue  # There is no answer yet, or the session was ended before it came.
+        # A call that CLIO refused itself has an error, and may lack an output and the tool's name.
+        answer = record.get("output") or record.get("error") or ""
         if isinstance(answer, dict) and answer.get("content"):
             answer = answer["content"][0].get("text", "")
         if isinstance(answer, str):
@@ -84,8 +86,9 @@ def tool_calls(export, agent):
             except ValueError:
                 pass
         calls.append({
-            "agent": agent, "tool": record["tool"].removeprefix("chronolog_").removeprefix("lammps_"),
-            "started_at_ns": min(times), "finished_at_ns": max(times), "arguments": record["input"], "answer": answer})
+            "agent": agent, "tool": (record.get("tool") or "").removeprefix("chronolog_").removeprefix("lammps_"),
+            "started_at_ns": min(times), "finished_at_ns": max(times), "arguments": record.get("input") or {},
+            "answer": answer})
     return calls
 
 
@@ -220,7 +223,7 @@ class ClioSessions:
         if session in self._problems or session in self._ended:
             return False
         try:
-            return self._status(session) != "idle"
+            return self._status(session) not in OVER
         except (URLError, OSError) as error:
             if self._process.poll() is None:
                 return True  # Busy. The campaign has its own time limit.
@@ -231,7 +234,7 @@ class ClioSessions:
         if self.running(session):
             self._ended.add(session)
             self._call("POST", f"/v1/sessions/{self._ids[session]}/cancel", {"children": "stop"})
-            self._wait(session, lambda status: status == "idle", CANCEL_SECONDS)
+            self._wait(session, lambda status: status in OVER, CANCEL_SECONDS)
 
     def close(self):
         if self._process.poll() is None:
@@ -266,8 +269,9 @@ class ClioSessions:
         return texts[-1] if texts else ""
 
     def tokens(self, session):
-        usage = self._export(session).get("session") or {}
-        return {"input": usage.get("tokens_input") or 0, "output": usage.get("tokens_output") or 0}
+        """Over all model calls, because CLIO's own sum is 0 when the session was ended."""
+        used = [event["payload"].get("usage") or {} for event in _events(self._export(session), "lm.call")]
+        return {name: sum(usage.get(f"{name}_tokens") or 0 for usage in used) for name in ("input", "output")}
 
     def technical(self, session):
         export = self._export(session)

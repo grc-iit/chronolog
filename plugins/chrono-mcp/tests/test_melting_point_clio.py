@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+import time
 
 import pytest
 
@@ -75,9 +76,9 @@ class Handler(BaseHTTPRequestHandler):
             if refusals:
                 code, detail = refusals.pop(0)
                 return self.answer(code, {{"detail": detail}})
-            state["status"] = "running"
+            state["status"] = behaviour.get("status", "running")
             return self.answer(202, {{"id": "msg_1"}})
-        state["status"] = "idle"
+        state["status"] = "cancelled"
         self.answer(204)
 ThreadingHTTPServer(("127.0.0.1", int(arguments[arguments.index("--port") + 1])), Handler).serve_forever()
 """
@@ -214,6 +215,17 @@ def test_a_call_that_did_not_finish_or_gave_no_json():
     assert len(calls) == len(export["tool_records"]) - 1
 
 
+def test_a_call_that_clio_refused_has_an_error_and_no_output():
+    export = json.loads(DATA.read_text())
+    refused, history = export["tool_records"][:2]
+    del refused["output"], refused["tool"]
+    refused["error"] = "tasks must be a handle"
+    del history["event_ids"], history["input"]  # From the messages alone, without times.
+    calls = tool_calls(export, "agent-a")
+    assert (calls[0]["tool"], calls[0]["answer"]) == ("", "tasks must be a handle")
+    assert len(calls) == len(export["tool_records"]) - 1
+
+
 def offered(*lists):
     return {"semantic_events": [{"event_type": "lm.call", "payload": {"prompt_shape": {
         "tools": [[name, 100] for name in names]}}} for names in lists]}
@@ -264,7 +276,9 @@ def test_end_cancels_the_turn_and_keeps_the_calls(start, fake):
     fake.export(export)
     sessions = start()
     session = sessions.start("agent-a", SERVERS, "find it")
+    before = time.monotonic()
     sessions.end(session)
+    assert time.monotonic() - before < 5
     assert fake.posted("/cancel") == [{"children": "stop"}]
     assert not sessions.running(session)
     assert len(sessions.calls(session)) == 9
@@ -275,13 +289,25 @@ def test_answer_tokens_and_a_failed_turn(start, fake):
     sessions = start()
     session = sessions.start("agent-a", SERVERS, "find it")
     assert sessions.answer(session).startswith("All four runs are complete")
-    assert sessions.tokens(session) == {"input": 3172775, "output": 10584}
+    # CLIO's own sum is 0 when a session was ended.
     export = json.loads(DATA.read_text())
+    export["session"].update(tokens_input=0, tokens_output=0)
+    for event in export["semantic_events"]:
+        if event["event_type"] == "lm.call":
+            event["payload"]["usage"] = {"input_tokens": 1000, "output_tokens": 20, "cache_read_tokens": 900}
+    fake.export(export)
+    assert sessions.tokens(session) == {"input": 2000, "output": 40}
     for event in export["semantic_events"]:
         if event["event_type"] == "turn.completed":
             event.update(event_type="turn.failed", summary="CLIO turn failed: model unreachable.")
     fake.export(export)
     assert any("model unreachable" in text for text in sessions.technical(session))
+
+
+def test_a_session_whose_turn_failed_is_over(start, fake):
+    fake.behave(status="error")
+    sessions = start()
+    assert not sessions.running(sessions.start("agent-a", SERVERS, "find it"))
 
 
 def test_a_server_that_does_not_start_is_an_error(start, fake):
