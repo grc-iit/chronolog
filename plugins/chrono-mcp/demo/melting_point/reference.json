@@ -1,0 +1,91 @@
+{
+ "low_k": 1310,
+ "high_k": 1340,
+ "threshold": 0.011379321852709472,
+ "cells": [
+  12,
+  12,
+  36
+ ],
+ "runs": [
+  {
+   "temperature_k": 1280,
+   "seed": 1,
+   "trend": -0.050159392987459916
+  },
+  {
+   "temperature_k": 1280,
+   "seed": 2,
+   "trend": -0.04263076522188821
+  },
+  {
+   "temperature_k": 1280,
+   "seed": 3,
+   "trend": -0.048537879663891725
+  },
+  {
+   "temperature_k": 1310,
+   "seed": 1,
+   "trend": -0.014785953239027668
+  },
+  {
+   "temperature_k": 1310,
+   "seed": 2,
+   "trend": -0.019859955577397354
+  },
+  {
+   "temperature_k": 1310,
+   "seed": 3,
+   "trend": -0.021312842082948064
+  },
+  {
+   "temperature_k": 1340,
+   "seed": 1,
+   "trend": 0.01825727849727648
+  },
+  {
+   "temperature_k": 1340,
+   "seed": 2,
+   "trend": 0.012991759896315395
+  },
+  {
+   "temperature_k": 1340,
+   "seed": 3,
+   "trend": 0.02013133937519262
+  },
+  {
+   "temperature_k": 1370,
+   "seed": 1,
+   "trend": 0.04023794679566232
+  },
+  {
+   "temperature_k": 1370,
+   "seed": 2,
+   "trend": 0.044876307302908786
+  },
+  {
+   "temperature_k": 1370,
+   "seed": 3,
+   "trend": 0.041174612466594755
+  },
+  {
+   "temperature_k": 1400,
+   "seed": 1,
+   "trend": 0.06609027416422567
+  },
+  {
+   "temperature_k": 1400,
+   "seed": 2,
+   "trend": 0.07402073215386958
+  },
+  {
+   "temperature_k": 1400,
+   "seed": 3,
+   "trend": 0.07526730610481557
+  }
+ ],
+ "lammps": "2025.7.22.4.0",
+ "potential": "Cu_mishin1.eam.alloy",
+ "length_ps": 100,
+ "timestep_fs": 2
+}
