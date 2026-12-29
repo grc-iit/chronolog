@@ -1,6 +1,7 @@
 import itertools
 import struct
 import sys
+import time
 import unittest
 
 import py_chronolog_client as m
@@ -10,6 +11,7 @@ from py_client_tail_test import set_tail
 
 CL_SUCCESS = 0
 CL_ERR_INVALID_ARG = -2
+CL_ERR_RPC_CAPACITY = -24
 
 START = m.TailPosition.FromTime(100)
 TARGET = m.EventId("chron", "other", 120, 5, 2)
@@ -36,6 +38,17 @@ def pack_predicate(kinds=(), actors=(), attributes=(), links=(), event_ids=()):
          for kind, target in links],
         [struct.pack("=QQI", time, client_id, index) for time, client_id, index in event_ids],
     )).hex()
+
+
+def read_when_admitted(read, *args):
+    deadline = time.monotonic() + 5.0
+    while True:
+        result = read(*args)
+        if result[0] != CL_ERR_RPC_CAPACITY:
+            return result
+        if time.monotonic() >= deadline:
+            raise AssertionError("timed out waiting for read RPC capacity")
+        time.sleep(0.005)
 
 
 class PredicateTest(unittest.TestCase):
@@ -81,9 +94,12 @@ class PredicateTest(unittest.TestCase):
         return ((self.replay, "replay"), (self.replay_info, "replay"), (self.tail, "tail"),
                 (lambda predicate: self.story_tail(predicate).next(0), "tail"))
 
-    def assert_predicate(self, channel, expected):
+    def assert_predicate(self, channel, expected, previous_count=None):
         count, seen = self.host.command(f"{channel}_predicate").split()
-        self.assertGreater(int(count), 0)
+        if previous_count is None:
+            self.assertGreater(int(count), 0)
+        else:
+            self.assertEqual(int(count), previous_count + 1)
         self.assertEqual(seen, expected)
 
     def test_all_keys_reach_the_player(self):
@@ -91,13 +107,23 @@ class PredicateTest(unittest.TestCase):
             kinds=("failure", "retry"), actors=("worker",), attributes=(("reason", "mémoire"),),
             links=(("replaces", TARGET), ("", TARGET), ("references", None)), event_ids=((150, 1, 0), (151, 2, 3)),
         )
+
+        def predicate():
+            # The binding consumes these iterators before it asks for RPC capacity.
+            return {
+                "kinds": iter(["failure", "retry"]),
+                "actors": "worker",
+                "attributes": {"reason": "mémoire"},
+                "link_to": iter([LINK, TARGET, "references"]),
+                "event_ids": iter([(150, 1, 0), (151, 2, 3)]),
+            }
+
         for read, channel in self.reads():
             with self.subTest(read=read):
-                predicate = dict(kinds=iter(["failure", "retry"]), actors="worker", attributes={"reason": "mémoire"},
-                                 link_to=iter([LINK, TARGET, "references"]), event_ids=iter([(150, 1, 0), (151, 2, 3)]))
-                result = read(predicate)
+                before, _ = self.host.command(f"{channel}_predicate").split()
+                result = read_when_admitted(lambda read=read: read(predicate()))
                 self.assertEqual((result[0], len(result[1])), (CL_SUCCESS, 1))
-                self.assert_predicate(channel, expected)
+                self.assert_predicate(channel, expected, int(before))
 
     def test_event_link_requires_type(self):
         for read, channel in self.reads():
@@ -108,17 +134,19 @@ class PredicateTest(unittest.TestCase):
 
         for item, link_type in ((TARGET, ""), (m.EventLink("t", TARGET), "t")):
             with self.subTest(item=item):
-                self.assertEqual(self.replay_info({"link_to": [item]})[0], CL_SUCCESS)
+                self.assertEqual(read_when_admitted(self.replay_info, {"link_to": [item]})[0], CL_SUCCESS)
                 self.assert_predicate("replay", pack_predicate(links=((link_type, TARGET),)))
 
     def test_empty_predicates(self):
         for predicate in (None, {}, dict(kinds=[], actors=[], attributes={}, link_to=[], event_ids=[])):
             for read, channel in self.reads():
                 with self.subTest(read=read, predicate=predicate):
-                    result = read(predicate)
+                    before, _ = self.host.command(f"{channel}_predicate").split()
+                    result = read_when_admitted(read, predicate)
                     self.assertEqual((result[0], len(result[1])), (CL_SUCCESS, 1))
-                    self.assert_predicate(channel, pack_predicate())
-        self.assertEqual(self.replay_info({"actors": iter(["a", "b"])})[0], CL_SUCCESS)
+                    self.assert_predicate(channel, pack_predicate(), int(before))
+        result = read_when_admitted(lambda: self.replay_info({"actors": iter(["a", "b"])}))
+        self.assertEqual(result[0], CL_SUCCESS)
         self.assert_predicate("replay", pack_predicate(actors=("a", "b")))
 
     def test_story_tail_copies_the_predicate(self):
@@ -126,16 +154,21 @@ class PredicateTest(unittest.TestCase):
         tail = self.story_tail(predicate)
         predicate["attributes"]["job"] = "second"
         predicate["actors"] = "new"
-        self.assertEqual(tail.next(0)[0], CL_SUCCESS)
+        self.assertEqual(read_when_admitted(tail.next, 0)[0], CL_SUCCESS)
         self.assert_predicate("tail", pack_predicate(attributes=(("job", "first"),)))
 
     def test_generator_can_clear_its_predicate(self):
+        predicate = {}
+
         def kinds():
             predicate.clear()
             yield "failure"
 
-        predicate = {"kinds": kinds(), "actors": "worker"}
-        self.assertEqual(self.replay_info(predicate)[0], CL_SUCCESS)
+        def read():
+            predicate.update(kinds=kinds(), actors="worker")
+            return self.replay_info(predicate)
+
+        self.assertEqual(read_when_admitted(read)[0], CL_SUCCESS)
         self.assertEqual(predicate, {})
         self.assert_predicate("replay", pack_predicate(kinds=("failure",), actors=("worker",)))
 
@@ -182,7 +215,7 @@ class PredicateTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "targets.*an iterable of EventId, not a single EventId"):
             self.client.FindLinksTo("chron", "a", TARGET, "replaces", 100, 200)
         ids = ((150, 1, 0), (151, 1, 1), (152, 1, 2))
-        self.assertEqual(self.replay_info({"event_ids": ids})[0], CL_SUCCESS)
+        self.assertEqual(read_when_admitted(self.replay_info, {"event_ids": ids})[0], CL_SUCCESS)
         self.assert_predicate("replay", pack_predicate(event_ids=ids))
 
     def test_argument_errors_send_nothing(self):
@@ -257,9 +290,10 @@ class PredicateTest(unittest.TestCase):
 
     def test_generator_with_exactly_256_values_is_accepted(self):
         before, _ = self.host.command("replay_predicate").split()
-        self.assertEqual(self.replay_info({"kinds": (f"kind{i}" for i in range(256))})[0], CL_SUCCESS)
+        result = read_when_admitted(lambda: self.replay_info({"kinds": (f"kind{i}" for i in range(256))}))
+        self.assertEqual(result[0], CL_SUCCESS)
         after, _ = self.host.command("replay_predicate").split()
-        self.assertGreater(int(after), int(before))
+        self.assertEqual(int(after), int(before) + 1)
 
     def test_items_after_value_limit_are_not_read(self):
         def kinds():
@@ -281,7 +315,9 @@ class PredicateTest(unittest.TestCase):
     def test_find_links_to(self):
         self.assertEqual(self.host.command(f"holding_back {int(m.HoldingBackReason.CLAIM)} keeper"), "OK")
         self.addCleanup(self.host.command, "holding_back_clear")
-        result = self.client.FindLinksTo("chron", "a", iter([TARGET]), "replaces", 100, 200)
+        result = read_when_admitted(
+            lambda: self.client.FindLinksTo("chron", "a", iter([TARGET]), "replaces", 100, 200),
+        )
         self.assertEqual(result, (CL_SUCCESS, [], 200, [("keeper", m.HoldingBackReason.CLAIM)]))
         self.assert_predicate("replay", pack_predicate(links=(("replaces", TARGET),)))
         before = self.host.command("replay_predicate")
@@ -301,7 +337,9 @@ class PredicateTest(unittest.TestCase):
         source1 = m.EventId("chron", "a", 151, 1, 1)
 
         def find(link_type):
-            return self.client.FindLinksTo("chron", "a", (first, second), link_type, 100, 200)
+            result = read_when_admitted(self.client.FindLinksTo, "chron", "a", (first, second), link_type, 100, 200)
+            self.assertEqual(result[0], CL_SUCCESS)
+            return result
 
         status, links, through, holding = find("replaces")
         self.assertIsInstance(links, list)
@@ -321,6 +359,18 @@ class PredicateTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(AttributeError):
                 setattr(links[1], name, value)
 
+    def assert_gil_released(self, label, read, *args):
+        def attempt():
+            failures.clear()
+            result = advances_during(self.host, label, lambda: read(*args))
+            if result is None:
+                self.fail(failures)
+            return result
+
+        result = read_when_admitted(attempt)
+        self.assertEqual(failures, [])
+        self.assertEqual(result[0], CL_SUCCESS)
+
     def test_gil_released_for_filtered_reads(self):
         self.addCleanup(self.host.command, "tail_delay_ms 0")
         self.addCleanup(self.host.command, "gil_gate 0 0")
@@ -328,16 +378,8 @@ class PredicateTest(unittest.TestCase):
         self.assertEqual(self.host.command("tail_delay_ms 250"), "OK")
         for read, _ in self.reads():
             with self.subTest(read=read):
-                failures.clear()
-                result = advances_during(self.host, str(read), lambda: read({"kinds": ["failure"]}))
-                self.assertEqual(failures, [])
-                self.assertEqual(result[0], CL_SUCCESS)
-        failures.clear()
-        result = advances_during(self.host, "FindLinksTo", lambda: self.client.FindLinksTo(
-            "chron", "a", [TARGET], "replaces", 100, 200,
-        ))
-        self.assertEqual(failures, [])
-        self.assertEqual(result[0], CL_SUCCESS)
+                self.assert_gil_released(str(read), read, {"kinds": ["failure"]})
+        self.assert_gil_released("FindLinksTo", self.client.FindLinksTo, "chron", "a", [TARGET], "replaces", 100, 200)
 
 
 if __name__ == "__main__":
