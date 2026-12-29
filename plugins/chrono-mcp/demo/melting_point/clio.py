@@ -127,7 +127,9 @@ class ClioSessions:
             "TMPDIR": str(temporary), "LANG": "C.UTF-8", "CLIO_LM_PROVIDER": "llama_cpp",
             "CLIO_LM_API_BASE": model_url, "CLIO_LM_MODEL": model, "CLIO_LM_CONTEXT_WINDOW": str(context_window),
             "CLIO_TOOLS_PERMISSIONS": json.dumps(dict.fromkeys(DENIED_TOOLS, "deny")),
-            "CLIO_MCP_INSTALL_PREBUILD": "0", "CLIO_BROWSER_PREPARE_AT_START": "0", CHILD_TAG: tag,
+            "CLIO_MCP_INSTALL_PREBUILD": "0", "CLIO_BROWSER_PREPARE_AT_START": "0",
+            # Otherwise CLIO may offer a search for tools in place of the servers' tools.
+            "CLIO_TOOLS_DEFERRAL": "false", CHILD_TAG: tag,
         }
         port = free_port()
         self.url = f"http://127.0.0.1:{port}"

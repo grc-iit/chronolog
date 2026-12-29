@@ -141,7 +141,8 @@ def test_the_server_gets_only_the_listed_environment(start, fake, tmp_path):
         "PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home/user"), "CLIO_AGENT_HOME": str(tmp_path / "home/clio"),
         "TMPDIR": str(tmp_path / "work/clio-tmp"), "LANG": "C.UTF-8", "CLIO_LM_PROVIDER": "llama_cpp",
         "CLIO_LM_API_BASE": "http://127.0.0.1:9/v1", "CLIO_LM_MODEL": "a-model", "CLIO_LM_CONTEXT_WINDOW": "131072",
-        "CLIO_MCP_INSTALL_PREBUILD": "0", "CLIO_BROWSER_PREPARE_AT_START": "0", CHILD_TAG: "tag-1"}
+        "CLIO_MCP_INSTALL_PREBUILD": "0", "CLIO_BROWSER_PREPARE_AT_START": "0",
+        "CLIO_TOOLS_DEFERRAL": "false", CHILD_TAG: "tag-1"}
     assert server["arguments"][:5] == ["-I", "-B", "-m", "clio_agent.gact", "--host"]
     assert server["arguments"][5] == "127.0.0.1"
     assert (tmp_path / "home").stat().st_mode & 0o777 == 0o700
