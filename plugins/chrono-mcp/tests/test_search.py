@@ -19,7 +19,7 @@ END = 30 * HOUR
 
 
 class SearchHarness:
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, *, real_loop_time=False):
         self.clock = FakeClock(END + 120 * NS)
         self.cluster = FakeCluster(self.clock)
         self.backend = FakeBackend(self.cluster, monotonic=self.monotonic, sleep=self.advance)
@@ -28,7 +28,8 @@ class SearchHarness:
         self.acquires = []
         monkeypatch.setattr(search_module, "monotonic", self.monotonic)
         monkeypatch.setattr(remember, "time", SimpleNamespace(monotonic=self.monotonic))
-        monkeypatch.setattr(asyncio.get_running_loop(), "time", self.monotonic)
+        if not real_loop_time:
+            monkeypatch.setattr(asyncio.get_running_loop(), "time", self.monotonic)
         for method, calls in (("replay", self.replays), ("find_links_to", self.lookups),
                               ("acquire_hold", self.acquires)):
             original = getattr(self.backend, method)
@@ -76,6 +77,12 @@ class SearchHarness:
 @pytest.fixture
 async def h(monkeypatch):
     return SearchHarness(monkeypatch)
+
+
+@pytest.fixture
+async def real_loop_h(monkeypatch):
+    # Keep the search clock fake while letting asyncio.wait_for expire.
+    return SearchHarness(monkeypatch, real_loop_time=True)
 
 
 def keys(answer):
@@ -1010,13 +1017,15 @@ async def test_cancel_releases_token_while_native_replay_is_still_running(h, mon
 
 
 @pytest.mark.parametrize("phase", ["replay", "find_links_to", "release_hold"])
-async def test_cancel_keeps_session_holder_and_releases_search_holders(h, monkeypatch, phase):
-    await h.stories("a", "b")
-    session = await h.backend.acquire_hold("c", "a")
+async def test_cancel_keeps_session_holder_and_releases_search_holders(real_loop_h, monkeypatch, phase):
+    h = real_loop_h
+    await asyncio.wait_for(h.stories("a", "b"), timeout=5)
+    session = await asyncio.wait_for(h.backend.acquire_hold("c", "a"), timeout=5)
     h.event("a", END - 1)
     method = getattr(h.backend, phase)
     gate = asyncio.Event()
-    entered = asyncio.Event()
+    called_a = asyncio.Event()
+    entered_b = asyncio.Event()
     finished = asyncio.Event()
     released = asyncio.Event()
     release = h.backend.release_hold
@@ -1030,10 +1039,11 @@ async def test_cancel_keeps_session_holder_and_releases_search_holders(h, monkey
         return result
 
     async def gated(*args, **kwargs):
-        if args[1] != "b":
+        if args[1] == "a":
+            called_a.set()
             return await method(*args, **kwargs)
-        entered.set()
-        await gate.wait()
+        entered_b.set()
+        await asyncio.wait_for(gate.wait(), timeout=5)
         result = await method(*args, **kwargs)
         finished.set()
         return result
@@ -1043,19 +1053,93 @@ async def test_cancel_keeps_session_holder_and_releases_search_holders(h, monkey
         method = track_release
     monkeypatch.setattr(h.backend, phase, gated)
     task = asyncio.create_task(h.run(since=END - 3))
-    await entered.wait()
-    assert h.holds("a", "b") == {"a": {h.backend.client_id}, "b": {h.backend.client_id}}
-    task.cancel()
     try:
+        await asyncio.wait_for(entered_b.wait(), timeout=5)
+        await asyncio.wait_for(called_a.wait(), timeout=5)
+        assert h.holds("a", "b") == {
+            "a": {h.backend.client_id},
+            "b": {h.backend.client_id},
+        }
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
     finally:
         gate.set()
-    await finished.wait()
-    await released.wait()
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+    await asyncio.wait_for(finished.wait(), timeout=5)
+    await asyncio.wait_for(released.wait(), timeout=5)
     assert h.holds("a", "b") == {"a": {h.backend.client_id}, "b": set()}
     assert h.backend.held() == {("c", "a"): 1}
-    await release("c", "a", session.token)
+    await asyncio.wait_for(release("c", "a", session.token), timeout=5)
+    assert h.holds("a", "b") == {"a": set(), "b": set()}
+
+
+async def test_cancel_during_a_acquire_releases_b_and_keeps_session_hold(
+    real_loop_h, monkeypatch
+):
+    h = real_loop_h
+    await asyncio.wait_for(h.stories("a", "b"), timeout=5)
+    session = await asyncio.wait_for(h.backend.acquire_hold("c", "a"), timeout=5)
+    loop = asyncio.get_running_loop()
+    acquiring_a = asyncio.Event()
+    acquire_a_finished = asyncio.Event()
+    resume_acquire = threading.Event()
+    replayed_b = asyncio.Event()
+    released_b = asyncio.Event()
+    released_stories = []
+    metadata = h.backend._metadata_call
+    replay = h.backend.replay
+    release = h.backend.release_hold
+
+    def pause_acquire(call, *args):
+        if call == h.backend._acquire_sync and args[1] == "a":
+            loop.call_soon_threadsafe(acquiring_a.set)
+            assert resume_acquire.wait(5)
+            result = metadata(call, *args)
+            loop.call_soon_threadsafe(acquire_a_finished.set)
+            return result
+        return metadata(call, *args)
+
+    async def track_replay(chronicle, story, *args, **kwargs):
+        result = await replay(chronicle, story, *args, **kwargs)
+        if story == "b":
+            replayed_b.set()
+        return result
+
+    async def track_release(chronicle, story, token):
+        released_stories.append(story)
+        result = await release(chronicle, story, token)
+        if story == "b":
+            released_b.set()
+        return result
+
+    monkeypatch.setattr(h.backend, "_metadata_call", pause_acquire)
+    monkeypatch.setattr(h.backend, "replay", track_replay)
+    monkeypatch.setattr(h.backend, "release_hold", track_release)
+    task = asyncio.create_task(h.run(since=END - 3))
+    try:
+        await asyncio.wait_for(acquiring_a.wait(), timeout=5)
+        await asyncio.wait_for(replayed_b.wait(), timeout=5)
+        assert not acquire_a_finished.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+    finally:
+        resume_acquire.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+    await asyncio.wait_for(acquire_a_finished.wait(), timeout=5)
+    await asyncio.wait_for(released_b.wait(), timeout=5)
+    assert released_stories == ["b"]
+    assert h.backend.held() == {("c", "a"): 1}
+    assert h.holds("a", "b") == {"a": {h.backend.client_id}, "b": set()}
+    assert (
+        await asyncio.wait_for(release("c", "a", session.token), timeout=5)
+        == api.CL_SUCCESS
+    )
     assert h.holds("a", "b") == {"a": set(), "b": set()}
 
 

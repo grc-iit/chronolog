@@ -1,0 +1,113 @@
+{
+ "chronicle": "failure-memory-25d32dc27b6947e3bbab90b02a17bde9",
+ "search": {
+  "name": "context_search",
+  "arguments": {
+   "kinds": [
+    "failure"
+   ],
+   "since": "2026-12-26T00:12:22.571166+00:00"
+  },
+  "started_at_ns": 1798247542586613777,
+  "finished_at_ns": 1798247542802195916,
+  "body": {
+   "verdict": "complete through 1798247531581060476",
+   "searched_from": "1798243942571166000",
+   "searched_through": "1798247531581060476",
+   "events": [
+    {
+     "id": {
+      "story": "run-notes",
+      "time": "1798247536728998270",
+      "client_id": "12399254231614030754",
+      "index": "3"
+     }
+    },
+    {
+     "id": {
+      "story": "run-notes",
+      "time": "1798247536722793630",
+      "client_id": "12399254231614030754",
+      "index": "2"
+     }
+    },
+    {
+     "id": {
+      "story": "run-notes",
+      "time": "1798247536715728224",
+      "client_id": "12399254231614030754",
+      "index": "1"
+     }
+    },
+    {
+     "id": {
+      "story": "run-notes",
+      "time": "1798247439611134816",
+      "client_id": "12399254214750570348",
+      "index": "202"
+     }
+    },
+    {
+     "id": {
+      "story": "run-notes",
+      "time": "1798247438391760636",
+      "client_id": "12399254214750570348",
+      "index": "126"
+     }
+    }
+   ]
+  }
+ },
+ "keeper": {
+  "c2": [],
+  "c3": [
+   "[2026-12-26 01:10:34.026] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=field-notes, storyId=3602177406814158113, time=1798247434025969733, clientId=12399254214462736164, index=1",
+   "[2026-12-26 01:10:34.085] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=instrument-checks, storyId=16936032775114034299, time=1798247434085252172, clientId=12399254215034341180, index=1",
+   "[2026-12-26 01:10:34.094] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=analysis-notes, storyId=12141685380340274185, time=1798247434093548769, clientId=12399254214817417044, index=1",
+   "[2026-12-26 01:10:38.392] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=run-notes, storyId=433260250787635205, time=1798247438391760636, clientId=12399254214750570348, index=126",
+   "[2026-12-26 01:10:39.611] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=run-notes, storyId=433260250787635205, time=1798247439611134816, clientId=12399254214750570348, index=202",
+   "[2026-12-26 01:12:16.716] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=run-notes, storyId=433260250787635205, time=1798247536715728224, clientId=12399254231614030754, index=1",
+   "[2026-12-26 01:12:16.723] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=run-notes, storyId=433260250787635205, time=1798247536722793630, clientId=12399254231614030754, index=2",
+   "[2026-12-26 01:12:16.729] [ChronoKeeper] [trace] [KeeperRecordingService] Recording durable event: Chronicle=failure-memory-25d32dc27b6947e3bbab90b02a17bde9, Story=run-notes, storyId=433260250787635205, time=1798247536728998270, clientId=12399254231614030754, index=3",
+   "[2026-12-26 01:12:22.620] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798243942573429214-1798247542573429214 start_after=none include_open=1 -> 0 confirmed, 3 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim",
+   "[2026-12-26 01:12:22.622] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=12141685380340274185 1798243942587830722-1798247542587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247533567459336, frontier_state=claim",
+   "[2026-12-26 01:12:22.628] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=16936032775114034299 1798243942587830722-1798247542587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247533164885555, frontier_state=claim",
+   "[2026-12-26 01:12:22.634] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798243942587830722-1798247542587830722 start_after=none include_open=1 -> 0 confirmed, 3 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim",
+   "[2026-12-26 01:12:22.668] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=3602177406814158113 1798243942587830722-1798247542587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247532785899140, frontier_state=claim",
+   "[2026-12-26 01:12:22.674] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=3602177406814158113 1798243942571166000-1798243942587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247532785899140, frontier_state=claim",
+   "[2026-12-26 01:12:22.678] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=16936032775114034299 1798243942571166000-1798243942587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247533164885555, frontier_state=claim",
+   "[2026-12-26 01:12:22.683] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798243942571166000-1798243942587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim",
+   "[2026-12-26 01:12:22.730] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798243942563711000-1798243942573429214 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim",
+   "[2026-12-26 01:12:22.744] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=12141685380340274185 1798243942571166000-1798243942587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247533567459336, frontier_state=claim",
+   "[2026-12-26 01:12:22.763] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798247378391760636-1798247542587830722 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim",
+   "[2026-12-26 01:12:22.815] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798247378391760636-1798247542573429214 start_after=none include_open=1 -> 0 confirmed, 0 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim",
+   "[2026-12-26 01:12:23.620] [ChronoKeeper] [debug] [KeeperRecordingService] story_range_fetch StoryId=433260250787635205 1798247434025074537-1798247541665221233 start_after=none include_open=1 -> 0 confirmed, 254 unconfirmed, hot_floor=18446744073709551615, known_W=1798247460000000000, truncated=0, final_below=1798247531581060476, frontier_state=claim"
+  ]
+ },
+ "player": {
+  "c6": [],
+  "c7": [
+   "[2026-12-26 01:12:22.621] [ChronoPlayer] [debug] [PlaybackService] query_id 4 story_id 433260250787635205 range 1798243942573429214-1798247542573429214 keepers 1 hot_boundary 1798247460000000000 hot_events 3 complete_through 1798247531581060476 holding_back 1",
+   "[2026-12-26 01:12:22.622] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] Inserted a StoryChunk with 2 events failure-memory-25d32dc27b6947e3bbab90b02a17bde9-run-notes range 1,798,243,942,573,429,214-1,798,247,460,000,000,000 into list",
+   "[2026-12-26 01:12:22.623] [ChronoPlayer] [debug] [PlaybackService] query_id 1 story_id 12141685380340274185 range 1798243942587830722-1798247542587830722 keepers 1 hot_boundary 1798247460000000000 hot_events 0 complete_through 1798247533567459336 holding_back 1",
+   "[2026-12-26 01:12:22.624] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] No events in failure-memory-25d32dc27b6947e3bbab90b02a17bde9-analysis-notes matched for range 1,798,243,942,587,830,722-1,798,247,460,000,000,000, no StoryChunk added to list",
+   "[2026-12-26 01:12:22.629] [ChronoPlayer] [debug] [PlaybackService] query_id 3 story_id 16936032775114034299 range 1798243942587830722-1798247542587830722 keepers 1 hot_boundary 1798247460000000000 hot_events 0 complete_through 1798247533164885555 holding_back 1",
+   "[2026-12-26 01:12:22.629] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] No events in failure-memory-25d32dc27b6947e3bbab90b02a17bde9-instrument-checks matched for range 1,798,243,942,587,830,722-1,798,247,460,000,000,000, no StoryChunk added to list",
+   "[2026-12-26 01:12:22.635] [ChronoPlayer] [debug] [PlaybackService] query_id 4 story_id 433260250787635205 range 1798243942587830722-1798247542587830722 keepers 1 hot_boundary 1798247460000000000 hot_events 3 complete_through 1798247531581060476 holding_back 1",
+   "[2026-12-26 01:12:22.635] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] Inserted a StoryChunk with 2 events failure-memory-25d32dc27b6947e3bbab90b02a17bde9-run-notes range 1,798,243,942,587,830,722-1,798,247,460,000,000,000 into list",
+   "[2026-12-26 01:12:22.669] [ChronoPlayer] [debug] [PlaybackService] query_id 5 story_id 3602177406814158113 range 1798243942587830722-1798247542587830722 keepers 1 hot_boundary 1798247460000000000 hot_events 0 complete_through 1798247532785899140 holding_back 1",
+   "[2026-12-26 01:12:22.670] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] No events in failure-memory-25d32dc27b6947e3bbab90b02a17bde9-field-notes matched for range 1,798,243,942,587,830,722-1,798,247,460,000,000,000, no StoryChunk added to list",
+   "[2026-12-26 01:12:22.675] [ChronoPlayer] [debug] [PlaybackService] query_id 6 story_id 3602177406814158113 range 1798243942571166000-1798243942587830722 keepers 1 hot_boundary 1798243942587830722 hot_events 0 complete_through 1798243942587830722 holding_back 1",
+   "[2026-12-26 01:12:22.679] [ChronoPlayer] [debug] [PlaybackService] query_id 7 story_id 16936032775114034299 range 1798243942571166000-1798243942587830722 keepers 1 hot_boundary 1798243942587830722 hot_events 0 complete_through 1798243942587830722 holding_back 1",
+   "[2026-12-26 01:12:22.684] [ChronoPlayer] [debug] [PlaybackService] query_id 8 story_id 433260250787635205 range 1798243942571166000-1798243942587830722 keepers 1 hot_boundary 1798243942587830722 hot_events 0 complete_through 1798243942587830722 holding_back 1",
+   "[2026-12-26 01:12:22.731] [ChronoPlayer] [debug] [PlaybackService] query_id 9 story_id 433260250787635205 range 1798243942563711000-1798243942573429214 keepers 1 hot_boundary 1798243942573429214 hot_events 0 complete_through 1798243942573429214 holding_back 1",
+   "[2026-12-26 01:12:22.744] [ChronoPlayer] [debug] [PlaybackService] query_id 9 story_id 12141685380340274185 range 1798243942571166000-1798243942587830722 keepers 1 hot_boundary 1798243942587830722 hot_events 0 complete_through 1798243942587830722 holding_back 1",
+   "[2026-12-26 01:12:22.763] [ChronoPlayer] [debug] [PlaybackService] query_id 12 story_id 433260250787635205 range 1798247378391760636-1798247542587830722 keepers 1 hot_boundary 1798247460000000000 hot_events 0 complete_through 1798247531581060476 holding_back 1",
+   "[2026-12-26 01:12:22.764] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] Inserted a StoryChunk with 1 events failure-memory-25d32dc27b6947e3bbab90b02a17bde9-run-notes range 1,798,247,378,391,760,636-1,798,247,460,000,000,000 into list",
+   "[2026-12-26 01:12:22.816] [ChronoPlayer] [debug] [PlaybackService] query_id 13 story_id 433260250787635205 range 1798247378391760636-1798247542573429214 keepers 1 hot_boundary 1798247460000000000 hot_events 0 complete_through 1798247531581060476 holding_back 1",
+   "[2026-12-26 01:12:22.817] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] Inserted a StoryChunk with 1 events failure-memory-25d32dc27b6947e3bbab90b02a17bde9-run-notes range 1,798,247,378,391,760,636-1,798,247,460,000,000,000 into list",
+   "[2026-12-26 01:12:23.621] [ChronoPlayer] [debug] [PlaybackService] query_id 1 story_id 433260250787635205 range 1798247434025074537-1798247541665221233 keepers 1 hot_boundary 1798247460000000000 hot_events 254 complete_through 1798247531581060476 holding_back 1",
+   "[2026-12-26 01:12:23.624] [ChronoPlayer] [debug] [HDF5ArchiveReadingAgent] Inserted a StoryChunk with 251 events failure-memory-25d32dc27b6947e3bbab90b02a17bde9-run-notes range 1,798,247,434,025,074,537-1,798,247,460,000,000,000 into list"
+  ]
+ }
+}

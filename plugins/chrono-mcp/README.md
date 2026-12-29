@@ -372,6 +372,10 @@ the template's ports, so `up` in a second work directory fails while the first o
 
 ## Demos
 
+The [failure memory demo](demo/failure_memory/README.md) compares agents
+that can and cannot search shared ChronoLog memory while completing
+simulated jobs.
+
 `demo/agent_memory.py` runs on Linux against a local ChronoLog installation built with `--with-mcp`.
 It uses the installed Python environment and runs without a model.
 
