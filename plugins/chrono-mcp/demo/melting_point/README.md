@@ -75,7 +75,7 @@ saved campaign.
 | `findings` | the last finding of each run is `undecided` or agrees with the run's energy trend |
 | `links` | each conclusion links to a finding that froze at its lower end and one that melted at its upper end, and each finding links to its run |
 | `audit` | the auditor gives the same range, names a run for both ends, and every run it names supports the range |
-| `sharing` | some run lies in a range that its agent knew only from another agent's finding, and the agent had read that finding before |
+| `sharing` | some run lies in a range that its agent knew only from another agent's finding, or its agent took another temperature than the one another agent had planned in that range, and not the middle of its own range, where it would have gone alone. The agent had read the finding or the plan before |
 | `resume` | agent B went on after its session was ended and did not repeat a run it had finished |
 | `durable` | every record that ChronoLog acknowledged as durable is read back unchanged |
 

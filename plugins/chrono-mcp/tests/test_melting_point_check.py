@@ -217,6 +217,40 @@ def test_a_planted_defect_is_found(name):
     assert found[check], found
 
 
+def plan_and_run(plan, run, *, planner="agent-b", read="before", own=None):
+    """Agent A reads a plan and starts a run. Returns whether that counts as sharing."""
+    made = Campaign()
+    if own:
+        start = made.run("agent-a", "a-1", *own[:2])
+        if own[2]:
+            made.finding("agent-a", "a-1", start, own[0], own[2])
+    planned = made.remember(planner, "b-1", "plan", {"temperature_k": plan}, [])
+    if read == "before":
+        made.read("agent-a", "a-1", planned)
+    made.run("agent-a", "a-1", run, -0.1)
+    if read == "after":
+        made.read("agent-a", "a-1", planned)
+    return problems(made.data, REFERENCE)["sharing"] == []
+
+
+@pytest.mark.parametrize("plan,run,more,shares", [
+    (1350, 1175, {}, True),
+    ("1350", 1525, {}, True),
+    (1350, 1175, {"read": "after"}, False),
+    (1350, 1175, {"read": "never"}, False),
+    (1350, 1175, {"planner": "agent-a"}, False),
+    (1350, 1353, {}, False),  # the same temperature again
+    (1175, 1350, {}, False),  # the middle of A's own range, where it would have gone alone
+    (1200, 1400, {"own": (1250, -0.1, "freezes")}, False),  # a plan outside the range that is left
+    (1475, 1200, {"own": (1250, -0.1, "freezes")}, False),  # a run outside it
+    (1475, 1360, {"own": (1250, -0.1, "freezes")}, True),
+    (1175, 1262, {"own": (1177, -0.1, None)}, False),  # A ran it too and has not written its finding yet
+    ("soon", 1175, {}, False),
+])
+def test_a_run_can_keep_clear_of_another_agents_plan(plan, run, more, shares):
+    assert plan_and_run(plan, run, **more) == shares
+
+
 def test_other_forms_of_a_value():
     assert problems(good(temperature="1350.0", outcome="Melts"), REFERENCE) == PASSED
 

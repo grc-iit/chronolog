@@ -19,7 +19,13 @@ Each run writes its samples to its own ChronoLog story, which submit_run names. 
 tools.
 
 The project's memory is the ChronoLog story "campaign"; create it if it is missing. Others may be working on the same \
-question and write there too. Write so that others can use and check your work:
+question at the same time and write there too. Share the work with them:
+- before each run, read all plans, findings and conclusions there, whoever wrote them. Take a temperature that no plan \
+and no finding names, inside the narrowest range that all findings give. If someone has planned a run in that range, \
+choose one side of it
+- to wait for a run or for others, call context_follow with timeout_s 60. Do not repeat a search to wait
+
+Write so that others can use and check your work. Always set the field kind, because others search by it:
 - before each run, a record of kind "plan" with the attribute temperature_k
 - after each run, a record of kind "finding" with the attributes run, temperature_k and outcome (freezes, melts or \
 undecided), and a link of type "about" to the run's run.start event
@@ -27,8 +33,9 @@ undecided), and a link of type "about" to the run's run.start event
 - a record of kind "conclusion" with the attributes low_k and high_k, and a link of type "supported_by" to each \
 finding it rests on. If it improves on an earlier conclusion, add a link of type "replaces" to that one
 
-Goal: a range at most 80 K wide, where a run at low_k froze and a run at high_k melted. Stop when the project has \
-one, whoever wrote it. Use only the runs of this project, not values you know for copper.
+Goal: a range at most 80 K wide, where a run at low_k froze and a run at high_k melted. Use only the runs of this \
+project, not values you know for copper. As soon as the project has a conclusion with such a range, whoever wrote it, \
+you are done: start no run, call no more tools and answer.
 
 If list_my_runs shows runs that you do not remember, you were interrupted: continue from them and from your records. \
 When you are done, answer with the range and the runs that show it."""

@@ -85,10 +85,12 @@ class _Campaign:
         self.by_id = {record.event_id: record for record in self.records}
         self.replaced = {target for record in self.records for kind, target in record.links
                          if kind == "replaces" and target != record.event_id}
-        self.findings, self.unusable = {}, []
+        self.findings, self.plans, self.unusable = {}, {}, []
         for record in self.records:
             if record.kind == "finding":
                 self._add_finding(record)
+            elif record.kind == "plan" and (temperature := number(record.attributes.get("temperature_k"))) is not None:
+                self.plans[record.event_id] = _agent(record), temperature
         # The last finding of each run is the one that counts.
         self.current = {finding.run: finding for key, finding in self.findings.items() if key not in self.replaced}
         self.conclusions = [self._conclusion(record) for record in self.records if record.kind == "conclusion"]
@@ -249,9 +251,20 @@ def _check_sharing(campaign, reference):
                   if key in campaign.findings and campaign.findings[key].agent != agent]
         own_low, own_high = _bounds(own)
         low, high = _bounds(own + others)
-        if low < run["temperature_k"] < high and high - low < own_high - own_low:
+        temperature = run["temperature_k"]
+        if not low < temperature < high:
+            continue
+        if high - low < own_high - own_low:
             return []
-    return ["no run lies in a range that its agent knew from another agent's finding"]
+        done = [earlier["temperature_k"] for earlier in campaign.runs.values()
+                if earlier["agent"] == agent and earlier["started_at_ns"] < run["started_at_ns"]]
+        plans = [planned for planner, planned in (campaign.plans[key] for key in ids if key in campaign.plans)
+                 if planner != agent and low < planned < high and all(abs(planned - ran) > SAME_K for ran in done)]
+        # Without the plan the agent would probably have halved its own range.
+        if plans and all(abs(temperature - other) > SAME_K for other in (*plans, (own_low + own_high) / 2)):
+            return []
+    return ["no run lies in a range that its agent knew from another agent's finding, or keeps clear of another "
+            "agent's plan"]
 
 
 def _check_resume(campaign, reference):
