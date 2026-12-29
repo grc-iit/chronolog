@@ -81,6 +81,18 @@ saved campaign.
 
 A finding or conclusion that a later record replaces does not count.
 
+## Results with scripted agents
+
+Three campaigns on one host on 2026-12-28, each with 7 of 7 checks:
+
+| Seed | Runs | Range | Time |
+| --- | --- | --- | --- |
+| 1 | 9 | 1317 to 1350 K | 8 minutes |
+| 2 | 6 | 1306 to 1350 K | 5 minutes |
+| 3 | 6 | 1306 to 1350 K | 5 minutes |
+
+The reference range is 1310 to 1340 K. No campaign ran a temperature twice.
+
 ## The reference
 
 `reference.json` holds 15 runs: five temperatures with three seeds each, for
