@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(HERE.parent))
 
 from melting_point.check import measures
-from melting_point.demo import check_options, execute, options
+from melting_point.demo import check_options, check_work_dir, execute, options
 from melting_point.reference import load_reference
 
 
@@ -91,6 +91,7 @@ def main(argv=None):
     if args.pairs < 1:
         parser.error("--pairs must be at least 1")
     check_options(parser, args)
+    check_work_dir(parser)
     return execute(args, [{"arm": arm, "seed": seed, "interrupt": False, "audit": False}
                           for arm, seed in plan(args.pairs, args.seed)], finish)
 

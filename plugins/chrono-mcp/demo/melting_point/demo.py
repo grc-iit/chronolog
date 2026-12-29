@@ -45,7 +45,7 @@ POLL_SECONDS = 1
 
 
 @contextmanager
-def server(name, command, port, env, log):
+def server(name, command, address, env, log):
     """Run a server and wait until it accepts connections."""
     with log.open("ab") as out, child(command, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                       stderr=subprocess.STDOUT) as process:
@@ -55,10 +55,10 @@ def server(name, command, port, env, log):
             if process.poll() is not None:
                 raise RuntimeError(f"{name} ended with status {process.returncode} when it started; see {log}:\n"
                                    + log.read_text(errors="replace")[-2000:])
-            with suppress(OSError), socket.create_connection(("127.0.0.1", port), 1):
+            with suppress(OSError), socket.create_connection(address, 1):
                 break
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"{name} did not listen on port {port} in {START_SECONDS} s; see {log}")
+                raise RuntimeError(f"{name} did not listen on port {address[1]} in {START_SECONDS} s; see {log}")
             time.sleep(0.05)
         yield process
 
@@ -70,6 +70,34 @@ def stop(process):
         wait_child(process, STOP_SECONDS)
 
 
+class Host:
+    """How the programs that use ChronoLog start when it runs on this host. distributed.py has the other way."""
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.env = stack.env
+        self.python = stack.install / "venv/bin/python"  # for the programs that always run on this host
+
+    def recorder(self, chronicle):
+        library = str(self.stack.install / "lib")
+        return ["env", f"PYTHONPATH={library}{os.pathsep}{HERE.parent}", f"LD_LIBRARY_PATH={library}",
+                str(self.python), "-m", "melting_point.recorder", "--client-conf", str(self.stack.client_conf),
+                "--chronicle", chronicle]
+
+    def _memory(self, state, chronicle, *options):
+        return ([self.stack.install / "bin/chronolog-mcp", *options, "--client-conf", self.stack.client_conf,
+                 "--work-dir", self.stack.work, "--chronicle", chronicle], dict(self.env, CHRONOLOG_HOME=str(state)))
+
+    def memory(self, agent, chronicle, port, work):
+        """The command and environment of an HTTP server, and the address where this host reaches it."""
+        command, env = self._memory(work / "state" / agent, chronicle, "--transport", "http", "--host", "127.0.0.1",
+                                    "--port", str(port))
+        return command, env, "127.0.0.1"
+
+    def reader(self, chronicle, work):
+        return self._memory(work / "state/reader", chronicle, "--transport", "stdio")
+
+
 class _Servers:
     """The servers of one campaign: a runner and a ChronoLog MCP server per agent."""
 
@@ -79,30 +107,23 @@ class _Servers:
         self.lammps = lammps
         self.work = work
 
-    def _start(self, name, command, port, env, log):
-        process = self.exits.enter_context(server(name, command, port, env, self.work / log))
-        return process, f"http://127.0.0.1:{port}/mcp"
+    def _start(self, name, command, address, env, log):
+        process = self.exits.enter_context(server(name, command, address, env, self.work / log))
+        return process, f"http://{address[0]}:{address[1]}/mcp"
 
     def runner(self, agent, chronicle, seed):
         port = free_port()
-        python = self.stack.install / "venv/bin/python"
-        library = str(self.stack.install / "lib")
-        recorder = ["env", f"PYTHONPATH={library}{os.pathsep}{HERE.parent}", f"LD_LIBRARY_PATH={library}",
-                    str(python), "-m", "melting_point.recorder", "--client-conf", str(self.stack.client_conf),
-                    "--chronicle", chronicle]
-        command = [python, "-m", "melting_point.runner", "--agent", agent, "--budget", str(BUDGET),
+        command = [self.stack.python, "-m", "melting_point.runner", "--agent", agent, "--budget", str(BUDGET),
                    "--seed", str(seed), "--port", str(port), "--lammps-python", self.lammps,
-                   "--directory", self.work / agent, "--recorder-command", shlex.join(recorder)]
+                   "--directory", self.work / agent, "--recorder-command", shlex.join(self.stack.recorder(chronicle))]
         env = dict(self.stack.env, PYTHONPATH=str(HERE.parent), PYTHONDONTWRITEBYTECODE="1")
-        return self._start(f"the runner of {agent}", command, port, env, f"{agent}-runner.log")
+        return self._start(f"the runner of {agent}", command, ("127.0.0.1", port), env, f"{agent}-runner.log")
 
     def memory(self, agent, chronicle, *, identity=True):
         port = free_port()
-        command = [self.stack.install / "bin/chronolog-mcp", "--transport", "http", "--host", "127.0.0.1",
-                   "--port", str(port), "--client-conf", self.stack.client_conf, "--work-dir", self.stack.work,
-                   "--chronicle", chronicle, *(["--identity", agent] if identity else [])]
-        env = dict(self.stack.env, CHRONOLOG_HOME=str(self.work / "state" / agent))
-        return self._start(f"chronolog-mcp of {agent}", command, port, env, f"{agent}-mcp.log")
+        command, env, host = self.stack.memory(agent, chronicle, port, self.work)
+        return self._start(f"chronolog-mcp of {agent}", [*command, *(["--identity", agent] if identity else [])],
+                           (host, port), env, f"{agent}-mcp.log")
 
 
 def _lines(path):
@@ -210,10 +231,7 @@ def stored_records(stack, chronicles, work):
 
     records = []
     for chronicle in chronicles:
-        command = [stack.install / "bin/chronolog-mcp", "--transport", "stdio", "--work-dir", stack.work,
-                   "--client-conf", stack.client_conf, "--chronicle", chronicle]
-        reader = Reader(command, dict(stack.env, CHRONOLOG_HOME=str(work / "state/reader")), work,
-                        f"reader-{chronicle}", 60)
+        reader = Reader(*stack.reader(chronicle, work), work, f"reader-{chronicle}", 60)
         try:
             reader.initialize()
             records += read_records(reader, chronicle)
@@ -226,7 +244,7 @@ def make_sessions(args, stack, directory, reference):
     if args.agent == "clio":
         return clio.ClioSessions(args.clio_python, args.clio_home, directory, model_url=args.model_url,
                                  model=args.model, context_window=args.context_window, tag=stack.env[CHILD_TAG])
-    return ScriptedSessions(stack.install / "venv/bin/python", directory, reference["threshold"], stack.env)
+    return ScriptedSessions(stack.python, directory, reference["threshold"], stack.env)
 
 
 def required_programs(install):
@@ -235,42 +253,49 @@ def required_programs(install):
             raise RuntimeError(f"{install / needed} is missing or not executable. Install ChronoLog with --with-mcp.")
 
 
-def run_campaigns(args, plan, reference):
-    """Run every campaign of a plan in one private deployment. Each is saved as soon as it is finished."""
+@contextmanager
+def on_this_host(args):
+    """A private deployment on this host, and a directory for the campaigns."""
     install = Path(os.environ["WORK_DIR"]).resolve()
     required_programs(install)
+    with daemon_lock(), private_directory("chronolog-melting-point-") as work:
+        print(f"Private deployment in {work}", flush=True)
+        with deployment(install, work / "instance") as stack:
+            yield Host(stack), work
+
+
+def run_campaigns(args, plan, reference, place):
+    """Run every campaign of a plan in one private deployment. Each is saved as soon as it is finished."""
     find_lammps(args.lammps_python)
     if args.agent == "clio":
         if not os.access(args.clio_python, os.X_OK):
             raise RuntimeError(f"{args.clio_python} is missing. Install CLIO, or name its Python with --clio-python.")
         check_model(args.model_url, args.model, 300, 2000)
     campaigns = []
-    with daemon_lock(), private_directory("chronolog-melting-point-") as work:
-        print(f"Private deployment in {work}", flush=True)
-        with deployment(install, work / "instance") as stack:
-            for number, settings in enumerate(plan, 1):
-                name = f"{number:02}-{settings['arm']}-seed-{settings['seed']}"
-                print(f"Campaign {number} of {len(plan)}: {settings['arm']}, seed {settings['seed']}", flush=True)
-                directory = work / name
-                directory.mkdir()
-                # Every program of the campaign inherits this tag, so none can stay behind.
-                stack.env[CHILD_TAG] = uuid4().hex
-                sessions = None
+    with place(args) as (stack, work):
+        for number, settings in enumerate(plan, 1):
+            name = f"{number:02}-{settings['arm']}-seed-{settings['seed']}"
+            print(f"Campaign {number} of {len(plan)}: {settings['arm']}, seed {settings['seed']}", flush=True)
+            directory = work / name
+            directory.mkdir()
+            # Every program of the campaign inherits this tag, so none can stay behind.
+            stack.env[CHILD_TAG] = uuid4().hex
+            sessions = None
+            try:
+                sessions = make_sessions(args, stack, directory, reference)
+                campaign = run_campaign(sessions, stack, args.lammps_python, directory, **settings)
+                (directory / "campaign.json").write_text(json.dumps(campaign), encoding="utf-8")
+                campaigns.append(campaign)
+            finally:
                 try:
-                    sessions = make_sessions(args, stack, directory, reference)
-                    campaign = run_campaign(sessions, stack, args.lammps_python, directory, **settings)
-                    (directory / "campaign.json").write_text(json.dumps(campaign), encoding="utf-8")
-                    campaigns.append(campaign)
+                    if sessions:
+                        sessions.close()
                 finally:
-                    try:
-                        if sessions:
-                            sessions.close()
-                    finally:
-                        retire_run_children(stack.env[CHILD_TAG])
-                        if args.keep:
-                            target = args.keep / work.name / name
-                            shutil.copytree(directory, target, ignore=shutil.ignore_patterns("state"))
-                            print(f"Saved in {target}", flush=True)
+                    retire_run_children(stack.env[CHILD_TAG])
+                    if args.keep:
+                        target = args.keep / work.name / name
+                        shutil.copytree(directory, target, ignore=shutil.ignore_patterns("state"))
+                        print(f"Saved in {target}", flush=True)
     return campaigns
 
 
@@ -316,12 +341,12 @@ def options(description):
     return parser
 
 
-def execute(args, plan, finish):
+def execute(args, plan, finish, place=on_this_host):
     """Run a plan and pass the campaigns to finish, which returns the exit code."""
     try:
         with signal_handlers():
             reference = load_reference()
-            code = finish(run_campaigns(args, plan, reference), reference)
+            code = finish(run_campaigns(args, plan, reference, place), reference)
             check_interrupt()
             return code
     except KeyboardInterrupt as error:
@@ -339,17 +364,26 @@ def check_options(parser, args):
         parser.error("--agent clio needs --model-url and --model")
     if args.agent != "clio" and (args.model_url or args.model):
         parser.error("--model-url and --model need --agent clio")
+
+
+def check_work_dir(parser):
     if not os.environ.get("WORK_DIR"):
         parser.error("set WORK_DIR to a ChronoLog installation made with --with-mcp")
+
+
+def run(args, place=on_this_host):
+    """Run one campaign with every part of the demo, show it, and return the exit code."""
+    plan = [{"arm": "shared", "seed": args.seed, "interrupt": True, "audit": True}]
+    return execute(args, plan, lambda campaigns, reference: 0 if all(
+        [print_campaign(campaign, reference) for campaign in campaigns]) else 1, place)
 
 
 def main(argv=None):
     parser = options(__doc__)
     args = parser.parse_args(argv)
     check_options(parser, args)
-    plan = [{"arm": "shared", "seed": args.seed, "interrupt": True, "audit": True}]
-    return execute(args, plan, lambda campaigns, reference: 0 if all(
-        [print_campaign(campaign, reference) for campaign in campaigns]) else 1)
+    check_work_dir(parser)
+    return run(args)
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ def campaign(sessions, stack, tmp_path, **options):
     work = tmp_path / "campaign"
     work.mkdir()
     options = {"arm": "shared", "seed": 1, "interrupt": False, "audit": False, **options}
-    return demo.run_campaign(sessions, stack, Path("/lammps/python"), work, **options)
+    return demo.run_campaign(sessions, demo.Host(stack), Path("/lammps/python"), work, **options)
 
 
 def value(row, name):
@@ -256,6 +256,7 @@ def test_missing_programs_are_reported_before_the_lock(tmp_path, monkeypatch, ca
     monkeypatch.setenv("WORK_DIR", str(fake_stack(tmp_path).install))
     assert demo.main(["--lammps-python", sys.executable]) == 1
     assert "pip install lammps mpich" in capsys.readouterr().err
+    monkeypatch.setattr(demo, "find_lammps", lambda python: None)
     monkeypatch.setenv("WORK_DIR", str(tmp_path / "nothing"))
     assert demo.main(["--lammps-python", sys.executable]) == 1
     assert "--with-mcp" in capsys.readouterr().err
@@ -280,7 +281,7 @@ def finished(monkeypatch, tmp_path):
 
     @contextmanager
     def deployment(install, work):
-        yield SimpleNamespace(env={})
+        yield SimpleNamespace(env={}, install=install)
     monkeypatch.setattr(demo, "deployment", deployment)
     monkeypatch.setattr(demo, "daemon_lock", nullcontext)
     monkeypatch.setattr(demo, "retire_run_children", lambda tag: None)
