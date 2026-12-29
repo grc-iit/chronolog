@@ -47,12 +47,14 @@ the logs show B's records coming from a keeper and from the archive.
 """
 
 import argparse
+import base64
 from collections import Counter
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import reprlib
 import signal
 import subprocess
 import sys
@@ -77,7 +79,7 @@ READER = "c7"  # runs the loader's MCP servers and reads the fields back, and ru
 ARCHIVE_WAIT = 240
 READ_WAIT = 60  # seconds until a read must cover the newest records. It trails them by 5 to 16.
 ANSWER_WAIT = 30  # seconds that the cleanup waits for one container
-FIELDS = ("kind", "actor", "attributes", "links")
+FIELDS = ("kind", "actor", "attributes", "links", "content", "content_type")
 SEARCH_HOUR = 3600 * 10**9  # context_search reads the newest hour first, then four times as much each time
 
 DURABLE = re.compile(r"Recording durable event: Chronicle=([^,]*), Story=(.*), storyId=(\d+), time=(\d+), "
@@ -112,12 +114,12 @@ for name, text in json.load(sys.stdin).items():
 READ_EVENTS = """
 import json, sys, time
 import py_chronolog_client as chronolog
+from chronomcp.backend import Event, EventKey, Fields, Link
+from chronomcp.envelope import decode
 conf = json.load(open(sys.argv[1]))["chrono_client"]
 def rpc(name):
     block = conf[name]["rpc"]
     return (block["protocol_conf"], block["service_ip"], block["service_base_port"], block["service_provider_id"])
-def event_id(value):
-    return [value.chronicle, value.story, value.time, value.client_id, value.index]
 client = chronolog.Client(chronolog.ClientPortalServiceConf(*rpc("VisorClientPortalService")),
                           chronolog.ClientQueryServiceConf(*rpc("ClientQueryService")))
 if int(client.Connect()) != 0:
@@ -138,10 +140,18 @@ for chronicle, story, start, end in json.loads(sys.argv[2]):
         behind = ", ".join(f"{keeper or 'the archive'} ({reason})" for keeper, reason in holding_back) or "nobody"
         gaps.append(f"the read of {story} returned {int(status)} and covers {start}-{end} only to {through}, "
                     f"held back by {behind}")
-    for event in events:
-        rows.append({"id": [chronicle, story, event.time(), event.client_id(), event.index()],
-                     "kind": event.kind(), "actor": event.actor(), "attributes": event.attributes(),
-                     "links": [[link.type, event_id(link.target)] for link in event.links()]})
+    for native in events:
+        links = tuple(Link(link.type, EventKey(link.target.chronicle, link.target.story, int(link.target.time),
+                                               int(link.target.client_id), int(link.target.index)))
+                      for link in native.links())
+        fields = Fields(native.kind(), native.actor(), native.attributes(), links)
+        event = Event(int(native.time()), int(native.client_id()), int(native.index()),
+                      bytes(native.log_record_bytes()), fields)
+        body = decode(event)
+        rows.append({"id": [chronicle, story, event.time, event.client_id, event.index],
+                     "kind": event.fields.kind, "actor": event.fields.actor, "attributes": event.fields.attributes,
+                     "links": event.fields.links, "content": body.data, "content_encoding": body.encoding,
+                     "content_type": body.content_type})
     client.ReleaseStory(chronicle, story)
 client.Disconnect()
 print(json.dumps([rows, gaps]))
@@ -409,6 +419,16 @@ def unanswered_writes(agent):
     return len(unknown - acknowledged)
 
 
+def _show_field(name, value):
+    if name == "content":
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        return reprlib.repr(value)
+    return repr(value)
+
+
 def compare_fields(sent, rows, unanswered=0):
     """Name each record that is missing, unexpected or has a field other than the one that was sent.
 
@@ -423,8 +443,13 @@ def compare_fields(sent, rows, unanswered=0):
         problems += [f"record {key} was read but not sent" for key in unsent]
     for key in sorted(wanted.keys() & read.keys()):
         row = dict(read[key], links=[(kind, tuple(target)) for kind, target in read[key]["links"]])
-        problems += [f"record {key}: {name} is {row[name]!r}, sent {getattr(wanted[key], name)!r}"
-                     for name in FIELDS if row[name] != getattr(wanted[key], name)]
+        content = row["content"]
+        row["content"] = base64.b64decode(content) if row["content_encoding"] == "base64" else content.encode("utf-8")
+        for name in FIELDS:
+            expected = getattr(wanted[key], name)
+            if row[name] != expected:
+                problems.append(f"record {key}: {name} is {_show_field(name, row[name])}, "
+                                f"sent {_show_field(name, expected)}")
     return problems
 
 

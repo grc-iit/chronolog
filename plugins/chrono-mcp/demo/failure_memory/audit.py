@@ -1,5 +1,6 @@
 """Find missing records and repeated failures from receipts and submission logs."""
 
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -33,6 +34,22 @@ def _attribute_text(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
+def _sent_content(record):
+    content = record.get("content", "")
+    content_type = record.get("content_type")
+    default_type = "text/plain; charset=utf-8"
+    if isinstance(content, dict):
+        if content.get("encoding") == "base64":
+            raw = base64.b64decode(content["data"], validate=True)
+            return raw, "application/octet-stream" if content_type is None else content_type
+        content = content["data"]
+    try:
+        raw = content.encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        raw = content.encode("utf-8", errors="surrogatepass")
+    return raw, default_type if content_type is None else content_type
+
+
 @dataclass
 class StoredRecord:
     event_id: tuple
@@ -41,6 +58,8 @@ class StoredRecord:
     actor: str
     attributes: dict
     links: list
+    content: bytes
+    content_type: str
 
     @classmethod
     def from_receipt(cls, record, receipt, acknowledged_at_ns):
@@ -55,6 +74,7 @@ class StoredRecord:
             _event_id(receipt, chronicle), acknowledged_at_ns, record.get("kind") or "", record.get("actor") or "",
             attributes,
             [(link["type"], _event_id(link["event_id"], chronicle)) for link in record.get("links") or ()],
+            *_sent_content(record),
         )
 
     def failure(self):

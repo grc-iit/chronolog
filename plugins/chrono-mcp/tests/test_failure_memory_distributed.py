@@ -153,7 +153,9 @@ def write_run(trial):
     sent += [record for record, _ in distributed.sent_records(json.loads((trial / "run.A.json").read_text()))]
     for record in sent:
         rows.append({"id": list(record.event_id), "kind": record.kind, "actor": record.actor,
-                     "attributes": dict(record.attributes), "links": [[kind, list(key)] for kind, key in record.links]})
+                     "attributes": dict(record.attributes), "links": [[kind, list(key)] for kind, key in record.links],
+                     "content": record.content.decode(), "content_encoding": "utf8",
+                     "content_type": record.content_type})
     return rows
 
 
@@ -202,7 +204,7 @@ def test_proof_names_the_machines_and_both_sources(tmp_path):
         assert f"  {label}'s answered searches: 1, with 3 of A's 3 failure records\n" in text
     assert ("B's first search, sent from c5:\n    run-notes: player c7 and keeper c3 answered, "
             "3 records from the keeper and 2 from the archive\n  Checked for each story") in text
-    assert "Read back on c7: 5 records. 0 differences in kind, actor, attributes, links." in text
+    assert "Read back on c7: 5 records. 0 differences in kind, actor, attributes, links, content, content_type." in text
 
 
 def test_a_run_without_search_keeps_its_records_too(tmp_path):
@@ -297,6 +299,32 @@ def test_what_another_model_finds_is_a_result(tmp_path, change, line):
 def test_records_must_survive_with_every_model(tmp_path, change, message):
     _, problems = prove(tmp_path, change, scripted=False)
     assert len(problems) == 1 and message in problems[0]
+
+
+def test_proof_names_the_fix_with_changed_text(tmp_path):
+    def change(trial, rows, _text):
+        add_calls(trial, "A", remember("fix", acknowledged(NOW - SECOND, "ram_only_may_vanish"),
+                                       content="Correct fix", content_type="text/markdown", kind="fix"))
+        rows.append(dict(rows[-1], id=list(event(NOW - SECOND, client=8)), kind="fix", attributes={},
+                         content="Wrong fix " + "x" * 400, content_type="text/markdown", content_encoding="utf8"))
+
+    _, (problem,) = prove(tmp_path, change, scripted=False)
+    assert str(event(NOW - SECOND, client=8)) in problem
+    assert "Wrong fix" in problem and "Correct fix" in problem
+    assert len(problem) < 250
+
+
+def test_read_back_preserves_a_binary_body(tmp_path):
+    record = distributed.StoredRecord.from_receipt(
+        {"chronicle": CHRONICLE, "kind": "note", "actor": "a",
+         "content": {"encoding": "base64", "data": "/wA="}},
+        event_reply(event(1))["id"], 2,
+    )
+    rows, _ = read_events(tmp_path, "0/5")
+    assert distributed.compare_fields([record], rows[:1]) == []
+    row = rows[0]
+    assert (row["content_encoding"], row["content"], row["content_type"]) == (
+        "base64", "/wA=", "application/octet-stream")
 
 
 def test_an_incomplete_read_back_is_a_failed_check(tmp_path):
@@ -407,7 +435,8 @@ def test_a_write_that_need_not_be_durable_is_read_back_too(tmp_path):
                                            durability="accepted"))
             if not lost:
                 rows.append({"id": [CHRONICLE, "run-notes", NOW - SECOND, 8, 0], "kind": "note", "attributes": {},
-                             "actor": rows[-1]["actor"], "links": []})
+                             "actor": rows[-1]["actor"], "links": [], "content": "", "content_encoding": "utf8",
+                             "content_type": "text/plain; charset=utf-8"})
         return change
 
     lines, problems = prove(tmp_path, accepted(False), scripted=False)
@@ -557,7 +586,7 @@ def test_a_live_search_without_one_of_its_lines(change, message):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("kind", "note"), ("actor", "someone"), ("attributes", {"app": "plankton"}), ("links", []),
+    ("kind", "note"), ("actor", "someone"), ("content_type", "text/markdown"), ("attributes", {"app": "plankton"}), ("links", []),
     ("links", [["replaces", [CHRONICLE, "run-notes", OLD, 7, 1]]]), ("links", [["causes", list(event(OLD))]]),
 ])
 def test_field_comparison_finds_one_changed_field(tmp_path, field, value):
@@ -580,6 +609,8 @@ def test_field_comparison_finds_missing_repeated_and_foreign_records(tmp_path):
 FAKE_CLIENT = """
 import os
 from types import SimpleNamespace
+from chronomcp.envelope import Memory, encode
+PAYLOAD, _ = encode(Memory("op", "note", "a", "application/octet-stream", b"\\xff\\x00", {}, []))
 ANSWERS = [tuple(map(int, text.split("/"))) for text in os.environ["ANSWERS"].split()]
 ClientPortalServiceConf = ClientQueryServiceConf = lambda *_: None
 class Client:
@@ -593,7 +624,8 @@ class Client:
     def ReplayStoryInfo(self, chronicle, story, start, end):
         status, through = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         found = [SimpleNamespace(time=lambda stamp=stamp: stamp, client_id=lambda: 7, index=lambda: 0, links=list,
-                                 kind=lambda: "note", actor=lambda: "a", attributes=dict)
+                                 kind=lambda: "note", actor=lambda: "a", attributes=dict,
+                                 log_record_bytes=lambda: PAYLOAD.encode())
                  for stamp in (1, 3, 4) if stamp < through]
         return status, found, through, [("keeper-2", "CLAIM")]  # it names the slowest keeper after a full answer too
 """
@@ -608,6 +640,13 @@ class Client:
 ])
 def test_a_read_back_waits_until_it_covers_its_range(tmp_path, answers, found, gap):
     """A keeper answers a read before it has put the newest records into the story. The reply tells how far it goes."""
+    rows, gaps = read_events(tmp_path, answers)
+    assert [row["id"] for row in rows] == [
+        [CHRONICLE, story, stamp, 7, 0] for story in ("run-notes", "field-notes") for stamp in found]
+    assert gaps == ([gap, gap.replace("run-notes", "field-notes")] if gap else [])
+
+
+def read_events(tmp_path, answers):
     (tmp_path / "py_chronolog_client.py").write_text(FAKE_CLIENT)
     rpc = {"rpc": dict.fromkeys(("protocol_conf", "service_ip", "service_base_port", "service_provider_id"))}
     (tmp_path / "conf.json").write_text(json.dumps(
@@ -615,12 +654,9 @@ def test_a_read_back_waits_until_it_covers_its_range(tmp_path, answers, found, g
     ranges = [[CHRONICLE, story, 1, 5] for story in ("run-notes", "field-notes")]
     reply = subprocess.run(
         [sys.executable, "-c", distributed.READ_EVENTS, str(tmp_path / "conf.json"), json.dumps(ranges), "0.3", "0.01"],
-        env={"PYTHONPATH": str(tmp_path), "ANSWERS": answers}, capture_output=True, text=True, timeout=20)
+        env={"PYTHONPATH": os.pathsep.join((str(tmp_path), str(DEMO.parent / "src"))), "ANSWERS": answers}, capture_output=True, text=True, timeout=20)
     assert reply.returncode == 0, reply.stderr
-    rows, gaps = json.loads(reply.stdout)
-    assert [row["id"] for row in rows] == [
-        [CHRONICLE, story, stamp, 7, 0] for story in ("run-notes", "field-notes") for stamp in found]
-    assert gaps == ([gap, gap.replace("run-notes", "field-notes")] if gap else [])
+    return json.loads(reply.stdout)
 
 
 def test_a_model_can_name_a_story_with_a_comma():
