@@ -74,6 +74,16 @@ def _seal(cluster: FakeCluster) -> None:
     cluster.clock.advance(cluster.lag_s + 1)
 
 
+def _sealed_story(tmp_path, names):
+    """An open story with one final event per name."""
+    cluster, backend, app = _make(tmp_path)
+    handle = _run(_open(app))
+    for name in names:
+        assert _write(backend, _record(name)).status == 0
+    _seal(cluster)
+    return cluster, app, handle
+
+
 def _insert(cluster: FakeCluster, event: Event, keeper: str = "keeper-1") -> None:
     story = cluster._chronicles["chronolog"]["notes"]
     with cluster._lock:
@@ -129,11 +139,7 @@ def test_empty_story_is_complete_up_to_the_frontier(tmp_path):
 
 
 def test_exact_page_boundaries(tmp_path):
-    cluster, backend, app = _make(tmp_path)
-    handle = _run(_open(app))
-    for name in ("a", "b", "c", "d"):
-        assert _write(backend, _record(name)).status == 0
-    _seal(cluster)
+    _, app, handle = _sealed_story(tmp_path, "abcd")
     first = _loads(_run(app.context_recall(handle, max_events=2)))
     assert _texts(first) == ["a", "b"]
     assert first["answer_complete"] is False and first["has_more"] is True
@@ -148,11 +154,7 @@ def test_exact_page_boundaries(tmp_path):
 
 
 def test_start_beginning_reads_like_an_omitted_start(tmp_path):
-    cluster, backend, app = _make(tmp_path)
-    handle = _run(_open(app))
-    for name in ("a", "b", "c", "d"):
-        assert _write(backend, _record(name)).status == 0
-    _seal(cluster)
+    _, app, handle = _sealed_story(tmp_path, "abcd")
     omitted = _loads(_run(app.context_recall(handle)))
     assert _loads(_run(app.context_recall(handle, start="beginning"))) == omitted
     assert _texts(omitted) == ["a", "b", "c", "d"]
@@ -163,11 +165,7 @@ def test_start_beginning_reads_like_an_omitted_start(tmp_path):
 
 
 def test_only_start_takes_beginning_and_only_without_a_cursor_or_times(tmp_path):
-    cluster, backend, app = _make(tmp_path)
-    handle = _run(_open(app))
-    for name in ("a", "b"):
-        assert _write(backend, _record(name)).status == 0
-    _seal(cluster)
+    cluster, app, handle = _sealed_story(tmp_path, "ab")
     cursor = _loads(_run(app.context_recall(handle, max_events=1)))["next_cursor"]
     before = dict(cluster.read_calls)
     for arguments, said in (

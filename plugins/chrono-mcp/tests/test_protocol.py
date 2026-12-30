@@ -399,6 +399,9 @@ def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path, open
                 ("context_recall", "since", 1.5, "since: does not match the tool schema"),
                 ("context_recall", "until", 1.5, "until: does not match the tool schema"),
                 ("context_latest", "until", 1.5, "until: does not match the tool schema"),
+                ("context_recall", "start", 123, 'start: does not match the tool schema; pass "beginning" or the at '
+                                                 "of an event as start, and a time as since"),
+                ("context_recall", "end", 123, "end: does not match the tool schema"),
             ):
                 body = _body(await session.call(tool, {"session_handle": handle, field: value}))
                 assert body["verdict"] == "invalid_argument", (tool, field, value, body)

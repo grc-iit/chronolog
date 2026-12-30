@@ -56,7 +56,7 @@ from chronomcp.backend import (
 from chronomcp.envelope import decode
 from chronomcp.follow import Gathered, Sub, follow as follow_stories, shape_follow
 from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S, resolved_portal
-from chronomcp.reads import _TIMED_OUT, _bounded, latest as read_latest, recall as read_recall
+from chronomcp.reads import START_HINT, _TIMED_OUT, _bounded, latest as read_latest, recall as read_recall
 from chronomcp.remember import (
     DEFAULT_MAX_READ_CALLS,
     DEFAULT_RECONCILE_MARGIN_S,
@@ -2376,7 +2376,8 @@ def _checked_tool_call(app: ChronologApp, tool: Any) -> Callable[[dict[str, Any]
                 errors.append(error.message)
             else:
                 field = ".".join(str(part) for part in error.absolute_path) or "arguments"
-                errors.append(f"{field}: does not match the tool schema")
+                hint = f"; {START_HINT}" if (tool.name, field) == ("context_recall", "start") else ""
+                errors.append(f"{field}: does not match the tool schema{hint}")
         if unknown:
             def message(show):
                 named = f"unknown arguments: {', '.join(map(show, unknown))}; {tool.name} has {', '.join(known)}"
