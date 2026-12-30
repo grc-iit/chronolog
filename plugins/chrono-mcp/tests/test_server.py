@@ -786,6 +786,15 @@ _INITIALIZE_REQUEST = {
 }
 
 
+async def _initialize_legacy_http(client, url):
+    response = await client.post(url, json=_INITIALIZE_REQUEST)
+    assert response.status_code == 200
+    client.headers["mcp-session-id"] = response.headers["mcp-session-id"]
+    client.headers["mcp-protocol-version"] = _INITIALIZE_REQUEST["params"]["protocolVersion"]
+    ready = await client.post(url, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert ready.status_code == 202
+
+
 async def _http_initialize(http_app, probes: list[tuple[str, str | None]]) -> list[int]:
     from httpx2 import ASGITransport, AsyncClient
 
@@ -909,12 +918,7 @@ async def test_http_request_over_four_mib_reaches_tool(tmp_path, monkeypatch):
         transport=ASGITransport(app=http_app), base_url="http://127.0.0.1",
         headers={"accept": "application/json, text/event-stream"},
     ) as client:
-        initialized = await client.post("/mcp", json=_INITIALIZE_REQUEST)
-        assert initialized.status_code == 200
-        client.headers["mcp-session-id"] = initialized.headers["mcp-session-id"]
-        client.headers["mcp-protocol-version"] = "2025-03-26"
-        ready = await client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-        assert ready.status_code == 202
+        await _initialize_legacy_http(client, "/mcp")
         reply = await client.post("/mcp", json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                 "name": "context_remember",
@@ -1047,9 +1051,13 @@ async def test_stdio_eof_cancels_running_call(tmp_path):
         await send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "context_list"}})
         await asyncio.wait_for(proc.stderr.readuntil(b"call started\n"), 5)
         proc.stdin.close()
-        _, errors = await asyncio.wait_for(proc.communicate(), 5)
+        output, errors = await asyncio.wait_for(proc.communicate(), 5)
         assert proc.returncode == 0, errors.decode()
         assert b"call stopped\n" in errors
+        assert output, "No response to the cancelled call"
+        reply = json.loads(output)
+        assert reply["id"] == 2
+        assert reply["error"]["code"] == -32000
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -1208,24 +1216,25 @@ async def running_http(tmp_path):
 async def _http_activity(url, activity, calling):
     from httpx2 import AsyncClient
 
+    if activity == "idle":
+        yield
+        return
+
     accept = "application/json, text/event-stream"
     async with AsyncClient(headers={"accept": accept}, timeout=10) as client:
         meta = {}
-        modern = activity.startswith("modern-")
-        if activity.startswith("legacy-"):
-            response = await client.post(url, json=_INITIALIZE_REQUEST)
-            assert response.status_code == 200
-            client.headers["mcp-session-id"] = response.headers["mcp-session-id"]
-            client.headers["mcp-protocol-version"] = _INITIALIZE_REQUEST["params"]["protocolVersion"]
-            initialized = await client.post(url, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-            assert initialized.status_code == 202
-        if modern:
+        modern = activity in ("modern-call", "modern-listen")
+        if activity in ("legacy-call", "legacy-get"):
+            await _initialize_legacy_http(client, url)
+        elif modern:
             client.headers["mcp-protocol-version"] = "2026-07-28"
             meta = {"_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {},
                 "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
             }}
+        else:
+            pytest.fail(f"Unknown HTTP activity: {activity!r}")
         if activity == "legacy-get":
             async with client.stream("GET", url, headers={"accept": "text/event-stream"}) as stream:
                 assert stream.status_code == 200
@@ -1246,7 +1255,7 @@ async def _http_activity(url, activity, calling):
                 else:
                     pytest.fail("The listen stream closed before acknowledgment")
                 yield
-        elif activity.endswith("-call"):
+        else:
             if modern:
                 client.headers.update({"mcp-method": "tools/call", "mcp-name": "context_list"})
             request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -1261,8 +1270,6 @@ async def _http_activity(url, activity, calling):
             finally:
                 call.cancel()
                 await asyncio.gather(call, return_exceptions=True)
-        else:
-            yield
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
@@ -1306,21 +1313,37 @@ async def test_http_cli_exits_on_sigint_without_traceback(tmp_path):
         assert b"Traceback" not in err, err.decode()
 
 
-@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
-async def test_modern_http_lists_tools_and_handles_calls(running_http):
+@contextlib.asynccontextmanager
+async def _modern_http_client(running_http):
     from mcp.client import Client
 
     _proc, url, _result, _calling = running_http
     async with Client(url, read_timeout_seconds=10) as client:
         assert client.protocol_version == "2026-07-28"
+        yield client
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_modern_http_lists_tools(running_http):
+    async with _modern_http_client(running_http) as client:
         assert len((await client.list_tools()).tools) == 13
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_modern_http_refuses_unknown_search_argument(running_http):
+    async with _modern_http_client(running_http) as client:
         refused = await client.call_tool("context_search", {"kindz": ["failure"]})
-        assert refused.is_error is False
-        bad = json.loads(refused.content[0].text)
-        assert bad["verdict"] == "invalid_argument"
-        assert "kindz" in bad["message"]
+    assert refused.is_error is False
+    bad = json.loads(refused.content[0].text)
+    assert bad["verdict"] == "invalid_argument"
+    assert "kindz" in bad["message"]
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_modern_http_opens_story(running_http):
+    async with _modern_http_client(running_http) as client:
         opened = await client.call_tool("context_open", {"name": "other", "create": True})
-        assert _loads(opened.content[0].text)["verdict"] == "open"
+    assert _loads(opened.content[0].text)["verdict"] == "open"
 
 
 def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path, monkeypatch):
