@@ -51,6 +51,24 @@ def test_a_technical_campaign_removes_its_pair_and_is_named():
     assert "Seed 2 is left out: separate: agent-b-session-1: web_search was offered" in text
 
 
+def test_separate_agents_that_reach_each_others_records_do_not_count():
+    made = good()
+    made.update(arm="separate", chronicles={"agent-a": "melting-1", "agent-b": "melting-2", "agent-c": "melting-3"})
+    assert row(made, REFERENCE)["technical"] == []
+    call = {"agent": "agent-c", "session": "c-1", "tool": "context_list", "started_at_ns": 1, "finished_at_ns": 2,
+            "arguments": {"chronicle": "melting-1"}, "answer": {"verdict": "ok", "chronicle": "melting-1", "stories": []}}
+    made["calls"] += [call, call]
+    assert row(made, REFERENCE)["technical"] == ["agent-c reached the chronicle of agent-a"]
+    assert made["technical"] == []
+
+
+def test_an_auditor_may_read_the_shared_chronicle():
+    made = good()
+    made["calls"].append({"agent": "auditor", "session": "auditor", "tool": "context_list", "started_at_ns": 1,
+                          "finished_at_ns": 2, "arguments": {}, "answer": {"verdict": "ok", "chronicle": "melting"}})
+    assert row(made, REFERENCE)["technical"] == []
+
+
 def test_an_unfinished_campaign_stays_and_counts_as_not_right():
     rows = pairs(5)
     rows[0]["unfinished"] = ["agent-b-session-2 did not finish in 2400 s"]

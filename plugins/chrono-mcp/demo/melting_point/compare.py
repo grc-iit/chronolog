@@ -31,8 +31,21 @@ def plan(pairs, seed):
     return [(arm, seed + offset) for offset in range(pairs) for arm in (ARMS if offset % 2 == 0 else ARMS[::-1])]
 
 
+def crossings(campaign):
+    """Agents that were to be separate and saw the chronicle of another one."""
+    if campaign["arm"] == "shared":
+        return []
+    found = {}
+    for call in campaign["calls"]:
+        answer = json.dumps(call["answer"])
+        for other, chronicle in campaign["chronicles"].items():
+            if chronicle != campaign["chronicles"].get(call["agent"]) and chronicle in answer:
+                found[f"{call['agent']} reached the chronicle of {other}"] = None
+    return list(found)
+
+
 def row(campaign, reference):
-    return {"arm": campaign["arm"], "seed": campaign["seed"], "technical": campaign["technical"],
+    return {"arm": campaign["arm"], "seed": campaign["seed"], "technical": campaign["technical"] + crossings(campaign),
             "unfinished": campaign.get("unfinished", []),
             "ranges": len(set(campaign["chronicles"].values())), **measures(campaign, reference)}
 

@@ -146,8 +146,9 @@ def _in_a_run(work):
 
 def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, timeout=2400):
     """Run the three agents, and the auditor after them, and return everything the checks need."""
-    name = f"melting-{uuid4().hex[:12]}"
-    chronicles = {agent: name if arm == "shared" else f"{name}-{agent}" for agent in AGENTS}
+    # Separate agents must not find each other, so no name can be guessed from another one.
+    names = [f"melting-{uuid4().hex[:12]}" for _ in AGENTS]
+    chronicles = {agent: names[0] if arm == "shared" else name for agent, name in zip(AGENTS, names)}
     campaign = {"arm": arm, "seed": seed, "chronicles": chronicles, "records": [], "runs": [], "calls": [],
                 "answers": {}, "sessions": [], "interrupted": None, "technical": [], "unfinished": []}
     owners, current, runners, memories, shown = {}, {}, {}, {}, set()

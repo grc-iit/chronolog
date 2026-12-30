@@ -59,6 +59,9 @@ def test_arms(arm, names, stack, started, tmp_path):
     made = campaign(sessions, stack, tmp_path, arm=arm)
     assert list(made["chronicles"]) == ["agent-a", "agent-b", "agent-c"]
     assert len(set(made["chronicles"].values())) == names
+    # An agent must not be able to guess another one's chronicle from the name of its own.
+    assert len({value.split("-")[1] for value in made["chronicles"].values()}) == names
+    assert not any("agent" in value for value in made["chronicles"].values())
     assert [entry["prompt"] for entry in sessions.starts] == [AGENT_PROMPT] * 3
     assert {value(row, "--identity"): value(row, "--chronicle") for row in started("mcp")} == made["chronicles"]
     for row in started("runner"):
