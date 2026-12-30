@@ -61,7 +61,8 @@ run at the same time.
 
 `--seed N` changes the seeds of the simulations. `--keep DIR` saves each
 finished campaign in DIR with the logs of its programs, and the logs of the
-ChronoLog servers. The exit code is 0 only if every check below holds.
+ChronoLog servers. The exit code is 0 only if every check below holds and the
+campaign counts.
 
 ### With a model
 
@@ -79,6 +80,20 @@ The demo starts a CLIO server of its own and keeps its data, about 3 GB, in
 agents get the tools of `chronolog-mcp` and the four run tools; CLIO's tools
 for files, programs and the web are denied. `--thinking LEVEL` sets how much the
 model thinks, if it has such levels.
+
+### Against separate agents
+
+`compare.py` runs pairs of campaigns: in one the three agents share a
+chronicle, in the other each has a chronicle of its own. It takes the options
+of `demo.py`, and `--pairs N` (default 5):
+
+```sh
+plugins/chrono-mcp/demo/melting_point/compare.py --pairs 5 \
+    --lammps-python ~/lammps/bin/python --keep ~/melting-pairs
+```
+
+With a model five pairs took about four hours. `--read DIR` compares campaigns
+that `--keep` has saved, without running any.
 
 ### With ChronoLog in containers
 
@@ -106,17 +121,29 @@ leaves the containers up.
 `demo.py` prints them at the end. `check.py campaign.json` repeats them for a
 saved campaign.
 
+A campaign can also fail or not count, whatever its records say. It fails when
+an agent or the auditor reaches the time limit. It does not count, for or
+against the agents, when something around them went wrong: CLIO offered an
+agent too few tools or a denied one, a session broke off, or ChronoLog did not
+store the start, a sample or the end of a run. `demo.py` and `check.py` print
+the reason, and `compare.py` leaves out the pair of a campaign that does not
+count.
+
 | Check | It holds when |
 | --- | --- |
 | `range` | the last conclusion is 1 to 80 K wide and overlaps the reference range |
 | `findings` | the last finding of each run is `undecided` or agrees with the run's energy trend |
 | `links` | each conclusion links to a finding that froze at its lower end and one that melted at its upper end, and each finding links to its run |
 | `audit` | the auditor gives the range of the last conclusion or a narrower one inside it, names a run with a finding for both ends of its range, and every run it names supports that range |
-| `sharing` | some run lies in a range that its agent knew only from another agent's finding, or its agent took another temperature than the one another agent had planned in that range, and not the middle of its own range, where it would have gone alone. The agent had read the finding or the plan before |
-| `resume` | agent B went on after its session was ended and did not repeat a run it had finished |
+| `sharing` | at least one run fits what its agent had read from others before: their findings rule out the middle of the agent's own range, where it would have gone alone, and the run lies in the range that is left; or another agent had planned a temperature in that range, and the run takes neither that one nor the middle |
+| `resume` | agent B's new session wrote a finding or a failure for the run during which the old session was ended, and repeated no temperature that B had run before |
 | `durable` | every record that ChronoLog acknowledged as durable is read back unchanged |
 
 A finding or conclusion that a later record replaces does not count.
+
+`sharing` shows that an agent had read the records of others and then made a
+choice that fits them. It cannot show why the agent chose it, and by the rule
+for plans an agent can also pass by chance.
 
 ## Results with scripted agents
 
@@ -136,24 +163,31 @@ on 2026-12-29 took 6 runs and 5 minutes, found 1306 to 1350 K and passed all
 
 In all of these agent B's session was ended during its second run. A campaign
 with seed 1 on one host, in which it was ended during the first run as it is
-now, gave the same: 6 runs, 5 minutes, 1306 to 1350 K, 7 of 7 checks.
+now, also took 6 runs and 5 minutes, found 1306 to 1350 K and passed all 7
+checks.
 
 ## Results with a model
 
 Nine campaigns with Qwen4-35B-A3B (Unsloth's UD-Q4_K_XL) in CLIO 0.9.7.8 on
-one host, which also ran the model. The checks are those of the table above:
+one host, which also ran the model. The checks are those of the table above. A
+repeat is a run within 5 K of an earlier one, of any agent:
 
 | Round | Seed | Checks | Range | Runs | Repeats | Time |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 1 | 4 of 7 | none usable | 12 | 8 | 26 minutes |
-| 1 | 2 | 5 of 7 | 1270 to 1350 K | 3 | 0 | stopped at the limit of 40 minutes |
-| 1 | 3 | 4 of 7 | 1306 to 1350 K | 9 | 4 | 23 minutes |
+| 1 | 2 (does not count) | 5 of 7 | 1270 to 1350 K | 3 | 0 | stopped at the limit of 40 minutes |
+| 1 | 3 (does not count) | 4 of 7 | 1306 to 1350 K | 9 | 4 | 23 minutes |
 | 2 | 1 | 6 of 7 | 1306 to 1350 K | 8 | 3 | 16 minutes |
 | 2 | 2 | 2 of 7 | 1350 to 1440 K, wrong | 7 | 2 | 17 minutes |
 | 2 | 3 | 5 of 7 | 1275 to 1350 K | 6 | 1 | 13 minutes |
 | 3 | 1 | 7 of 7 | 1306 to 1350 K | 9 | 5 | 18 minutes |
 | 3 | 2 | 7 of 7 | 1300 to 1325 K | 6 | 2 | 21 minutes |
 | 3 | 3 | 7 of 7 | 1306 to 1350 K | 9 | 3 | 23 minutes |
+
+Two campaigns of round 1 do not count for or against the model: at first CLIO
+offered agent A neither the tools of `chronolog-mcp` nor those of the runner,
+and in seed 3 a request of agent C to the model server also timed out. A
+setting of CLIO was changed after that, and it did not happen again.
 
 What changed between the rounds, and why:
 
@@ -176,7 +210,9 @@ still repeat work: with fixed rules six runs are usually enough. A campaign
 reads 5 to 13 million tokens; the one that hit the limit read 85 million. Most
 of the time goes to the model, and the simulations take about twice as long as
 without it, because both share the host. The agents' reads and writes in
-ChronoLog add up to less than 20 seconds per campaign in round 3.
+ChronoLog add up to less than 20 seconds per campaign in round 3. That leaves
+out the time they chose to wait for new records in `context_follow`: 6 to 15
+minutes, added over all agents.
 
 In these nine campaigns an agent could miss a record between two calls.
 `context_follow` begins at the present unless a subscription has a `from`, and
@@ -195,27 +231,33 @@ explains `from`. The agents then gave one in every subscription:
 
 The first one failed `resume`: the goal was reached before agent B started a
 second run, so its session was never ended. Until then the demo ended it in
-the second run; now it does so in the first.
+the second run; now it does so in the first. No campaign with a model has been
+run with that yet, only scripted ones.
 
 ### With and without shared records
 
 Five pairs of campaigns with the same model on 2026-12-29, made with
-`compare.py`. In each pair the three agents either shared one chronicle, or
-each had its own and knew nothing of the others. Nobody was interrupted, and
-there was no auditor.
+`compare.py` and the `chronolog-mcp` whose description explains `from`. In
+each pair the three agents either shared one chronicle, or each had its own.
+Nobody was interrupted, and there was no auditor.
 
 | Seed | Runs, shared | Runs, separate | Repeats, shared | Repeats, separate | Minutes, shared | Minutes, separate |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 6 | 11 | 3 | 5 | 11 | 18 |
-| 2 | 6 | 10 | 2 | 6 | 12 | 28 |
+| 2 | 6 | 10 | 2 | 2 | 12 | 24 |
 | 3 | 8 | 12 | 3 | 8 | 25 | 34 |
 | 4 | 9 | 10 | 1 | 5 | 12 | 24 |
 | 5 | 6 | 10 | 0 | 2 | 23 | 26 |
-| Sum | 35 | 53 | 9 | 26 | 83 | 130 |
+| Sum | 35 | 53 | 9 | 22 | 83 | 126 |
 
 With shared records the agents needed fewer runs in all five pairs, and all
 five campaigns ended with a right range. Of the 15 separate agents 14 found a
-right range; one stopped without a conclusion.
+right range; one took an undecided run for a frozen one and was wrong.
+
+The separate campaign of seed 2 is a second try. In the first one agent C
+guessed the names of the other chronicles, read them and left notes there, so
+the agents were not separate. The names are random now, and `compare.py`
+leaves out a pair in which that happens.
 
 What this does not show:
 
@@ -223,10 +265,10 @@ What this does not show:
   Sharing saves the work that agents do twice when they do not know of each
   other. It does not make three agents cheaper than one: a separate agent
   used 3.5 runs on average, the three that share 7.
-- The first right range came only a little earlier with shared records, after
-  13 minutes on average instead of 16, and in two of the five pairs later.
-  The agents start at the same time, and in three of the five campaigns all
-  three began with 1350 K.
+- The first right range came hardly earlier with shared records, after 13
+  minutes on average instead of 14, and in two of the five pairs later. The
+  agents start at the same time, and in three of the five campaigns all three
+  began with 1350 K.
 - In seed 4 agent B tried 1450, 1550, 1650 and 1680 K, although every one of
   them melted. That was the model's mistake; those runs could not help.
 - Five pairs with one model and one problem are few.
