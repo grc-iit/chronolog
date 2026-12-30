@@ -255,7 +255,15 @@ class ClioSessions:
             return {}
         if session not in self._exports:
             over = not self.running(session)
-            export = self._call("GET", f"/v1/sessions/{self._ids[session]}/export", timeout=120)
+            try:
+                export = self._call("GET", f"/v1/sessions/{self._ids[session]}/export", timeout=120)
+            except (URLError, OSError) as error:
+                try:
+                    status = self._process.wait(1)
+                except subprocess.TimeoutExpired:
+                    raise error from None
+                self._problems[session] = f"CLIO ended with status {status} before {session} was saved: {error}"
+                return {}
             if not over:
                 return export
             self._exports[session] = export

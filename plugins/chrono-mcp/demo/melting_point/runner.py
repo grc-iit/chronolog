@@ -58,6 +58,7 @@ class Runs:
             try:
                 run.record_start()
             except RecordError as error:
+                self._save("refused.jsonl", {"run": run.fields["run"], "error": str(error)})
                 return {"refused": f"the run was not started: {error}"}
             self._runs[run.fields["run"]] = self._active = run
             run.thread.start()
@@ -113,9 +114,12 @@ class Runs:
         """Save a run and let the agent start the next one."""
         with self._lock:
             (self.directory / "active.json").unlink(missing_ok=True)
-            with (self.directory / "runs.jsonl").open("a", encoding="utf-8") as out:
-                out.write(json.dumps(run.fields) + "\n")
+            self._save("runs.jsonl", run.fields)
             self._active = None
+
+    def _save(self, name, entry):
+        with (self.directory / name).open("a", encoding="utf-8") as out:
+            out.write(json.dumps(entry) + "\n")
 
 
 class _Run:

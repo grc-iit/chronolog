@@ -28,7 +28,7 @@ from failure_memory.demo import (
     private_directory, retire_run_children, signal_handlers, wait_child,
 )
 from melting_point import clio
-from melting_point.check import CHECKS, measures, problems, read_records
+from melting_point.check import CHECKS, failures, measures, problems, read_records
 from melting_point.prompts import AGENT_PROMPT, AGENTS, AUDIT_PROMPT
 from melting_point.reference import load_reference
 from melting_point.scripted import ScriptedSessions
@@ -207,6 +207,11 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
             stop(memory)
     campaign["runs"] = sorted((run for agent in AGENTS for run in _lines(work / agent / "runs.jsonl")),
                               key=lambda run: run["started_at_ns"])
+    # The agents are not to blame for what ChronoLog did not store.
+    campaign["technical"] += [f"{refused['run']} was not started: {refused['error']}"
+                              for agent in AGENTS for refused in _lines(work / agent / "refused.jsonl")]
+    campaign["technical"] += [f"ChronoLog did not store the {record['kind']} of {run['run']}: {record['error']}"
+                              for run in campaign["runs"] for record in run["records"] if "error" in record]
     campaign["records"] = stored_records(stack, list(dict.fromkeys(chronicles.values())), work)
     for session, agent in owners.items():
         campaign["calls"] += sessions.calls(session)
@@ -271,6 +276,10 @@ def on_this_host(args):
 def run_campaigns(args, plan, reference, place):
     """Run every campaign of a plan in one private deployment. Each is saved as soon as it is finished."""
     find_lammps(args.lammps_python)
+    if args.keep:
+        args.keep.mkdir(parents=True, exist_ok=True)
+        if not os.access(args.keep, os.W_OK):
+            raise RuntimeError(f"{args.keep} cannot be written")
     if args.agent == "clio":
         if not os.access(args.clio_python, os.X_OK):
             raise RuntimeError(f"{args.clio_python} is missing. Install CLIO, or name its Python with --clio-python.")
@@ -318,14 +327,12 @@ def print_campaign(campaign, reference):
             print(f"{name}: {text}")
     for name, value in measures(campaign, reference).items():
         print(f"{name.replace('_', ' ')}: {value}")
-    for text in campaign["technical"]:
-        print(f"This campaign does not count: {text}")
-    unfinished = campaign.get("unfinished", [])
-    for text in unfinished:
-        print(f"This campaign failed: {text}")
+    failed = failures(campaign)
+    for text in failed:
+        print(text)
     holding = sum(not texts for texts in found.values())
     print(f"{holding} of {len(CHECKS)} checks hold")
-    return holding == len(CHECKS) and not campaign["technical"] and not unfinished
+    return holding == len(CHECKS) and not failed
 
 
 def options(description):

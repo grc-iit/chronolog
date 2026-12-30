@@ -258,17 +258,18 @@ def _check_sharing(campaign, reference):
         temperature = run["temperature_k"]
         if not low < temperature < high:
             continue
-        if high - low < own_high - own_low:
+        # Alone the agent would probably have halved its own range. The findings of others rule that out.
+        middle = (own_low + own_high) / 2
+        if not low < middle < high:
             return []
         done = [earlier["temperature_k"] for earlier in campaign.runs.values()
                 if earlier["agent"] == agent and earlier["started_at_ns"] < run["started_at_ns"]]
         plans = [planned for planner, planned in (campaign.plans[key] for key in ids if key in campaign.plans)
                  if planner != agent and low < planned < high and all(abs(planned - ran) > SAME_K for ran in done)]
-        # Without the plan the agent would probably have halved its own range.
-        if plans and all(abs(temperature - other) > SAME_K for other in (*plans, (own_low + own_high) / 2)):
+        if plans and all(abs(temperature - other) > SAME_K for other in (*plans, middle)):
             return []
-    return ["no run lies in a range that its agent knew from another agent's finding, or keeps clear of another "
-            "agent's plan"]
+    return ["no agent's next temperature fits what it had read of another agent's findings and plans better than "
+            "what it knew by itself"]
 
 
 def _check_resume(campaign, reference):
@@ -277,14 +278,20 @@ def _check_resume(campaign, reference):
         return ["no agent was interrupted"]
     agent, at = interrupted["agent"], interrupted["at_ns"]
     runs = [run for run in campaign.runs.values() if run["agent"] == agent]
-    before = [run for run in runs if run["started_at_ns"] < at and run["state"] != "failed"]
+    before = [run for run in runs if run["started_at_ns"] < at]
     after = [run for run in runs if run["started_at_ns"] >= at]
-    wrote = any(record.kind == "finding" and _agent(record) == agent and record.event_id[2] >= at
-                for record in campaign.records)
-    if not after and not wrote:
-        return [f"{agent} neither started a run nor wrote a finding after its session was ended"]
-    return [f"{new['run']} ran {new['temperature_k']:g} K again, {old['run']} had {old['temperature_k']:g} K"
-            for new in after for old in before if abs(new["temperature_k"] - old["temperature_k"]) <= SAME_K]
+    if not before:
+        return [f"{agent} had no run when its session was ended"]
+    # The driver ends a session only during a run, so the last one is the run that went on.
+    left = before[-1]["run"]
+    found = []
+    if not any(record.kind in ("finding", "failure") and record.attributes.get("run") == left
+               and _agent(record) == agent and record.event_id[2] >= at for record in campaign.records):
+        found.append(f"{agent} wrote no finding about {left}, which went on when its session was ended")
+    return found + [
+        f"{new['run']} ran {new['temperature_k']:g} K again, {old['run']} had {old['temperature_k']:g} K"
+        for new in after for old in before
+        if old["state"] != "failed" and abs(new["temperature_k"] - old["temperature_k"]) <= SAME_K]
 
 
 def _acknowledged(campaign):
@@ -350,6 +357,12 @@ def measures(campaign, reference):
     }
 
 
+def failures(campaign):
+    """Why a campaign does not count, or failed, whatever its records say."""
+    return [*(f"This campaign does not count: {text}" for text in campaign["technical"]),
+            *(f"This campaign failed: {text}" for text in campaign.get("unfinished", []))]
+
+
 def read_records(server, chronicle):
     """Every record of a chronicle, read through the MCP server that serves it."""
     records = []
@@ -395,11 +408,14 @@ def main(argv=None):
     parser.add_argument("campaign", type=Path)
     parser.add_argument("--reference", type=Path, default=HERE / "reference.json")
     args = parser.parse_args(argv)
-    found = problems(json.loads(args.campaign.read_text(encoding="utf-8")), load_reference(args.reference))
+    campaign = json.loads(args.campaign.read_text(encoding="utf-8"))
+    found = problems(campaign, load_reference(args.reference))
     for name, texts in found.items():
         for text in texts or ["ok"]:
             print(f"{name}: {text}")
-    return 1 if any(found.values()) else 0
+    failed = failures(campaign)
+    print(*failed, sep="\n", end="\n" if failed else "")
+    return 1 if failed or any(found.values()) else 0
 
 
 if __name__ == "__main__":

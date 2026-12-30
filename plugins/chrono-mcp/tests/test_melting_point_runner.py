@@ -175,6 +175,8 @@ def test_no_run_without_its_start_record(runs, recorder, tmp_path):
     recorder.refuse = lambda kind, count: kind == "run.start"
     assert "run.start of run-agent-a-1 was not written" in runs.submit_run(1300)["refused"]
     assert FakeSimulation.started == [] and not (tmp_path / "runs.jsonl").exists()
+    [refused] = map(json.loads, (tmp_path / "refused.jsonl").read_text().splitlines())
+    assert refused["run"] == "agent-a-1" and refused["error"].startswith("run.start of run-agent-a-1 was not written")
     recorder.refuse = lambda kind, count: False
     assert runs.submit_run(1300)["run"] == "agent-a-2"
 

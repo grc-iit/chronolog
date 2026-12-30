@@ -90,11 +90,13 @@ class Campaign:
 
 
 def good(temperature=1350, outcome="melts"):
-    """Agents A and B bracket the melting point, C narrows it, B is interrupted and goes on, C concludes."""
+    """Agents A and B bracket the melting point, B is interrupted and goes on, C narrows the range and concludes."""
     made = Campaign()
     a1 = made.finding("agent-a", "a-1", made.run("agent-a", "a-1", 1250, -0.1), 1250, "freezes")
-    b1 = made.finding("agent-b", "b-1", made.run("agent-b", "b-1", 1450, 0.12), "1450", "melts")
-    made.data["interrupted"] = {"agent": "agent-b", "session": "b-1", "at_ns": made.tick()}
+    started = made.run("agent-b", "b-1", 1450, 0.12)
+    made.data["interrupted"] = {"agent": "agent-b", "session": "b-1",
+                                "at_ns": made.data["runs"][-1]["started_at_ns"] + 30 * SECOND}
+    b1 = made.finding("agent-b", "b-2", started, "1450", "melts")
     made.read("agent-c", "c-1", a1, b1)
     c1 = made.finding("agent-c", "c-1", made.run("agent-c", "c-1", 1350, 0.05), temperature, outcome)
     made.read("agent-b", "b-2", a1, c1)
@@ -173,6 +175,12 @@ def lose_a_finding(campaign):
     campaign["records"].remove(about(campaign, "agent-a-2"))
 
 
+def drop_the_finding_of_the_interrupted_run(campaign):
+    record = about(campaign, "agent-b-1")
+    campaign["calls"].remove(remembered(campaign, record))
+    campaign["records"].remove(record)
+
+
 def change_a_stored_attribute(campaign):
     about(campaign, "agent-b-1", "run.end")["attributes"]["status"] = "stopped"
 
@@ -210,6 +218,7 @@ DEFECTS = {
     "agent was never interrupted": ("resume", lambda c: c.update(interrupted=None)),
     "interrupted agent did nothing more":
         ("resume", lambda c: c["interrupted"].update(at_ns=c["calls"][-1]["finished_at_ns"])),
+    "new session goes on without the interrupted run": ("resume", drop_the_finding_of_the_interrupted_run),
     "a durable finding is missing": ("durable", lose_a_finding),
     "an attribute was changed": ("durable", change_a_stored_attribute),
     "the text of a finding was changed": ("durable", change_a_stored_text("finding")),
@@ -259,6 +268,43 @@ def plan_and_run(plan, run, *, planner="agent-b", read="before", own=None):
 ])
 def test_a_run_can_keep_clear_of_another_agents_plan(plan, run, more, shares):
     assert plan_and_run(plan, run, **more) == shares
+
+
+def find_and_run(other, run, own):
+    """Agent A reads another agent's finding and starts a run. Returns whether that counts as sharing."""
+    made = Campaign()
+    for temperature, trend, outcome in own:
+        made.finding("agent-a", "a-1", made.run("agent-a", "a-1", temperature, trend), temperature, outcome)
+    temperature, trend, outcome = other
+    found = made.finding("agent-b", "b-1", made.run("agent-b", "b-1", temperature, trend), temperature, outcome)
+    made.read("agent-a", "a-1", found)
+    made.run("agent-a", "a-1", run, -0.1)
+    return problems(made.data, REFERENCE)["sharing"] == []
+
+
+BRACKET = [(1175, -0.1, "freezes"), (1350, 0.1, "melts")]
+
+
+@pytest.mark.parametrize("other,run,own,shares", [
+    ((1300, -0.1, "freezes"), 1325, BRACKET, True),
+    ((1262.5, -0.1, "freezes"), 1306, BRACKET, True),
+    # A would have halved its own range anyway; the finding leaves the middle of it open.
+    ((1255, -0.1, "freezes"), 1262.5, BRACKET, False),
+    ((1255, -0.1, "freezes"), 1300, BRACKET, False),
+    ((1350, 0.1, "melts"), 1175, [], True),
+    ((1450, 0.1, "melts"), 1350, [], False),
+    ((1300, 0.001, "undecided"), 1262.5, BRACKET, False),
+])
+def test_a_finding_counts_when_it_rules_out_the_middle_of_the_agents_own_range(other, run, own, shares):
+    assert find_and_run(other, run, own) == shares
+
+
+def test_a_failure_record_also_closes_the_interrupted_run():
+    campaign = good()
+    record = about(campaign, "agent-b-1")
+    call = remembered(campaign, record)
+    record["kind"] = call["arguments"]["kind"] = "failure"
+    assert problems(campaign, REFERENCE)["resume"] == []
 
 
 def test_other_forms_of_a_value():
@@ -445,7 +491,9 @@ def test_read_records_gives_up(monkeypatch):
 
 
 @pytest.mark.parametrize("plant,code,line", [
-    (lambda campaign: None, 0, "range: ok"), (no_conclusion, 1, "range: no conclusion in melting")])
+    (lambda campaign: None, 0, "range: ok"), (no_conclusion, 1, "range: no conclusion in melting"),
+    (lambda campaign: campaign["technical"].append("no tools"), 1, "This campaign does not count: no tools"),
+    (lambda campaign: campaign.update(unfinished=["b-2 was too slow"]), 1, "This campaign failed: b-2 was too slow")])
 def test_command(tmp_path, plant, code, line):
     campaign = good()
     plant(campaign)

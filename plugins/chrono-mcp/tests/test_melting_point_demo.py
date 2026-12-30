@@ -184,7 +184,8 @@ def test_runs_come_from_every_runner_in_order(stack, tmp_path):
     def on_poll(sessions, name):
         for agent, at in (("agent-a", 5), ("agent-b", 3)):
             (tmp_path / f"campaign/{agent}/runs.jsonl").write_text(json.dumps(
-                {"run": f"{agent}-1", "started_at_ns": at, "state": "completed", "temperature_k": 1300}) + "\n")
+                {"run": f"{agent}-1", "started_at_ns": at, "state": "completed", "temperature_k": 1300,
+                 "records": []}) + "\n")
     made = campaign(FakeSessions(2, on_poll), stack, tmp_path)
     assert [run["run"] for run in made["runs"]] == ["agent-b-1", "agent-a-1"]
 
@@ -317,6 +318,32 @@ def test_the_logs_of_the_chronolog_servers_are_kept(finished, tmp_path, monkeypa
     assert finished(good(), REFERENCE) == 0
     [kept] = (tmp_path / "keep").glob("*/monitor/chrono-keeper-1.log")
     assert kept.read_text() == "a warning"
+
+
+def test_what_chronolog_did_not_store_makes_the_campaign_technical(stack, tmp_path):
+    def on_poll(sessions, name):
+        lost = {"run": "agent-a-2", "started_at_ns": 1, "temperature_k": 1300, "state": "failed",
+                "records": [{"kind": "run.start"}, {"kind": "run.end", "error": "the keeper is gone"}]}
+        (tmp_path / "campaign/agent-a/runs.jsonl").write_text(json.dumps(lost) + "\n")
+        (tmp_path / "campaign/agent-c/refused.jsonl").write_text('{"run": "agent-c-1", "error": "no answer"}\n')
+
+    made = campaign(FakeSessions(2, on_poll), stack, tmp_path)
+    assert made["technical"] == ["agent-c-1 was not started: no answer",
+                                 "ChronoLog did not store the run.end of agent-a-2: the keeper is gone"]
+
+
+def test_a_directory_that_cannot_be_written_is_reported_before_the_lock(finished, tmp_path, monkeypatch, capsys):
+    from test_melting_point_check import REFERENCE, good
+    monkeypatch.setattr(demo, "daemon_lock", lambda *_: pytest.fail("the lock was taken"))
+    (tmp_path / "keep").write_text("a file")
+    assert finished(good(), REFERENCE) == 1
+    assert str(tmp_path / "keep") in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["demo", "check", "compare", "distributed", "reference"])
+def test_the_commands_of_the_readme_can_be_run(name):
+    path = DEMO / f"melting_point/{name}.py"
+    assert path.read_text().startswith("#!/usr/bin/") and os.access(path, os.X_OK)
 
 
 def test_an_unfinished_campaign_is_not_a_success(finished, capsys):

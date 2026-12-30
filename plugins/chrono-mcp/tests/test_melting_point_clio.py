@@ -292,6 +292,20 @@ def test_end_cancels_the_turn_and_keeps_the_calls(start, fake):
     assert sessions.technical(session) == []
 
 
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_server_that_dies_after_a_session_makes_the_campaign_technical(ended, start, fake):
+    sessions = start()
+    session = sessions.start("agent-b", SERVERS, "find it")
+    if ended:
+        sessions._ended.add(session)
+    sessions._process.kill()
+    sessions._process.wait()
+    assert (sessions.calls(session), sessions.answer(session)) == ([], "")
+    assert sessions.tokens(session) == {"input": 0, "output": 0}
+    [problem] = sessions.technical(session)
+    assert "CLIO ended with status -9" in problem and session in problem
+
+
 def test_answer_tokens_and_a_failed_turn(start, fake):
     sessions = start()
     session = sessions.start("agent-a", SERVERS, "find it")
