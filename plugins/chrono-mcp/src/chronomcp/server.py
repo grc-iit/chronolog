@@ -2486,6 +2486,7 @@ def build_mcp(app: ChronologApp):
                              view: str = "compact") -> str:
         """Read events forward. An omitted end stops at the frontier seen on the first page.
 
+        start, end: the event token returned as at; start also takes "beginning", the default.
         since: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339.
         until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
         """

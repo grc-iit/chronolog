@@ -568,8 +568,11 @@ def _recall_start(context: str, *, cursor: Any, start: Any, end: Any, since: Any
         return position, _Bound(decoded.end, key), decoded.mode
     position = Position.from_start()
     lowest = None
-    if start is not None:
-        token = _event_token(start, context, "start")
+    if start is not None and start != "beginning":
+        try:
+            token = _event_token(start, context, "start")
+        except ValueError as exc:
+            raise ValueError(f'{exc}; pass "beginning" or the at of an event as start, and a time as since') from exc
         position = _just_before(token)
         lowest = token.key()
     elif since is not None:

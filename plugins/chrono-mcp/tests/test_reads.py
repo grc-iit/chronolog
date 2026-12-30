@@ -147,6 +147,38 @@ def test_exact_page_boundaries(tmp_path):
     assert _texts(first) + _texts(second) == ["a", "b", "c", "d"]
 
 
+def test_start_beginning_reads_like_an_omitted_start(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    handle = _run(_open(app))
+    for name in ("a", "b", "c", "d"):
+        assert _write(backend, _record(name)).status == 0
+    _seal(cluster)
+    omitted = _loads(_run(app.context_recall(handle)))
+    assert _loads(_run(app.context_recall(handle, start="beginning"))) == omitted
+    assert _texts(omitted) == ["a", "b", "c", "d"]
+    end = omitted["events"][3]["at"]
+    first = _loads(_run(app.context_recall(handle, start="beginning", end=end, max_events=2)))
+    second = _loads(_run(app.context_recall(handle, cursor=first["next_cursor"])))
+    assert _texts(first) + _texts(second) == ["a", "b", "c"]
+
+
+def test_only_start_takes_beginning_and_only_without_a_cursor_or_times(tmp_path):
+    cluster, backend, app = _make(tmp_path)
+    handle = _run(_open(app))
+    for name in ("a", "b"):
+        assert _write(backend, _record(name)).status == 0
+    _seal(cluster)
+    cursor = _loads(_run(app.context_recall(handle, max_events=1)))["next_cursor"]
+    before = dict(cluster.read_calls)
+    for arguments, said in (
+            ({"end": "beginning"}, "end token"), ({"start": "Beginning"}, 'pass "beginning"'),
+            ({"start": "beginning", "cursor": cursor}, "a cursor carries its range"),
+            ({"start": "beginning", "since": "5"}, "since/until are exclusive of start")):
+        body = _loads(_run(app.context_recall(handle, **arguments)))
+        assert body["verdict"] == "invalid_argument" and said in body["message"], (arguments, body)
+    assert cluster.read_calls == before
+
+
 def test_same_nanosecond_events_cross_a_page_boundary(tmp_path):
     cluster, backend, app = _make(tmp_path)
     handle = _run(_open(app))

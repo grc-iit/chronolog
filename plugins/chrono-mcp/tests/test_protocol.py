@@ -231,6 +231,7 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path, open_session):
     assert "integer" in _types(tools["context_recall"].input_schema["properties"]["max_events"])
     assert "number" in _types(tools["context_follow"].input_schema["properties"]["timeout_s"])
     assert len(tools["context_search"].description.split()) <= 120, tools["context_search"].description
+    assert 'start also takes "beginning"' in " ".join(tools["context_recall"].description.split())
     # Agents see only this text; without it they never pass from and miss what came before the call.
     follow = " ".join(tools["context_follow"].description.split())
     for told in ("{session_handle, from}", '"now" (the default)', '"beginning"', "next_follow_token", "followed_from"):
