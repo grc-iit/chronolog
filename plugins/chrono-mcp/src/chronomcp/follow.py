@@ -39,7 +39,7 @@ _OBSERVE_S = 5.0
 _IMMEDIATE_POLLS = 128
 _PAST = Position.from_time((1 << 64) - 2)
 _READ_OK = frozenset({CL_SUCCESS, CL_ERR_PARTIAL_RESULT})
-_FROM_NOW = ('from "now" leaves out events stored before followed_from; to get them, pass "beginning" '
+_FROM_NOW = ('from "now" leaves out events with a time before followed_from; to get them, pass "beginning" '
              "or an earlier next_follow_token as from")
 
 Clock = Callable[[], float]

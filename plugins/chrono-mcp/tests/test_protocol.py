@@ -234,7 +234,8 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path, open_session):
     assert 'start also takes "beginning"' in " ".join(tools["context_recall"].description.split())
     # Agents see only this text; without it they never pass from and miss what came before the call.
     follow = " ".join(tools["context_follow"].description.split())
-    for told in ("{session_handle, from}", '"now" (the default)', '"beginning"', "next_follow_token", "followed_from"):
+    for told in ("{session_handle, from}", '"now" (the default)', '"beginning"', "next_follow_token", "followed_from",
+                 "begins at the frontier", "just before this call can still arrive"):
         assert told in follow, (told, follow)
     assert tools["context_search"].input_schema["properties"]["max_results"]["default"] == 20
     words = " ".join(tools["context_search"].description.split())

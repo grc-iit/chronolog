@@ -2514,10 +2514,11 @@ def build_mcp(app: ChronologApp):
         """Wait for new events on one or more open contexts. Never complete; resume with next_follow_token.
 
         A subscription is {session_handle, from}. from is "now" (the default), "beginning", or the
-        next_follow_token of an earlier follow of that context. "now" leaves out events stored before
-        this call, also those that came after your last read. To miss nothing, pass "beginning" the
-        first time and then each next_follow_token. followed_from says where the wait began, in
-        nanoseconds; 0 is the beginning.
+        next_follow_token of an earlier follow of that context. "now" begins at the frontier, some
+        seconds behind the clock. It leaves out events with an earlier time, also those that came after
+        your last read; an event written just before this call can still arrive. To miss nothing, pass
+        "beginning" the first time and then each next_follow_token. followed_from says where the wait
+        began, in nanoseconds; 0 is the beginning.
 
         max_events applies to each subscription; max_json_bytes is one budget for the whole result.
         """

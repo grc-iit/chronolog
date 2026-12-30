@@ -176,7 +176,7 @@ def test_an_idle_wait_from_now_says_that_older_events_are_left_out(tmp_path):
     _seal(cluster)
     idle = _loads(_run(app.context_follow([{"session_handle": handle}], timeout_s=1)))
     assert idle["idle"] is True
-    assert "stored before followed_from" in idle["message"] and '"beginning"' in idle["message"]
+    assert "a time before followed_from" in idle["message"] and '"beginning"' in idle["message"]
     resumed = _loads(_run(app.context_follow(
         [{"session_handle": handle, "from": _page(idle, handle)["next_follow_token"]}], timeout_s=1,
     )))
@@ -185,6 +185,27 @@ def test_an_idle_wait_from_now_says_that_older_events_are_left_out(tmp_path):
     everything = _loads(_run(app.context_follow([{"session_handle": handle, "from": "beginning"}], timeout_s=1)))
     assert _texts(_page(everything, handle)) == ["missed"]
     assert "message" not in everything
+
+
+def test_now_still_delivers_an_event_written_shortly_before_the_call(tmp_path):
+    """now is the frontier, which trails the clock, so an event above it becomes final during the wait."""
+    cluster, backend, app, clock = _make(tmp_path)
+    handle = _run(_open(app))
+    assert _write(backend, "notes", "old").status == CL_SUCCESS
+    _seal(cluster)
+    assert _write(backend, "notes", "recent").status == CL_SUCCESS
+    called_at = cluster.clock.now_ns()
+
+    async def sleep(seconds: float) -> None:
+        clock.now += seconds
+        cluster.clock.advance(seconds)
+        await asyncio.sleep(0)
+
+    app._follow_sleep = sleep
+    body = _loads(_run(app.context_follow([{"session_handle": handle, "from": "now"}], timeout_s=60)))
+    page = _page(body, handle)
+    assert _texts(page) == ["recent"]
+    assert int(page["followed_from"]) <= int(page["events"][0]["id"]["time"]) <= called_at
 
 
 def test_idle_return_uses_the_shared_deadline(tmp_path):

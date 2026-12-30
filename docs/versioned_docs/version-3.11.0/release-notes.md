@@ -53,8 +53,8 @@ stored. 3.10.0 stored the record without them. Put extra facts in `attributes`.
 
 A subscription of `context_follow` may hold `session_handle` and `from` only; other fields are refused with
 `invalid_argument`. 3.10.0 ignored them, so a client that passed its token as `next_follow_token` instead of `from`
-began at the present on every call. Each page now has `followed_from`, the position where the wait began, and the tool
-description explains `from`.
+began at the frontier on every call, as with `"now"`, and missed events with an earlier time. Each page now has
+`followed_from`, the position where the wait began, and the tool description explains `from`.
 
 `context_recall` takes `start="beginning"`, which reads like an omitted `start`.
 
