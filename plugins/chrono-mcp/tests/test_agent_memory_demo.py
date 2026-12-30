@@ -424,7 +424,7 @@ def test_default_staging_symlinks_install_venv_and_cleanup_keeps_source(monkeypa
         "conf/default-chrono-conf.json": "{}",
         "conf/default-chrono-client-conf.json": "{}",
         "tools/deploy/deploy_local.sh": "script",
-        "venv/.chronolog-mcp-complete": "mcp 2.3.0",
+        "venv/.chronolog-mcp-complete": "sample marker",
         "venv/bin/python": "interpreter",
         "venv/lib/python3.14/site-packages/mcp/__init__.py": "mcp",
     }.items():

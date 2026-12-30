@@ -4,7 +4,7 @@
 # py_chronolog_client is the pybind module CMake installs into <prefix>/lib.
 # The mcp package is not in the Spack environment. This step always writes
 # <prefix>/bin/chronolog-mcp. It creates <prefix>/venv from
-# plugins/chrono-mcp/uv.lock (mcp 2.3.0) only with --with-mcp or
+# plugins/chrono-mcp/uv.lock only with --with-mcp or
 # CHRONOLOG_MCP=1. That download needs network access. A failed download
 # exits non-zero and does not write the launcher. Without the flag the
 # launcher is still installed, Python is not required, and no network call
@@ -32,6 +32,7 @@ source_dir=""
 python_arg=""
 with_mcp=false
 complete_name=".chronolog-mcp-complete"
+expected_mcp_version="2.3.0"
 
 usage() {
     echo "Usage: $0 --prefix <chronolog-root> --source <plugins/chrono-mcp> [--python <interpreter>] [--with-mcp]" >&2
@@ -119,7 +120,7 @@ if [[ "$with_mcp" == true ]]; then
     elif [[ -x "${HOME}/.local/bin/uv" ]]; then
         uv_bin="${HOME}/.local/bin/uv"
     else
-        echo "chronolog-mcp was not installed: uv is required to install mcp 2.3.0 from plugins/chrono-mcp/uv.lock and was not found on PATH or in ${HOME}/.local/bin. The install step does not skip this." >&2
+        echo "chronolog-mcp was not installed: uv is required to install mcp ${expected_mcp_version} from plugins/chrono-mcp/uv.lock and was not found on PATH or in ${HOME}/.local/bin. The install step does not skip this." >&2
         exit 1
     fi
 
@@ -142,13 +143,13 @@ if [[ "$with_mcp" == true ]]; then
         --reinstall-package chronolog-mcp \
         --refresh-package chronolog-mcp
     then
-        echo "chronolog-mcp was not installed: downloading the locked packages (mcp 2.3.0 from plugins/chrono-mcp/uv.lock) needs network access to PyPI. The install step does not skip this." >&2
+        echo "chronolog-mcp was not installed: downloading the locked packages (mcp ${expected_mcp_version} from plugins/chrono-mcp/uv.lock) needs network access to PyPI. The install step does not skip this." >&2
         exit 1
     fi
 
     mcp_version=$("${prefix}/venv/bin/python" -c 'import importlib.metadata as metadata; print(metadata.version("mcp"))')
-    if [[ "$mcp_version" != "2.3.0" ]]; then
-        echo "chronolog-mcp was not installed: plugins/chrono-mcp/uv.lock pins mcp 2.3.0 but the venv has ${mcp_version}. The install step does not skip this." >&2
+    if [[ "$mcp_version" != "$expected_mcp_version" ]]; then
+        echo "chronolog-mcp was not installed: plugins/chrono-mcp/uv.lock should pin mcp ${expected_mcp_version} but the venv has ${mcp_version}. The install step does not skip this." >&2
         exit 1
     fi
 fi
