@@ -134,6 +134,10 @@ With ChronoLog in seven containers on the same host, the campaign with seed 1
 on 2026-12-29 took 6 runs and 5 minutes, found 1306 to 1350 K and passed all
 7 checks.
 
+In all of these agent B's session was ended during its second run. A campaign
+with seed 1 on one host, in which it was ended during the first run as it is
+now, gave the same: 6 runs, 5 minutes, 1306 to 1350 K, 7 of 7 checks.
+
 ## Results with a model
 
 Nine campaigns with Qwen4-35B-A3B (Unsloth's UD-Q4_K_XL) in CLIO 0.9.7.8 on
