@@ -28,7 +28,7 @@ from failure_memory.demo import (
     private_directory, retire_run_children, signal_handlers, wait_child,
 )
 from melting_point import clio
-from melting_point.check import CHECKS, failures, measures, problems, read_records
+from melting_point.check import lost_samples, measures, read_records, report
 from melting_point.prompts import AGENT_PROMPT, AGENTS, AUDIT_PROMPT
 from melting_point.reference import load_reference
 from melting_point.scripted import ScriptedSessions
@@ -85,8 +85,11 @@ class Host:
                 "--chronicle", chronicle]
 
     def _memory(self, state, chronicle, *options):
+        env = dict(self.env, CHRONOLOG_HOME=str(state))
+        # Only --identity may let a server write; the auditor and the reader have none.
+        env.pop("CHRONOLOG_MCP_IDENTITY", None)
         return ([self.stack.install / "bin/chronolog-mcp", *options, "--client-conf", self.stack.client_conf,
-                 "--work-dir", self.stack.work, "--chronicle", chronicle], dict(self.env, CHRONOLOG_HOME=str(state)))
+                 "--work-dir", self.stack.work, "--chronicle", chronicle], env)
 
     def memory(self, agent, chronicle, port, work):
         """The command and environment of an HTTP server, and the address where this host reaches it."""
@@ -135,13 +138,14 @@ def _lines(path):
     return [json.loads(line) for line in text.splitlines(keepends=True) if line.endswith("\n")]
 
 
-def _in_a_run(work):
-    """Whether the agent that gets interrupted is in the middle of a run."""
+def _in_its_first_run(work):
+    """Whether the agent that gets interrupted is in the middle of its first run."""
     try:
         active = json.loads((work / INTERRUPTED / "active.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return False
-    return active["samples"] >= SAMPLES_BEFORE_INTERRUPTION
+    # Finished runs are looked up last: the first one can end in between, and then it is one of them.
+    return active["samples"] >= SAMPLES_BEFORE_INTERRUPTION and not _lines(work / INTERRUPTED / "runs.jsonl")
 
 
 def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, timeout=2400):
@@ -179,10 +183,10 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
                     shown.add(run["run"])
                     print(f"  {run['run']}: {run['temperature_k']:g} K, {run['state']}", flush=True)
         session = current[INTERRUPTED]
-        if interrupt and campaign["interrupted"] is None and session in running and _in_a_run(work):
+        if interrupt and campaign["interrupted"] is None and session in running and _in_its_first_run(work):
             sessions.end(session)
             campaign["interrupted"] = {"agent": INTERRUPTED, "session": session, "at_ns": time.time_ns()}
-            print(f"  {INTERRUPTED}: session ended during a run; a new one goes on", flush=True)
+            print(f"  {INTERRUPTED}: session ended during its first run; a new one goes on", flush=True)
             stop(memories[INTERRUPTED][0])
             memories[INTERRUPTED] = servers.memory(INTERRUPTED, chronicles[INTERRUPTED])
             current[INTERRUPTED] = start(INTERRUPTED, {"chronolog": memories[INTERRUPTED][1],
@@ -213,6 +217,7 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
     campaign["technical"] += [f"ChronoLog did not store the {record['kind']} of {run['run']}: {record['error']}"
                               for run in campaign["runs"] for record in run["records"] if "error" in record]
     campaign["records"] = stored_records(stack, list(dict.fromkeys(chronicles.values())), work)
+    campaign["technical"] += lost_samples(campaign)
     for session, agent in owners.items():
         campaign["calls"] += sessions.calls(session)
         campaign["answers"][session] = sessions.answer(session)
@@ -321,18 +326,10 @@ def print_campaign(campaign, reference):
         print(f"{run['run']:<12} {run['temperature_k']:>9g} K  {run['state']:<10} {shown:>12}  "
               f"{outcome(trend, reference['threshold'])}")
     print(f"\nThe reference runs put the melting point between {reference['low_k']} and {reference['high_k']} K.")
-    found = problems(campaign, reference)
-    for name in CHECKS:
-        for text in found[name] or ["ok"]:
-            print(f"{name}: {text}")
     for name, value in measures(campaign, reference).items():
         print(f"{name.replace('_', ' ')}: {value}")
-    failed = failures(campaign)
-    for text in failed:
-        print(text)
-    holding = sum(not texts for texts in found.values())
-    print(f"{holding} of {len(CHECKS)} checks hold")
-    return holding == len(CHECKS) and not failed
+    print()
+    return report(campaign, reference)
 
 
 def options(description):

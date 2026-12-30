@@ -86,6 +86,7 @@ def test_each_agent_gets_its_own_servers_and_seeds(stack, started, tmp_path):
 
 
 def test_the_auditor_has_no_runner_and_no_identity(stack, started, tmp_path):
+    stack.env["CHRONOLOG_MCP_IDENTITY"] = "somebody"
     sessions = FakeSessions()
     made = campaign(sessions, stack, tmp_path, audit=True)
     auditor = sessions.starts[-1]
@@ -93,6 +94,8 @@ def test_the_auditor_has_no_runner_and_no_identity(stack, started, tmp_path):
     assert (auditor["agent"], auditor["prompt"]) == ("auditor", AUDIT_PROMPT)
     assert auditor["servers"] == {"chronolog": f"http://127.0.0.1:{value(row, '--port')}/mcp"}
     assert "--identity" not in row["arguments"]
+    # The server also takes an identity from this variable, and with one the auditor could write.
+    assert "CHRONOLOG_MCP_IDENTITY" not in row["environment"]
     assert value(row, "--chronicle") == made["chronicles"]["agent-a"]
     assert made["answers"]["auditor-session-1"] == "answer of auditor-session-1"
 
@@ -141,6 +144,22 @@ def test_b_is_interrupted_during_its_first_run(stack, started, tmp_path):
     assert value(old, "--chronicle") == value(new, "--chronicle")
     assert len(started("runner")) == 3
     assert made["technical"] == []
+
+
+def test_a_later_run_is_not_interrupted(stack, tmp_path):
+    """When B's first run ends before its third sample, nobody is interrupted, and the resume check says so."""
+    directory = tmp_path / "campaign/agent-b"
+
+    def on_poll(sessions, name):
+        if name == "agent-b-session-1":
+            (directory / "runs.jsonl").write_text(json.dumps(
+                {"run": "agent-b-1", "started_at_ns": 1, "state": "completed", "temperature_k": 1300, "records": []})
+                + "\n")
+            (directory / "active.json").write_text(json.dumps({"run": "agent-b-2", "samples": 9}))
+
+    sessions = FakeSessions(3, on_poll)
+    made = campaign(sessions, stack, tmp_path, interrupt=True)
+    assert made["interrupted"] is None and sessions.ended == []
 
 
 def test_no_run_means_no_interruption(stack, tmp_path):
@@ -330,6 +349,19 @@ def test_what_chronolog_did_not_store_makes_the_campaign_technical(stack, tmp_pa
     made = campaign(FakeSessions(2, on_poll), stack, tmp_path)
     assert made["technical"] == ["agent-c-1 was not started: no answer",
                                  "ChronoLog did not store the run.end of agent-a-2: the keeper is gone"]
+
+
+def test_a_sample_that_is_missing_at_the_end_makes_the_campaign_technical(stack, tmp_path):
+    sample = {"kind": "run.sample", "event": {"chronicle": "melting", "story": "run-agent-a-1", "time": "5",
+                                              "client_id": "7", "index": "0"}}
+
+    def on_poll(sessions, name):
+        (tmp_path / "campaign/agent-a/runs.jsonl").write_text(json.dumps(
+            {"run": "agent-a-1", "started_at_ns": 1, "temperature_k": 1300, "state": "completed", "records": [sample]})
+            + "\n")
+
+    made = campaign(FakeSessions(2, on_poll), stack, tmp_path)
+    assert made["technical"] == ["ChronoLog accepted 1 sample of agent-a-1 and lost it"]
 
 
 def test_a_directory_that_cannot_be_written_is_reported_before_the_lock(finished, tmp_path, monkeypatch, capsys):

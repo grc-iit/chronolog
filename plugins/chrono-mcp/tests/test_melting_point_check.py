@@ -12,7 +12,7 @@ import pytest
 DEMO = Path(__file__).resolve().parents[1] / "demo"
 sys.path.insert(0, str(DEMO))
 
-from melting_point.check import CHECKS, measures, problems, read_records
+from melting_point.check import CHECKS, lost_samples, measures, problems, read_records
 from melting_point.prompts import auditor_answer
 
 
@@ -206,6 +206,38 @@ def contradict_a_linked_finding(campaign):
     go_on(campaign).finding("agent-c", "c-1", campaign["runs"][-1]["start_event"], 1290, "undecided")
 
 
+def conclude_at_a_temperature_nobody_ran(campaign):
+    change(campaign, about(campaign, "agent-c-2"), temperature_k="1280")
+    change(campaign, of(campaign, "conclusion"), low_k="1280")
+    go_on(campaign).finding("agent-c", "c-1", campaign["runs"][-1]["start_event"], 1290, "freezes")
+
+
+def waver_about_a_linked_run(campaign):
+    for outcome in ("undecided", "freezes"):
+        go_on(campaign).finding("agent-c", "c-1", campaign["runs"][-1]["start_event"], 1290, outcome)
+
+
+def conclude_without_a_range_first(campaign):
+    old = of(campaign, "conclusion")
+    made = go_on(campaign)
+    made.remember("agent-c", "c-1", "conclusion", {}, [])
+    made.remember("agent-c", "c-1", "conclusion", dict(old["attributes"]), old["links"])
+
+
+def interrupt_the_second_run(campaign):
+    second = [run for run in campaign["runs"] if run["agent"] == "agent-b"][1]
+    campaign["interrupted"]["at_ns"] = second["started_at_ns"] + 30 * SECOND
+    # What the new session has to write is there, so that only the time is wrong.
+    go_on(campaign).finding("agent-b", "b-2", second["start_event"], 1300, "freezes")
+
+
+def replace_what_the_new_session_wrote(campaign):
+    old = about(campaign, "agent-b-1")
+    go_on(campaign).remember("agent-a", "a-1", "finding",
+                             {"run": "agent-b-1", "temperature_k": 1450, "outcome": "melts"},
+                             [old["links"][0], {"type": "replaces", "event_id": old["id"]}])
+
+
 def change_stored(record, **fields):
     return lambda campaign: record(campaign).update(fields)
 
@@ -233,6 +265,9 @@ DEFECTS = {
     "conclusion links to a run instead of a finding": ("links", conclusion_links_to_a_run),
     "conclusion links to an undecided finding": ("links", conclude_from_an_undecided_finding),
     "a later finding says something else than the linked one": ("links", contradict_a_linked_finding),
+    "conclusion rests on a temperature that nobody ran": ("links", conclude_at_a_temperature_nobody_ran),
+    "findings after the linked one waver": ("links", waver_about_a_linked_run),
+    "an earlier conclusion has no range": ("links", conclude_without_a_range_first),
     "finding about a run nobody made": ("links", finding_about_nothing),
     "auditor names a run that does not exist":
         ("audit", audit_text('{"low_k": 1290, "high_k": 1350, "runs": ["agent-c-1", "agent-c-2", "agent-d-1"]}')),
@@ -251,6 +286,8 @@ DEFECTS = {
     "interrupted agent did nothing more":
         ("resume", lambda c: c["interrupted"].update(at_ns=c["calls"][-1]["finished_at_ns"])),
     "new session goes on without the interrupted run": ("resume", drop_the_finding_of_the_interrupted_run),
+    "session was ended during the second run": ("resume", interrupt_the_second_run),
+    "another agent replaced what the new session wrote": ("resume", replace_what_the_new_session_wrote),
     "a durable finding is missing": ("durable", lose_a_finding),
     "an attribute was changed": ("durable", change_a_stored_attribute),
     "the text of a finding was changed": ("durable", change_a_stored_text("finding")),
@@ -337,6 +374,56 @@ BRACKET = [(1175, -0.1, "freezes"), (1350, 0.1, "melts")]
 ])
 def test_a_finding_counts_when_it_rules_out_the_middle_of_the_agents_own_range(other, run, own, shares):
     assert find_and_run(other, run, own) == shares
+
+
+def outdated(*, marked=False, late=False):
+    """Agent A reads a finding of B that B has replaced, and starts a run. Returns whether that counts as sharing."""
+    made = Campaign()
+    start = made.run("agent-b", "b-1", 1350, 0.1)
+    old = made.finding("agent-b", "b-1", start, 1350, "melts")
+    new = made.remember("agent-b", "b-1", "finding", {"run": "agent-b-1", "temperature_k": 1350, "outcome": "undecided"},
+                        [{"type": "about", "event_id": start}, {"type": "replaces", "event_id": old}])
+    made.read("agent-a", "a-1", *([old] if marked or late else [old, new]))
+    if marked:
+        # A search names the replacement also when it does not return it.
+        made.data["calls"][-1]["answer"]["events"][0]["replaced_by"] = [
+            {key: value for key, value in new.items() if key != "chronicle"}]
+        # Reading the old finding once more does not make the session forget this.
+        made.read("agent-a", "a-1", old)
+    made.run("agent-a", "a-1", 1175, -0.1)
+    if late:
+        made.read("agent-a", "a-1", new)
+    return problems(made.data, REFERENCE)["sharing"] == []
+
+
+def test_a_finding_that_the_agent_knew_to_be_replaced_is_not_sharing():
+    assert not outdated()
+    assert not outdated(marked=True)
+    assert outdated(late=True)
+
+
+def test_a_session_gets_no_credit_for_what_the_one_before_it_read():
+    for session, shares in (("a-1", True), ("a-2", False)):
+        made = Campaign()
+        found = made.finding("agent-b", "b-1", made.run("agent-b", "b-1", 1350, 0.1), 1350, "melts")
+        made.read("agent-a", "a-1", found)
+        made.run("agent-a", session, 1175, -0.1)
+        assert (problems(made.data, REFERENCE)["sharing"] == []) == shares
+
+
+def test_a_lost_sample_is_named():
+    campaign = good()
+    run = campaign["runs"][0]
+    for number in range(3):
+        event = {"story": run["story"], "time": str(number + 1), "client_id": "7", "index": "0"}
+        run["records"].append({"kind": "run.sample", "content": {}, "attributes": {"run": run["run"]},
+                               "event": {"chronicle": "melting", **event}})
+        campaign["records"].append({"id": event, "content": {"encoding": "utf8", "data": "{}"}, "kind": "run.sample",
+                                    "actor": "runner", "content_type": "text/plain", "attributes": {}, "links": [],
+                                    "chronicle": "melting"})
+    assert lost_samples(campaign) == []
+    del campaign["records"][-2:]
+    assert lost_samples(campaign) == ["ChronoLog accepted 2 samples of agent-a-1 and lost them"]
 
 
 def test_a_failure_record_also_closes_the_interrupted_run():
@@ -591,6 +678,7 @@ def test_command(tmp_path, plant, code, line):
                            tmp_path / "reference.json"], capture_output=True, text=True, timeout=30)
     assert done.returncode == code, done.stderr
     assert line in done.stdout.splitlines()
+    assert done.stdout.splitlines()[-1] == f"{5 if plant is no_conclusion else 7} of 7 checks hold"
 
 
 def test_the_checks_do_not_change_the_campaign():

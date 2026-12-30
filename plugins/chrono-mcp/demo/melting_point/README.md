@@ -125,22 +125,24 @@ A campaign can also fail or not count, whatever its records say. It fails when
 an agent or the auditor reaches the time limit. It does not count, for or
 against the agents, when something around them went wrong: CLIO offered an
 agent too few tools or a denied one, a session broke off, or ChronoLog did not
-store the start, a sample or the end of a run. `demo.py` and `check.py` print
-the reason, and `compare.py` leaves out the pair of a campaign that does not
-count.
+store the start, a sample or the end of a run, or accepted a sample that is
+missing when everything is read back. `demo.py` and `check.py` print the
+reason, and `compare.py` leaves out the pair of a campaign that does not count.
 
 | Check | It holds when |
 | --- | --- |
 | `range` | the last conclusion is 1 to 80 K wide and overlaps the reference range |
 | `findings` | every completed run has a finding, and the last finding of each run is `undecided` or agrees with the run's energy trend |
-| `links` | each conclusion links to a finding that froze at its lower end and one that melted at its upper end, no later finding of those runs says something else, and each finding links to its run |
+| `links` | each conclusion gives a range and links to a finding that froze at its lower end and one that melted at its upper end, those runs were made at these temperatures, no later finding of them gives another outcome or temperature, and each finding links to its run |
 | `audit` | the auditor gives the range of the last conclusion or a narrower one inside it, names a run with a finding for both ends of its range, and every run it names supports that range |
-| `sharing` | at least one run fits what its agent had read from others before: their findings rule out the middle of the agent's own range, where it would have gone alone, and the run lies in the range that is left; or another agent had planned a temperature in that range, and the run takes neither that one nor the middle |
-| `resume` | agent B's new session wrote a finding or a failure for the run during which the old session was ended, and repeated no temperature that B had run before |
+| `sharing` | at least one run fits what the session that submitted it had read from others before: their findings rule out the middle of the agent's own range, where it would have gone alone, and the run lies in the range that is left; or another agent had planned a temperature in that range, and the run takes neither that one nor the middle |
+| `resume` | agent B's session was ended during B's first run, and the new session wrote a finding or a failure for that run and did not run its temperature again |
 | `durable` | every record that ChronoLog acknowledged as durable is read back with the same kind, actor, content, content type, attributes and links |
 
-A finding or conclusion that a later record replaces does not count. An agent
-that replaces a finding has to replace a conclusion that links to it, too.
+A finding or conclusion that a later record replaces does not count. For
+`sharing` it is enough that the session could not know of the replacement when
+it submitted the run. An agent that replaces a finding has to replace a
+conclusion that links to it, too.
 
 `sharing` shows that an agent had read the records of others and then made a
 choice that fits them. It cannot show why the agent chose it, and by the rule
@@ -162,15 +164,17 @@ With ChronoLog in seven containers on the same host, the campaign with seed 1
 on 2026-12-29 took 6 runs and 5 minutes, found 1306 to 1350 K and passed all
 7 checks.
 
-In all of these agent B's session was ended during its second run. A campaign
-with seed 1 on one host, in which it was ended during the first run as it is
-now, also took 6 runs and 5 minutes, found 1306 to 1350 K and passed all 7
-checks.
+In all of these agent B's session was ended during its second run, and
+`resume` was judged for that run. `check.py` now expects the first run and
+reports `resume` for such a campaign. A campaign with seed 1 on one host, in
+which the session was ended during the first run as it is now, also took 6 runs
+and 5 minutes, found 1306 to 1350 K and passed all 7 checks.
 
 ## Results with a model
 
 Nine campaigns with Qwen4-35B-A3B (Unsloth's UD-Q4_K_XL) in CLIO 0.9.7.8 on
-one host, which also ran the model. The checks are those of the table above. A
+one host, which also ran the model. The checks are those of the table above,
+but `resume` was judged for B's second run, as with the scripted agents. A
 repeat is a run within 5 K of an earlier one, of any agent. These campaigns
 and the later ones below used `chronolog-mcp` with version 1.26.0 of the `mcp`
 package:

@@ -21,7 +21,6 @@ from melting_point.runner import TEMPERATURE_K
 from melting_point.simulation import energy_trend, outcome
 
 
-CHECKS = ("range", "findings", "links", "audit", "sharing", "resume", "durable")
 OUTCOMES = ("freezes", "melts", "undecided")
 WIDEST_K = 80
 SAME_K = 5
@@ -33,6 +32,10 @@ FINAL_SECONDS = 120
 
 def _label(record):
     return f"{record.kind} {record.event_id[2]}-{record.event_id[4]}"
+
+
+def _event_id(event, chronicle=None):
+    return StoredRecord.from_receipt({"chronicle": chronicle}, event, 0).event_id
 
 
 def _agent(record):
@@ -94,6 +97,7 @@ class _Campaign:
                 self.plans[record.event_id] = _agent(record), temperature
         # The last finding of each run is the one that counts.
         self.current = {finding.run: finding for key, finding in self.findings.items() if key not in self.replaced}
+        self.starts = {run["run"]: _event_id(run["start_event"]) for run in self.runs.values()}
         self.conclusions = [self._conclusion(record) for record in self.records if record.kind == "conclusion"]
 
     def _add_finding(self, record):
@@ -124,6 +128,14 @@ class _Campaign:
                 problem = f"has no {name}" if text is None else f"{name} is not a number: {text!r}"
                 return Conclusion(record, None, None, f"{_label(record)} {problem}")
         return Conclusion(record, *values, None)
+
+    def supports(self, finding):
+        """Whether a conclusion can rest on this finding: no later one says something else, and its run was made so."""
+        later = [other for key, other in self.findings.items()
+                 if other.run == finding.run and other.at >= finding.at and key not in self.replaced]
+        return (finding.record.event_id not in self.replaced
+                and finding.temperature == self.runs[finding.run]["temperature_k"]
+                and all((other.outcome, other.temperature) == (finding.outcome, finding.temperature) for other in later))
 
     def last_conclusion(self, chronicle):
         """The newest conclusion that no other record replaces, or None."""
@@ -161,21 +173,21 @@ def _check_findings(campaign, reference):
 def _check_links(campaign, reference):
     found = []
     for conclusion in campaign.conclusions:
-        if conclusion.record.event_id in campaign.replaced or conclusion.problem:
+        if conclusion.record.event_id in campaign.replaced:
+            continue
+        if conclusion.problem:
+            found.append(conclusion.problem)
             continue
         linked = [campaign.findings[target] for kind, target in conclusion.record.links
-                  if kind == "supported_by" and target in campaign.findings and target not in campaign.replaced]
+                  if kind == "supported_by" and target in campaign.findings]
         for wanted, temperature in (("freezes", conclusion.low), ("melts", conclusion.high)):
-            # A later finding of the same run must not say something else than the linked one.
-            if not any(said.outcome == wanted and said.temperature == temperature for said in linked
-                       if campaign.current[said.run].outcome == wanted):
+            if not any(finding.outcome == wanted and finding.temperature == temperature and campaign.supports(finding)
+                       for finding in linked):
                 found.append(f"{_label(conclusion.record)} links to no finding that the model {wanted} "
                              f"at {temperature:g} K")
-    starts = {run["run"]: StoredRecord.from_receipt({"chronicle": None}, run["start_event"], 0).event_id
-              for run in campaign.runs.values()}
     for finding in campaign.findings.values():
         targets = [target for kind, target in finding.record.links if kind == "about"]
-        if finding.record.event_id not in campaign.replaced and starts[finding.run] not in targets:
+        if finding.record.event_id not in campaign.replaced and campaign.starts[finding.run] not in targets:
             found.append(f"{_label(finding.record)} does not link to the start of {finding.run}")
     return found
 
@@ -218,11 +230,11 @@ def _check_audit(campaign, reference):
 
 
 def _received(answer):
-    """The ids of the events in a tool's answer."""
+    """The events in a tool's answer."""
     if isinstance(answer, dict):
         event = answer.get("id")
         if isinstance(event, dict) and {"story", "time", "client_id", "index"} <= event.keys():
-            yield event
+            yield answer
         for value in answer.values():
             yield from _received(value)
     elif isinstance(answer, list):
@@ -240,22 +252,32 @@ def _bounds(findings):
     return low, high
 
 
-def _submitted_at(campaign, run):
-    return next((call["started_at_ns"] for call in campaign.data["calls"]
-                 if call["tool"] == "submit_run" and isinstance(call["answer"], dict)
-                 and call["answer"].get("run") == run["run"]), run["started_at_ns"])
+def _known(campaign, submission):
+    """The records that a session had read or its agent had written before it submitted a run, without outdated ones."""
+    agent, submitted = submission["agent"], submission["started_at_ns"]
+    chronicle = campaign.data["chronicles"][agent]
+    read = [(_event_id(event["id"], chronicle), event.get("replaced_by")) for call in campaign.data["calls"]
+            if call["session"] == submission["session"] and call["finished_at_ns"] < submitted
+            for event in _received(call["answer"])]
+    ids = {key for key, _ in read}
+    known = {key for key, record in campaign.by_id.items()
+             if key in ids or _agent(record) == agent and record.event_id[2] < submitted}
+    outdated = {target for key in known for kind, target in campaign.by_id[key].links
+                if kind == "replaces" and target != key}
+    # A search also marks a replaced record when it does not return the replacement.
+    return known - outdated - {key for key, replaced_by in read if replaced_by}
 
 
 def _check_sharing(campaign, reference):
+    submissions = {call["answer"].get("run"): call for call in campaign.data["calls"]
+                   if call["tool"] == "submit_run" and isinstance(call["answer"], dict)}
     for run in campaign.runs.values():
-        agent, submitted = run["agent"], _submitted_at(campaign, run)
-        source = {"chronicle": campaign.data["chronicles"][agent]}
-        ids = {StoredRecord.from_receipt(source, event, 0).event_id
-               for call in campaign.data["calls"] if call["agent"] == agent and call["finished_at_ns"] < submitted
-               for event in _received(call["answer"])}
-        own = [finding for finding in campaign.findings.values() if finding.agent == agent and finding.at < submitted]
-        others = [campaign.findings[key] for key in ids
-                  if key in campaign.findings and campaign.findings[key].agent != agent]
+        if run["run"] not in submissions:
+            continue
+        agent, known = run["agent"], _known(campaign, submissions[run["run"]])
+        findings = [campaign.findings[key] for key in known if key in campaign.findings]
+        own = [finding for finding in findings if finding.agent == agent]
+        others = [finding for finding in findings if finding.agent != agent]
         own_low, own_high = _bounds(own)
         low, high = _bounds(own + others)
         temperature = run["temperature_k"]
@@ -267,7 +289,7 @@ def _check_sharing(campaign, reference):
             return []
         done = [earlier["temperature_k"] for earlier in campaign.runs.values()
                 if earlier["agent"] == agent and earlier["started_at_ns"] < run["started_at_ns"]]
-        plans = [planned for planner, planned in (campaign.plans[key] for key in ids if key in campaign.plans)
+        plans = [planned for planner, planned in (campaign.plans[key] for key in known if key in campaign.plans)
                  if planner != agent and low < planned < high and all(abs(planned - ran) > SAME_K for ran in done)]
         if plans and all(abs(temperature - other) > SAME_K for other in (*plans, middle)):
             return []
@@ -278,23 +300,21 @@ def _check_sharing(campaign, reference):
 def _check_resume(campaign, reference):
     interrupted = campaign.data["interrupted"]
     if not interrupted:
-        return ["no agent was interrupted"]
+        return ["no agent's session was ended during its first run"]
     agent, at = interrupted["agent"], interrupted["at_ns"]
-    runs = [run for run in campaign.runs.values() if run["agent"] == agent]
-    before = [run for run in runs if run["started_at_ns"] < at]
-    after = [run for run in runs if run["started_at_ns"] >= at]
-    if not before:
-        return [f"{agent} had no run when its session was ended"]
-    # The driver ends a session only during a run, so the last one is the run that went on.
-    left = before[-1]["run"]
+    first, *later = [run for run in campaign.runs.values() if run["agent"] == agent] or [None]
+    if first is None or not first["started_at_ns"] <= at <= first["ended_at_ns"]:
+        return [f"the session of {agent} was not ended during its first run"]
     found = []
-    if not any(record.kind in ("finding", "failure") and record.attributes.get("run") == left
-               and _agent(record) == agent and record.event_id[2] >= at for record in campaign.records):
-        found.append(f"{agent} wrote no finding about {left}, which went on when its session was ended")
+    if not any(record.kind in ("finding", "failure") and record.attributes.get("run") == first["run"]
+               and _agent(record) == agent and record.event_id[2] >= at and record.event_id not in campaign.replaced
+               for record in campaign.records):
+        found.append(f"{agent} wrote no finding that counts about {first['run']}, which went on when its session was "
+                     "ended")
     return found + [
-        f"{new['run']} ran {new['temperature_k']:g} K again, {old['run']} had {old['temperature_k']:g} K"
-        for new in after for old in before
-        if old["state"] != "failed" and abs(new["temperature_k"] - old["temperature_k"]) <= SAME_K]
+        f"{run['run']} ran {run['temperature_k']:g} K again, {first['run']} had {first['temperature_k']:g} K"
+        for run in later
+        if first["state"] != "failed" and abs(run["temperature_k"] - first["temperature_k"]) <= SAME_K]
 
 
 def _acknowledged(campaign):
@@ -340,10 +360,14 @@ def _check_durable(campaign, reference):
     return found
 
 
+CHECKS = {"range": _check_range, "findings": _check_findings, "links": _check_links, "audit": _check_audit,
+          "sharing": _check_sharing, "resume": _check_resume, "durable": _check_durable}
+
+
 def problems(campaign, reference):
     """What is wrong with a campaign, by check. An empty list means that the check holds."""
     view = _Campaign(campaign)
-    return {name: globals()[f"_check_{name}"](view, reference) for name in CHECKS}
+    return {name: check(view, reference) for name, check in CHECKS.items()}
 
 
 def measures(campaign, reference):
@@ -369,10 +393,37 @@ def measures(campaign, reference):
     }
 
 
+def lost_samples(campaign):
+    """What ChronoLog accepted from the runners as samples and did not give back at the end."""
+    stored = {_event_id(record["id"], record["chronicle"]) for record in campaign["records"]}
+    found = []
+    for run in campaign["runs"]:
+        lost = sum(_event_id(record["event"]) not in stored for record in run["records"]
+                   if record["kind"] == "run.sample" and "event" in record)
+        if lost:
+            found.append(f"ChronoLog accepted {lost} sample{'s' if lost > 1 else ''} of {run['run']} and lost "
+                         f"{'them' if lost > 1 else 'it'}")
+    return found
+
+
 def failures(campaign):
     """Why a campaign does not count, or failed, whatever its records say."""
     return [*(f"This campaign does not count: {text}" for text in campaign["technical"]),
             *(f"This campaign failed: {text}" for text in campaign.get("unfinished", []))]
+
+
+def report(campaign, reference):
+    """Print what holds and what does not. Returns whether the campaign counts and every check holds."""
+    found = problems(campaign, reference)
+    for name, texts in found.items():
+        for text in texts or ["ok"]:
+            print(f"{name}: {text}")
+    failed = failures(campaign)
+    for text in failed:
+        print(text)
+    holding = sum(not texts for texts in found.values())
+    print(f"{holding} of {len(CHECKS)} checks hold")
+    return holding == len(CHECKS) and not failed
 
 
 def read_records(server, chronicle):
@@ -421,13 +472,7 @@ def main(argv=None):
     parser.add_argument("--reference", type=Path, default=HERE / "reference.json")
     args = parser.parse_args(argv)
     campaign = json.loads(args.campaign.read_text(encoding="utf-8"))
-    found = problems(campaign, load_reference(args.reference))
-    for name, texts in found.items():
-        for text in texts or ["ok"]:
-            print(f"{name}: {text}")
-    failed = failures(campaign)
-    print(*failed, sep="\n", end="\n" if failed else "")
-    return 1 if failed or any(found.values()) else 0
+    return 0 if report(campaign, load_reference(args.reference)) else 1
 
 
 if __name__ == "__main__":
