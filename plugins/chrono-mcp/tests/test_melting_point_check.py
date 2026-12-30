@@ -38,6 +38,7 @@ class Campaign:
         event = {"story": story, "time": str(self.tick()), "client_id": "7", "index": str(len(self.data["records"]))}
         self.data["records"].append({
             "id": event, "content": {"encoding": "utf8", "data": content}, "kind": kind, "actor": actor,
+            "content_type": "text/plain" if actor == "runner" else "text/plain; charset=utf-8",
             "attributes": dict(attributes), "links": [dict(link) for link in links], "chronicle": "melting"})
         return {"chronicle": "melting", **event}
 
@@ -133,6 +134,14 @@ def change(campaign, record, **attributes):
     remembered(campaign, record)["arguments"]["attributes"].update(attributes)
 
 
+def go_on(campaign):
+    """Write more records after a campaign."""
+    made = Campaign()
+    made.data = campaign
+    made.at = campaign["calls"][-1]["finished_at_ns"]
+    return made
+
+
 def test_a_good_campaign_passes():
     assert problems(good(), REFERENCE) == PASSED
 
@@ -181,6 +190,26 @@ def drop_the_finding_of_the_interrupted_run(campaign):
     campaign["records"].remove(record)
 
 
+def never_write_a_finding(campaign):
+    record = about(campaign, "agent-a-2")
+    campaign["calls"].remove(remembered(campaign, record))
+    campaign["records"].remove(record)
+
+
+def conclude_from_an_undecided_finding(campaign):
+    """Another finding of the same run says what the conclusion needs, but the conclusion does not link to it."""
+    change(campaign, about(campaign, "agent-c-2"), outcome="undecided")
+    go_on(campaign).finding("agent-c", "c-1", campaign["runs"][-1]["start_event"], 1290, "freezes")
+
+
+def contradict_a_linked_finding(campaign):
+    go_on(campaign).finding("agent-c", "c-1", campaign["runs"][-1]["start_event"], 1290, "undecided")
+
+
+def change_stored(record, **fields):
+    return lambda campaign: record(campaign).update(fields)
+
+
 def change_a_stored_attribute(campaign):
     about(campaign, "agent-b-1", "run.end")["attributes"]["status"] = "stopped"
 
@@ -200,7 +229,10 @@ DEFECTS = {
         ("findings", lambda c: change(c, about(c, "agent-a-2"), outcome="melts")),
     "finding gives another temperature than its run":
         ("findings", lambda c: change(c, about(c, "agent-a-1"), temperature_k="1260")),
+    "a completed run has no finding": ("findings", never_write_a_finding),
     "conclusion links to a run instead of a finding": ("links", conclusion_links_to_a_run),
+    "conclusion links to an undecided finding": ("links", conclude_from_an_undecided_finding),
+    "a later finding says something else than the linked one": ("links", contradict_a_linked_finding),
     "finding about a run nobody made": ("links", finding_about_nothing),
     "auditor names a run that does not exist":
         ("audit", audit_text('{"low_k": 1290, "high_k": 1350, "runs": ["agent-c-1", "agent-c-2", "agent-d-1"]}')),
@@ -223,6 +255,14 @@ DEFECTS = {
     "an attribute was changed": ("durable", change_a_stored_attribute),
     "the text of a finding was changed": ("durable", change_a_stored_text("finding")),
     "the data of a run's start was changed": ("durable", change_a_stored_text("run.start")),
+    "the actor of a run's start was changed":
+        ("durable", change_stored(lambda c: of(c, "run.start"), actor="somebody")),
+    "the content type of a run's end was changed":
+        ("durable", change_stored(lambda c: of(c, "run.end"), content_type="application/json")),
+    "the actor of a finding was changed":
+        ("durable", change_stored(lambda c: of(c, "finding"), actor='agent-context/v1:["agent-c","other"]')),
+    "the content type of a finding was changed":
+        ("durable", change_stored(lambda c: of(c, "finding"), content_type="text/plain")),
 }
 
 
@@ -353,7 +393,8 @@ def test_an_unusable_record_is_named(attributes, reason):
     record = about(campaign, "agent-a-1")
     record["attributes"] = dict(attributes)
     remembered(campaign, record)["arguments"]["attributes"] = dict(attributes)
-    [found] = problems(campaign, REFERENCE)["findings"]
+    found, missing = problems(campaign, REFERENCE)["findings"]
+    assert missing == "agent-a-1 completed and has no finding that counts"
     assert found.startswith(f"finding {record['id']['time']}-{record['id']['index']}") and found.endswith(reason)
 
 
@@ -362,6 +403,53 @@ def test_a_conclusion_without_numbers_is_named():
     del of(campaign, "conclusion")["attributes"]["low_k"]
     [found] = problems(campaign, REFERENCE)["range"]
     assert found.startswith("conclusion ") and found.endswith("has no low_k")
+
+
+def test_a_failed_or_stopped_run_needs_no_finding():
+    campaign = good()
+    never_write_a_finding(campaign)
+    assert problems(campaign, REFERENCE)["findings"] == ["agent-a-2 completed and has no finding that counts"]
+    for state in ("failed", "stopped"):
+        campaign["runs"][4]["state"] = state
+        assert (campaign["runs"][4]["run"], problems(campaign, REFERENCE)["findings"]) == ("agent-a-2", [])
+
+
+def test_a_conclusion_needs_findings_that_nobody_replaced():
+    campaign = good()
+    made = go_on(campaign)
+    old, conclusion = about(campaign, "agent-c-2"), of(campaign, "conclusion")
+    again = made.remember("agent-c", "c-1", "finding",
+                          {"run": "agent-c-2", "temperature_k": 1290, "outcome": "freezes"},
+                          [old["links"][0], {"type": "replaces", "event_id": old["id"]}])
+    [found] = problems(campaign, REFERENCE)["links"]
+    assert found.endswith("links to no finding that the model freezes at 1290 K")
+    made.remember("agent-c", "c-1", "conclusion", {"low_k": 1290, "high_k": 1350}, [
+        {"type": "supported_by", "event_id": again}, conclusion["links"][1],
+        {"type": "replaces", "event_id": conclusion["id"]}])
+    assert problems(campaign, REFERENCE) == PASSED
+
+
+def test_a_finding_may_be_written_again_without_a_link():
+    campaign = good()
+    go_on(campaign).finding("agent-c", "c-1", campaign["runs"][-1]["start_event"], 1290, "freezes")
+    assert problems(campaign, REFERENCE) == PASSED
+
+
+def test_the_actor_has_the_name_that_the_agent_opened_its_session_with():
+    campaign = good()
+    record = of(campaign, "finding")
+    call = remembered(campaign, record)
+    call["arguments"]["session_handle"] = "h-1"
+    opened = {"agent": call["agent"], "session": call["session"], "tool": "context_open", "started_at_ns": 1,
+              "finished_at_ns": 2, "arguments": {"name": "melting/campaign", "agent": "me"},
+              "answer": {"session_handle": "h-1"}}
+    campaign["calls"].insert(0, opened)
+    assert problems(campaign, REFERENCE)["durable"]
+    record["actor"] = f'agent-context/v1:["{call["agent"]}","me"]'
+    assert problems(campaign, REFERENCE)["durable"] == []
+    # Handles belong to one server, and every agent has its own.
+    opened["agent"] = "agent-b"
+    assert problems(campaign, REFERENCE)["durable"]
 
 
 def test_a_finding_that_was_replaced_does_not_count():

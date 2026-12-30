@@ -132,14 +132,15 @@ count.
 | Check | It holds when |
 | --- | --- |
 | `range` | the last conclusion is 1 to 80 K wide and overlaps the reference range |
-| `findings` | the last finding of each run is `undecided` or agrees with the run's energy trend |
-| `links` | each conclusion links to a finding that froze at its lower end and one that melted at its upper end, and each finding links to its run |
+| `findings` | every completed run has a finding, and the last finding of each run is `undecided` or agrees with the run's energy trend |
+| `links` | each conclusion links to a finding that froze at its lower end and one that melted at its upper end, no later finding of those runs says something else, and each finding links to its run |
 | `audit` | the auditor gives the range of the last conclusion or a narrower one inside it, names a run with a finding for both ends of its range, and every run it names supports that range |
 | `sharing` | at least one run fits what its agent had read from others before: their findings rule out the middle of the agent's own range, where it would have gone alone, and the run lies in the range that is left; or another agent had planned a temperature in that range, and the run takes neither that one nor the middle |
 | `resume` | agent B's new session wrote a finding or a failure for the run during which the old session was ended, and repeated no temperature that B had run before |
-| `durable` | every record that ChronoLog acknowledged as durable is read back unchanged |
+| `durable` | every record that ChronoLog acknowledged as durable is read back with the same kind, actor, content, content type, attributes and links |
 
-A finding or conclusion that a later record replaces does not count.
+A finding or conclusion that a later record replaces does not count. An agent
+that replaces a finding has to replace a conclusion that links to it, too.
 
 `sharing` shows that an agent had read the records of others and then made a
 choice that fits them. It cannot show why the agent chose it, and by the rule
@@ -176,9 +177,9 @@ package:
 
 | Round | Seed | Checks | Range | Runs | Repeats | Time |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1 | 4 of 7 | none usable | 12 | 8 | 26 minutes |
+| 1 | 1 | 3 of 7 | none usable | 12 | 8 | 26 minutes |
 | 1 | 2 (does not count) | 5 of 7 | 1270 to 1350 K | 3 | 0 | stopped at the limit of 40 minutes |
-| 1 | 3 (does not count) | 4 of 7 | 1306 to 1350 K | 9 | 4 | 23 minutes |
+| 1 | 3 (does not count) | 3 of 7 | 1306 to 1350 K | 9 | 4 | 23 minutes |
 | 2 | 1 | 6 of 7 | 1306 to 1350 K | 8 | 3 | 16 minutes |
 | 2 | 2 | 2 of 7 | 1350 to 1440 K, wrong | 7 | 2 | 17 minutes |
 | 2 | 3 | 5 of 7 | 1275 to 1350 K | 6 | 1 | 13 minutes |
@@ -217,11 +218,12 @@ out the time they chose to wait for new records in `context_follow`: 6 to 15
 minutes, added over all agents.
 
 In these nine campaigns an agent could miss a record between two calls.
-`context_follow` begins at the present unless a subscription has a `from`, and
-no agent ever gave one, because the tool's description did not mention it. In
-round 3, seed 3, agent C read the story, missed a finding that was stored just
-then, was told three times that nothing new had come, and ran a temperature
-that the finding had already ruled out.
+Unless a subscription has a `from`, `context_follow` begins at the frontier,
+some seconds behind the clock, and leaves out records with an earlier time. No
+agent ever gave a `from`, because the tool's description did not mention it.
+In round 3, seed 3, agent C missed a finding that was stored between its last
+read and its next `context_follow`, was told three times that nothing new had
+come, and ran a temperature that the finding had already ruled out.
 
 Two later campaigns with seed 1 used a `chronolog-mcp` whose description
 explains `from`. The agents then gave one in every subscription:

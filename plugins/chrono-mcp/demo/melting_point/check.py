@@ -15,6 +15,7 @@ if __package__ in (None, ""):
 
 from failure_memory.audit import StoredRecord
 from melting_point.prompts import auditor_answer, number
+from melting_point.recorder import ACTOR as RUNNER
 from melting_point.reference import load_reference
 from melting_point.runner import TEMPERATURE_K
 from melting_point.simulation import energy_trend, outcome
@@ -153,7 +154,8 @@ def _check_findings(campaign, reference):
             shown = "no energy trend" if trend is None else f"an energy trend of {trend:+.4f}"
             found.append(f"{_label(finding.record)} says {finding.outcome}, "
                          f"{finding.run} has {shown}, which means {measured}")
-    return found
+    return found + [f"{name} completed and has no finding that counts" for name, run in campaign.runs.items()
+                    if run["state"] == "completed" and name not in campaign.current]
 
 
 def _check_links(campaign, reference):
@@ -162,10 +164,11 @@ def _check_links(campaign, reference):
         if conclusion.record.event_id in campaign.replaced or conclusion.problem:
             continue
         linked = [campaign.findings[target] for kind, target in conclusion.record.links
-                  if kind == "supported_by" and target in campaign.findings]
-        support = [campaign.current.get(finding.run, finding) for finding in linked]
+                  if kind == "supported_by" and target in campaign.findings and target not in campaign.replaced]
         for wanted, temperature in (("freezes", conclusion.low), ("melts", conclusion.high)):
-            if not any(finding.outcome == wanted and finding.temperature == temperature for finding in support):
+            # A later finding of the same run must not say something else than the linked one.
+            if not any(said.outcome == wanted and said.temperature == temperature for said in linked
+                       if campaign.current[said.run].outcome == wanted):
                 found.append(f"{_label(conclusion.record)} links to no finding that the model {wanted} "
                              f"at {temperature:g} K")
     starts = {run["run"]: StoredRecord.from_receipt({"chronicle": None}, run["start_event"], 0).event_id
@@ -295,17 +298,26 @@ def _check_resume(campaign, reference):
 
 
 def _acknowledged(campaign):
-    """Every record that ChronoLog said it had stored durably, as (description, record)."""
+    """Every record that ChronoLog said it had stored durably, as (description, record as sent, receipt)."""
     for run in campaign.data["runs"]:
         for entry in run["records"]:
             if entry["kind"] in ("run.start", "run.end") and "event" in entry:
                 # The recorder writes the content as JSON text.
-                sent = {**entry, "chronicle": None, "content": json.dumps(entry["content"])}
+                sent = {**entry, "chronicle": None, "content": json.dumps(entry["content"]), "actor": RUNNER,
+                        "content_type": "text/plain"}
                 yield f"{entry['kind']} of {run['run']}", sent, entry["event"]
+    opened = {}
     for call in campaign.data["calls"]:
-        answer = call["answer"]
-        if call["tool"] == "context_remember" and isinstance(answer, dict) and answer.get("verdict") == "durable":
-            arguments = {**call["arguments"], "chronicle": campaign.data["chronicles"][call["agent"]]}
+        agent, answer = call["agent"], call["answer"]
+        if not isinstance(answer, dict):
+            continue
+        if call["tool"] == "context_open" and "session_handle" in answer:
+            opened[agent, answer["session_handle"]] = call["arguments"].get("agent", "self")
+        elif call["tool"] == "context_remember" and answer.get("verdict") == "durable":
+            # The server builds the actor from its own name and the one that the session was opened with.
+            name = opened.get((agent, call["arguments"].get("session_handle")), "self")
+            arguments = {**call["arguments"], "chronicle": campaign.data["chronicles"][agent],
+                         "actor": ACTOR + json.dumps([agent, name], ensure_ascii=False, separators=(",", ":"))}
             yield f"{arguments.get('kind') or 'record'} of {call['agent']}", arguments, answer["receipt"]
 
 
@@ -321,7 +333,7 @@ def _check_durable(campaign, reference):
         if stored is None:
             found.append(f"{name} was acknowledged and is missing: {sent.event_id}")
             continue
-        for field in ("kind", "content", "attributes", "links"):
+        for field in ("kind", "actor", "content", "content_type", "attributes", "links"):
             was, now = getattr(sent, field), getattr(stored, field)
             if was != now:
                 found.append(f"{name} was stored with other {field}: {now!r} instead of {was!r}")
