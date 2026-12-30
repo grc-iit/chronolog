@@ -193,6 +193,40 @@ The first one failed `resume`: the goal was reached before agent B started a
 second run, so its session was never ended. Until then the demo ended it in
 the second run; now it does so in the first.
 
+### With and without shared records
+
+Five pairs of campaigns with the same model on 2026-12-29, made with
+`compare.py`. In each pair the three agents either shared one chronicle, or
+each had its own and knew nothing of the others. Nobody was interrupted, and
+there was no auditor.
+
+| Seed | Runs, shared | Runs, separate | Repeats, shared | Repeats, separate | Minutes, shared | Minutes, separate |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 6 | 11 | 3 | 5 | 11 | 18 |
+| 2 | 6 | 10 | 2 | 6 | 12 | 28 |
+| 3 | 8 | 12 | 3 | 8 | 25 | 34 |
+| 4 | 9 | 10 | 1 | 5 | 12 | 24 |
+| 5 | 6 | 10 | 0 | 2 | 23 | 26 |
+| Sum | 35 | 53 | 9 | 26 | 83 | 130 |
+
+With shared records the agents needed fewer runs in all five pairs, and all
+five campaigns ended with a right range. Of the 15 separate agents 14 found a
+right range; one stopped without a conclusion.
+
+What this does not show:
+
+- Three separate agents give three answers, three agents that share give one.
+  Sharing saves the work that agents do twice when they do not know of each
+  other. It does not make three agents cheaper than one: a separate agent
+  used 3.5 runs on average, the three that share 7.
+- The first right range came only a little earlier with shared records, after
+  13 minutes on average instead of 16, and in two of the five pairs later.
+  The agents start at the same time, and in three of the five campaigns all
+  three began with 1350 K.
+- In seed 4 agent B tried 1450, 1550, 1650 and 1680 K, although every one of
+  them melted. That was the model's mistake; those runs could not help.
+- Five pairs with one model and one problem are few.
+
 ## The reference
 
 `reference.json` holds 15 runs: five temperatures with three seeds each, for
