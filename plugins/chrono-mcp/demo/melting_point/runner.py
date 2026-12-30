@@ -212,10 +212,10 @@ class _Run:
 
 def serve(runs, port):
     """Answer the agent's calls until SIGTERM or SIGINT."""
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
     import uvicorn
 
-    server = FastMCP("lammps-runner", host="127.0.0.1", port=port)
+    server = MCPServer("lammps-runner")
 
     @server.tool()
     def submit_run(temperature_k: float, timestep_fs: float = 2, length_ps: float = 100) -> dict:
@@ -247,8 +247,9 @@ def serve(runs, port):
     # uvicorn raises the signal again after it has shut down, for the handler that was there before it.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        uvicorn.run(server.streamable_http_app(), host="127.0.0.1", port=port, log_level="warning",
-                    timeout_graceful_shutdown=2)
+        # An agent may leave the runner alone for longer than the default limit of an idle session.
+        uvicorn.run(server.streamable_http_app(session_idle_timeout=None), host="127.0.0.1", port=port,
+                    log_level="warning", timeout_graceful_shutdown=2)
     except KeyboardInterrupt:
         pass
 

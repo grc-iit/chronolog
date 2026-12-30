@@ -286,7 +286,7 @@ def test_tools_over_http_and_sigterm(runner_process, tmp_path):
     process, url = runner_process
 
     async def use():
-        async with streamable_http_client(url) as (read, write, _), ClientSession(read, write) as session:
+        async with streamable_http_client(url) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
             tools = (await session.list_tools()).tools
             answer = await session.call_tool("submit_run", {"temperature_k": 1300})

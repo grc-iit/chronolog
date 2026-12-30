@@ -321,7 +321,7 @@ class ScriptedSessions:
 
 
 async def _work(args):
-    # The only place that uses the MCP client. Version 2 of the package changes these names.
+    # The only place that uses the MCP client.
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
@@ -330,7 +330,7 @@ async def _work(args):
             servers = {}
             for name in ("chronolog", "lammps"):
                 if getattr(args, name):
-                    read, write, _ = await stack.enter_async_context(streamable_http_client(getattr(args, name)))
+                    read, write = await stack.enter_async_context(streamable_http_client(getattr(args, name)))
                     servers[name] = await stack.enter_async_context(ClientSession(read, write))
                     await servers[name].initialize()
 
@@ -338,7 +338,7 @@ async def _work(args):
                 started = time.time_ns()
                 result = await servers[server].call_tool(tool, arguments)
                 text = result.content[0].text if result.content else ""
-                if result.isError:
+                if result.is_error:
                     raise RuntimeError(f"{tool}: {text}")
                 answer = json.loads(text)
                 log.write(json.dumps({"tool": tool, "started_at_ns": started, "finished_at_ns": time.time_ns(),
