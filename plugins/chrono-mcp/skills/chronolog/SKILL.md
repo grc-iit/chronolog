@@ -41,7 +41,7 @@ the replacement check could not finish.
 
 ## Install and deploy
 
-Install the MCP dependencies explicitly when building or installing from the ChronoLog tree. A plain `-i` writes `bin/chronolog-mcp` without the Python venv, and running it prints a reinstall message. The opt-in install needs network access once for `uv sync` (`mcp` 1.26.0):
+Install the MCP dependencies explicitly when building or installing from the ChronoLog tree. A plain `-i` writes `bin/chronolog-mcp` without the Python venv, and running it prints a reinstall message. The opt-in install needs network access once for `uv sync` (`mcp` 2.3.0):
 
 ```bash
 . ~/pkg_src/spack-v1.2.2-env.sh

@@ -171,7 +171,7 @@ async def session(work_dir, client_conf, state_home):
             tools = await asyncio.wait_for(client.list_tools(), CALL_TIMEOUT_S)
             names = [tool.name for tool in tools.tools]
             show("MCP tools", names=names)
-            require(tools.nextCursor is None, "expected no nextCursor in the MCP tool list")
+            require(tools.next_cursor is None, "expected no nextCursor in the MCP tool list")
             missing = {"context_open", "context_close", "context_remember", "context_recall"}.difference(names)
             require(not missing, f"required MCP tools missing: {', '.join(sorted(missing))}")
             yield client
@@ -179,7 +179,7 @@ async def session(work_dir, client_conf, state_home):
 
 async def call(client, tool, timeout=CALL_TIMEOUT_S, **args):
     result = await asyncio.wait_for(client.call_tool(tool, args), timeout)
-    require(not result.isError, f"{tool}: {result.content}")
+    require(not result.is_error, f"{tool}: {result.content}")
     return json.loads(result.content[0].text)
 
 

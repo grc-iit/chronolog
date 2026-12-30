@@ -440,12 +440,12 @@ from pathlib import Path
 import sys
 import time
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 identity, pids = sys.argv[1:]
 agent = identity.rsplit("-", 1)[1]
 (Path(pids) / agent).write_text(str(os.getpid()), encoding="utf-8")
-mcp = FastMCP("stdio test")
+mcp = MCPServer("stdio test")
 
 
 @mcp.tool()
@@ -469,7 +469,7 @@ mcp.run()
         return _assistant(turn, calls)
 
     command = shlex.join([sys.executable, str(server), "{identity}", str(pid_dir)])
-    summary, _ = _invoke(tmp_path, script, options=("--server-command", command, "--tool-timeout", "3.0"))
+    summary, _ = _invoke(tmp_path, script, options=("--server-command", command, "--tool-timeout", "6"))
     agents = summary["agents"]
     assert {agent: measures["end_reason"] for agent, measures in agents.items()} == {
         "A": "jobs_completed", "B": "server_error", "C": "tool_timeout",
@@ -887,7 +887,7 @@ def test_sigterm_cleans_up_children(tmp_path, phase):
         return _assistant(turn, text="Done.")
 
     with _model(script) as (url, _):
-        server = "from mcp.server.fastmcp import FastMCP; FastMCP('test').run()"
+        server = "from mcp.server.mcpserver import MCPServer; MCPServer('test').run()"
         if phase == "close":
             server += "; import pathlib, sys, time; pathlib.Path(sys.argv[2]).touch(); time.sleep(30)"
         argv = [
@@ -1007,8 +1007,8 @@ def test_signals_across_slow_stdio_start_stop_before_later_phases(tmp_path):
         "temp.write_text(str(os.getpid()))\n"
         "temp.replace(pid_file)\n"
         "time.sleep(0.4)\n"
-        "from mcp.server.fastmcp import FastMCP\n"
-        "FastMCP('slow').run()\n",
+        "from mcp.server.mcpserver import MCPServer\n"
+        "MCPServer('slow').run()\n",
         encoding="utf-8",
     )
 
@@ -1081,7 +1081,7 @@ def test_stop_while_waiting_to_publish_leaves_prior_lines_intact(tmp_path):
     lock = threading.Lock()
     with output.open("ab") as locked, _model(script) as (url, _):
         fcntl.flock(locked, fcntl.LOCK_EX)
-        command = shlex.join([sys.executable, "-c", "from mcp.server.fastmcp import FastMCP; FastMCP('test').run()",
+        command = shlex.join([sys.executable, "-c", "from mcp.server.mcpserver import MCPServer; MCPServer('test').run()",
                               "{identity}"])
         argv = [sys.executable, "-m", "failure_memory.run", "--arm", "search", "--model-url", url,
                 "--out", str(output), "--server-command", command]
@@ -1089,7 +1089,7 @@ def test_stop_while_waiting_to_publish_leaves_prior_lines_intact(tmp_path):
             argv, cwd=DEMO, stderr=errors, start_new_session=True
         ) as runner:
             try:
-                assert both_peers_answered.wait(8)
+                assert both_peers_answered.wait(15)
                 deadline = time.monotonic() + 5
                 while len(list(tmp_path.glob("runs.*.json"))) < 3 and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -1136,8 +1136,8 @@ def test_signal_as_mcp_reply_finishes_stops_before_more_work(tmp_path, monkeypat
     class Client:
         async def list_tools(self):
             reply = SimpleNamespace(
-                tools=[SimpleNamespace(name="probe", description="", inputSchema={"type": "object"})],
-                nextCursor=None,
+                tools=[SimpleNamespace(name="probe", description="", input_schema={"type": "object"})],
+                next_cursor=None,
             )
             if boundary == "list":
                 signal.raise_signal(signal.SIGINT)

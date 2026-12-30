@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import errno
 import importlib.util
 import json
@@ -773,67 +774,53 @@ def test_parse_args_reads_flags_and_environment(monkeypatch):
 _MCP_MISSING = importlib.util.find_spec("mcp") is None
 
 
-def _http_statuses(mcp, host_headers: list[str]) -> list[int]:
-    from starlette.testclient import TestClient
-
-    with TestClient(mcp.streamable_http_app()) as client:
-        codes = []
-        for host_header in host_headers:
-            response = client.post(
-                "/mcp",
-                headers={
-                    "host": host_header,
-                    "content-type": "application/json",
-                    "accept": "application/json, text/event-stream",
-                },
-                content=b"{}",
-            )
-            codes.append(response.status_code)
-        return codes
+_INITIALIZE_REQUEST = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"},
+    },
+}
 
 
-def _http_initialize(mcp, probes: list[tuple[str, str | None]]) -> list[int]:
-    from starlette.testclient import TestClient
+async def _initialize_legacy_http(client, url):
+    response = await client.post(url, json=_INITIALIZE_REQUEST)
+    assert response.status_code == 200
+    client.headers["mcp-session-id"] = response.headers["mcp-session-id"]
+    client.headers["mcp-protocol-version"] = _INITIALIZE_REQUEST["params"]["protocolVersion"]
+    ready = await client.post(url, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert ready.status_code == 202
 
-    payload = json.dumps({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "test", "version": "1"},
-        },
-    }).encode("utf-8")
+
+async def _http_initialize(http_app, probes: list[tuple[str, str | None]]) -> list[int]:
+    from httpx2 import ASGITransport, AsyncClient
+
     codes = []
-    with TestClient(mcp.streamable_http_app()) as client:
+    async with http_app.router.lifespan_context(http_app), AsyncClient(
+        transport=ASGITransport(app=http_app), base_url="http://127.0.0.1"
+    ) as client:
         for host_header, origin in probes:
-            headers = {
-                "host": host_header,
-                "content-type": "application/json",
-                "accept": "application/json, text/event-stream",
-            }
+            headers = {"host": host_header, "accept": "application/json, text/event-stream"}
             if origin is not None:
                 headers["origin"] = origin
-            response = client.post("/mcp", headers=headers, content=payload)
+            response = await client.post("/mcp", headers=headers, json=_INITIALIZE_REQUEST)
             codes.append(response.status_code)
     return codes
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
-def test_bind_host_and_allowed_host_agree(tmp_path):
-    from chronomcp.server import build_mcp, configure_http
+async def test_bind_host_and_allowed_host_agree(tmp_path):
+    from chronomcp.server import build_http_app, build_mcp
 
     _cluster, _backend, app = _make(tmp_path)
-    loop = build_mcp(app)
-    configure_http(loop, "127.0.0.1", 8000)
-    loop_codes = _http_statuses(loop, ["10.1.2.3:8000", "127.0.0.1:8000"])
-    assert loop_codes[0] == 421
-    assert loop_codes[1] != 421
+    loop = build_http_app(build_mcp(app), "127.0.0.1")
+    assert await _http_initialize(loop, [("10.1.2.3:8000", None), ("127.0.0.1:8000", None)]) == [421, 200]
 
-    specific = build_mcp(app)
-    configure_http(specific, "10.1.2.3", 9000)
-    assert _http_initialize(specific, [
+    specific = build_http_app(build_mcp(app), "10.1.2.3")
+    assert await _http_initialize(specific, [
         ("10.1.2.3:9000", "http://10.1.2.3:9000"),
         ("10.9.9.9:9000", None),
         ("127.0.0.1:9000", None),
@@ -842,29 +829,26 @@ def test_bind_host_and_allowed_host_agree(tmp_path):
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
-def test_wildcard_http_bind_enforces_explicit_host_and_origin_allowlist(tmp_path):
-    from chronomcp.server import build_mcp, configure_http
+async def test_wildcard_http_bind_enforces_explicit_host_and_origin_allowlist(tmp_path):
+    from chronomcp.server import build_http_app, build_mcp
 
     _cluster, _backend, app = _make(tmp_path)
-    wide = build_mcp(app)
-    configure_http(wide, "0.0.0.0", 8000)
-    assert _http_initialize(wide, [
+    wide = build_http_app(build_mcp(app), "0.0.0.0")
+    assert await _http_initialize(wide, [
         ("10.1.2.3:8000", None),
         ("0.0.0.0:8000", None),
         ("127.0.0.1:8000", "http://evil.example:8000"),
         ("127.0.0.1:8000", "http://127.0.0.1:8000"),
     ]) == [421, 421, 403, 200]
 
-    wide_v6 = build_mcp(app)
-    configure_http(wide_v6, "::", 8000)
-    assert _http_initialize(wide_v6, [
+    wide_v6 = build_http_app(build_mcp(app), "::")
+    assert await _http_initialize(wide_v6, [
         ("10.1.2.3:8000", None),
         ("[::1]:8000", "http://[::1]:8000"),
     ]) == [421, 200]
 
-    explicit = build_mcp(app)
-    configure_http(explicit, "0.0.0.0", 8000, allowed_hosts=["10.1.2.3", "mcp.internal:9000", "2001:db8::1"])
-    assert _http_initialize(explicit, [
+    explicit = build_http_app(build_mcp(app), "0.0.0.0", ["10.1.2.3", "mcp.internal:9000", "2001:db8::1"])
+    assert await _http_initialize(explicit, [
         ("10.1.2.3:8000", "http://10.1.2.3:8000"),
         ("10.1.2.3:8000", "https://10.1.2.3:8000"),
         ("10.1.2.3", "https://10.1.2.3"),
@@ -878,7 +862,89 @@ def test_wildcard_http_bind_enforces_explicit_host_and_origin_allowlist(tmp_path
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
-def test_fastmcp_registers_chronolog_tools(tmp_path):
+@pytest.mark.parametrize(("headers", "status"), [
+    ([(b"host", b"other.example")], 421),
+    ([(b"host", b"127.0.0.1"), (b"origin", b"http://other.example")], 403),
+])
+@pytest.mark.parametrize(("method", "path"), [("POST", "/mcp"), ("POST", "/other"), ("GET", "/mcp")])
+async def test_http_refuses_bad_host_or_origin_without_reading_body(tmp_path, headers, status, method, path):
+    from chronomcp.server import build_http_app, build_mcp
+
+    _cluster, _backend, app = _make(tmp_path)
+    http_app = build_http_app(build_mcp(app), "127.0.0.1")
+    scope = {
+        "type": "http", "method": method, "path": path,
+        "headers": [*headers, (b"content-type", b"application/json")],
+    }
+    messages = []
+
+    async def receive():
+        pytest.fail("The rejected request read from the body stream")
+
+    async def send(message):
+        messages.append(message)
+
+    async with http_app.router.lifespan_context(http_app):
+        await http_app(scope, receive, send)
+    assert messages[0]["status"] == status
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+def test_http_has_no_idle_timeout_or_session_limit(tmp_path):
+    from chronomcp.server import build_http_app, build_mcp
+
+    _cluster, _backend, app = _make(tmp_path)
+    mcp = build_mcp(app)
+    build_http_app(mcp, "127.0.0.1")
+    assert mcp.session_manager.session_idle_timeout is None
+    assert mcp.session_manager.max_sessions is None
+    assert mcp.session_manager.max_request_body_size == sys.maxsize
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_http_request_over_four_mib_reaches_tool(tmp_path, monkeypatch):
+    from httpx2 import ASGITransport, AsyncClient
+
+    from chronomcp.server import build_http_app, build_mcp
+
+    async def remember(_session, _operation, content, *_):
+        return str(len(content))
+
+    _cluster, _backend, app = _make(tmp_path)
+    monkeypatch.setattr(app, "context_remember", remember)
+    http_app = build_http_app(build_mcp(app), "127.0.0.1")
+    payload = "x" * (4 * 1024 * 1024 + 1)
+    async with http_app.router.lifespan_context(http_app), AsyncClient(
+        transport=ASGITransport(app=http_app), base_url="http://127.0.0.1",
+        headers={"accept": "application/json, text/event-stream"},
+    ) as client:
+        await _initialize_legacy_http(client, "/mcp")
+        reply = await client.post("/mcp", json={
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "context_remember",
+                "arguments": {"session_handle": "h", "operation_id": "large", "content": payload},
+            },
+        })
+        assert reply.status_code == 200, reply.text
+        data = next(line.removeprefix("data: ") for line in reply.text.splitlines() if line.startswith("data: "))
+        assert json.loads(data)["result"]["structuredContent"] == {"result": str(len(payload))}
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_server_reports_chronolog_mcp_version(tmp_path):
+    from mcp.client import Client
+
+    from chronomcp import __version__
+    from chronomcp.server import build_mcp
+
+    _cluster, _backend, app = _make(tmp_path)
+    async with Client(build_mcp(app), mode="legacy") as client:
+        assert client.server_info.name == "chronolog"
+        assert client.server_info.version == __version__
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+def test_mcp_registers_chronolog_tools(tmp_path):
     from chronomcp.server import build_mcp
 
     _cluster, _backend, app = _make(tmp_path)
@@ -916,8 +982,8 @@ _CHILD = textwrap.dedent(
         cluster = FakeCluster()
         backend = FakeBackend(cluster)
         app = ChronologApp(backend, identity="writer-a", home=home, chronicle="chronolog", idle_close_s=0)
-        app.state.record_unknown("self", "notes", "op-1", "digest", 0)
         opened = json.loads(await app.context_open(name="notes", create=True))
+        app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
         mcp = build_mcp(app)
 
         def ready():
@@ -930,7 +996,7 @@ _CHILD = textwrap.dedent(
                 "holders": sorted(cluster.holders("chronolog", "notes")),
                 "backend": backend.state,
                 "writable": again.writable,
-                "unresolved": again.unresolved("self", "notes"),
+                "unresolved": again.unresolved("self", "chronolog/notes"),
             }
         finally:
             again.close()
@@ -939,6 +1005,63 @@ _CHILD = textwrap.dedent(
     asyncio.run(main())
     """
 )
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_stdio_eof_cancels_running_call(tmp_path):
+    script = textwrap.dedent("""
+        import asyncio, os, subprocess, sys
+
+        from chronomcp.server import ChronologApp, build_mcp, serve_stdio
+        from tests.fake_backend import FakeBackend, FakeCluster
+
+        async def held_call(_chronicle):
+            assert os.read(0, 1) == b""
+            subprocess.run([sys.executable, "-c", 'import os; assert os.read(0, 1) == b""'],
+                           check=True, timeout=2)
+            print("call started", file=sys.stderr, flush=True)
+            try:
+                await asyncio.sleep(60)
+            finally:
+                print("call stopped", file=sys.stderr, flush=True)
+
+        async def main():
+            app = ChronologApp(FakeBackend(FakeCluster()), home=sys.argv[1], idle_close_s=0)
+            app.context_list = held_call
+            await serve_stdio(build_mcp(app), app)
+
+        asyncio.run(main())
+    """)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, str(tmp_path),
+        cwd=PLUGIN,
+        env={**os.environ, "PYTHONPATH": str(PLUGIN / "src")},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+    async def send(message):
+        proc.stdin.write((json.dumps(message) + "\n").encode())
+        await proc.stdin.drain()
+
+    try:
+        await send(_INITIALIZE_REQUEST)
+        initialized = await asyncio.wait_for(proc.stdout.readline(), 10)
+        assert "result" in json.loads(initialized)
+        await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        await send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "context_list"}})
+        await asyncio.wait_for(proc.stderr.readuntil(b"call started\n"), 5)
+        proc.stdin.close()
+        output, errors = await asyncio.wait_for(proc.communicate(), 5)
+        assert proc.returncode == 0, errors.decode()
+        assert b"call stopped\n" in errors
+        assert output, "No response to the cancelled call"
+        reply = json.loads(output)
+        assert reply["id"] == 2
+        assert reply["error"]["code"] == -32000
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
@@ -964,16 +1087,18 @@ def test_stdio_stop_closes_sessions_and_flushes_state(tmp_path, mode):
         time.sleep(0.05)
     if mode == "eof":
         proc.stdin.close()
+        proc.stdin = None
     elif mode == "sigterm":
         proc.send_signal(signal.SIGTERM)
     else:
         proc.send_signal(signal.SIGINT)
     try:
-        _out, err = proc.communicate(timeout=15)
+        proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
         proc.kill()
         _out, err = proc.communicate()
         raise AssertionError(f"child timed out after {mode}\\n{err!r}")
+    _out, err = proc.communicate()
     assert proc.returncode == 0, err.decode()
     body = json.loads(result.read_text())
     assert body["holders"] == []
@@ -987,16 +1112,26 @@ _HTTP_CHILD = textwrap.dedent(
     import asyncio, json, os, sys
 
     from chronomcp.server import ChronologApp, build_mcp, serve_http
-    from chronomcp.state import State
-    from tests.fake_backend import FakeBackend, FakeCluster, bind_fake, open_state
+    from tests.fake_backend import FakeBackend, FakeCluster, open_state
 
     async def main():
-        home, marker, result, port = sys.argv[1:5]
+        home, result, calling, port = sys.argv[1:5]
         cluster = FakeCluster()
         backend = FakeBackend(cluster)
         app = ChronologApp(backend, identity="writer-a", home=home, chronicle="chronolog", idle_close_s=0)
-        app.state.record_unknown("self", "notes", "op-1", "digest", 0)
-        opened = json.loads(await app.context_open(name="notes", create=True))
+        stories = ("notes", "second")
+        for story in stories:
+            opened = json.loads(await app.context_open(name=story, create=True))
+            assert opened["verdict"] == "open"
+            assert cluster.holders("chronolog", story)
+        app.state.record_unknown("self", "chronolog/notes", "op-1", "digest", 0)
+
+        async def list_stories(_chronicle):
+            with open(calling, "w"):
+                pass
+            await asyncio.sleep(30)
+
+        app.context_list = list_stories
         mcp = build_mcp(app)
         real_shutdown = app.shutdown
 
@@ -1005,10 +1140,10 @@ _HTTP_CHILD = textwrap.dedent(
             again = open_state("writer-a", home)
             try:
                 payload = {
-                    "holders": sorted(cluster.holders("chronolog", "notes")),
+                    "holders": sorted(client for story in stories for client in cluster.holders("chronolog", story)),
                     "backend": backend.state,
                     "writable": again.writable,
-                    "unresolved": again.unresolved("self", "notes"),
+                    "unresolved": again.unresolved("self", "chronolog/notes"),
                 }
             finally:
                 again.close()
@@ -1019,13 +1154,7 @@ _HTTP_CHILD = textwrap.dedent(
 
         app.shutdown = shutdown
 
-        def ready():
-            with open(marker, "w") as handle:
-                handle.write(opened["session_handle"])
-                handle.flush()
-                os.fsync(handle.fileno())
-
-        await serve_http(mcp, app, "127.0.0.1", int(port), ready=ready)
+        await serve_http(mcp, app, "127.0.0.1", int(port))
 
     asyncio.run(main())
     """
@@ -1040,41 +1169,181 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
-@pytest.mark.parametrize("mode", ["sigterm", "sigint"])
-@pytest.mark.slow
-def test_http_stop_closes_sessions_and_flushes_state(tmp_path, mode):
-    home = tmp_path / "home"
-    marker = tmp_path / "ready"
-    result = tmp_path / "result"
+@contextlib.asynccontextmanager
+async def _http_process(args, port, home):
     proc = subprocess.Popen(
-        [sys.executable, "-c", _HTTP_CHILD, str(home), str(marker), str(result), str(_free_port())],
+        [sys.executable, *args],
         cwd=PLUGIN,
-        env={**os.environ, "PYTHONPATH": str(PLUGIN / "src")},
+        env={**os.environ, "PYTHONPATH": str(PLUGIN / "src"), "CHRONOLOG_HOME": str(home)},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    deadline = time.monotonic() + 15
-    while not marker.exists():
-        if proc.poll() is not None or time.monotonic() > deadline:
-            out, err = proc.communicate()
-            raise AssertionError(f"child exited {proc.returncode} before ready\\n{out!r}\\n{err!r}")
-        time.sleep(0.05)
-    stop = signal.SIGTERM if mode == "sigterm" else signal.SIGINT
-    proc.send_signal(stop)
     try:
-        _out, err = proc.communicate(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        _out, err = proc.communicate()
-        raise AssertionError(f"child timed out after {mode}\\n{err!r}")
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.close()
+                await writer.wait_closed()
+                break
+            except ConnectionRefusedError:
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    if proc.poll() is None:
+                        proc.kill()
+                    _out, err = proc.communicate(timeout=5)
+                    pytest.fail(f"HTTP server did not start:\n{err.decode()}")
+                await asyncio.sleep(0.05)
+        yield proc, f"http://127.0.0.1:{port}/mcp"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=5)
+
+
+@pytest.fixture
+async def running_http(tmp_path):
+    home = tmp_path / "home"
+    result = tmp_path / "result"
+    calling = tmp_path / "calling"
+    port = _free_port()
+    args = ["-c", _HTTP_CHILD, str(home), str(result), str(calling), str(port)]
+    async with _http_process(args, port, home) as (proc, url):
+        yield proc, url, result, calling
+
+
+@contextlib.asynccontextmanager
+async def _http_activity(url, activity, calling):
+    from httpx2 import AsyncClient
+
+    if activity == "idle":
+        yield
+        return
+
+    accept = "application/json, text/event-stream"
+    async with AsyncClient(headers={"accept": accept}, timeout=10) as client:
+        meta = {}
+        modern = activity in ("modern-call", "modern-listen")
+        if activity in ("legacy-call", "legacy-get"):
+            await _initialize_legacy_http(client, url)
+        elif modern:
+            client.headers["mcp-protocol-version"] = "2026-07-28"
+            meta = {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+            }}
+        else:
+            pytest.fail(f"Unknown HTTP activity: {activity!r}")
+        if activity == "legacy-get":
+            async with client.stream("GET", url, headers={"accept": "text/event-stream"}) as stream:
+                assert stream.status_code == 200
+                yield
+        elif activity == "modern-listen":
+            request = {"jsonrpc": "2.0", "id": 2, "method": "subscriptions/listen",
+                       "params": {"notifications": {"toolsListChanged": True}, **meta}}
+            async with client.stream("POST", url, headers={"mcp-method": "subscriptions/listen"},
+                                     json=request) as stream:
+                assert stream.status_code == 200
+                assert stream.headers["content-type"].startswith("text/event-stream")
+                # Keep the iterator alive until the server stops.
+                lines = stream.aiter_lines()
+                async for line in lines:
+                    if line.startswith("data:"):
+                        assert json.loads(line[5:])["method"] == "notifications/subscriptions/acknowledged"
+                        break
+                else:
+                    pytest.fail("The listen stream closed before acknowledgment")
+                yield
+        else:
+            if modern:
+                client.headers.update({"mcp-method": "tools/call", "mcp-name": "context_list"})
+            request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "context_list", "arguments": {}, **meta}}
+            call = asyncio.create_task(client.post(url, json=request))
+            try:
+                deadline = time.monotonic() + 10
+                while not calling.exists() and not call.done() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                assert calling.exists() and not call.done()
+                yield
+            finally:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "sigint"])
+@pytest.mark.parametrize("activity", ["idle", "legacy-call", "legacy-get", "modern-call", "modern-listen"])
+async def test_http_stop_closes_sessions_and_flushes_state(running_http, stop, activity):
+    proc, url, result, calling = running_http
+    async with _http_activity(url, activity, calling):
+        proc.send_signal(stop)
+        try:
+            _out, err = await asyncio.to_thread(proc.communicate, timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _out, err = proc.communicate(timeout=5)
+            pytest.fail(f"HTTP server did not stop after {stop.name}:\n{err.decode()}")
+
     assert proc.returncode == -stop, err.decode()
+    assert b"Exception in ASGI application" not in err, err.decode()
     body = json.loads(result.read_text())
     assert body["holders"] == []
     assert body["backend"] == "closed"
     assert body["writable"] is True
     assert body["unresolved"] == ["op-1"]
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_http_cli_exits_on_sigint_without_traceback(tmp_path):
+    from mcp.client import Client
+
+    config = tmp_path / "client.json"
+    config.write_text('{"chrono_client": {}}')
+    port = _free_port()
+    args = ["-m", "chronomcp.server", "--transport", "http", "--port", str(port),
+            "--client-conf", str(config), "--work-dir", str(tmp_path), "--identity", "writer-a"]
+    async with _http_process(args, port, tmp_path / "home") as (proc, url):
+        async with Client(url, read_timeout_seconds=10) as client:
+            assert (await client.list_tools()).tools
+        proc.send_signal(signal.SIGINT)
+        _out, err = await asyncio.to_thread(proc.communicate, timeout=10)
+        assert proc.returncode == -signal.SIGINT, err.decode()
+        assert b"Traceback" not in err, err.decode()
+
+
+@contextlib.asynccontextmanager
+async def _modern_http_client(running_http):
+    from mcp.client import Client
+
+    _proc, url, _result, _calling = running_http
+    async with Client(url, read_timeout_seconds=10) as client:
+        assert client.protocol_version == "2026-07-28"
+        yield client
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_modern_http_lists_tools(running_http):
+    async with _modern_http_client(running_http) as client:
+        assert len((await client.list_tools()).tools) == 13
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_modern_http_refuses_unknown_search_argument(running_http):
+    async with _modern_http_client(running_http) as client:
+        refused = await client.call_tool("context_search", {"kindz": ["failure"]})
+    assert refused.is_error is False
+    bad = json.loads(refused.content[0].text)
+    assert bad["verdict"] == "invalid_argument"
+    assert "kindz" in bad["message"]
+
+
+@pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
+async def test_modern_http_opens_story(running_http):
+    async with _modern_http_client(running_http) as client:
+        opened = await client.call_tool("context_open", {"name": "other", "create": True})
+    assert _loads(opened.content[0].text)["verdict"] == "open"
 
 
 def test_retrying_old_close_does_not_release_newer_session_hold(tmp_path, monkeypatch):

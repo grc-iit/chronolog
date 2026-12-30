@@ -179,7 +179,7 @@ def test_stdio_eof_closes_sessions_and_flushes_before_return(tmp_path, monkeypat
         async def finished(*_args, **_kwargs):
             return None
 
-        mcp._mcp_server.run = finished
+        mcp._lowlevel_server.run = finished
         monkeypatch.setattr(server_mod, "_StdinLines", lambda fd=0: None)
 
         from contextlib import asynccontextmanager
@@ -230,7 +230,7 @@ def test_stdio_signal_cancels_the_server_and_shuts_down(tmp_path, monkeypatch, s
         async def wait_forever(*_args, **_kwargs):
             await asyncio.Event().wait()
 
-        mcp._mcp_server.run = wait_forever
+        mcp._lowlevel_server.run = wait_forever
         monkeypatch.setattr(server_mod, "_StdinLines", lambda fd=0: None)
 
         @asynccontextmanager
@@ -348,7 +348,7 @@ def test_stdio_exit_reports_unresolved_teardown_before_return(tmp_path, monkeypa
         async def finished(*_args, **_kwargs):
             return None
 
-        mcp._mcp_server.run = finished
+        mcp._lowlevel_server.run = finished
         monkeypatch.setattr(server_mod, "_StdinLines", lambda fd=0: None)
 
         from contextlib import asynccontextmanager

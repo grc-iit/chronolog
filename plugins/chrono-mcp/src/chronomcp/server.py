@@ -1,13 +1,10 @@
 """ChronoLog MCP server: open, close, list, status, recall, latest, follow, search, checkpoint, remember, and reconcile.
 
-``FastMCP("chronolog")`` serves stdio and streamable HTTP. The process starts without a ChronoLog
+``MCPServer("chronolog")`` serves stdio and streamable HTTP. The process starts without a ChronoLog
 stack; a tool whose backend is not connected returns verdict ``unbound``. Writable opens need
 ``--identity``. SIGTERM, SIGINT, and stdin EOF release every session and drop the state-file lock.
 
-``_StdinLines`` and ``serve_stdio`` are ported from the sprint server at
-``4653fce7087c2a8445d567f8df5bc41b24f3c35a`` (``plugins/mcp/src/chronomcp/server.py``), which still
-has the form introduced by ``eecad6f2``. FastMCP 1.x ``run_stdio_async`` reads stdin with anyio's
-blocking file reader, so a signal cannot interrupt it while the client keeps stdin open.
+``_StdinLines`` gives ``serve_stdio`` a cancellable stdin reader while the client keeps stdin open.
 """
 from __future__ import annotations
 
@@ -20,6 +17,7 @@ import fcntl
 import functools
 import ipaddress
 import itertools
+import logging
 import math
 import os
 import pathlib
@@ -29,10 +27,11 @@ import signal
 import sys
 import threading
 import time
-from typing import Annotated, Any, Callable, Iterable, TextIO
+from typing import Annotated, Any, Awaitable, Callable, Iterable, TextIO
 
 from pydantic import BeforeValidator, WithJsonSchema
 
+from chronomcp import __version__
 from chronomcp.backend import (
     Backend,
     BackendUnbound,
@@ -136,7 +135,7 @@ _RECOVERABLE_TEARDOWN_STATUSES = frozenset({
 
 
 def select_transport(name: str) -> str:
-    """Map the CLI transport to the FastMCP transport name."""
+    """Map the CLI transport to the MCP SDK transport name."""
     if name == "stdio":
         return "stdio"
     if name == "http":
@@ -2332,7 +2331,7 @@ def _runtime_parameters(schema: dict) -> dict:
 _CLIENT_ORDERING_ARGUMENT = "wait_for_previous"
 
 
-def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
+def _checked_tool_call(app: ChronologApp, tool: Any) -> Callable[[dict[str, Any]], Awaitable[str]]:
     """Validate raw arguments against the published schema before binding the call."""
     from jsonschema import Draft202012Validator
     from pydantic import ValidationError
@@ -2347,7 +2346,7 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
     known = list(tool.parameters.get("properties") or {})
     validator = Draft202012Validator(_runtime_parameters(tool.parameters))
 
-    async def call(fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly):
+    async def call(arguments_to_validate: dict[str, Any]) -> str:
         # Only a boolean is the client's argument; any other value is refused like any unknown argument.
         if reject_unknown and isinstance(arguments_to_validate.get(_CLIENT_ORDERING_ARGUMENT), bool):
             arguments_to_validate = {
@@ -2385,27 +2384,37 @@ def _answer_invalid_arguments(app: ChronologApp, tool: Any) -> None:
         if errors:
             return fail("; ".join(errors))
 
-        # Bind defaults without FastMCP's preprocessing, which can parse schema-valid strings as JSON.
+        # Bind defaults without the SDK's preprocessing, which can parse schema-valid strings as JSON.
         try:
             parsed = metadata.arg_model.model_validate(arguments_to_validate)
         except ValidationError as exc:
             return fail(_argument_error(exc))
-        arguments = parsed.model_dump_one_level()
-        arguments.update(arguments_to_pass_directly or {})
-        if fn_is_async:
-            return await fn(**arguments)
-        return fn(**arguments)
+        return await tool.fn(**parsed.model_dump_one_level())
 
-    # FastMCP builds the schemas from the registered signatures.
-    object.__setattr__(metadata, "call_fn_with_arg_validation", call)
+    return call
 
 
 def build_mcp(app: ChronologApp):
-    """A ``FastMCP("chronolog")`` whose tools call ``app``. Importing ``mcp`` stays inside this function."""
-    from mcp.server.fastmcp import FastMCP
+    """Build the MCP server whose tools call ``app``."""
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import UnexpectedToolError
 
-    mcp = FastMCP(
+    checked_calls = {}
+
+    class Server(MCPServer):
+        async def call_tool(self, name, arguments, context=None):
+            if name not in checked_calls:
+                return await super().call_tool(name, arguments, context)
+
+            call, convert_result = checked_calls[name]
+            try:
+                return convert_result(await call(arguments))
+            except Exception as error:
+                raise UnexpectedToolError(f"Error executing tool {name}: {error}") from error
+
+    mcp = Server(
         "chronolog",
+        version=__version__,
         instructions="ChronoLog context tools. The server starts without a running stack; "
                      "tools return verdict unbound until it is connected. instance_control action=up "
                      "starts the local deployment.",
@@ -2573,7 +2582,7 @@ def build_mcp(app: ChronologApp):
                                           on_last_detach, idle_grace_s)
 
     for tool in mcp._tool_manager.list_tools():
-        _answer_invalid_arguments(app, tool)
+        checked_calls[tool.name] = (_checked_tool_call(app, tool), tool.fn_metadata.convert_result)
     return mcp
 
 
@@ -2644,7 +2653,7 @@ async def serve_stdio(mcp, app: ChronologApp, *, ready: Callable[[], None] | Non
                             return
 
                 group.start_soon(stop_on_signal)
-                lowlevel = mcp._mcp_server
+                lowlevel = mcp._lowlevel_server
                 async with stdio_server(stdin=lines) as (read_stream, write_stream):
                     await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
                 group.cancel_scope.cancel()
@@ -2758,23 +2767,41 @@ def _allowed_http(host: str, allowed_hosts: Iterable[str] | None = None) -> tupl
     return hosts, origins
 
 
-def configure_http(mcp, host: str, port: int, allowed_hosts: Iterable[str] | None = None) -> None:
-    """Set the bind address and explicit Host/Origin allowlists together.
-
-    FastMCP builds the loopback allowlist from the host passed to its constructor. ``--host`` and
-    ``--allowed-host`` are applied later, so the allowlists are replaced with explicit lists before
-    ``streamable_http_app()`` reads them.
-    """
-    from mcp.server.transport_security import TransportSecuritySettings
+def build_http_app(mcp, host: str, allowed_hosts: Iterable[str] | None = None):
+    """Apply the Host and Origin allowlists to the streamable HTTP app."""
+    from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
+    from starlette.requests import Request
 
     hosts, origins = _allowed_http(host, allowed_hosts)
-    mcp.settings.host = host
-    mcp.settings.port = port
-    mcp.settings.transport_security = TransportSecuritySettings(
+    security = TransportSecurityMiddleware(TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=hosts,
         allowed_origins=origins,
+    ))
+
+    class _CheckHTTPHeaders:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                refusal = await security.validate_request(Request(scope))
+                if refusal is not None:
+                    await refusal(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
+
+    http_app = mcp.streamable_http_app(
+        host=host,
+        # The outer check runs before the SDK buffers the body. The SDK still checks Content-Type.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        # The SDK checks the byte count against a positive number and has no None option.
+        max_request_body_size=sys.maxsize,
+        session_idle_timeout=None,
+        max_sessions=None,
     )
+    http_app.add_middleware(_CheckHTTPHeaders)
+    return http_app
 
 
 async def serve_http(mcp, app: ChronologApp, host: str, port: int, *,
@@ -2811,17 +2838,26 @@ async def serve_http(mcp, app: ChronologApp, host: str, port: int, *,
                 finally:
                     await app.shutdown()
 
-    configure_http(mcp, host, port, allowed_hosts=allowed_hosts)
+    http_app = build_http_app(mcp, host, allowed_hosts=allowed_hosts)
     app.start_background()
     server = _Server(uvicorn.Config(
-        mcp.streamable_http_app(),
+        http_app,
         host=host,
         port=port,
         log_level=str(mcp.settings.log_level).lower(),
+        timeout_graceful_shutdown=1,
     ))
+
+    def log_unexpected(record):
+        # Uvicorn logs cancellation of a request at the shutdown deadline as an ASGI error.
+        return not (server.should_exit and record.exc_info and isinstance(record.exc_info[1], asyncio.CancelledError))
+
+    logger = logging.getLogger("uvicorn.error")
+    logger.addFilter(log_unexpected)
     try:
         await server.serve()
     finally:
+        logger.removeFilter(log_unexpected)
         for captured in reversed(server._captured_signals):
             signal.raise_signal(captured)
 
@@ -2845,7 +2881,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     mcp = build_mcp(app)
     if args.transport == "http":
-        anyio.run(functools.partial(serve_http, mcp, app, args.host, args.port, allowed_hosts=args.allowed_host))
+        try:
+            asyncio.run(serve_http(mcp, app, args.host, args.port, allowed_hosts=args.allowed_host))
+        except KeyboardInterrupt:
+            # Keep the signal exit status without an interpreter traceback.
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.raise_signal(signal.SIGINT)
     else:
         anyio.run(serve_stdio, mcp, app)
 

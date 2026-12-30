@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The default install writes bin/chronolog-mcp and does not build a venv or
-# contact a package index. --with-mcp (and CHRONOLOG_MCP=1) installs mcp 1.26.0
+# contact a package index. --with-mcp (and CHRONOLOG_MCP=1) installs mcp
 # from the lock file and reinstalls chronolog-mcp so a source edit reaches
 # the venv. An empty uv cache then fails with a network message. Without the
 # completion marker the launcher exits non-zero with one line naming --with-mcp.
@@ -11,7 +11,7 @@ installer="$repo_root/tools/deploy/install_chrono_mcp.sh"
 source_dir="$repo_root/plugins/chrono-mcp"
 python=${CHRONOLOG_MCP_TEST_PYTHON:-/usr/bin/python3.12}
 lock="$source_dir/uv.lock"
-fixture=$(mktemp -d /tmp/chronolog-mcp-install.XXXXXX) || exit 1
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/chronolog-mcp-install.XXXXXX") || exit 1
 trap 'rm -rf -- "$fixture"' EXIT
 
 failures=0
@@ -37,6 +37,15 @@ if [[ ! -x "$python" ]]; then
     exit 1
 fi
 
+if ! expected_mcp_version=$(awk -F '"' '
+    /^\[\[package\]\]$/ { mcp = 0 }
+    /^name = "mcp"$/ { mcp = 1 }
+    mcp && /^version = "/ { print $2; exit }
+' "$lock") || [[ -z "$expected_mcp_version" ]]; then
+    fail "could not read the locked mcp version from $lock"
+    echo "deploy_chrono_mcp_install_test: ${passes} passed, ${failures} failed"
+    exit 1
+fi
 lock_before=$(sha256sum "$lock")
 python_real=$(realpath "$python")
 unset CHRONOLOG_MCP
@@ -104,7 +113,7 @@ if [[ -e "$offline_prefix/bin/chronolog-mcp" ]]; then
 else
     pass "offline --with-mcp install did not write bin/chronolog-mcp"
 fi
-if grep -q "downloading the locked packages (mcp 1.26.0 from plugins/chrono-mcp/uv.lock) needs network access to PyPI" "$offline_log" \
+if grep -Fq "downloading the locked packages (mcp ${expected_mcp_version} from plugins/chrono-mcp/uv.lock) needs network access to PyPI" "$offline_log" \
     && grep -q "does not skip this" "$offline_log"
 then
     pass "offline --with-mcp install explains the network failure"
@@ -250,10 +259,10 @@ print(parse_args([]).client_conf)
     else
         fail "py_chronolog_client.INSTALLED is '$installed'"
     fi
-    if [[ "$mcp_version" == "1.26.0" ]]; then
-        pass "venv mcp is 1.26.0"
+    if [[ "$mcp_version" == "$expected_mcp_version" ]]; then
+        pass "venv mcp is ${expected_mcp_version}"
     else
-        fail "venv mcp is '$mcp_version'"
+        fail "venv mcp is '$mcp_version', expected ${expected_mcp_version}"
     fi
     parsed_conf=$(sed -n '5p' "$import_out")
     if [[ "$parsed_conf" == "$online_prefix/conf/default-chrono-client-conf.json" ]]; then
@@ -343,6 +352,16 @@ else
 fi
 refresh_marker="CHRONOLOG_MCP_SOURCE_MARKER_refresh"
 printf '\n# %s\n' "$refresh_marker" >> "$refresh_src/src/chronomcp/server.py"
+refresh_python="$refresh_prefix/venv/bin/python"
+if UV_CACHE_DIR="$refresh_cache" uv pip install --python "$refresh_python" 'mcp==1.26.0' \
+    >"$fixture/seed-old-mcp.log" 2>&1 && \
+    [[ $("$refresh_python" -c 'from importlib.metadata import version; print(version("mcp"))') == 1.26.0 ]]
+then
+    pass "venv has mcp 1.26.0 before reinstall"
+else
+    fail "could not put mcp 1.26.0 in the venv before reinstall"
+    cat "$fixture/seed-old-mcp.log" >&2
+fi
 refresh_log2="$fixture/refresh-second.log"
 if UV_CACHE_DIR="$refresh_cache" \
     bash "$installer" --prefix "$refresh_prefix" --source "$refresh_src" --python "$python" --with-mcp \
@@ -359,6 +378,11 @@ if [[ -n "$installed_server" ]] && grep -q "$refresh_marker" "$installed_server"
 else
     fail "opt-in reinstall left a stale chronomcp/server.py"
     echo "installed: ${installed_server:-missing}" >&2
+fi
+if [[ $("$refresh_python" -c 'from importlib.metadata import version; print(version("mcp"))') == "$expected_mcp_version" ]]; then
+    pass "reinstall replaced mcp 1.26.0 with ${expected_mcp_version}"
+else
+    fail "reinstall did not update mcp to ${expected_mcp_version}"
 fi
 
 echo "deploy_chrono_mcp_install_test: ${passes} passed, ${failures} failed"

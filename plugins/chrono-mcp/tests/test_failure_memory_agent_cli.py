@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import anyio
-from mcp.types import CallToolRequest, CallToolRequestParams
+from mcp.shared.message import SessionMessage
+from mcp.types import JSONRPCNotification, JSONRPCRequest
 import pytest
 
 from tests.test_failure_memory_run import DEMO, FIXES, _assistant, _fake_sessions, _invoke, _submit
@@ -23,7 +24,7 @@ import asyncio
 import os
 from pathlib import Path
 import sys
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 import time
 
 pid_dir, identity = sys.argv[1:]
@@ -32,7 +33,7 @@ pid_dir, identity = sys.argv[1:]
 mode = (Path(pid_dir) / "mode").read_text()
 if mode == "faults" and identity.endswith("-A"):
     sys.exit("fake ChronoLog startup failed")
-mcp = FastMCP("fake ChronoLog")
+mcp = MCPServer("fake ChronoLog")
 
 @mcp.tool()
 async def context_open():
@@ -168,7 +169,7 @@ async def main():
             if mode == "faults":
                 if label == "B":
                     first = await client.call_tool("context_search", {"kinds": ["die-after-reply"]})
-                    assert not first.isError
+                    assert not first.is_error
                     await asyncio.sleep(0.2)
                     await client.call_tool("context_search", {"kinds": ["failure"]})
                     await submit(client)
@@ -180,14 +181,14 @@ async def main():
                         os._exit(0)
             if mode == "typed-faults":
                 if label == "A":
-                    assert (await client.call_tool("context_open", {})).isError
+                    assert (await client.call_tool("context_open", {})).is_error
                 elif label == "B":
                     log = Path(json.loads(Path(config["args"][-1]).read_text())["log"])
                     saved = log.with_suffix(".saved")
                     log.rename(saved)
                     log.mkdir()
                     try:
-                        assert (await client.call_tool("submit_job", jobs[0])).isError
+                        assert (await client.call_tool("submit_job", jobs[0])).is_error
                     finally:
                         log.rmdir()
                         saved.rename(log)
@@ -203,20 +204,20 @@ async def main():
                     await client.call_tool("context_search", {"kinds": ["failure"]})
             if mode == "wrong":
                 reply = await client.call_tool("context_search", {"kinds": "wrong"})
-                assert reply.isError and reply.content[0].text.startswith("Error executing tool context_search")
+                assert reply.is_error and reply.content[0].text.startswith("Error executing tool context_search")
                 reply = await client.call_tool("submit_job", {**jobs[0], "name": "unknown"})
-                assert reply.isError and reply.content[0].text == "Use the name, app and size of an assigned job"
+                assert reply.is_error and reply.content[0].text == "Use the name, app and size of an assigned job"
             if mode == "calls":
                 for _ in range(57 if label == "C" else 60):
-                    assert not (await client.call_tool("context_open", {})).isError
+                    assert not (await client.call_tool("context_open", {})).is_error
                 if label == "B":
                     reply = await client.call_tool("context_open", {})
-                    assert reply.isError and "60" in reply.content[0].text
+                    assert reply.is_error and "60" in reply.content[0].text
             if mode in ("complete", "audit", "turns") or (mode == "calls" and label == "C"):
                 await submit(client)
                 if mode == "calls":
                     reply = await client.call_tool("context_open", {})
-                    assert reply.isError and "60" in reply.content[0].text
+                    assert reply.is_error and "60" in reply.content[0].text
     except Exception:
         if mode != "faults" or label != "A":
             raise
@@ -253,12 +254,20 @@ def bridge(tmp_path, monkeypatch):
 def test_cancelled_tool_call_keeps_only_started(bridge, monkeypatch, raises):
     @asynccontextmanager
     async def stdio_server():
-        with stdin, read, write, stdout:
-            yield read, write
+        yield read, write
 
-    async def run_server(server, *_):
-        request = CallToolRequest(params=CallToolRequestParams(name="context_open", arguments={}))
-        await server.request_handlers[CallToolRequest](request)
+    async def send_call():
+        await stdin.send(SessionMessage(JSONRPCRequest(jsonrpc="2.0", id=1, method="initialize", params={
+            "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"},
+        })))
+        response = await stdout.receive()
+        assert response.message.id == 1
+        await stdin.send(SessionMessage(JSONRPCNotification(jsonrpc="2.0", method="notifications/initialized")))
+        await stdin.send(SessionMessage(JSONRPCRequest(jsonrpc="2.0", id=2, method="tools/call", params={
+            "name": "context_open", "arguments": {},
+        })))
+        async for _ in stdout:
+            pass
 
     async def tool_call(detail, *_, started):
         started()
@@ -273,9 +282,15 @@ def test_cancelled_tool_call_keeps_only_started(bridge, monkeypatch, raises):
     stdin, read = anyio.create_memory_object_stream(0)
     write, stdout = anyio.create_memory_object_stream(0)
     monkeypatch.setattr(agent_cli, "stdio_server", stdio_server)
-    monkeypatch.setattr(agent_cli.Server, "run", run_server)
     monkeypatch.setattr(agent_cli, "_tool_call", tool_call)
-    anyio.run(agent_cli._serve, bridge)
+
+    async def serve():
+        with anyio.fail_after(3):
+            async with stdin, stdout, anyio.create_task_group() as group:
+                group.start_soon(send_call)
+                await agent_cli._serve(bridge)
+
+    anyio.run(serve)
 
     assert [json.loads(line) for line in bridge.calls.read_text().splitlines()] == [
         {"tools": []},
@@ -324,7 +339,8 @@ def launch(tmp_path, monkeypatch):
     def invoke(program, mode, arm="search"):
         (bindir / "mode").write_text(mode)
         if mode in ("timeout", "unfinished"):
-            monkeypatch.setattr(agent_cli, "AGENT_TIMEOUT", 4)
+            # The CLI, bridge, and fake server all start before the tested timeout.
+            monkeypatch.setattr(agent_cli, "AGENT_TIMEOUT", 15)
         out = tmp_path / "run.jsonl"
         command = shlex.join([sys.executable, str(server), str(bindir), "{identity}"])
         def run_demo(args):

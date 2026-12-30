@@ -1,16 +1,10 @@
-"""Tools through an in-process MCP client on the fake backend.
-
-Direct-call tests already cover the scenarios in depth. These drive the same
-tools through ``mcp`` ``ClientSession`` over memory streams and check that
-schemas, JSON results, and structured errors survive the protocol.
-"""
+"""Check schemas, JSON results, and structured errors in both MCP protocol modes."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import importlib.util
 import json
-from datetime import timedelta
 
 import pytest
 
@@ -20,7 +14,7 @@ from tests.fake_backend import FakeBackend, FakeCluster
 
 pytestmark = pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="mcp is not installed")
 
-_READ_TIMEOUT = timedelta(seconds=20)
+_READ_TIMEOUT = 20
 
 # Arguments the published schema requires. Every other parameter has a default.
 _REQUIRED = {
@@ -89,9 +83,9 @@ def _text(result) -> str:
 
 def _body(result) -> dict:
     """The tool's JSON object, as the protocol delivered it."""
-    assert result.isError is False, _text(result)
+    assert result.is_error is False, _text(result)
     text = _text(result)
-    structured = result.structuredContent
+    structured = result.structured_content
     assert isinstance(structured, dict) and structured.get("result") == text, structured
     body = json.loads(text)
     assert list(body)[:4] == ["verdict", "answer_complete", "has_more", "next_cursor"], body
@@ -149,15 +143,16 @@ def _types(prop: dict) -> set[str]:
 class _Session:
     """One in-process client wired to a server on the fake backend."""
 
-    def __init__(self, tmp_path, *, portal_up=True, cluster=None, identity="writer-a"):
+    def __init__(self, tmp_path, *, mode="legacy", portal_up=True, cluster=None, identity="writer-a"):
         self.tmp_path = tmp_path
+        self.mode = mode
         self.portal_up = portal_up
         self.cluster = cluster
         self.identity = identity
         self._stack = None
 
     async def __aenter__(self):
-        from mcp.shared.memory import create_connected_server_and_client_session
+        from mcp.client import Client
 
         from chronomcp.server import ChronologApp, build_mcp
 
@@ -182,7 +177,7 @@ class _Session:
         self.app._follow_clock = clock
         self.app._follow_sleep = sleep
         self.mcp = build_mcp(self.app)
-        self._stack = create_connected_server_and_client_session(self.mcp, read_timeout_seconds=_READ_TIMEOUT)
+        self._stack = Client(self.mcp, mode=self.mode, read_timeout_seconds=_READ_TIMEOUT)
         self.client = await self._stack.__aenter__()
         return self
 
@@ -200,13 +195,18 @@ class _Session:
         return await self.client.call_tool(name, arguments or {})
 
 
-def _open_session(tmp_path, **kwargs):
-    return _Session(tmp_path, **kwargs)
+@pytest.fixture(params=["legacy", "2026-07-28"])
+def open_session(request):
+    def open_session(tmp_path, **kwargs):
+        return _Session(tmp_path, mode=request.param, **kwargs)
+
+    return open_session
 
 
-def test_list_tools_returns_the_thirteen_schemas(tmp_path):
+def test_list_tools_returns_the_thirteen_schemas(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path, portal_up=False) as session:
+        async with open_session(tmp_path, portal_up=False) as session:
+            assert (session.client.protocol_version == "2026-07-28") == (session.mode == "2026-07-28")
             listed = await session.client.list_tools()
             return session.cluster.connects, listed
 
@@ -216,22 +216,22 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path):
     assert set(tools) == set(_REQUIRED)
     for name, tool in tools.items():
         assert tool.description
-        schema = tool.inputSchema
+        schema = tool.input_schema
         assert schema["type"] == "object", name
         assert set(schema["properties"]) == _PROPERTIES[name], name
         assert set(schema.get("required", [])) == _REQUIRED[name], name
-        output = tool.outputSchema
+        output = tool.output_schema
         assert output["type"] == "object", name
         assert "string" in _types(output["properties"]["result"]), name
         assert "result" in output.get("required", []), name
-    assert "string" in _types(tools["context_close"].inputSchema["properties"]["session_handle"])
-    assert "boolean" in _types(tools["context_open"].inputSchema["properties"]["create"])
-    assert "boolean" in _types(tools["instance_list"].inputSchema["properties"]["probe"])
-    assert "string" in _types(tools["instance_control"].inputSchema["properties"]["action"])
-    assert "integer" in _types(tools["context_recall"].inputSchema["properties"]["max_events"])
-    assert "number" in _types(tools["context_follow"].inputSchema["properties"]["timeout_s"])
+    assert "string" in _types(tools["context_close"].input_schema["properties"]["session_handle"])
+    assert "boolean" in _types(tools["context_open"].input_schema["properties"]["create"])
+    assert "boolean" in _types(tools["instance_list"].input_schema["properties"]["probe"])
+    assert "string" in _types(tools["instance_control"].input_schema["properties"]["action"])
+    assert "integer" in _types(tools["context_recall"].input_schema["properties"]["max_events"])
+    assert "number" in _types(tools["context_follow"].input_schema["properties"]["timeout_s"])
     assert len(tools["context_search"].description.split()) <= 120, tools["context_search"].description
-    assert tools["context_search"].inputSchema["properties"]["max_results"]["default"] == 20
+    assert tools["context_search"].input_schema["properties"]["max_results"]["default"] == 20
     words = " ".join(tools["context_search"].description.split())
     for said in ("no matching record in the requested range is missing", "A nonempty replaced_by",
                  "only records at or after <time> may be missing",
@@ -239,14 +239,14 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path):
         assert said in words, said
     for name, field in (("context_recall", "since"), ("context_recall", "until"), ("context_latest", "until"),
                         ("context_search", "since"), ("context_search", "until")):
-        types = _types(tools[name].inputSchema["properties"][field])
+        types = _types(tools[name].input_schema["properties"][field])
         assert "string" in types, (name, field, types)
         assert "integer" not in types, (name, field, types)
     # The validation envelope does not change the published schemas.
     blob = [{
         "name": tool.name,
-        "input": tool.inputSchema,
-        "output": tool.outputSchema,
+        "input": tool.input_schema,
+        "output": tool.output_schema,
     } for tool in sorted(listed.tools, key=lambda item: item.name)]
     forms = "pass as a string: a decimal string of int64 nanoseconds, or RFC 3339"
     # recall and latest accept the string "now" only on until (reads._recall_start, _latest_upper).
@@ -254,9 +254,9 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path):
     for name in ("context_recall", "context_latest", "context_search"):
         tool = tools[name]
         assert until_forms in tool.description, tool.description
-        until_prop = tool.inputSchema["properties"]["until"]
+        until_prop = tool.input_schema["properties"]["until"]
         assert until_prop.get("description") == until_forms, (name, until_prop)
-        since_prop = tool.inputSchema["properties"].get("since")
+        since_prop = tool.input_schema["properties"].get("since")
         if name != "context_latest":
             assert since_prop.get("description") == forms, since_prop
         else:
@@ -265,11 +265,11 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path):
     assert digest == "913cd7f22f988b6a32459345272d0b78ecb87c4f97d8eb345a0c2f1f37aa47c0", digest
 
 
-def test_argument_checks_return_structured_errors(tmp_path):
+def test_argument_checks_return_structured_errors(tmp_path, open_session):
     """Missing fields and wrong types are invalid_argument JSON that names the field."""
 
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             schema_errors = [
                 ("context_open", {"create": {"no": 1}}, "create"),
                 ("context_close", {"session_handle": 1}, "session_handle"),
@@ -340,11 +340,11 @@ def test_argument_checks_return_structured_errors(tmp_path):
     _run(scenario())
 
 
-def test_time_bounds_refuse_integers_above_2_53_through_the_protocol(tmp_path):
+def test_time_bounds_refuse_integers_above_2_53_through_the_protocol(tmp_path, open_session):
     """A JSON integer a double cannot hold is invalid_argument; the decimal string of it is accepted."""
 
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             nineteen = 1_797_653_203_030_199_400
@@ -372,11 +372,11 @@ def test_time_bounds_refuse_integers_above_2_53_through_the_protocol(tmp_path):
     _run(scenario())
 
 
-def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path):
+def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path, open_session):
     """A float, a bool, or a non-integer number is invalid_argument with the field named."""
 
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             rounded = 1.7976532030301993e18
@@ -410,11 +410,11 @@ def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path):
     ("context_remember", {"session_handle": "h", "operation_id": "op", "content": "x",
                           "links": ["{}"]}, "links"),
 ])
-def test_schema_types_are_checked_before_dispatch(tmp_path, monkeypatch, tool, arguments, field):
+def test_schema_types_are_checked_before_dispatch(tmp_path, monkeypatch, tool, arguments, field, open_session):
     from unittest.mock import AsyncMock
 
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             deployment = _Deployment(session.cluster, tmp_path / "work")
             session.app._instance = deployment
             handler = AsyncMock(wraps=getattr(session.app, tool))
@@ -429,9 +429,9 @@ def test_schema_types_are_checked_before_dispatch(tmp_path, monkeypatch, tool, a
     _run(scenario())
 
 
-def test_schema_valid_json_text_is_passed_as_a_string(tmp_path):
+def test_schema_valid_json_text_is_passed_as_a_string(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             content = '{"temperature": 21}'
@@ -445,7 +445,7 @@ def test_schema_valid_json_text_is_passed_as_a_string(tmp_path):
     _run(scenario())
 
 
-def test_validation_error_inside_tool_stays_an_execution_error(tmp_path, monkeypatch):
+def test_validation_error_inside_tool_stays_an_execution_error(tmp_path, monkeypatch, open_session, caplog):
     from pydantic import BaseModel
 
     class InternalRecord(BaseModel):
@@ -456,19 +456,26 @@ def test_validation_error_inside_tool_stays_an_execution_error(tmp_path, monkeyp
         InternalRecord.model_validate({})
 
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             monkeypatch.setattr(session.app, "context_close", close)
+            _protocol_error(await session.call("context_close", {}), "context_close", "session_handle")
+            assert not any(record.exc_info for record in caplog.records)
+
             reply = await session.call("context_close", {"session_handle": "h"})
-            assert reply.isError is True
+            assert reply.is_error is True
             assert "Error executing tool context_close" in _text(reply)
             assert "internal_id" in _text(reply)
+            logged, = [record for record in caplog.records if record.exc_info]
+            assert "context_close" in logged.message
+            assert "Traceback" in caplog.text
+            assert "internal_id" in caplog.text
 
     _run(scenario())
 
 
-def test_budgets_are_honored_through_the_protocol(tmp_path):
+def test_budgets_are_honored_through_the_protocol(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             for op, text in (("page-a", "a"), ("page-b", "b")):
@@ -578,9 +585,9 @@ def test_budgets_are_honored_through_the_protocol(tmp_path):
     _run(scenario())
 
 
-def test_remember_then_recall_and_latest(tmp_path):
+def test_remember_then_recall_and_latest(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             for op, text in (("mem-1", "alpha"), ("mem-2", "beta")):
@@ -606,8 +613,8 @@ def test_remember_then_recall_and_latest(tmp_path):
     [({"app": "x"}, {}), ({"app": "x", "partition": "gpu"}, {}), ({"app": "x"}, {"attributes": []})],
     ids=["one", "several", "with-invalid-known"],
 )
-async def test_remember_refuses_unknown_arguments(tmp_path, extra, invalid):
-    async with _open_session(tmp_path) as session:
+async def test_remember_refuses_unknown_arguments(tmp_path, extra, invalid, open_session):
+    async with open_session(tmp_path) as session:
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         body = _body(await session.call("context_remember", {
             "session_handle": opened["session_handle"], "operation_id": "op", "content": "text",
@@ -628,8 +635,8 @@ async def test_remember_refuses_unknown_arguments(tmp_path, extra, invalid):
         assert session.cluster.write_calls == 0
 
 
-async def test_remember_shortens_a_long_unknown_name(tmp_path):
-    async with _open_session(tmp_path) as session:
+async def test_remember_shortens_a_long_unknown_name(tmp_path, open_session):
+    async with open_session(tmp_path) as session:
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         name = "a" * 100_000
         body = _body(await session.call("context_remember", {
@@ -642,8 +649,8 @@ async def test_remember_shortens_a_long_unknown_name(tmp_path):
         assert session.cluster.write_calls == 0
 
 
-async def test_remember_can_reuse_an_operation_id_after_refusing_unknown_arguments(tmp_path):
-    async with _open_session(tmp_path) as session:
+async def test_remember_can_reuse_an_operation_id_after_refusing_unknown_arguments(tmp_path, open_session):
+    async with open_session(tmp_path) as session:
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         handle = opened["session_handle"]
         arguments = {"session_handle": handle, "operation_id": "op", "content": "text"}
@@ -660,10 +667,10 @@ async def test_remember_can_reuse_an_operation_id_after_refusing_unknown_argumen
         assert recalled["events"][0]["attributes"] == {"app": "x"}
 
 
-async def test_remember_accepts_every_argument_in_its_closed_schema(tmp_path):
-    async with _open_session(tmp_path) as session:
+async def test_remember_accepts_every_argument_in_its_closed_schema(tmp_path, open_session):
+    async with open_session(tmp_path) as session:
         listed = await session.client.list_tools()
-        schemas = {tool.name: tool.inputSchema for tool in listed.tools}
+        schemas = {tool.name: tool.input_schema for tool in listed.tools}
         remember_schema = schemas["context_remember"]
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         arguments = {
@@ -681,8 +688,8 @@ async def test_remember_accepts_every_argument_in_its_closed_schema(tmp_path):
 
 
 @pytest.mark.parametrize("wait", [True, False])
-async def test_remember_ignores_wait_for_previous(tmp_path, wait):
-    async with _open_session(tmp_path) as session:
+async def test_remember_ignores_wait_for_previous(tmp_path, wait, open_session):
+    async with open_session(tmp_path) as session:
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         handle = opened["session_handle"]
         arguments = {"session_handle": handle, "operation_id": "op", "content": "text"}
@@ -700,8 +707,8 @@ async def test_remember_ignores_wait_for_previous(tmp_path, wait):
 
 
 @pytest.mark.parametrize("wait", [True, False])
-async def test_search_ignores_wait_for_previous(tmp_path, wait):
-    async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+async def test_search_ignores_wait_for_previous(tmp_path, wait, open_session):
+    async with open_session(tmp_path, cluster=FakeCluster()) as session:
         session.app._wall_ns = session.cluster.clock.now_ns
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         _body(await session.call("context_remember", {
@@ -727,8 +734,8 @@ async def test_search_ignores_wait_for_previous(tmp_path, wait):
     ],
     ids=["beside-unknown", "string", "integer", "null"],
 )
-async def test_only_a_boolean_wait_for_previous_is_ignored(tmp_path, tool, extra, named):
-    async with _open_session(tmp_path) as session:
+async def test_only_a_boolean_wait_for_previous_is_ignored(tmp_path, tool, extra, named, open_session):
+    async with open_session(tmp_path) as session:
         opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
         arguments = {
             "context_remember": {
@@ -745,9 +752,9 @@ async def test_only_a_boolean_wait_for_previous_is_ignored(tmp_path, tool, extra
         assert session.cluster.write_calls == 0
 
 
-def test_follow_token_is_reused_across_a_server_restart(tmp_path):
+def test_follow_token_is_reused_across_a_server_restart(tmp_path, open_session):
     async def first():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             for op, text in (("fol-a", "a"), ("fol-b", "b")):
@@ -773,7 +780,7 @@ def test_follow_token_is_reused_across_a_server_restart(tmp_path):
     assert cluster.holders("chronolog", "notes") == set()
 
     async def second():
-        async with _open_session(tmp_path, cluster=cluster) as session:
+        async with open_session(tmp_path, cluster=cluster) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             followed = _body(await session.call("context_follow", {
@@ -786,9 +793,9 @@ def test_follow_token_is_reused_across_a_server_restart(tmp_path):
     _run(second())
 
 
-def test_checkpoint_and_resume_round_trip(tmp_path):
+def test_checkpoint_and_resume_round_trip(tmp_path, open_session):
     async def first():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             stored = _body(await session.call("context_remember", {
@@ -816,7 +823,7 @@ def test_checkpoint_and_resume_round_trip(tmp_path):
     assert cluster.holders("chronolog", "notes") == set()
 
     async def second():
-        async with _open_session(tmp_path, cluster=cluster) as session:
+        async with open_session(tmp_path, cluster=cluster) as session:
             named = _body(await session.call("context_open", {
                 "name": "notes", "checkpoint_id": checkpoint_id,
             }))
@@ -836,9 +843,9 @@ def test_checkpoint_and_resume_round_trip(tmp_path):
     _run(second())
 
 
-def test_reconcile_after_an_uncertain_write(tmp_path):
+def test_reconcile_after_an_uncertain_write(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path) as session:
+        async with open_session(tmp_path) as session:
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             handle = opened["session_handle"]
             session.cluster.script_write(CL_ERR_DURABILITY_UNKNOWN, lands_after_s=5)
@@ -932,11 +939,11 @@ class _Deployment:
         }
 
 
-def test_unbound_context_tool_reaches_instance_tools(tmp_path):
+def test_unbound_context_tool_reaches_instance_tools(tmp_path, open_session):
     """A fake deployment's record is usable, and up on that session opens a context."""
 
     async def scenario():
-        async with _open_session(tmp_path, portal_up=False) as session:
+        async with open_session(tmp_path, portal_up=False) as session:
             work = tmp_path / "work"
             work.mkdir(exist_ok=True)
             session.app._instance = _Deployment(session.cluster, work)
@@ -968,9 +975,9 @@ def test_unbound_context_tool_reaches_instance_tools(tmp_path):
     _run(scenario())
 
 
-def test_search_through_the_protocol(tmp_path):
+def test_search_through_the_protocol(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+        async with open_session(tmp_path, cluster=FakeCluster()) as session:
             session.app._wall_ns = session.cluster.clock.now_ns
             opened = _body(await session.call("context_open", {"name": "notes", "create": True}))
             _body(await session.call("context_remember", {
@@ -990,13 +997,13 @@ def test_search_through_the_protocol(tmp_path):
     assert refused["answer_complete"] is False
 
 
-def test_search_refuses_an_argument_it_does_not_have(tmp_path):
+def test_search_refuses_an_argument_it_does_not_have(tmp_path, open_session):
     misspelled = {"story": "notes", "attribute": {"exit_code": 137}, "limit": 1}
 
     async def scenario():
-        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+        async with open_session(tmp_path, cluster=FakeCluster()) as session:
             listed = await session.client.list_tools()
-            schema = next(tool for tool in listed.tools if tool.name == "context_search").inputSchema
+            schema = next(tool for tool in listed.tools if tool.name == "context_search").input_schema
             refused = {
                 name: _body(await session.call("context_search", {"kinds": ["failure"], name: value}))
                 for name, value in misspelled.items()
@@ -1018,9 +1025,9 @@ def test_search_refuses_an_argument_it_does_not_have(tmp_path):
     assert many["json_overrun"] == "metadata exceeds max_json_bytes"
 
 
-def test_search_accepts_every_argument_it_publishes(tmp_path):
+def test_search_accepts_every_argument_it_publishes(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+        async with open_session(tmp_path, cluster=FakeCluster()) as session:
             session.app._wall_ns = session.cluster.clock.now_ns
             event = {"story": "notes", "time": "1", "client_id": "1", "index": "0"}
             arguments = {
@@ -1034,9 +1041,9 @@ def test_search_accepts_every_argument_it_publishes(tmp_path):
     assert _run(scenario())["verdict"] not in ("invalid_argument", "unbound")
 
 
-def test_search_finds_a_3_10_0_record_by_its_id_only_as_described(tmp_path):
+def test_search_finds_a_3_10_0_record_by_its_id_only_as_described(tmp_path, open_session):
     async def scenario():
-        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+        async with open_session(tmp_path, cluster=FakeCluster()) as session:
             cluster = session.cluster
             session.app._wall_ns = cluster.clock.now_ns
             _body(await session.call("context_open", {"name": "notes", "create": True}))
@@ -1058,11 +1065,11 @@ def test_search_finds_a_3_10_0_record_by_its_id_only_as_described(tmp_path):
     assert "Records written by 3.10.0 are not found" not in description
 
 
-def test_search_refusal_before_binding_reads_the_byte_limit_as_a_call_does(tmp_path):
+def test_search_refusal_before_binding_reads_the_byte_limit_as_a_call_does(tmp_path, open_session):
     name = "x" * 1400
 
     async def scenario():
-        async with _open_session(tmp_path, cluster=FakeCluster()) as session:
+        async with open_session(tmp_path, cluster=FakeCluster()) as session:
             async def refused(limit):
                 return _body(await session.call("context_search", {name: 1, "max_json_bytes": limit}))
 

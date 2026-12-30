@@ -49,6 +49,28 @@ A replay or tail that needs the archive no longer waits up to a second for its r
 `context_remember` now refuses a call with unknown arguments: the verdict is `invalid_argument` and nothing is
 stored. 3.10.0 stored the record without them. Put extra facts in `attributes`.
 
+## MCP server on `mcp` 2.x
+
+`chronolog-mcp` now uses version 2 of the `mcp` package (2.3.0 in the install; 3.10.0 used 1.26.0). It still
+needs Python 3.10 or later. The move does not change the tools, their arguments or their results. The server
+now also accepts MCP protocol 2026-07-28, and clients that use 2024-11-05 to 2025-11-25 still work. Over
+HTTP, requests of any size are still accepted.
+
+Differences you may notice:
+
+- The server needs about half a second longer to start.
+- Over stdio, closing the server's input cancels calls that are still running, and they get error -32000.
+  3.10.0 ran them to the end but lost their answers.
+- Over HTTP, requests that are still running when the server is told to stop are cancelled within about a
+  second.
+- A request that the client cancelled gets no answer, except over HTTP with a protocol before 2026-07-28,
+  where it gets error -32800. 3.10.0 answered with error 0.
+- A protocol method that the server does not know gets error -32601 (method not found). 3.10.0 answered
+  with -32602.
+
+`tools/deploy/local_single_user_deploy.sh -i --with-mcp` installs the new server. A plain `-i` over an
+existing install keeps the old one.
+
 ## Upgrade
 
 3.11.0 uses client protocol 9 for event fields and for filters in replay and tail requests. The visor

@@ -74,6 +74,9 @@ no effect. These agents get no reminder about open jobs; the demo's own loop
 gives one to an agent that stops with open jobs. Files saved with `--keep`
 can contain the account's email address.
 
+The MCP SDK cancels pending calls when the agent closes its input. The demo
+keeps the record of any call it started without a reply.
+
 ## Run in containers
 
 This uses the seven containers from `docker/local_distributed_ci.sh`. Docker

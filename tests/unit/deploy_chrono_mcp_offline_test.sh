@@ -9,7 +9,7 @@ repo_root=${1:?repository root required}
 installer="$repo_root/tools/deploy/install_chrono_mcp.sh"
 source_dir="$repo_root/plugins/chrono-mcp"
 standalone="$repo_root/tests/unit/deploy_chrono_mcp_install_test.sh"
-fixture=$(mktemp -d /tmp/chronolog-mcp-offline.XXXXXX) || exit 1
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/chronolog-mcp-offline.XXXXXX") || exit 1
 trap 'rm -rf -- "$fixture"' EXIT
 
 failures=0

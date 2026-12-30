@@ -218,13 +218,11 @@ def signals_held():
 class SearchStack(Stack):
     """The private deployment of mcp_probe.py with short chunks, and every process this run started."""
 
-    def __init__(self, install, work, protocol, old_source):
+    def __init__(self, install, work, protocol, old_source, old_python):
         super().__init__(install, work, None)
         self.python = interpreter(install)
-        self.site = subprocess.run(
-            [install / "venv/bin/python", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-            check=True, stdout=subprocess.PIPE, text=True, timeout=30).stdout.strip()
         self.old_source = old_source
+        self.old_python = old_python
         # Guards the list of processes. Once the run has ended, nothing is added to it.
         self.lock = threading.Lock()
         self.ended = threading.Event()
@@ -290,8 +288,8 @@ class SearchStack(Stack):
                    "--chronicle", chronicle, "--identity", identity]
         command, env = [self.install / "bin/chronolog-mcp", *options], self.env
         if old:
-            command = [self.python, "-m", "chronomcp.server", *options]
-            env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (self.old_source, self.install / "lib", self.site))))
+            command = [self.old_python, "-m", "chronomcp.server", *options]
+            env = dict(env, PYTHONPATH=os.pathsep.join(map(str, (self.old_source, self.install / "lib"))))
         with self.running(lambda: Mcp(command, env, self.work, label, self.call)) as server:
             server.initialize()
             yield server
@@ -1184,20 +1182,54 @@ def run_client(args):
 # -------------------------------------------------------------------- main ----
 
 
-def old_server_source(given, run):
-    """The src directory of the 3.10.0 server."""
+def old_server_environment(given, run, python):
+    """Get the 3.10.0 source and sync its locked dependencies for the native client's Python."""
+    prefix = Path("plugins/chrono-mcp")
+    project = run / "3.10.0" / prefix
+    files = [prefix / name for name in ("pyproject.toml", "uv.lock")]
     if given is None:
-        prefix = "plugins/chrono-mcp/src"
-        repository = Path(__file__).resolve().parent.parent.parent
-        done = subprocess.run(["git", "-C", repository, "archive", OLD_COMMIT, prefix], capture_output=True, timeout=30)
-        require(done.returncode == 0, f"no commit {OLD_COMMIT} (3.10.0) here; run "
-                f"'git fetch --no-tags --depth=1 origin {OLD_COMMIT}' or set OLD_MCP_SRC: {done.stderr.decode()}")
+        files.append(prefix / "src")
+    repository = Path(__file__).resolve().parents[2]
+    done = subprocess.run(["git", "-C", repository, "archive", OLD_COMMIT, *files],
+                          capture_output=True, timeout=30)
+    if done.returncode == 0:
         with tarfile.open(fileobj=io.BytesIO(done.stdout)) as archive:
             archive.extractall(run / "3.10.0", filter="data")
-        given = run / "3.10.0" / prefix
-    require((given / "chronomcp/server.py").is_file() and not (given / "chronomcp/search.py").exists(),
-            f"{given} does not hold the 3.10.0 server")
-    return given.resolve()
+    elif given is not None and all((given.parent / path.name).is_file() for path in files):
+        project.mkdir(parents=True)
+        for path in files:
+            shutil.copyfile(given.parent / path.name, project / path.name)
+    else:
+        raise RuntimeError(f"no commit {OLD_COMMIT} (3.10.0) here; run "
+                           f"'git fetch --no-tags --depth=1 origin {OLD_COMMIT}' or set OLD_MCP_SRC to the "
+                           f"3.10.0 checkout's src directory beside its pyproject.toml and uv.lock: "
+                           f"{done.stderr.decode()}")
+    source = (given if given is not None else project / "src").resolve()
+    require((source / "chronomcp/server.py").is_file() and not (source / "chronomcp/search.py").exists(),
+            f"{source} does not hold the 3.10.0 server")
+    message = "Could not install the 3.10.0 server's locked packages (mcp 1.26.0 and its dependencies)"
+    uv = shutil.which("uv")
+    if uv is None:
+        fallback = Path.home() / ".local/bin/uv"
+        if not fallback.is_file() or not os.access(fallback, os.X_OK):
+            raise SystemExit(f"{message}: uv was not found on PATH or in {fallback.parent}.")
+        uv = str(fallback)
+    venv = run / "3.10.0" / "venv"
+    try:
+        subprocess.run([uv, "sync", "--project", project, "--frozen", "--no-dev", "--no-install-project",
+                        "--no-managed-python", "--python", python],
+                       env=dict(os.environ, UV_PROJECT_ENVIRONMENT=str(venv)),
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            reason = f"uv timed out after {error.timeout} seconds. PyPI may be unreachable."
+        else:
+            reason = f"uv exited with status {error.returncode}."
+        lines = (error.output or b"").decode(errors="replace").rstrip().splitlines()
+        raise SystemExit("\n".join([f"{message}: {reason}", *lines[-10:]])) from None
+    except OSError as error:
+        raise SystemExit(f"{message}: could not run uv ({error.strerror}).") from None
+    return source, venv / "bin/python"
 
 
 def run_checks(args):
@@ -1216,12 +1248,12 @@ def run_checks(args):
     say(f"logs, configs, archive, WAL and recovery state in {run}")
     for sig in INTERRUPTS:
         signal.signal(sig, interrupt)
-    old_source = old_server_source(args.old_source, run)
+    old_source, old_python = old_server_environment(args.old_source, run, interpreter(install))
     started, passed, total = time.monotonic(), 0, 0
     for protocol in args.protocols.split():
         say(f"=== protocol {protocol}")
         began = time.monotonic()
-        stack = SearchStack(install, run / re.sub(r"[^a-z0-9]", "_", protocol), protocol, old_source)
+        stack = SearchStack(install, run / re.sub(r"[^a-z0-9]", "_", protocol), protocol, old_source, old_python)
         scenario = Scenario(stack, CHECKS)
         with cleanup_on_exit(scenario.clean):
             try:

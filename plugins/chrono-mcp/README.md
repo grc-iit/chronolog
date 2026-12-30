@@ -20,7 +20,7 @@ tools/deploy/local_single_user_deploy.sh -b
 tools/deploy/local_single_user_deploy.sh -i --with-mcp
 ```
 
-`--with-mcp` installs `chronolog-mcp` and its dependencies into the install tree (Python 3.10 or later, `mcp` 1.x).
+`--with-mcp` installs `chronolog-mcp` and its dependencies into the install tree (Python 3.10 or later, `mcp` 2.x).
 It needs [`uv`](https://docs.astral.sh/uv/) on `PATH` or in `~/.local/bin`, and network access. `CHRONOLOG_MCP=1` does the same. The launcher is
 `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. If the dependencies are missing,
 the launcher prints `chronolog-mcp: MCP dependencies are not installed. Reinstall with local_single_user_deploy.sh --install --with-mcp` and exits with status 1.
