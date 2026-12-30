@@ -61,8 +61,8 @@ Differences you may notice:
 - The server needs about half a second longer to start.
 - Over stdio, closing the server's input cancels calls that are still running, and they get error -32000.
   3.10.0 ran them to the end but lost their answers.
-- Over HTTP, requests that are still running are cancelled at the latest one second after the server is told
-  to stop.
+- Over HTTP, requests that are still running when the server is told to stop are cancelled within about a
+  second.
 - A request that the client cancelled gets no answer, except over HTTP with a protocol before 2026-07-28,
   where it gets error -32800. 3.10.0 answered with error 0.
 - A protocol method that the server does not know gets error -32601 (method not found). 3.10.0 answered
