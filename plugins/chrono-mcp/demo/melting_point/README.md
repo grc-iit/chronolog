@@ -170,7 +170,9 @@ checks.
 
 Nine campaigns with Qwen4-35B-A3B (Unsloth's UD-Q4_K_XL) in CLIO 0.9.7.8 on
 one host, which also ran the model. The checks are those of the table above. A
-repeat is a run within 5 K of an earlier one, of any agent:
+repeat is a run within 5 K of an earlier one, of any agent. These campaigns
+and the later ones below used `chronolog-mcp` with version 1.26.0 of the `mcp`
+package:
 
 | Round | Seed | Checks | Range | Runs | Repeats | Time |
 | --- | --- | --- | --- | --- | --- | --- |
