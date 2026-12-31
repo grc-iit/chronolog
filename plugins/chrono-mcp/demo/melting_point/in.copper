@@ -1,0 +1,34 @@
+# Copper box that is half solid and half liquid, held at one temperature. simulation.py sets T (K), DT (ps), N (steps),
+# SEED, NX NY NZ (unit cells), EVERY (steps between samples) and POTENTIAL, a file name in LAMMPS_POTENTIALS.
+units           metal
+atom_style      atomic
+boundary        p p p
+lattice         fcc 3.68
+region          box block 0 ${NX} 0 ${NY} 0 ${NZ}
+create_box      1 box
+create_atoms    1 box
+mass            1 63.546
+pair_style      eam/alloy
+pair_coeff      * * ${POTENTIAL} Cu
+
+# Melt the upper half at 3000 K while the lower half stays in place.
+variable        half equal ${NZ}/2
+region          hot block INF INF INF INF ${half} INF
+group           liquid region hot
+group           solid subtract all liquid
+velocity        all create ${T} ${SEED} dist gaussian
+timestep        ${DT}
+fix             melt liquid nvt temp 3000 3000 0.1
+run             1500
+unfix           melt
+velocity        all scale ${T}
+reset_timestep  0
+
+# Hold the whole box at T and zero pressure. An atom counts as solid when its surroundings are close to the fcc lattice.
+fix             hold all npt temp ${T} ${T} 0.1 aniso 0 0 1.0
+compute         s all centro/atom fcc
+variable        solid atom c_s<8
+compute         f all reduce ave v_solid
+thermo          ${EVERY}
+thermo_style    custom step temp pe vol c_f
+run             ${N}
