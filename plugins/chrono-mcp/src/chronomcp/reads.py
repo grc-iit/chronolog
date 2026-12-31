@@ -58,6 +58,7 @@ _MAX_PAGE_EVENTS = 1000
 _MAX_READ_CALLS = 256
 # PlaybackService.cpp:367 fetchHotRanges max_events per keeper on a replay.
 _REPLAY_KEEPER_CAP = 262_144
+START_HINT = 'pass "beginning" or the at of an event as start, and a time as since'
 _READ_OK = frozenset({CL_SUCCESS, CL_ERR_PARTIAL_RESULT})
 _FRONTIER_ZERO = 'frontier is 0; pass until="now" to read past it'
 _TIMED_OUT = object()
@@ -568,8 +569,11 @@ def _recall_start(context: str, *, cursor: Any, start: Any, end: Any, since: Any
         return position, _Bound(decoded.end, key), decoded.mode
     position = Position.from_start()
     lowest = None
-    if start is not None:
-        token = _event_token(start, context, "start")
+    if start is not None and start != "beginning":
+        try:
+            token = _event_token(start, context, "start")
+        except ValueError as exc:
+            raise ValueError(f"{exc}; {START_HINT}") from exc
         position = _just_before(token)
         lowest = token.key()
     elif since is not None:

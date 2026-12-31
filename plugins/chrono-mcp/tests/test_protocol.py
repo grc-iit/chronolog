@@ -231,6 +231,12 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path, open_session):
     assert "integer" in _types(tools["context_recall"].input_schema["properties"]["max_events"])
     assert "number" in _types(tools["context_follow"].input_schema["properties"]["timeout_s"])
     assert len(tools["context_search"].description.split()) <= 120, tools["context_search"].description
+    assert 'start also takes "beginning"' in " ".join(tools["context_recall"].description.split())
+    # Agents see only this text; without it they never pass from and miss what came before the call.
+    follow = " ".join(tools["context_follow"].description.split())
+    for told in ("{session_handle, from}", '"now" (the default)', '"beginning"', "next_follow_token", "followed_from",
+                 "begins at the frontier", "just before this call can still arrive"):
+        assert told in follow, (told, follow)
     assert tools["context_search"].input_schema["properties"]["max_results"]["default"] == 20
     words = " ".join(tools["context_search"].description.split())
     for said in ("no matching record in the requested range is missing", "A nonempty replaced_by",
@@ -393,6 +399,9 @@ def test_time_bounds_refuse_floats_and_bools_through_the_protocol(tmp_path, open
                 ("context_recall", "since", 1.5, "since: does not match the tool schema"),
                 ("context_recall", "until", 1.5, "until: does not match the tool schema"),
                 ("context_latest", "until", 1.5, "until: does not match the tool schema"),
+                ("context_recall", "start", 123, 'start: does not match the tool schema; pass "beginning" or the at '
+                                                 "of an event as start, and a time as since"),
+                ("context_recall", "end", 123, "end: does not match the tool schema"),
             ):
                 body = _body(await session.call(tool, {"session_handle": handle, field: value}))
                 assert body["verdict"] == "invalid_argument", (tool, field, value, body)

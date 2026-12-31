@@ -39,6 +39,8 @@ _OBSERVE_S = 5.0
 _IMMEDIATE_POLLS = 128
 _PAST = Position.from_time((1 << 64) - 2)
 _READ_OK = frozenset({CL_SUCCESS, CL_ERR_PARTIAL_RESULT})
+_FROM_NOW = ('from "now" leaves out events with a time before followed_from; to get them, pass "beginning" '
+             "or an earlier next_follow_token as from")
 
 Clock = Callable[[], float]
 Sleep = Callable[[float], Awaitable[None]]
@@ -346,6 +348,7 @@ def shape_follow(gathered: Gathered, dropped: set[str], budget: int, view: str) 
             "session_handle": sub.handle,
             "next_follow_token": token,
             "limited": "BYTES" if trimmed else "NONE",
+            "followed_from": str(sub.start.time),
         }
 
     def finalize(pages: list[dict[str, Any]]) -> dict[str, Any]:
@@ -356,6 +359,8 @@ def shape_follow(gathered: Gathered, dropped: set[str], budget: int, view: str) 
             verdict, message, idle = verdict_of(gathered.hard), describe(gathered.hard), False
         elif delivered == 0:
             verdict, message, idle = "idle: no new events; resume with each next_follow_token", None, True
+            if any(sub.mode == "now" and sub.start is not None for sub in gathered.subs):
+                message = _FROM_NOW
         else:
             verdict, message, idle = f"{delivered} new events", None, False
         payload = result(verdict, False, idle=idle, holding_back=holds, view=view)

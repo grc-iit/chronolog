@@ -56,7 +56,7 @@ from chronomcp.backend import (
 from chronomcp.envelope import decode
 from chronomcp.follow import Gathered, Sub, follow as follow_stories, shape_follow
 from chronomcp.instance import Instance, InstanceError, LeaseError, START_TIMEOUT_S, resolved_portal
-from chronomcp.reads import _TIMED_OUT, _bounded, latest as read_latest, recall as read_recall
+from chronomcp.reads import START_HINT, _TIMED_OUT, _bounded, latest as read_latest, recall as read_recall
 from chronomcp.remember import (
     DEFAULT_MAX_READ_CALLS,
     DEFAULT_RECONCILE_MARGIN_S,
@@ -1333,6 +1333,11 @@ class ChronologApp:
             for item in subscriptions:
                 if not isinstance(item, dict):
                     raise ValueError("each subscription must be an object with session_handle")
+                # A token under another name would be dropped, and the wait would start at now.
+                unknown = next((name for name in item if name not in ("session_handle", "from")), None)
+                if unknown is not None:
+                    raise ValueError(f"unknown field {unknown!r}: a subscription is {{session_handle, from}}; "
+                                     "pass a next_follow_token as from")
                 handle = item.get("session_handle")
                 if not isinstance(handle, str) or not handle:
                     raise ValueError("session_handle must be a string")
@@ -2371,7 +2376,8 @@ def _checked_tool_call(app: ChronologApp, tool: Any) -> Callable[[dict[str, Any]
                 errors.append(error.message)
             else:
                 field = ".".join(str(part) for part in error.absolute_path) or "arguments"
-                errors.append(f"{field}: does not match the tool schema")
+                hint = f"; {START_HINT}" if (tool.name, field) == ("context_recall", "start") else ""
+                errors.append(f"{field}: does not match the tool schema{hint}")
         if unknown:
             def message(show):
                 named = f"unknown arguments: {', '.join(map(show, unknown))}; {tool.name} has {', '.join(known)}"
@@ -2481,6 +2487,7 @@ def build_mcp(app: ChronologApp):
                              view: str = "compact") -> str:
         """Read events forward. An omitted end stops at the frontier seen on the first page.
 
+        start, end: the event token returned as at; start also takes "beginning", the default.
         since: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339.
         until: pass as a string: a decimal string of int64 nanoseconds, or RFC 3339, or "now".
         """
@@ -2506,6 +2513,13 @@ def build_mcp(app: ChronologApp):
     async def context_follow(subscriptions: list, timeout_s: float = 10, max_events: int = DEFAULT_MAX_EVENTS,
                              max_json_bytes: int | None = None, view: str = "compact") -> str:
         """Wait for new events on one or more open contexts. Never complete; resume with next_follow_token.
+
+        A subscription is {session_handle, from}. from is "now" (the default), "beginning", or the
+        next_follow_token of an earlier follow of that context. "now" begins at the frontier, some
+        seconds behind the clock. It leaves out events with an earlier time, also those that came after
+        your last read; an event written just before this call can still arrive. To miss nothing, pass
+        "beginning" the first time and then each next_follow_token. followed_from says where the wait
+        began, in nanoseconds; 0 is the beginning.
 
         max_events applies to each subscription; max_json_bytes is one budget for the whole result.
         """

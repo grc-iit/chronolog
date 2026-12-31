@@ -49,6 +49,15 @@ A replay or tail that needs the archive no longer waits up to a second for its r
 `context_remember` now refuses a call with unknown arguments: the verdict is `invalid_argument` and nothing is
 stored. 3.10.0 stored the record without them. Put extra facts in `attributes`.
 
+## MCP reads
+
+A subscription of `context_follow` may hold `session_handle` and `from` only; other fields are refused with
+`invalid_argument`. 3.10.0 ignored them, so a client that passed its token as `next_follow_token` instead of `from`
+began at the frontier on every call, as with `"now"`, and missed events with an earlier time. Each page now has
+`followed_from`, the position where the wait began, and the tool description explains `from`.
+
+`context_recall` takes `start="beginning"`, which reads like an omitted `start`.
+
 ## MCP server on `mcp` 2.x
 
 `chronolog-mcp` now uses version 2 of the `mcp` package (2.3.0 in the install; 3.10.0 used 1.26.0). It still
