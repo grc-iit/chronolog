@@ -445,6 +445,13 @@ if(TARGET py_chronolog_client)
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 
+    add_test(NAME Unit_PyClient_TaskHelper
+        COMMAND ${Python_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/py_client_task_helper_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_TaskHelper PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
     # GIL released around each blocking Python client call, against a delayed
     # answer from py_client_fake_keeper_host. Also checks TailPosition fields.
     add_test(NAME Unit_PyClient_GilRelease
