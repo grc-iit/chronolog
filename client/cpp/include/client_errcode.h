@@ -46,7 +46,11 @@ enum ClientErrorCode
             -30, // A destroy of this name is waiting for a grapher that is not registered; try again later
     CL_ERR_FRONTIER_UNAVAILABLE = -31, // A keeper of the story runs ingest_window_mode off and reports no frontier
     CL_ERR_QUERY_SERVICE_UNAVAILABLE =
-            -32 // Reader query service failed to bind or initialize its Margo server/provider
+            -32,                     // Reader query service failed to bind or initialize its Margo server/provider
+    CL_ERR_TASK_CLAIM_HELD = -33,    // Another task claim is still running
+    CL_ERR_TASK_DONE = -34,          // Task is done; name its claim number to redo it
+    CL_ERR_TASK_FAILED_BEFORE = -35, // Task failed before; name its claim number to redo it
+    CL_ERR_TASK_CLAIM_LOST = -36     // Number is not, or is no longer, the current task claim
 };
 
 // Convert enum value to its name (for logging)
@@ -114,6 +118,14 @@ inline const char* to_string(ClientErrorCode e)
             return "CL_ERR_FRONTIER_UNAVAILABLE";
         case CL_ERR_QUERY_SERVICE_UNAVAILABLE:
             return "CL_ERR_QUERY_SERVICE_UNAVAILABLE";
+        case CL_ERR_TASK_CLAIM_HELD:
+            return "CL_ERR_TASK_CLAIM_HELD";
+        case CL_ERR_TASK_DONE:
+            return "CL_ERR_TASK_DONE";
+        case CL_ERR_TASK_FAILED_BEFORE:
+            return "CL_ERR_TASK_FAILED_BEFORE";
+        case CL_ERR_TASK_CLAIM_LOST:
+            return "CL_ERR_TASK_CLAIM_LOST";
         default:
             return "UnknownClientErrorCode";
     }
@@ -153,6 +165,10 @@ inline const char* to_string_client(int code)
         case CL_ERR_DESTROY_PENDING:
         case CL_ERR_FRONTIER_UNAVAILABLE:
         case CL_ERR_QUERY_SERVICE_UNAVAILABLE:
+        case CL_ERR_TASK_CLAIM_HELD:
+        case CL_ERR_TASK_DONE:
+        case CL_ERR_TASK_FAILED_BEFORE:
+        case CL_ERR_TASK_CLAIM_LOST:
             return to_string(static_cast<chronolog::ClientErrorCode>(code));
         default:
             return "UnknownClientErrorCode";

@@ -481,3 +481,15 @@ target_link_libraries(find_links_test PRIVATE GTest::gtest_main chronolog_client
 add_dependencies(find_links_test client_native_peer)
 gtest_discover_tests(find_links_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+
+add_executable(chronolog_client_task_claim_test task_claim_test.cpp)
+target_include_directories(chronolog_client_task_claim_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+    ${JSON-C_INCLUDE_DIRS}
+)
+target_link_libraries(chronolog_client_task_claim_test PRIVATE GTest::gtest_main thallium)
+set_target_properties(chronolog_client_task_claim_test PROPERTIES OUTPUT_NAME chronolog-test-client-task-claim)
+gtest_discover_tests(chronolog_client_task_claim_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_task_claim_test DESTINATION tests)
+endif()
