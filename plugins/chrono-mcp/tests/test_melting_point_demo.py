@@ -432,3 +432,67 @@ def test_demo_cli_claims_option(monkeypatch, tmp_path):
     assert demo.main(["--lammps-python", "/x"]) == 0
     assert demo.main(["--lammps-python", "/x", "--claims"]) == 0
     assert [entry["arm"] for entry in seen] == ["shared", "claims"]
+
+
+def test_agent_claims_arm_tells_the_agents_to_claim_and_the_runner_does_not(stack, started, tmp_path):
+    from melting_point.prompts import AGENT_CLAIM_PROMPT, CLAIM_LINES
+
+    sessions = FakeSessions()
+    made = campaign(sessions, stack, tmp_path, arm="agent-claims")
+    assert made["arm"] == "agent-claims"
+    assert len(set(made["chronicles"].values())) == 1
+    assert all("--claims" not in row["arguments"] for row in started("runner"))
+    assert [entry["prompt"] for entry in sessions.starts] == [AGENT_CLAIM_PROMPT] * 3
+    assert AGENT_CLAIM_PROMPT != AGENT_PROMPT and AGENT_CLAIM_PROMPT.replace(CLAIM_LINES, "") == AGENT_PROMPT
+    for word in ("context_task_claim", "context_task_end", "submit_run", '"melt"', '{"temperature_k": 5}',
+                 "event_id"):
+        assert word in CLAIM_LINES
+    # A session that takes over after an interruption has no number and gets already_yours when it asks for one.
+    assert "already_yours" in CLAIM_LINES and "do not have its claim number" in CLAIM_LINES
+    # An unknown answer can leave the claim with the agent, which then has to give it back.
+    assert "claim may be yours" in CLAIM_LINES
+    assert "claim_errors" not in made
+
+
+def test_a_new_session_in_the_agent_claims_arm_gets_the_claim_lines_too(stack, tmp_path, monkeypatch):
+    from melting_point.prompts import AGENT_CLAIM_PROMPT
+
+    monkeypatch.setattr(demo, "_in_its_first_run", lambda work: True)
+    sessions = FakeSessions(3)
+    campaign(sessions, stack, tmp_path, arm="agent-claims", interrupt=True)
+    assert [entry["prompt"] for entry in sessions.starts] == [AGENT_CLAIM_PROMPT] * 4
+
+
+def test_demo_cli_agent_claims_option(monkeypatch, tmp_path):
+    monkeypatch.setenv("WORK_DIR", str(tmp_path))
+    seen = []
+    monkeypatch.setattr(demo, "execute", lambda args, plan, finish, place=demo.on_this_host: (seen.extend(plan) or 0))
+    assert demo.main(["--lammps-python", "/x", "--agent-claims"]) == 0
+    assert [entry["arm"] for entry in seen] == ["agent-claims"]
+    with pytest.raises(SystemExit):
+        demo.main(["--lammps-python", "/x", "--claims", "--agent-claims"])
+
+
+@pytest.mark.parametrize("arm,expected", [("shared", False), ("claims", False), ("agent-claims", True)])
+def test_the_sessions_of_a_campaign_know_whether_the_agents_claim(arm, expected, tmp_path, monkeypatch):
+    seen = []
+
+    class Sessions:
+        def __init__(self, *args, **options):
+            seen.append(options.get("agent_claims", False))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(demo, "find_lammps", lambda python: None)
+    monkeypatch.setattr(demo, "retire_run_children", lambda tag: None)
+    monkeypatch.setattr(demo, "ScriptedSessions", Sessions)
+    monkeypatch.setattr(demo, "run_campaign", lambda *args, **settings: {})
+
+    @contextmanager
+    def place(args):
+        yield SimpleNamespace(env={}, python="python"), tmp_path
+
+    args = SimpleNamespace(agent="scripted", lammps_python="/x", keep=None)
+    demo.run_campaigns(args, [{"arm": arm, "seed": 1}], {"threshold": 0.012}, place)
+    assert seen == [expected]

@@ -41,6 +41,23 @@ finding. Then you are done: call no more tools and answer.
 If list_my_runs shows runs that you do not remember, you were interrupted: continue from them and from your records. \
 When you are done, answer with the range and the runs that show it."""
 
+CLAIM_LINES = """\
+Before each submit_run, claim the run's temperature T with context_task_claim: type "melt", parameters \
+{"temperature_k": T}, steps {"temperature_k": 5} and minutes 30, so that the task is the temperature in steps of 5 K. \
+Submit only when the verdict is start. After held, done or failed_before take another temperature; after unknown do \
+not submit, and release the claim if the message says the claim may be yours. When the run is over and you have \
+written its finding or failure, call context_task_end with the task, \
+the number, outcome "done" or "failed", and the receipt of that record as event_id. If you do not run a temperature \
+that you claimed, end the claim with outcome "released".
+If list_my_runs shows a run and you do not have its claim number, as after an interruption, claim its temperature \
+again: already_yours gives the number, and the run goes on. already_yours for a temperature without a run means that \
+you release that claim and claim again.
+
+"""
+
+# What the agents are told in the arm in which they claim their temperatures themselves.
+AGENT_CLAIM_PROMPT = AGENT_PROMPT.replace("Goal: ", CLAIM_LINES + "Goal: ")
+
 AUDIT_PROMPT = """\
 What is the melting point of this copper model, and which runs show it?
 

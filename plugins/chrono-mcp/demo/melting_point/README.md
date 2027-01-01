@@ -117,6 +117,35 @@ plugins/chrono-mcp/demo/melting_point/compare.py --arms shared claims --pairs 5 
 `compare.py` ends no session and asks no auditor, so `check.py` reports `audit`
 and `resume` as not holding for the campaigns it saves.
 
+### Agents that claim
+
+With `--agent-claims` the runner does not claim. The agents' prompt gets a few
+more lines that tell them to claim the temperature, in steps of 5 K, with
+`context_task_claim` before `submit_run`, and to end the task claim with the
+record of the run. The option cannot be combined with `--claims`.
+
+```sh
+plugins/chrono-mcp/demo/melting_point/demo.py --agent-claims --agent clio \
+    --model-url http://127.0.0.1:8000/v1 --model MODEL \
+    --lammps-python ~/lammps/bin/python --keep ~/melting-agent-claims
+plugins/chrono-mcp/demo/melting_point/claim_use.py ~/melting-agent-claims
+```
+
+A campaign run with `demo.py` ends the session of `agent-b` during its first
+run and asks the auditor, which `compare.py` does not, so its numbers cannot be
+set beside those of the pairs of `compare.py` one by one.
+
+`claim_use.py` counts, from the saved `campaign.json`: the runs and those with
+a claim before them (a `start` for that step whose task claim was not ended
+and had not run out), runs that started although the answer was not `start`,
+runs within 5 K of an earlier one, refused claims and what
+the agent did next, claims never ended, calls with a number the agent was not
+given, `unknown` answers, and the calls of each task tool. Nothing stops an
+agent from running without a claim, so these counts are the result.
+
+Without `--agent-claims` the four task tools are denied to the agents, as are
+the other tools they should not use.
+
 ### With ChronoLog in containers
 
 `distributed.py` runs the same campaign with ChronoLog on seven containers.
@@ -392,3 +421,4 @@ takes the same `--lammps-python`.
 | `reference.py`, `reference.json` | the reference runs |
 | `distributed.py` | runs the campaign with ChronoLog in containers |
 | `compare.py` | pairs of campaigns: shared against separate records, or without against with task claims |
+| `claim_use.py` | counts what the agents did with the task tools |

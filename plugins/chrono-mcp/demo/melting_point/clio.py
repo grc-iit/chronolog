@@ -55,11 +55,14 @@ DENIED_TOOLS = tuple("""
     workspace_resource_inspect workspace_resource_list workspace_resource_read workspace_resource_search
     workspace_resource_structure workspace_resource_wait
 """.split())
+# The task claim tools of chronolog-mcp. Agents get them only in the arm in which they claim, so that the other arms
+# offer the model the same tools as before.
+TASK_TOOLS = tuple(f"chronolog_context_{name}" for name in ("task_claim", "task_extend", "task_end", "tasks"))
 
 
-def allowed(name, servers):
+def allowed(name, servers, *, agent_claims=False):
     """Whether an agent with these MCP servers may be offered a tool."""
-    return (name in ALLOWED_TOOLS or name.startswith("chronolog_context_")
+    return (name in ALLOWED_TOOLS or name.startswith("chronolog_context_") and (agent_claims or name not in TASK_TOOLS)
             or "lammps" in servers and name in NEEDED["lammps"])
 
 
@@ -92,7 +95,7 @@ def tool_calls(export, agent):
     return calls
 
 
-def toolset_problems(export, servers):
+def toolset_problems(export, servers, *, agent_claims=False):
     """What was wrong with the tools that the model was offered, over all its calls."""
     offers = []
     for event in _events(export, "lm.call"):
@@ -104,16 +107,22 @@ def toolset_problems(export, servers):
     # CLIO also asks the model for things like a title, without any tools.
     working = [offer for offer in offers if offer] or [set()]
     needed = [name for server in servers for name in NEEDED[server]]
+    # Only an agent that has a runner starts work. The auditor has none and no identity to claim with.
+    if agent_claims and "lammps" in servers:
+        needed += TASK_TOOLS
     found = [f"{name} was not offered" for name in needed if any(name not in offer for offer in working)]
-    return found + [f"{name} was offered" for name in sorted(set().union(*working)) if not allowed(name, servers)]
+    return found + [f"{name} was offered" for name in sorted(set().union(*working)) if not allowed(name, servers,
+                                                                                agent_claims=agent_claims)]
 
 
 class ClioSessions:
     """Agents as conversations of one CLIO server. The server's home is kept, because a new one takes minutes."""
 
-    def __init__(self, python, home, work, *, model_url, model, context_window, tag, thinking=None):
+    def __init__(self, python, home, work, *, model_url, model, context_window, tag, thinking=None,
+                 agent_claims=False):
         self.python = python
         self.work = Path(work)
+        self.agent_claims = agent_claims
         self._servers, self._ids, self._problems, self._ended, self._exports = {}, {}, {}, set(), {}
         temporary = self.work / "clio-tmp"
         temporary.mkdir()
@@ -126,7 +135,8 @@ class ClioSessions:
             "PATH": "/usr/bin:/bin", "HOME": str(home / "user"), "CLIO_AGENT_HOME": str(home / "clio"),
             "TMPDIR": str(temporary), "LANG": "C.UTF-8", "CLIO_LM_PROVIDER": "llama_cpp",
             "CLIO_LM_API_BASE": model_url, "CLIO_LM_MODEL": model, "CLIO_LM_CONTEXT_WINDOW": str(context_window),
-            "CLIO_TOOLS_PERMISSIONS": json.dumps(dict.fromkeys(DENIED_TOOLS, "deny")),
+            "CLIO_TOOLS_PERMISSIONS": json.dumps(dict.fromkeys(
+                DENIED_TOOLS if agent_claims else DENIED_TOOLS + TASK_TOOLS, "deny")),
             "CLIO_MCP_INSTALL_PREBUILD": "0", "CLIO_BROWSER_PREPARE_AT_START": "0",
             # Otherwise CLIO may offer a search for tools in place of the servers' tools.
             "CLIO_TOOLS_DEFERRAL": "false", CHILD_TAG: tag,
@@ -289,7 +299,7 @@ class ClioSessions:
         export = self._export(session)
         if session in self._problems:
             return [self._problems[session]]
-        found = toolset_problems(export, self._servers[session])
+        found = toolset_problems(export, self._servers[session], agent_claims=self.agent_claims)
         if session not in self._ended:
             found += [event.get("summary") or "the turn failed" for event in _events(export, "turn.failed")]
         return [f"{session}: {text}" for text in found]
