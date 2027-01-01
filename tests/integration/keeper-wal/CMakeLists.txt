@@ -55,8 +55,9 @@ set_target_properties(wal_fixture PROPERTIES
     OUTPUT_NAME chronolog-test-wal-fixture
 )
 
-# Holds fdatasync of a WAL segment while a file exists. The shutdown test
-# preloads it into the keeper so one durable group stays inside its sync.
+# Holds the sync of a WAL while a file exists. The keeper shutdown test preloads
+# it into the keeper so one durable group stays inside its sync, and the task
+# claim test into the visor so a synced commit is not answered.
 add_library(wal_sync_hold SHARED
     wal_sync_hold.c
 )
