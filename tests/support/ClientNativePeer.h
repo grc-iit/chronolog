@@ -1,6 +1,7 @@
 #ifndef CHRONOLOG_TEST_CLIENT_NATIVE_PEER_H
 #define CHRONOLOG_TEST_CLIENT_NATIVE_PEER_H
 #include <ClientConfiguration.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -48,9 +49,77 @@ struct PeerFieldsBlock
     std::size_t size = 0;
     char bytes[256]{};
 };
+enum class TaskClaimRpc
+{
+    Claim,
+    Extend,
+    Finish,
+    Release,
+    TakeOver,
+    List,
+    Count
+};
+
+enum class TaskClaimReplyFormat
+{
+    Full,
+    Empty,
+    StatusOnly
+};
+
+class PeerTaskClaimBytes
+{
+public:
+    void store(std::string const& bytes)
+    {
+        while(access_.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        size_ = bytes.size() <= bytes_.size() ? bytes.size() : 0;
+        std::memcpy(bytes_.data(), bytes.data(), size_);
+        access_.clear(std::memory_order_release);
+    }
+
+    std::string load()
+    {
+        decltype(bytes_) copy;
+        while(access_.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        auto size = size_;
+        std::memcpy(copy.data(), bytes_.data(), size);
+        access_.clear(std::memory_order_release);
+        return {copy.data(), size};
+    }
+
+private:
+    std::atomic_flag access_ = ATOMIC_FLAG_INIT;
+    std::size_t size_ = 0;
+    std::array<char, 8192> bytes_{};
+};
+
+// These controls apply only to the named RPC. The next dropReplies requests
+// are left unanswered until peer shutdown frees their Mercury handles. calls
+// includes dropped requests. lastRequest() gives the arguments in RPC order
+// (including ClientId) as a cereal binary tuple. It returns an empty string
+// before any request or if one exceeds 8 KiB. Store a cereal TaskClaimReply
+// or TaskClaimList in replyOverride to replace the whole reply, including
+// status. Store an empty string to use the default reply again.
+struct PeerTaskClaimRpc
+{
+    std::atomic<int> status{0};
+    std::atomic<unsigned> delayMs{0}, dropReplies{0}, calls{0};
+    std::atomic<TaskClaimReplyFormat> replyFormat{TaskClaimReplyFormat::Full};
+    PeerTaskClaimBytes replyOverride;
+
+    void saveRequest(std::string const& bytes) { last_.store(bytes); }
+    std::string lastRequest() { return last_.load(); }
+
+private:
+    PeerTaskClaimBytes last_;
+};
+
 struct PeerState
 {
-    std::atomic<bool> stop{false}, delay{false}, roster{false}, blockRecords{false};
+    std::atomic<bool> stop{false}, delay{false}, roster{false}, blockRecords{false}, blockAcquires{false};
+    std::array<PeerTaskClaimRpc, static_cast<std::size_t>(TaskClaimRpc::Count)> taskClaims;
+    PeerTaskClaimRpc& taskClaim(TaskClaimRpc rpc) { return taskClaims[static_cast<std::size_t>(rpc)]; }
     std::atomic<bool> registryFaithful{false};
     std::atomic<uint64_t> registeredClient{0};
     std::atomic<unsigned> liveAcquisitions{0};
@@ -223,6 +292,7 @@ public:
         if(!state_)
             return;
         state_->blockRecords = false;
+        state_->blockAcquires = false;
         state_->blockSequences = false;
         state_->stop = true;
         // Test watchdog bounds a broken peer; normal retirement is a real wait,

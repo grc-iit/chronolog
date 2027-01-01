@@ -36,6 +36,30 @@ public:
     int DestroyStory(std::string const&, std::string const&, Clock::time_point = Clock::now());
     std::pair<int, std::vector<std::string>> ShowChronicles(Clock::time_point = Clock::now());
     std::pair<int, std::vector<std::string>> ShowStories(std::string const&, Clock::time_point = Clock::now());
+    // The public call keeps the context independently of the Client facade.
+    static TaskClaimReply
+    claimTask(std::shared_ptr<ClientRpcContext>, TaskClaimRequest const&, bool takeOver, Clock::time_point);
+    static TaskClaimReply extendTaskClaim(std::shared_ptr<ClientRpcContext>,
+                                          std::string const&,
+                                          std::string const&,
+                                          uint64_t,
+                                          uint64_t,
+                                          std::optional<std::string> const&,
+                                          Clock::time_point);
+    static TaskClaimReply finishTaskClaim(std::shared_ptr<ClientRpcContext>,
+                                          std::string const&,
+                                          std::string const&,
+                                          uint64_t,
+                                          TaskClaimState,
+                                          std::optional<EventId> const&,
+                                          std::optional<std::string> const&,
+                                          Clock::time_point);
+    static TaskClaimReply releaseTaskClaim(std::shared_ptr<ClientRpcContext>,
+                                           std::string const&,
+                                           std::string const&,
+                                           uint64_t,
+                                           Clock::time_point);
+    static TaskClaimList listTaskClaims(std::shared_ptr<ClientRpcContext>, TaskClaimQuery const&, Clock::time_point);
     int replay_story(ChronicleName const&,
                      StoryName const&,
                      uint64_t,

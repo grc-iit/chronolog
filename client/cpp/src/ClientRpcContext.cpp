@@ -34,7 +34,13 @@ constexpr char const* names[] = {"Connect",
                                  "tail_get_events",
                                  "playback_service_available",
                                  "story_playback_request",
-                                 "story_tail_request"};
+                                 "story_tail_request",
+                                 "ClaimTask",
+                                 "ExtendTaskClaim",
+                                 "FinishTaskClaim",
+                                 "ReleaseTaskClaim",
+                                 "TakeOverTaskClaim",
+                                 "ListTaskClaims"};
 static_assert(sizeof(names) / sizeof(names[0]) == ClientRpcProcedures::Count, "one name per procedure");
 
 bool resolveBoundPort(margo_instance_id mid, uint16_t& port, std::string& boundAddress, std::string& error)
@@ -395,6 +401,43 @@ void ClientRpcContext::startRenewal(ClientId client, uint32_t leaseSecs, RpcTime
 void ClientRpcContext::observeLease(uint32_t leaseSecs) { renewal_.observeLease(std::chrono::seconds(leaseSecs)); }
 void ClientRpcContext::stopRenewal() noexcept { renewal_.stop(); }
 bool ClientRpcContext::renewalRunning() const { return renewal_.running(); }
+
+void ClientRpcContext::publishTaskClaimPolicy(RpcTimeoutPolicy const& frozen) noexcept
+{
+    // Connect calls this with metadataMutex held, including on reconnect.
+    if(!taskClaimPolicyPublished_.load(std::memory_order_relaxed))
+    {
+        taskClaimPolicy_ = frozen;
+        taskClaimPolicyPublished_.store(true, std::memory_order_release);
+    }
+}
+
+RpcTimeoutPolicy const* ClientRpcContext::taskClaimPolicy() const noexcept
+{
+    return taskClaimPolicyPublished_.load(std::memory_order_acquire) ? &taskClaimPolicy_ : nullptr;
+}
+
+std::pair<int, std::shared_ptr<rpc::RpcRuntime>> ClientRpcContext::taskClaimRuntime(rpc::RpcDeadline const& deadline)
+{
+    std::unique_lock<std::timed_mutex> lock(taskClaimRuntimeMutex_, std::defer_lock);
+    if(!lock.try_lock_until(deadline.expiresAt()) || deadline.expired())
+        return {CL_ERR_DEADLINE_EXCEEDED, nullptr};
+    if(closing())
+        return {CL_ERR_NO_CONNECTION, nullptr};
+    if(!taskClaimRuntime_)
+    {
+        try
+        {
+            taskClaimRuntime_ = std::make_shared<rpc::RpcRuntime>(2);
+        }
+        catch(std::exception const&)
+        {
+            return {CL_ERR_UNKNOWN, nullptr};
+        }
+    }
+    return {CL_SUCCESS, taskClaimRuntime_};
+}
+
 std::optional<RenewAcquisitionsResponseMsg> ClientRpcContext::sendRenewal(ClientId client,
                                                                           std::vector<StoryId> const& stories)
 {
@@ -525,6 +568,14 @@ void ClientRpcContext::cleanup()
     // that renewal has settled.
     renewal_.join();
     renewalRuntime_.reset();
+    {
+        // Close blocks new native uses. This waits for any publication already
+        // in progress. Callers keep their runtime until their wait ends, and
+        // running work keeps its native lease. The idle check below waits for
+        // that work before retiring the visor and engine.
+        std::lock_guard<std::timed_mutex> lock(taskClaimRuntimeMutex_);
+        taskClaimRuntime_.reset();
+    }
     if(storyteller)
         storyteller->quiesceNativeEntries();
     // The final Disconnect below settles unknown acquire and release outcomes.

@@ -78,6 +78,65 @@ std::pair<int, std::vector<std::string>> chronolog::Client::ShowStories(std::str
     return chronologClientImpl->ShowStories(chronicle_name, chronolog::rpc::RpcDeadline::Clock::now());
 }
 
+chronolog::TaskClaimReply chronolog::Client::ClaimTask(TaskClaimRequest const& request)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    return ChronologClientImpl::claimTask(chronologClientImpl->context(), request, false, started);
+}
+
+chronolog::TaskClaimReply chronolog::Client::ExtendTaskClaim(std::string const& chronicle,
+                                                             std::string const& task,
+                                                             uint64_t number,
+                                                             uint64_t seconds,
+                                                             std::optional<std::string> const& note)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    return ChronologClientImpl::extendTaskClaim(chronologClientImpl->context(),
+                                                chronicle,
+                                                task,
+                                                number,
+                                                seconds,
+                                                note,
+                                                started);
+}
+
+chronolog::TaskClaimReply chronolog::Client::FinishTaskClaim(std::string const& chronicle,
+                                                             std::string const& task,
+                                                             uint64_t number,
+                                                             TaskClaimState outcome,
+                                                             std::optional<EventId> const& result,
+                                                             std::optional<std::string> const& note)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    return ChronologClientImpl::finishTaskClaim(chronologClientImpl->context(),
+                                                chronicle,
+                                                task,
+                                                number,
+                                                outcome,
+                                                result,
+                                                note,
+                                                started);
+}
+
+chronolog::TaskClaimReply
+chronolog::Client::ReleaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    return ChronologClientImpl::releaseTaskClaim(chronologClientImpl->context(), chronicle, task, number, started);
+}
+
+chronolog::TaskClaimReply chronolog::Client::TakeOverTaskClaim(TaskClaimRequest const& request)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    return ChronologClientImpl::claimTask(chronologClientImpl->context(), request, true, started);
+}
+
+chronolog::TaskClaimList chronolog::Client::ListTaskClaims(TaskClaimQuery const& query)
+{
+    auto started = rpc::RpcDeadline::Clock::now();
+    return ChronologClientImpl::listTaskClaims(chronologClientImpl->context(), query, started);
+}
+
 
 int chronolog::Client::ReplayStory(std::string const& chronicle_name,
                                    std::string const& story_name,
