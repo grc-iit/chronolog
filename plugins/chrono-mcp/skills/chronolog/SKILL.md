@@ -39,6 +39,25 @@ Say in the content what ran, what happened and how you checked the fix.
 If `replaced_by` is nonempty, read the replacement with `event_ids`. A null `replacements_checked_through` means
 the replacement check could not finish.
 
+**Claim a task.** Before work that another agent could start too and that is costly to do twice, claim it with
+`context_task_claim`. Name it with `task`, or with `type`, `parameters` and `steps` so that nearby values count as
+one task. Start only on verdict `start`. On `already_yours` you hold it: go on with its `number` if its work is
+running, otherwise end it with `outcome="released"` and claim again. On `held` choose other work or ask again after
+the time it names. On `done` read the result with `context_search` and the `event_ids` it gives, and on
+`failed_before` read about the failure. If that search finds nothing, as it can after a new catalog, open the
+story that `event_ids` names with `context_open` (`create=true`, `access="read_only"`) and search again. To do the
+task again, claim it with `after=<claim number>`. On `unknown` do not start; ask again, and if the message says the
+claim may be yours, release it first. Any other verdict also means
+do not start. Call `context_task_end` as soon as the work is over, with `outcome="done"` and the `event_id` of the
+record of the result, or with `outcome="failed"`, which may carry the `event_id` of a failure record. Call
+`context_task_extend` before the time of the claim is over, and end it with `outcome="released"` if the work will not
+be done. From `context_task_extend` and `context_task_end`, `lost` means that the task is no longer yours: stop the
+work and keep what is done. `refused` means that nothing was changed. `context_task_end` answers within `--timeout`
+(10 s by default), while the finish can go on for about 15 s, or longer if a keeper does not answer, so `unknown`
+there does not mean that it failed; calling again with the same arguments does no harm. If a tool that starts work
+claims by itself, do not claim as well. Agents that work at the same time need different `agent` values, or different
+identities.
+
 ## Install and deploy
 
 Install the MCP dependencies explicitly when building or installing from the ChronoLog tree. A plain `-i` writes `bin/chronolog-mcp` without the Python venv, and running it prints a reinstall message. The opt-in install needs network access once for `uv sync` (`mcp` 2.3.0):
@@ -66,7 +85,7 @@ tools/deploy/deploy_local.sh -d --wal --live-tail
 
 The launcher at `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp` sets `PYTHONPATH`, `LD_LIBRARY_PATH`, `CHRONOLOG_CLIENT_CONF` (default `<prefix>/conf/default-chrono-client-conf.json`), and `CHRONOLOG_WORK_DIR` (default `<prefix>`), with no network access at startup.
 
-Set a stable `CHRONOLOG_MCP_IDENTITY` (or `--identity`) for each independently writing agent. Writable opens and checkpoint resume require an identity; without one, read-only tools still work. Recovery state is stored locally at `$CHRONOLOG_HOME/mcp/<sha256(identity)>/state.json` (default `${XDG_STATE_HOME:-~/.local/state}/chronolog`). A second process using the same identity on the same host gets read-only state and a verdict naming the lock holder's pid. Saved outcomes, checkpoints and positions count only on the deployment they were made against (`context_status` shows its key as `deployment`): retrying an `operation_id` recorded on another deployment returns `conflict` and writes nothing, so use a new `operation_id`.
+Set a stable `CHRONOLOG_MCP_IDENTITY` (or `--identity`) for each independently writing agent. Writable opens, checkpoint resume, `context_task_claim`, `context_task_extend` and `context_task_end` require an identity; without one, read-only tools still work. Recovery state is stored locally at `$CHRONOLOG_HOME/mcp/<sha256(identity)>/state.json` (default `${XDG_STATE_HOME:-~/.local/state}/chronolog`). A second process using the same identity on the same host gets read-only state and a verdict naming the lock holder's pid. Saved outcomes, checkpoints and positions count only on the deployment they were made against (`context_status` shows its key as `deployment`): retrying an `operation_id` recorded on another deployment returns `conflict` and writes nothing, so use a new `operation_id`.
 
 Claude Code:
 
@@ -79,7 +98,7 @@ Codex (`~/.codex/config.toml`) and Antigravity (`mcp_config.json`) run the same 
 
 ## Tools
 
-Thirteen tools are registered in `chronomcp.server`: eleven context tools and two instance tools. Integers that can exceed 2^53 are returned as decimal strings.
+Seventeen tools are registered in `chronomcp.server`: fifteen context tools and two instance tools. Integers that can exceed 2^53 are returned as decimal strings.
 
 Every tool returns compact JSON starting with `verdict`, `answer_complete`, `has_more` and `next_cursor`.
 For search, `next_cursor` is always null. Continue with `until`.
@@ -99,6 +118,10 @@ For search, `next_cursor` is always null. Continue with `until`.
 | `context_status` | `session_handle`, `agent` | Open sessions, `unresolved_operation_ids`, `permanently_unknown_operation_ids`, `ingest_window_mode` (`not yet known`, `available`, or `off`), `endpoints`, `state_path`, `work_dir`, `identity`, and `deployment`. |
 | `context_follow` | `subscriptions`, `timeout_s=10`, `max_events=50`, `max_json_bytes`, `view="compact"` | `subscriptions=[{session_handle, from}]`, `timeout_s` up to 60. `from` is `"now"` (the default), `"beginning"` or a `next_follow_token`; other fields are refused. `"now"` begins at the story's frontier, which trails the writers' clocks by some seconds: events with an earlier time are left out, also those that came after your last read, and an event written just before the call can still arrive. To miss nothing, pass `"beginning"` first and then each `next_follow_token`. `followed_from` in each page says where the wait began (`"0"` is the beginning). `max_events` applies to each subscription; `max_json_bytes` is one budget for the whole result. Calls `TailStory` per context until any has events or the deadline passes. New tails and capacity retries stop at the deadline. A tail already in flight can take up to about 5 s past `timeout_s`. Returns `next_follow_token` per context and never claims completeness. If the starting position for `from="now"` is unavailable, that page returns `start_unavailable: true` and `"now"` as its token. Pass it back to retry the start. Ingest window mode `off` returns verdict `frontier_unavailable`. |
 | `context_checkpoint` | `session_handle` (optional), `processed` | Saves processed follow tokens in the state file (`session_handle` is optional) and returns a `checkpoint_id` for `context_open(resume=true)` or `context_open(checkpoint_id=...)`. |
+| `context_task_claim` | `task` or `type`, `parameters`, `steps`; `minutes=10`, `note`, `after`, `agent="self"`, `chronicle` | Claims a task before expensive work. Start only on verdict `start`. Do not claim when the tool that starts the work does it. |
+| `context_task_extend` | `task`, `number`, `minutes`, `note`, `agent="self"`, `chronicle` | Extends your own task claim to `minutes` from now. |
+| `context_task_end` | `task`, `number`, `outcome`, `event_id`, `error_type`, `text`, `agent="self"`, `chronicle` | Ends your own task claim as `done` (needs `event_id`), `failed` or `released`. |
+| `context_tasks` | `prefix`, `states`, `max_results=100`, `after`, `chronicle` | Lists the newest task claim of each task. Needs no identity. |
 
 ### Instance tools
 

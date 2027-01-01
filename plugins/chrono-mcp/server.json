@@ -19,7 +19,7 @@
       "environmentVariables": [
         {
           "name": "CHRONOLOG_MCP_IDENTITY",
-          "description": "Stable writer identity for recovery state, writable memory contexts, and checkpoint resume."
+          "description": "Stable writer identity for recovery state, writable memory contexts, checkpoint resume, and task claims."
         },
         {
           "name": "CHRONOLOG_WORK_DIR",
@@ -82,6 +82,22 @@
     {
       "name": "context_search",
       "description": "Search the records of a chronicle's stories by exact field values."
+    },
+    {
+      "name": "context_task_claim",
+      "description": "Claim a named task before expensive work, so that only one agent does it."
+    },
+    {
+      "name": "context_task_extend",
+      "description": "Extend the agent's own task claim."
+    },
+    {
+      "name": "context_task_end",
+      "description": "End the agent's own task claim as done, failed or released."
+    },
+    {
+      "name": "context_tasks",
+      "description": "List task claims by task name."
     },
     {
       "name": "context_checkpoint",

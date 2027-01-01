@@ -13,10 +13,17 @@ running them together would give spurious `CL_ERR_OUTCOME_UNCONFIRMED`. Reads an
 the binding releases the GIL in every blocking call and keeps handles valid across a concurrent release.
 Reads retry capacity and no-player refusals. Writes, CreateChronicle, ShowStories, AcquireStory, and
 ReleaseStory retry capacity refusals. Metadata retries have a 250 ms budget.
+
+Task calls run beside the metadata calls, so that a task claim does not wait behind a slow acquire. The native task
+helper acquires `task.outcomes` itself, outside the table of holds, and leaves it acquired until Disconnect. Two rules
+follow. A server that can use the helper never sends ReleaseStory for that story (`_run_release_under_metadata`). A
+metadata call that the client refuses as unconfirmed while a helper call runs is repeated within the same budget,
+because the helper's acquire may be in its way (`_retry_metadata`).
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field as dataclass_field
 import enum
 from functools import cache
@@ -24,6 +31,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import socket
 import threading
 import time
@@ -60,6 +68,10 @@ CL_ERR_NATIVE_RUNTIME_UNSUPPORTED = -28
 CL_ERR_DESTROY_PENDING = -30
 CL_ERR_FRONTIER_UNAVAILABLE = -31
 CL_ERR_QUERY_SERVICE_UNAVAILABLE = -32
+CL_ERR_TASK_CLAIM_HELD = -33
+CL_ERR_TASK_DONE = -34
+CL_ERR_TASK_FAILED_BEFORE = -35
+CL_ERR_TASK_CLAIM_LOST = -36
 
 STATUS_NAMES: dict[int, str] = {
     value: name for name, value in globals().items() if name.startswith("CL_") and isinstance(value, int)
@@ -99,6 +111,10 @@ _MEANINGS: dict[int, tuple[str, str]] = {
     CL_ERR_FRONTIER_UNAVAILABLE: ("frontier_unavailable", "a keeper of the story runs ingest_window_mode off and "
                                                           "reports no frontier"),
     CL_ERR_QUERY_SERVICE_UNAVAILABLE: ("unbound", "the client's query service could not bind its port"),
+    CL_ERR_TASK_CLAIM_HELD: ("held", "another task claim on this task is still running"),
+    CL_ERR_TASK_DONE: ("done", "the task is done"),
+    CL_ERR_TASK_FAILED_BEFORE: ("failed_before", "the task failed before"),
+    CL_ERR_TASK_CLAIM_LOST: ("lost", "the task claim is not the current one any more"),
 }
 
 READ_RETRY_STATUSES = frozenset({CL_ERR_RPC_CAPACITY, CL_ERR_NO_PLAYERS})
@@ -107,6 +123,8 @@ WRITE_RETRY_STATUSES = frozenset({CL_ERR_RPC_CAPACITY})
 RETRY_PAUSE_S = (0.020, 0.100)
 # Keep the window short because releases of separate stories run in sequence.
 METADATA_RETRY_S = 0.25
+# How long the release of a task claim that nobody was told of is repeated. It is sent from a daemon thread.
+GIVE_BACK_S = 30.0
 
 # After these Connect outcomes the process's client context refuses every later Connect: an unconfirmed
 # Connect leaves a metadata record that blocks every later change (MetadataOperationState.h), and a failed
@@ -120,6 +138,10 @@ PERMANENT_CONNECT_STATUSES = frozenset({
 DURABILITIES = frozenset({"durable", "accepted"})
 DEFAULT_WRITE_TIMEOUT_MS = 10000
 DEFAULT_WRITE_ATTEMPTS = 3
+
+# The story in which the native task helper keeps outcome records (client/cpp/src/TaskClaims.cpp).
+TASK_OUTCOME_STORY = "task.outcomes"
+
 
 class BackendState(str, enum.Enum):
     """Explicit backend lifecycle states (guarded by Backend._state_lock)."""
@@ -319,6 +341,47 @@ class PlaybackResult(NamedTuple):
     events: list[Event]
 
 
+class TaskClaim(NamedTuple):
+    """One task claim. Times are nanoseconds on the visor's clock."""
+
+    task: str
+    number: int
+    holder: str
+    note: str
+    state: str
+    claimed_at: int
+    until: int
+    result: EventKey | None = None
+
+
+class TaskReply(NamedTuple):
+    """The answer to a change of a task claim. `answer` is the task helper's TaskAnswer in snake case; a call
+    that does not use the helper, or was not sent, leaves it "unknown". "claimed" is a task claim whose lookup of an
+    earlier outcome is still to come."""
+
+    status: int
+    answer: str = "unknown"
+    claim: TaskClaim | None = None
+    previous: TaskClaim | None = None
+    now: int = 0
+    reason: str = ""
+    outcome_record: EventKey | None = None
+    record_missing: bool = False
+    request_id: str = ""
+    asked: float | None = None  # as in TaskClaimList
+
+
+class TaskClaimList(NamedTuple):
+    """`now` is the visor's clock when it answered, and `asked` this host's steady clock before the question was sent.
+    Backend.visor_now counts from both, so that the time which the answer took never makes a task claim look longer."""
+
+    status: int
+    claims: list[TaskClaim]
+    more: bool = False
+    now: int = 0
+    asked: float | None = None
+
+
 _REASON_NAMES = ("none", "no_answer", "mode_off", "restart_gate", "no_roster", "archive_unreadable", "claim",
                  "truncated")
 
@@ -461,6 +524,7 @@ def load_endpoints(client_conf: str | os.PathLike[str] | None = None,
 
 
 _NOT_STARTED = object()
+_TASK_NOT_SENT = TaskReply(CL_ERR_DEADLINE_EXCEEDED, reason="No answer came within the time limit.")
 
 
 class _AcquireAttempt:
@@ -532,6 +596,13 @@ class Backend:
     native RPC or TCP probe, and data calls never acquire `_metadata`.
     """
 
+    # Seconds for the lookup of an earlier outcome, and for what ends a start after it. Reads can be complete only
+    # some seconds after the time they reach to. Both and --timeout must stay below the 60 s of several MCP clients.
+    task_lookup_s = 30.0
+    task_answer_s = 5.0
+    # False for a server that cannot claim or finish a task, so its task helper never holds the outcome story.
+    uses_task_helper = True
+
     def __init__(self, *, sleep: Callable[[float], Awaitable[Any]] | None = None,
                  monotonic: Callable[[], float] | None = None, rng: random.Random | None = None):
         self._metadata = threading.Lock()
@@ -542,6 +613,7 @@ class Backend:
         self._inflight = 0
         self._stories: dict[tuple[str, str], _StoryEntry] = {}
         self._next_token = 0
+        self._helper_calls = 0  # task helper calls now running
         self._sleep = sleep or asyncio.sleep
         self._monotonic = monotonic or time.monotonic
         self._rng = rng or random.Random()
@@ -692,10 +764,11 @@ class Backend:
 
     def _dispatch(self, call: Callable[[], Any], deadline: float | None, *,
                   hold_key: tuple[str, str] | None = None, hold_token: int | None = None,
-                  not_acquired: Any = None) -> Any:
+                  not_acquired: Any = None, drained: bool = True) -> Any:
         """Worker-thread entry of a data call: start it only while connected, before `deadline`,
         and (when `hold_token` is supplied) while that hold token is still confirmed in `HELD`.
-        Returns _NOT_STARTED when the deadline has passed; a started call keeps its outcome."""
+        Returns _NOT_STARTED when the deadline has passed; a started call keeps its outcome.
+        Disconnect does not wait for a call with `drained` False."""
         with self._state_lock:
             self._require_connected_locked()
             if deadline is not None and self._monotonic() >= deadline:
@@ -705,12 +778,12 @@ class Backend:
                 entry = self._stories.get(hold_key)
                 if entry is None or entry.state is not StoryState.HELD or hold_token not in entry.confirmed_tokens:
                     return not_acquired
-            self._inflight += 1
+            self._inflight += drained
         try:
             return call()
         finally:
             with self._state_lock:
-                self._inflight -= 1
+                self._inflight -= drained
                 self._state_lock.notify_all()
 
     def _dispatch_handle(self, chronicle: str, story: str, acquisition_token: int, call: Callable[[Any], Any],
@@ -787,16 +860,24 @@ class Backend:
         """Caller holds `_metadata`. Wait in the worker so story state stays serialized."""
         # In ChronologClientImpl, -24 means no request was sent: mutation replies with -24 become
         # -23. ShowStories passes replies through, but the visor drops requests at capacity and
-        # its story listing never replies with -24.
+        # its story listing never replies with -24. A -23 beside a helper call can be a local refusal
+        # by the helper's acquire. Repeating these calls is safe in either case: the client itself
+        # refuses the repeat of a create it could not confirm, and lets one of an acquire or release settle it.
         deadline = time.monotonic() + METADATA_RETRY_S
 
         def interrupted() -> bool:
             return self._backend_state is not BackendState.CONNECTED or (acquire is not None and acquire.cancelled)
 
+        def helper_runs() -> bool:
+            with self._state_lock:
+                return self._helper_calls > 0
+
         while True:
+            beside_helper = helper_runs()
             result = call(*args)
             status = result[0] if isinstance(result, tuple) else result
-            if status != CL_ERR_RPC_CAPACITY:
+            beside_helper = beside_helper or helper_runs()
+            if status != CL_ERR_RPC_CAPACITY and not (status == CL_ERR_OUTCOME_UNCONFIRMED and beside_helper):
                 return result
             pause = self._rng.uniform(*RETRY_PAUSE_S)
             with self._state_lock:
@@ -807,13 +888,19 @@ class Backend:
 
     # stories
 
-    async def ensure_story(self, chronicle: str, story: str) -> int:
+    async def ensure_story(self, chronicle: str, story: str, *, wanted: Callable[[], bool] = lambda: True) -> int:
         """Create the chronicle, treating "exists" as success. The visor creates the story on its first
-        AcquireStory (ChronicleMetaDirectory::prepare_acquisition); 3.x has no CreateStory."""
+        AcquireStory (ChronicleMetaDirectory::prepare_acquisition); 3.x has no CreateStory.
+
+        `wanted` is asked in the worker thread before each try, because that thread can wait long for the metadata
+        lock. Once it is False nothing is sent, and the status is CL_ERR_DEADLINE_EXCEEDED."""
         _require_names(chronicle, story)
         await self.connect()
-        status = await asyncio.to_thread(self._metadata_call, self._retry_metadata,
-                                         self._native_create_chronicle, chronicle)
+
+        def create() -> int:
+            return self._native_create_chronicle(chronicle) if wanted() else CL_ERR_DEADLINE_EXCEEDED
+
+        status = await asyncio.to_thread(self._metadata_call, self._retry_metadata, create)
         return CL_SUCCESS if status == CL_ERR_CHRONICLE_EXISTS else status
 
     async def list_stories(self, chronicle: str) -> ListResult:
@@ -826,10 +913,15 @@ class Backend:
     def _run_release_under_metadata(self, chronicle: str, story: str, token: int, *,
                                     retry_capacity: bool = True) -> int:
         """Caller holds `_metadata` and has already placed `(chronicle, story)` in `RELEASING(token)`.
-        Runs `_native_release` and transitions `RELEASING` to `NONE` (settled) or `UNCERTAIN(token)`."""
+        Runs `_native_release` and transitions `RELEASING` to `NONE` (settled) or `UNCERTAIN(token)`.
+
+        With `uses_task_helper` the outcome story stays acquired until Disconnect: the helper may be using it. The
+        client lets an acquire that it could not confirm be repeated, so that one needs no release either."""
         key = (chronicle, story)
         try:
-            if retry_capacity:
+            if story == TASK_OUTCOME_STORY and self.uses_task_helper:
+                status = CL_SUCCESS
+            elif retry_capacity:
                 status = self._retry_metadata(self._native_release, chronicle, story)
             else:
                 status = self._native_release(chronicle, story)
@@ -1228,6 +1320,72 @@ class Backend:
             handle_key=(chronicle, story), acquisition_token=acquisition_token,
             hold_token=hold_token, not_acquired=PlaybackResult(CL_ERR_NOT_ACQUIRED, []))
 
+    # task claims
+
+    async def tasks_supported(self) -> bool:
+        """Whether the client library has task claims. Needs no connection."""
+        return await asyncio.to_thread(self._native_task_support)
+
+    async def task_name(self, type: str, parameters: dict | None,
+                        steps: dict | None) -> tuple[str, list[tuple[str, str, str]]]:
+        """The client's task name and the rounded parameters as (key, asked, used). TypeError or ValueError
+        names a wrong parameter. Needs no connection."""
+        return await asyncio.to_thread(self._native_task_name, type, parameters, steps)
+
+    async def extend_task(self, chronicle: str, task: str, number: int, seconds: int, *, note: str | None = None,
+                          deadline: float) -> TaskReply:
+        """Extend a task claim. `note` None keeps the saved note."""
+        await self.connect()
+        return await self._attempts(
+            lambda: self._timed(self._native_extend_task, chronicle, task, number, seconds, note),
+            WRITE_RETRY_STATUSES, deadline, _TASK_NOT_SENT)
+
+    async def finish_task(self, chronicle: str, task: str, number: int, outcome: str, *,
+                          result: EventKey | None = None, text: str = "", error_type: str = "",
+                          deadline: float) -> TaskReply:
+        """Write the outcome record and finish the task claim as "done" or "failed", through the native helper."""
+        await self.connect()
+        return await self._attempts(
+            lambda: self._with_helper(self._timed, self._native_finish_task, chronicle, task, number, outcome, result,
+                                      text, error_type),
+            frozenset(), deadline, _TASK_NOT_SENT)
+
+    async def release_task(self, chronicle: str, task: str, number: int, *, deadline: float) -> TaskReply:
+        """Give a task up without an outcome."""
+        await self.connect()
+        return await self._attempts(lambda: self._timed(self._native_release_task, chronicle, task, number),
+                                    WRITE_RETRY_STATUSES, deadline, _TASK_NOT_SENT)
+
+    async def list_tasks(self, chronicle: str, prefix: str = "", *, exact: bool = False, states: Iterable[str] = (),
+                         after: str = "", limit: int = 100, deadline: float) -> TaskClaimList:
+        """The current claim of each task in name order, or with `exact` every claim of one task, newest first."""
+        await self.connect()
+        states = tuple(states)
+        return await self._attempts(
+            lambda: self._timed(self._native_list_tasks, chronicle, prefix, exact, states, after, limit),
+            WRITE_RETRY_STATUSES, deadline, TaskClaimList(CL_ERR_DEADLINE_EXCEEDED, []))
+
+    def _timed(self, call: Callable[..., Any], *args: Any) -> Any:
+        """Send a question about task claims and note when."""
+        asked = self._monotonic()
+        return call(*args)._replace(asked=asked)
+
+    def visor_now(self, answer: TaskReply | TaskClaimList) -> int:
+        """The visor's clock now, or a little later, or 0 if the answer has no time of the visor."""
+        if not answer.now or answer.asked is None:
+            return answer.now
+        return answer.now + int((self._monotonic() - answer.asked) * 1_000_000_000)
+
+    def _with_helper(self, call: Callable[..., TaskReply], *args: Any) -> TaskReply:
+        """Run a native helper call, which may acquire the outcome story."""
+        with self._state_lock:
+            self._helper_calls += 1
+        try:
+            return call(*args)
+        finally:
+            with self._state_lock:
+                self._helper_calls -= 1
+
     # native calls, run in worker threads
 
     def _portal_accepts(self) -> bool:
@@ -1268,6 +1426,180 @@ class Backend:
 
     def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
         raise NotImplementedError
+
+    def _native_task_support(self) -> bool:
+        raise NotImplementedError
+
+    def _native_task_name(self, type: str, parameters: dict | None,
+                          steps: dict | None) -> tuple[str, list[tuple[str, str, str]]]:
+        raise NotImplementedError
+
+    def _native_start_task(self, chronicle: str, task: str, holder: str, seconds: int, note: str, after: int,
+                           request_id: str, look_up: bool, ask_for_ms: int, look_up_for_ms: int) -> TaskReply:
+        raise NotImplementedError
+
+    def _native_extend_task(self, chronicle: str, task: str, number: int, seconds: int, note: str | None) -> TaskReply:
+        raise NotImplementedError
+
+    def _native_finish_task(self, chronicle: str, task: str, number: int, outcome: str, result: EventKey | None,
+                            text: str, error_type: str) -> TaskReply:
+        raise NotImplementedError
+
+    def _native_release_task(self, chronicle: str, task: str, number: int) -> TaskReply:
+        raise NotImplementedError
+
+    def _native_list_tasks(self, chronicle: str, prefix: str, exact: bool, states: tuple[str, ...], after: str,
+                           limit: int) -> TaskClaimList:
+        raise NotImplementedError
+
+
+class TaskStart:
+    """One start of a task: claim() and, after its answer "claimed", look_up(). It uses the native helper.
+
+    The object owns the task claim until the agent is told of it. Whoever ends the start without an answer, at whatever
+    moment, calls give_up(): then no step is sent any more, and a task claim that was made is given back. told() ends
+    that, so a claim the agent knows is never given back here.
+
+    A start uses no story handle, so Disconnect does not wait for it. Its steps run in daemon threads of their own, for
+    which a stopping server does not wait either, and which take no place in the pool of the other calls."""
+
+    def __init__(self, backend: Backend, chronicle: str, task: str, holder: str, seconds: int, note: str = ""):
+        self._backend = backend
+        self._chronicle, self._task = chronicle, task
+        self._claim_as = (holder, seconds, note)
+        self.claimed: TaskReply | None = None  # the answer "claimed"
+        self._answered = _TASK_NOT_SENT  # the last answer of claim() with a time of the visor
+        self._lock = threading.Lock()  # for the three below
+        self._untold: TaskClaim | None = None  # the claim that the agent does not know of
+        self._running = False  # a step; it looks at _over when it ends
+        self._over = False
+
+    async def claim(self, *, after: int = 0, deadline: float) -> TaskReply:
+        """Claim the task with a new request id. Any answer but "claimed" is final. With `after` there is no lookup,
+        and it is "start".
+
+        The helper may repeat an unanswered claim for 40% of the time left until `deadline`, and the last call can
+        run on. The chronicle is created only when the visor does not know it: CreateChronicle would wait behind an
+        acquire."""
+        backend = self._backend
+
+        def ask() -> TaskReply:
+            left = max(0.01, deadline - backend._monotonic())
+            reply = backend._timed(backend._native_start_task, self._chronicle, self._task, *self._claim_as, after, "",
+                                   False, int(left * 400), 0)
+            if reply.now:  # 0 when the visor did not answer
+                self._answered = reply
+            return reply
+
+        def wanted() -> bool:
+            with self._lock:
+                return not self._over and backend._monotonic() < deadline
+
+        await backend.connect()
+        reply = await self._step(ask, deadline)
+        if reply.status == CL_ERR_NOT_EXIST and reply.answer == "refused" and backend._monotonic() < deadline:
+            status = await backend.ensure_story(self._chronicle, TASK_OUTCOME_STORY, wanted=wanted)
+            if status != CL_SUCCESS:
+                return TaskReply(status, reason="The chronicle could not be created.")
+            reply = await self._step(ask, deadline)
+        if reply.answer == "start" and not after:
+            reply = self.claimed = reply._replace(answer="claimed")
+        return reply
+
+    def now(self) -> int:
+        """The visor's clock now, from the last answer of claim(), or 0 before an answer."""
+        return self._backend.visor_now(self._answered)
+
+    async def look_up(self) -> TaskReply:
+        """Look for an earlier outcome for up to `task_lookup_s` and never longer than the task claim. Only the answer
+        "start" allows the work, and only while the claim has time left when the agent is told. The helper gets the
+        claim again by its request id, and asks the visor after the lookup whether it is still held."""
+        backend, claimed = self._backend, self.claimed
+        reply = await self._step(
+            lambda: backend._timed(backend._native_start_task, self._chronicle, self._task, *self._claim_as, 0,
+                                   claimed.request_id, True, int(backend.task_answer_s * 400),
+                                   int(backend.task_lookup_s * 1000)), None)
+        if not reply.now:
+            reply = reply._replace(now=claimed.now, asked=claimed.asked)
+        if reply.answer == "unknown" and reply.claim is None and reply.status != CL_ERR_TASK_CLAIM_LOST:
+            return reply._replace(claim=claimed.claim)
+        # A claim of this call that is released was given back by the helper. One that is held may still be there.
+        if reply.status == CL_ERR_TASK_CLAIM_LOST and (
+                reply.claim is None or reply.claim.number != claimed.claim.number
+                or reply.claim.state not in ("held", "released")):
+            return reply._replace(claim=None, reason="The task claim was ended while the lookup ran.")
+        return reply
+
+    def told(self) -> None:
+        """The agent gets the answer now. Without effect after give_up()."""
+        with self._lock:
+            if not self._over:
+                self._untold = None
+
+    def give_up(self) -> None:
+        """The agent gets no answer about the claim. Returns at once: a running step gives the claim back when it ends,
+        otherwise a daemon thread does."""
+        with self._lock:
+            self._over = True
+            claim = None if self._running else self._untold
+            if not self._running:
+                self._untold = None
+        if claim is not None:
+            threading.Thread(target=self._give_back, args=(claim,), name="chronolog-mcp-task-start",
+                             daemon=True).start()
+
+    def _give_back(self, claim: TaskClaim) -> None:
+        """Release the claim. A release that was refused and not sent is repeated, but not after the claim's end or
+        once the backend is closed."""
+        backend = self._backend
+        until = backend._monotonic() + min(GIVE_BACK_S, (claim.until - self.now()) / 1_000_000_000)
+        with contextlib.suppress(BackendUnbound):
+            while True:
+                reply = backend._dispatch(
+                    lambda: backend._native_release_task(self._chronicle, self._task, claim.number), until,
+                    drained=False)
+                if reply is _NOT_STARTED:
+                    return
+                pause = backend._rng.uniform(*RETRY_PAUSE_S)
+                if reply.status not in WRITE_RETRY_STATUSES or backend._monotonic() + pause >= until:
+                    return
+                time.sleep(pause)
+
+    async def _step(self, call: Callable[[], TaskReply], deadline: float | None) -> TaskReply:
+        from chronomcp.server import _in_daemon_thread
+        backend = self._backend
+
+        def send() -> TaskReply:
+            with self._lock:
+                if self._over:
+                    return _TASK_NOT_SENT
+                self._running = True
+            reply = None
+            try:
+                reply = backend._with_helper(call)
+                return reply
+            finally:
+                self._step_ended(reply)
+
+        reply = await _in_daemon_thread("chronolog-mcp-task-start",
+                                        lambda: backend._dispatch(send, deadline, drained=False))
+        return _TASK_NOT_SENT if reply is _NOT_STARTED else reply
+
+    def _step_ended(self, reply: TaskReply | None) -> None:
+        with self._lock:
+            self._running = False
+            if reply is not None:
+                if reply.answer == "start":
+                    # Another number than before if the chronicle was destroyed and made again during the start.
+                    self._untold = reply.claim
+                elif self._untold is not None and reply.claim is not None and (
+                        reply.claim.number, reply.claim.state) != (self._untold.number, "held"):
+                    self._untold = None  # the lookup has ended the claim, or somebody else did
+            claim = self._untold if self._over else None
+            if self._over:
+                self._untold = None
+        if claim is not None:
+            self._give_back(claim)
 
 
 def _require_names(*names: str) -> None:
@@ -1440,6 +1772,64 @@ class ChronologBackend(Backend):
         except module.StoryReleasedError:
             return PlaybackResult(CL_ERR_NOT_ACQUIRED, [])
         return PlaybackResult(status, _events(events) if status in (CL_SUCCESS, CL_ERR_PARTIAL_RESULT) else [])
+
+    def _native_task_support(self) -> bool:
+        module = self._load()
+        return hasattr(module, "TaskClaims") and hasattr(module.Client, "ListTaskClaims")
+
+    def _native_task_name(self, type: str, parameters: dict | None,
+                          steps: dict | None) -> tuple[str, list[tuple[str, str, str]]]:
+        named = self._load().task_name(type, parameters, steps)
+        return named.name, list(named.rounded)
+
+    def _native_start_task(self, chronicle: str, task: str, holder: str, seconds: int, note: str, after: int,
+                           request_id: str, look_up: bool, ask_for_ms: int, look_up_for_ms: int) -> TaskReply:
+        helper = self._module.TaskClaims(self._client, chronicle, ask_for_ms=ask_for_ms, look_up_for_ms=look_up_for_ms)
+        return _helper_reply(helper.start(task, holder, seconds=seconds, note=note, request_id=request_id, after=after,
+                                          look_up=look_up))
+
+    def _native_finish_task(self, chronicle: str, task: str, number: int, outcome: str, result: EventKey | None,
+                            text: str, error_type: str) -> TaskReply:
+        module = self._module
+        states = module.TaskClaimState
+        return _helper_reply(module.TaskClaims(self._client, chronicle).finish(
+            task, number, states.Done if outcome == "done" else states.Failed,
+            result=None if result is None else module.EventId(*result), text=text, error_type=error_type))
+
+    def _native_extend_task(self, chronicle: str, task: str, number: int, seconds: int, note: str | None) -> TaskReply:
+        return _claim_reply(self._client.ExtendTaskClaim(chronicle, task, number, seconds, note))
+
+    def _native_release_task(self, chronicle: str, task: str, number: int) -> TaskReply:
+        return _claim_reply(self._client.ReleaseTaskClaim(chronicle, task, number))
+
+    def _native_list_tasks(self, chronicle: str, prefix: str, exact: bool, states: tuple[str, ...], after: str,
+                           limit: int) -> TaskClaimList:
+        named = [getattr(self._module.TaskClaimState, state.capitalize()) for state in states]
+        listed = self._client.ListTaskClaims(chronicle, prefix, exact, named, after, limit)
+        return TaskClaimList(int(listed.status), [_task_claim(claim) for claim in listed.claims], bool(listed.more),
+                             int(listed.now))
+
+
+def _task_claim(native: Any) -> TaskClaim | None:
+    if native is None:
+        return None
+    return TaskClaim(native.task, int(native.number), native.holder, native.note, native.state.name.lower(),
+                     int(native.claimed_at), int(native.until),
+                     None if native.result is None else _event_key(native.result))
+
+
+def _claim_reply(native: Any) -> TaskReply:
+    return TaskReply(int(native.status), claim=_task_claim(native.claim), previous=_task_claim(native.previous),
+                     now=int(native.now))
+
+
+def _helper_reply(native: Any) -> TaskReply:
+    record = native.outcome_record
+    return _claim_reply(native)._replace(
+        # AlreadyYours becomes already_yours.
+        answer=re.sub(r"(?<!^)(?=[A-Z])", "_", native.answer.name).lower(), reason=native.reason,
+        outcome_record=None if record is None else _event_key(record), record_missing=bool(native.record_missing),
+        request_id=native.request_id)
 
 
 def _event_key(native: Any) -> EventKey:

@@ -52,12 +52,22 @@ What it models, and where the rule comes from (paths in the ChronoLog tree):
   frontier only with `live_tail_read`, KeeperChunkRetentionStore.h:621-628), within `playback_window_s`
   of the clock when set. No keeper answering gives CL_ERR_QUERY_TIMED_OUT and no events; some not
   answering gives CL_ERR_PARTIAL_RESULT (client/cpp/src/KeeperTailReader.cpp:256-259).
+- Task claims: the visor's rules (TaskClaimRules.h) on the cluster's clock, and the task helper's order of steps
+  (client/cpp/src/TaskClaims.cpp): claim, acquire task.outcomes, look for the outcome record with the highest claim
+  number, then start, finish the claim from that record, or release it when the lookup is not complete. A
+  finish writes the outcome record first. The lookup needs reads complete to 60 s before the claim, and to the end
+  of an expired or released claim before it, at most to the new claim. While it waits for that, each of its pauses
+  of 10 ms is 1 s on the cluster's clock, and its time limit counts there too. A repeated request id gets its
+  claim again while that is the newest one, and never makes a second. `task_calls` lists the visor calls that were
+  sent, `task_statuses` scripts answers that change nothing, and the two gates hold a call before the visor or in
+  the lookup.
 - replay, tail and playback need the calling process's own acquisition (CL_ERR_NOT_ACQUIRED).
 """
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import ROUND_FLOOR, Decimal
 import itertools
 from operator import index
 import threading
@@ -66,19 +76,31 @@ from typing import Any, Iterable
 
 from chronomcp.backend import (
     CL_ERR_CHRONICLE_EXISTS,
+    CL_ERR_DEADLINE_EXCEEDED,
     CL_ERR_DURABILITY_UNAVAILABLE,
     CL_ERR_DURABILITY_UNKNOWN,
     CL_ERR_EVENT_TOO_EARLY,
     CL_ERR_EVENT_TOO_LATE,
     CL_ERR_FRONTIER_UNAVAILABLE,
     CL_ERR_INVALID_ARG,
+    CL_ERR_NO_CONNECTION,
+    CL_ERR_NO_KEEPERS,
+    CL_ERR_NO_PLAYERS,
     CL_ERR_NOT_ACQUIRED,
     CL_ERR_NOT_EXIST,
     CL_ERR_OUTCOME_UNCONFIRMED,
     CL_ERR_PARTIAL_RESULT,
     CL_ERR_QUERY_TIMED_OUT,
+    CL_ERR_RPC_CAPACITY,
+    CL_ERR_SHUTDOWN_INCOMPLETE,
+    CL_ERR_TASK_CLAIM_HELD,
+    CL_ERR_TASK_CLAIM_LOST,
+    CL_ERR_TASK_DONE,
+    CL_ERR_TASK_FAILED_BEFORE,
     CL_SUCCESS,
+    TASK_OUTCOME_STORY,
     Backend,
+    BackendState,
     Event,
     EventKey,
     Fields,
@@ -89,6 +111,9 @@ from chronomcp.backend import (
     Position,
     ReplayResult,
     TailResult,
+    TaskClaim,
+    TaskClaimList,
+    TaskReply,
     WriteResult,
 )
 
@@ -98,6 +123,11 @@ TAIL_MAX_EVENTS = 262144
 REPLAY_MAX_EVENTS = 262144
 KEEPER_STATES = frozenset({"claim", "no_answer", "restart_gate", "mode_off"})
 # write statuses after which the event may still be stored (chronolog_client.h, log_event)
+# The task helper repeats a lookup after these (retryLookup in client/cpp/src/TaskClaims.cpp).
+RETRIED_LOOKUPS = frozenset({
+    CL_ERR_NOT_ACQUIRED, CL_ERR_NO_KEEPERS, CL_ERR_NO_CONNECTION, CL_ERR_NO_PLAYERS, CL_ERR_QUERY_TIMED_OUT,
+    CL_ERR_PARTIAL_RESULT, CL_ERR_DEADLINE_EXCEEDED, CL_ERR_OUTCOME_UNCONFIRMED, CL_ERR_RPC_CAPACITY,
+    CL_ERR_SHUTDOWN_INCOMPLETE})
 UNCERTAIN_WRITES = frozenset({CL_ERR_DURABILITY_UNKNOWN, CL_ERR_OUTCOME_UNCONFIRMED})
 
 Key = tuple[int, int, int, int]
@@ -244,7 +274,7 @@ def _matches(event: Event, predicate: dict | None) -> bool:
 
 
 class FakeClock:
-    """The keeper clock, in nanoseconds; only the test moves it."""
+    """The keeper clock, in nanoseconds; only the test moves it, and a task lookup that waits for reads."""
 
     def __init__(self, start_ns: int = 1_700_000_000 * NS):
         self._now = start_ns
@@ -370,6 +400,21 @@ class FakeCluster:
         self._write_gate.set()
         self._metadata_gate = threading.Event()
         self._metadata_gate.set()
+        self.task_support = True
+        self.task_calls: list[tuple] = []
+        self.task_statuses: dict[str, deque[int]] = {
+            "claim": deque(), "extend": deque(), "finish": deque(), "release": deque(), "list": deque()}
+        self.task_gate = threading.Event()
+        self.task_gate.set()
+        self.lookup_gate = threading.Event()
+        self.lookup_gate.set()
+        self.lookups = 0  # begun
+        self._claims: dict[tuple[str, str], list[TaskClaim]] = {}
+        # numbers of the claims whose outcome lookup was complete
+        self.looked_up: set[int] = set()
+        self._claim_numbers = itertools.count(1_700_000_001)
+        # chronicle, task and request id of a claim: its number and the claim before it
+        self._task_requests: dict[tuple[str, str, str], tuple[int, TaskClaim | None]] = {}
 
     # test controls
 
@@ -862,6 +907,105 @@ class FakeCluster:
             status = CL_SUCCESS if len(answering) == len(self.keepers) else CL_ERR_PARTIAL_RESULT
             return PlaybackResult(status, events[-n:] if n else [])
 
+    # task claims
+
+    def _scripted_task(self, call: str, *arguments: Any) -> int | None:
+        self.task_gate.wait()
+        with self._lock:
+            self.task_calls.append((call, *arguments))
+            queue = self.task_statuses[call]
+            return queue.popleft() if queue else None
+
+    def _visible(self, claim: TaskClaim) -> TaskClaim:
+        over = claim.state == "held" and self.clock.now_ns() >= claim.until
+        return claim._replace(state="expired") if over else claim
+
+    def claim_task(self, chronicle: str, task: str, holder: str, seconds: int, note: str, after: int,
+                   request_id: str = "") -> TaskReply:
+        scripted = self._scripted_task("claim", chronicle, task, holder, seconds, note, after)
+        with self._lock:
+            now = self.clock.now_ns()
+            if scripted is not None:
+                return TaskReply(scripted, now=now)
+            if chronicle not in self._chronicles:
+                return TaskReply(CL_ERR_NOT_EXIST, now=now)
+            if seconds > 604800:
+                return TaskReply(CL_ERR_INVALID_ARG, now=now)
+            rows = self._claims.setdefault((chronicle, task), [])
+            previous = self._visible(rows[-1]) if rows else None
+            number, before = self._task_requests.get((chronicle, task, request_id), (0, None))
+            if previous is not None and previous.number == number and previous.state in ("held", "released", "expired"):
+                return TaskReply(CL_SUCCESS if previous.state == "held" else CL_ERR_TASK_CLAIM_LOST, claim=previous,
+                                 previous=before, now=now, request_id=request_id)
+            refused = {"held": CL_ERR_TASK_CLAIM_HELD, "done": CL_ERR_TASK_DONE, "failed": CL_ERR_TASK_FAILED_BEFORE}
+            if previous is not None and previous.state in refused and (
+                    previous.state == "held" or after != previous.number):
+                return TaskReply(refused[previous.state], claim=previous, now=now)
+            if number:  # a request id makes one claim
+                return TaskReply(CL_ERR_TASK_CLAIM_LOST, claim=previous, now=now, request_id=request_id)
+            if previous is not None:
+                rows[-1] = previous
+            claim = TaskClaim(task, next(self._claim_numbers), holder, note, "held", now, now + seconds * NS)
+            rows.append(claim)
+            request_id = request_id or f"request-{claim.number}"
+            self._task_requests[chronicle, task, request_id] = claim.number, previous
+            return TaskReply(CL_SUCCESS, claim=claim, previous=previous, now=now, request_id=request_id)
+
+    def change_task(self, call: str, chronicle: str, task: str, number: int, **change: Any) -> TaskReply:
+        scripted = self._scripted_task(call, chronicle, task, number, *change.values())
+        with self._lock:
+            now = self.clock.now_ns()
+            if scripted is not None:
+                return TaskReply(scripted, now=now)
+            rows = self._claims.get((chronicle, task), [])
+            current = self._visible(rows[-1]) if rows else None
+            if current is None or number != current.number:
+                known = any(row.number == number for row in rows)
+                return TaskReply(CL_ERR_TASK_CLAIM_LOST if known else CL_ERR_NOT_EXIST, claim=current, now=now)
+            if current.state == "released":
+                return TaskReply(CL_SUCCESS if call == "release" else CL_ERR_TASK_CLAIM_LOST, claim=current, now=now)
+            if call != "finish" and current.state in ("done", "failed"):
+                status = CL_ERR_TASK_DONE if current.state == "done" else CL_ERR_TASK_FAILED_BEFORE
+                return TaskReply(status, claim=current, now=now)
+            if call == "extend":
+                changed = current._replace(state="held", until=max(current.until, now + change["seconds"] * NS))
+            elif call == "finish":
+                changed = current._replace(state=change["outcome"], result=change["result"])
+            else:
+                changed = current._replace(state="released")
+            if change.get("note") is not None:
+                changed = changed._replace(note=change["note"])
+            rows[-1] = changed
+            return TaskReply(CL_SUCCESS, claim=changed, now=now)
+
+    def list_tasks(self, chronicle: str, prefix: str, exact: bool, states: tuple[str, ...], after: str,
+                   limit: int) -> TaskClaimList:
+        scripted = self._scripted_task("list", chronicle, prefix, exact)
+        with self._lock:
+            now = self.clock.now_ns()
+            if scripted is not None:
+                return TaskClaimList(scripted, [], now=now)
+            if chronicle not in self._chronicles:
+                return TaskClaimList(CL_ERR_NOT_EXIST, [], now=now)
+            if exact:
+                rows = reversed(self._claims.get((chronicle, prefix), []))
+            else:
+                names = sorted((name for held_in, name in self._claims if held_in == chronicle),
+                               key=lambda name: name.encode())
+                rows = [self._claims[chronicle, name][-1] for name in names
+                        if name.startswith(prefix) and name.encode() > after.encode()]
+            found = [claim for claim in map(self._visible, rows) if not states or claim.state in states]
+            return TaskClaimList(CL_SUCCESS, found[:limit], len(found) > limit, now)
+
+    def take_over(self, chronicle: str, task: str, holder: str, seconds: int = 600) -> TaskClaim:
+        """A person's `chronolog-claim take-over`."""
+        with self._lock:
+            rows = self._claims[chronicle, task]
+            rows[-1] = rows[-1]._replace(state="replaced")
+            now = self.clock.now_ns()
+            rows.append(TaskClaim(task, next(self._claim_numbers), holder, "", "held", now, now + seconds * NS))
+            return rows[-1]
+
 
 def _position_of(key: Key) -> Position:
     return Position(key[0], True, key[2], key[3]) if key[1] else Position(key[0])
@@ -960,3 +1104,137 @@ class FakeBackend(Backend):
 
     def _native_playback(self, handle: Any, n: int) -> PlaybackResult:
         return self.cluster.playback(self.client_id, handle[0], handle[1], n)
+
+    # task claims
+
+    def _native_task_support(self) -> bool:
+        return self.cluster.task_support
+
+    def _native_task_name(self, type: str, parameters: dict | None,
+                          steps: dict | None) -> tuple[str, list[tuple[str, str, str]]]:
+        """Enough of TaskName.cpp for the tests: numbers and plain text. Real names come from the client."""
+        parts, rounded = [], []
+        for key, value in sorted((parameters or {}).items()):
+            if value is None or isinstance(value, list):
+                raise TypeError(f"'{key}' must be a number or string")
+            text = str(value).lower() if isinstance(value, bool) else str(value)
+            if not isinstance(value, (bool, str)):
+                text = f"{Decimal(text).normalize():f}"
+            if key in (steps or {}):
+                step = Decimal(str(steps[key]))
+                multiple = (Decimal(text) / step + Decimal("0.5")).to_integral_value(ROUND_FLOOR)
+                used = f"{(multiple * step).normalize():f}"
+                if used != text:
+                    rounded.append((key, text, used))
+                text = used
+            parts.append(f"{key}={text}")
+        return type + ("/" + ",".join(parts) if parts else ""), rounded
+
+    def _outcome_records(self, chronicle: str, task: str, needed: int,
+                         look_up_for_ms: int) -> tuple[int, list[Event]]:
+        """The last status and, with CL_SUCCESS, the outcome records of the task from a read complete to `needed`."""
+        clock = self.cluster.clock
+        until, clock_until = time.monotonic() + look_up_for_ms / 1000, clock.now_ns() + look_up_for_ms * 1_000_000
+        self.cluster.lookups += 1
+        predicate = {"kinds": ("task.done", "task.failed"), "attributes": {"task.name": task}}
+        while True:
+            self.cluster.lookup_gate.wait()
+            if self.backend_state is BackendState.CLOSED:
+                return CL_ERR_NO_CONNECTION, []
+            status = self.cluster.acquire(chronicle, TASK_OUTCOME_STORY, self.client_id)
+            if status == CL_SUCCESS:
+                read = self.cluster.replay(self.client_id, chronicle, TASK_OUTCOME_STORY, 0, (1 << 64) - 1, predicate)
+                status = read.status
+                if status == CL_SUCCESS:
+                    if read.complete_through >= needed:
+                        return status, read.events
+                    status = CL_ERR_PARTIAL_RESULT
+                    if clock.now_ns() + NS >= clock_until:
+                        return status, []
+                    clock.advance(1)
+            if status not in RETRIED_LOOKUPS or time.monotonic() + 0.01 >= until:
+                return status, []
+            time.sleep(0.01)
+
+    def _native_start_task(self, chronicle: str, task: str, holder: str, seconds: int, note: str, after: int,
+                           request_id: str, look_up: bool, ask_for_ms: int, look_up_for_ms: int) -> TaskReply:
+        self.cluster.task_calls.append(("start", look_up, ask_for_ms, look_up_for_ms))
+        reply = self.cluster.claim_task(chronicle, task, holder, seconds, note, after, request_id)
+        if reply.status != CL_SUCCESS:
+            own = reply.claim is not None and reply.claim.holder == holder
+            answers = {CL_ERR_TASK_CLAIM_HELD: "already_yours" if own else "held", CL_ERR_TASK_DONE: "done",
+                       CL_ERR_TASK_FAILED_BEFORE: "failed_before", CL_ERR_NOT_EXIST: "refused",
+                       CL_ERR_INVALID_ARG: "refused"}
+            return reply._replace(answer=answers.get(reply.status, "unknown"),
+                                  reason="The visor did not confirm the task claim.")
+        if after or not look_up:
+            return reply._replace(answer="start")
+        # The task claim limits the lookup too. Its time is on the cluster's clock.
+        claimed_for_ms = (reply.claim.until - reply.now) // 1_000_000
+        short = claimed_for_ms + 1000 <= look_up_for_ms  # by a pause between two reads at least
+        look_up_for_ms = min(look_up_for_ms, claimed_for_ms)
+        needed = reply.claim.claimed_at - 60 * NS
+        if reply.previous is not None and reply.previous.state in ("expired", "released"):
+            needed = max(needed, min(reply.previous.until, reply.claim.claimed_at))
+        status, records = self._outcome_records(chronicle, task, needed, look_up_for_ms)
+        number = reply.claim.number
+        if status != CL_SUCCESS:
+            released = TaskReply(CL_ERR_NO_CONNECTION)
+            if self.backend_state is not BackendState.CLOSED:
+                released = self.cluster.change_task("release", chronicle, task, number)
+            reason = "The outcome lookup could not confirm a complete read"
+            if released.status == CL_SUCCESS:
+                reply = reply._replace(claim=released.claim)
+            else:
+                reason += " and the task claim may still be held until it expires"
+            hint = " A longer task claim gives the lookup more time." if short and status in RETRIED_LOOKUPS else ""
+            return reply._replace(status=status, answer="unknown", reason=f"{reason}.{hint}")
+        self.cluster.looked_up.add(number)
+        if not records:
+            # One question: the claim may have ended during the lookup. Without an answer it counts as held.
+            listed = self.cluster.list_tasks(chronicle, task, True, (), "", 1)
+            held = any(claim.number == number and claim.state == "held" for claim in listed.claims)
+            if listed.status == CL_ERR_NOT_EXIST or listed.status == CL_SUCCESS and not held:
+                return reply._replace(status=CL_ERR_TASK_CLAIM_LOST, answer="unknown", claim=None,
+                                      reason="The task claim ended during the outcome lookup.")
+            return reply._replace(answer="start")
+        latest = max(records, key=lambda event: (int(event.fields.attributes["task.claim_number"]), event.key()))
+        record = EventKey(chronicle, TASK_OUTCOME_STORY, latest.time, latest.client_id, latest.index)
+        result = next((link.target for link in latest.fields.links if link.type == "result"), record)
+        done = latest.fields.kind == "task.done"
+        finished = self.cluster.change_task("finish", chronicle, task, number, outcome="done" if done else "failed",
+                                            result=result, note="from an earlier record")
+        return reply._replace(status=CL_ERR_TASK_DONE if done else CL_ERR_TASK_FAILED_BEFORE,
+                              answer="done" if done else "failed_before", outcome_record=record,
+                              claim=finished.claim if finished.status == CL_SUCCESS else reply.claim)
+
+    def _native_extend_task(self, chronicle: str, task: str, number: int, seconds: int, note: str | None) -> TaskReply:
+        return self.cluster.change_task("extend", chronicle, task, number, seconds=seconds, note=note)
+
+    def _native_finish_task(self, chronicle: str, task: str, number: int, outcome: str, result: EventKey | None,
+                            text: str, error_type: str) -> TaskReply:
+        holder = next(claim.holder for claim in self.cluster._claims[chronicle, task] if claim.number == number)
+        attributes = {"task.name": task, "task.claim_number": str(number)}
+        if outcome == "failed":
+            attributes["error.type"] = error_type
+        fields = Fields(f"task.{outcome}", holder, attributes, (Link("result", result),) if result else ())
+        record = None
+        if self.cluster.acquire(chronicle, TASK_OUTCOME_STORY, self.client_id) == CL_SUCCESS:
+            written = self.cluster.write(self, chronicle, TASK_OUTCOME_STORY, (text or outcome).encode(),
+                                         "durable" if self.cluster.wal else "accepted", fields)
+            if written.status == CL_SUCCESS:
+                record = EventKey(chronicle, TASK_OUTCOME_STORY, written.event_time, written.client_id, written.index)
+        reply = self.cluster.change_task("finish", chronicle, task, number, outcome=outcome, result=result or record)
+        lost = reply.status in (CL_ERR_TASK_CLAIM_LOST, CL_ERR_NOT_EXIST)
+        answer = ("done" if outcome == "done" else "failed_before") if reply.status == CL_SUCCESS else (
+            "lost" if lost else "unknown")
+        return reply._replace(answer=answer, outcome_record=record, record_missing=record is None,
+                              reason="" if reply.status == CL_SUCCESS else
+                              "The visor did not confirm finishing the task claim.")
+
+    def _native_release_task(self, chronicle: str, task: str, number: int) -> TaskReply:
+        return self.cluster.change_task("release", chronicle, task, number)
+
+    def _native_list_tasks(self, chronicle: str, prefix: str, exact: bool, states: tuple[str, ...], after: str,
+                           limit: int) -> TaskClaimList:
+        return self.cluster.list_tasks(chronicle, prefix, exact, states, after, limit)
