@@ -31,6 +31,9 @@
 #       the archive and a replay checked
 #   11d visor kill and restart (only with --visor-restart): remote writers,
 #       daemon re-registration, lease expiry and replay
+#   11e task claims (only with --task-claims): three containers race for 50
+#       tasks, the visor is restarted, its list still holds every claim, other
+#       requests are refused and each holder's request id gets its claim again
 #   12 stop, clean archive, tear down
 #
 # Usage:
@@ -79,6 +82,12 @@
 #                               the default seven containers and ofi+tcp
 #   --visor-restart-only        as --visor-restart, but skip stages 7-11
 #
+# Task claims across containers, kept out of CI:
+#   --task-claims               run stage 11e after stage 11 (and 11b-11d);
+#                               requires at least four containers (c1 the visor,
+#                               c2-c4 claiming)
+#   --task-claims-only          as --task-claims, but skip stages 7-11
+#
 # Requires: docker, docker compose. Everything else lives in the image.
 
 set -uo pipefail
@@ -110,6 +119,8 @@ WAL_RESTART_ONLY=0
 WAL_CONF_PATCHED=0
 VISOR_RESTART=0
 VISOR_RESTART_ONLY=0
+TASK_CLAIMS=0
+TASK_CLAIMS_ONLY=0
 CONTAINERS_CREATED=0
 GAPFREE_WRITER_STARTED=0
 
@@ -141,6 +152,8 @@ while [ $# -gt 0 ]; do
         --wal-restart-only) WAL_RESTART=1; WAL_RESTART_ONLY=1; shift ;;
         --visor-restart) VISOR_RESTART=1; shift ;;
         --visor-restart-only) VISOR_RESTART=1; VISOR_RESTART_ONLY=1; shift ;;
+        --task-claims) TASK_CLAIMS=1; shift ;;
+        --task-claims-only) TASK_CLAIMS=1; TASK_CLAIMS_ONLY=1; shift ;;
         -h|--help) usage 0 ;;
         *) echo "unknown option: $1"; usage 1 ;;
     esac
@@ -162,6 +175,10 @@ if [ "${VISOR_RESTART}" = 1 ] && { [ "${NUM_KEEPERS}" != 2 ] ||
     exit 2
 fi
 NUM_CONTAINERS=$(( NUM_KEEPERS + NUM_GRAPHERS + NUM_PLAYERS + 1 ))
+if [ "${TASK_CLAIMS}" = 1 ] && [ "${NUM_CONTAINERS}" -lt 4 ]; then
+    echo "--task-claims requires at least four containers, got ${NUM_CONTAINERS}" >&2
+    exit 2
+fi
 if [ "${NFS}" = 1 ]; then
     [ ${#NFS_PROFILES[@]} -gt 0 ] || NFS_PROFILES=("default=" "nocto=vers=3,nocto,acregmin=60,acregmax=60")
     [ ${#NFS_PASSES[@]} -gt 0 ] || NFS_PASSES=("default:clean:nowarn" "nocto:omission:warn")
@@ -324,6 +341,7 @@ echo "image     : ${IMAGE}"
 echo "topology  : ${NUM_CONTAINERS} containers = 1 visor + ${NUM_KEEPERS} keeper + ${NUM_GRAPHERS} grapher + ${NUM_PLAYERS} player"
 echo "repo      : ${REPO_ROOT}"
 [ "${WAL_RESTART}" = 1 ] && echo "wal       : stage 11c, keeper WAL on a /wal volume in each keeper container"
+[ "${TASK_CLAIMS}" = 1 ] && echo "claims    : stage 11e, task claims from c2, c3 and c4 across a visor restart"
 if [ "${NFS}" = 1 ]; then
     echo "nfs       : export ${NFS_EXPORT}; profiles ${NFS_PROFILES[*]}; passes ${NFS_PASSES[*]}"
     echo "            exporting needs sudo"
@@ -604,9 +622,10 @@ dex c1 python3 "${REPO_DIR}/tests/distributed/rpc_config_audit.py" "${WORK_DIR}"
 echo "  ✅ Generated group and component configs use ${RPC_PROTOCOL}; keeper/grapher extraction fields match"
 stage_ok
 
-# Stages 7-11 are skipped under --nfs-only and --wal-restart-only; the fi is
-# before stage 11b.
-if [ "${NFS_ONLY}" = 0 ] && [ "${WAL_RESTART_ONLY}" = 0 ] && [ "${VISOR_RESTART_ONLY}" = 0 ]; then
+# Stages 7-11 are skipped under --nfs-only, --wal-restart-only,
+# --visor-restart-only and --task-claims-only; the fi is before stage 11b.
+if [ "${NFS_ONLY}" = 0 ] && [ "${WAL_RESTART_ONLY}" = 0 ] && [ "${VISOR_RESTART_ONLY}" = 0 ] &&
+    [ "${TASK_CLAIMS_ONLY}" = 0 ]; then
 
 # --------------------------------------------------- 7. perf test -------------
 stage "7. Client performance test (write path)"
@@ -1209,6 +1228,19 @@ if [ "${VISOR_RESTART}" = 1 ]; then
             --work-dir ${WORK_DIR} --repo-dir ${REPO_DIR} --tcp-iface '${RPC_TCP_IFACE}' \
             --probe /home/grc-iit/chronolog-build/Release/tests/integration/visor-restart/chronolog-test-visor-restart-probe
     " || stage_fail "visor kill and restart failed"
+    stage_ok
+fi
+
+if [ "${TASK_CLAIMS}" = 1 ]; then
+    stage "11e. Task claims across containers and a visor restart"
+    dex c1 bash -c "
+        set -e
+        cd ${REPO_DIR}
+        source /home/grc-iit/spack/share/spack/setup-env.sh
+        spack env activate -p .
+        python3 /workspace/tests/distributed/task-claims/claim_test.py \
+            --work-dir ${WORK_DIR} --repo-dir ${REPO_DIR} --tcp-iface '${RPC_TCP_IFACE}'
+    " || stage_fail "task claims across containers failed"
     stage_ok
 fi
 
