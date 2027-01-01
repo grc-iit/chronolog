@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -11,6 +12,8 @@
 #include <chrono_monitor.h>
 #include <chronolog_errcode.h>
 #include <SqliteCatalogStore.h>
+#include <TaskClaimLogText.h>
+#include <TaskClaimRules.h>
 
 namespace chronolog
 {
@@ -52,6 +55,12 @@ public:
     {
         if(rc_ == SQLITE_OK)
             rc_ = sqlite3_bind_int64(stmt_, index, value);
+        return *this;
+    }
+    Statement& null(int index)
+    {
+        if(rc_ == SQLITE_OK)
+            rc_ = sqlite3_bind_null(stmt_, index);
         return *this;
     }
     // SQLITE_ROW, SQLITE_DONE or an extended error code.
@@ -100,14 +109,14 @@ bool exec(sqlite3* db, char const* sql)
     return true;
 }
 
-// BEGIN IMMEDIATE ... COMMIT. Rolls back on destruction unless commit() succeeded.
+// Rolls back on destruction unless commit() succeeded.
 class Transaction
 {
 public:
-    explicit Transaction(sqlite3* db)
+    explicit Transaction(sqlite3* db, bool write = true)
         : db_(db)
     {
-        begun_ = exec(db_, "BEGIN IMMEDIATE");
+        begun_ = exec(db_, write ? "BEGIN IMMEDIATE" : "BEGIN");
     }
     ~Transaction()
     {
@@ -205,6 +214,173 @@ char const* const SCHEMA_V2_TABLES[] = {
         " endpoint TEXT NOT NULL,"
         " PRIMARY KEY(story_id, group_id, role, endpoint))",
 };
+
+constexpr char CREATE_TASK_CLAIMS[] =
+        "CREATE TABLE IF NOT EXISTS task_claims("
+        " number INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " chronicle_id INTEGER NOT NULL REFERENCES chronicles(id) ON DELETE CASCADE,"
+        " name TEXT NOT NULL, holder TEXT NOT NULL, note TEXT NOT NULL, request_id TEXT NOT NULL,"
+        " claimed_at INTEGER NOT NULL, until INTEGER NOT NULL, state INTEGER NOT NULL,"
+        " result_chronicle TEXT, result_story TEXT, result_time INTEGER, result_client INTEGER, result_index INTEGER)";
+constexpr char INDEX_TASK_CLAIMS[] =
+        "CREATE INDEX IF NOT EXISTS task_claims_by_name ON task_claims(chronicle_id, name, number)";
+
+void logTaskClaimSqlError(sqlite3* db, char const* operation, std::string_view task)
+{
+    LOG_ERROR("[SqliteCatalogStore] Task claim {} failed for \"{}\": {}",
+              operation,
+              taskClaimLogText(task),
+              taskClaimLogText(sqlite3_errmsg(db)));
+}
+
+int findTaskChronicle(sqlite3* db,
+                      std::string const& name,
+                      std::string_view task,
+                      ChronicleId& id,
+                      DestroyPending& pending)
+{
+    Statement select(db, "SELECT id,destroy_pending FROM chronicles WHERE name=?1");
+    int const rc = run(select.text(1, name));
+    if(rc == SQLITE_DONE)
+        return CL_ERR_NOT_EXIST;
+    if(rc != SQLITE_ROW)
+    {
+        logTaskClaimSqlError(db, "chronicle lookup", task);
+        return CL_ERR_UNKNOWN;
+    }
+    if(!destroyPendingOf(select.column(1), pending))
+    {
+        LOG_ERROR("[SqliteCatalogStore] Invalid chronicle destroy state {} for task \"{}\"",
+                  select.column(1),
+                  taskClaimLogText(task));
+        return CL_ERR_UNKNOWN;
+    }
+    id = fromSql(select.column(0));
+    return CL_SUCCESS;
+}
+
+Statement taskClaimSelect(sqlite3* db, std::string const& tail)
+{
+    auto const sql = "SELECT name,number,holder,note,request_id,claimed_at,until,state,"
+                     "result_chronicle,result_story,result_time,result_client,result_index FROM task_claims " +
+                     tail;
+    return Statement(db, sql.c_str());
+}
+
+std::optional<TaskClaim> readTaskClaim(Statement const& row, std::string const& chronicle)
+{
+    auto const number = row.column(1);
+    auto const state = row.column(7);
+    if(state < static_cast<int>(TaskClaimState::Held) || state > static_cast<int>(TaskClaimState::Expired) ||
+       number <= 0 || row.column(5) < 0 || row.column(6) < 0)
+    {
+        LOG_ERROR("[SqliteCatalogStore] Cannot read task claim {} for task \"{}\": invalid number, state or time",
+                  number,
+                  taskClaimLogText(row.columnText(0)));
+        return {};
+    }
+
+    TaskClaim claim{chronicle,
+                    row.columnText(0),
+                    row.columnText(2),
+                    row.columnText(3),
+                    row.columnText(4),
+                    fromSql(number),
+                    fromSql(row.column(5)),
+                    fromSql(row.column(6)),
+                    static_cast<TaskClaimState>(state),
+                    {}};
+    if(!row.columnIsNull(8))
+        claim.result = EventId{row.columnText(8),
+                               row.columnText(9),
+                               fromSql(row.column(10)),
+                               fromSql(row.column(11)),
+                               static_cast<uint32_t>(row.column(12))};
+    return claim;
+}
+
+bool findTaskClaim(sqlite3* db,
+                   ChronicleId id,
+                   std::string const& chronicle,
+                   std::string const& task,
+                   std::optional<TaskClaim>& claim,
+                   int historyOffset = 0)
+{
+    auto select = taskClaimSelect(db, "WHERE chronicle_id=?1 AND name=?2 ORDER BY number DESC LIMIT 1 OFFSET ?3");
+    auto const rc = run(select.integer(1, toSql(id)).text(2, task).integer(3, historyOffset));
+    if(rc == SQLITE_DONE)
+    {
+        claim.reset();
+        return true;
+    }
+    if(rc != SQLITE_ROW)
+    {
+        logTaskClaimSqlError(db, "read", task);
+        return false;
+    }
+    claim = readTaskClaim(select, chronicle);
+    return claim.has_value();
+}
+
+bool storeTaskClaimUpdate(sqlite3* db, TaskClaim const& row)
+{
+    Statement statement(db,
+                        "UPDATE task_claims SET note=?2,until=?3,state=?4,"
+                        " result_chronicle=?5,result_story=?6,result_time=?7,result_client=?8,result_index=?9"
+                        " WHERE number=?1");
+    statement.integer(1, toSql(row.number))
+            .text(2, row.note)
+            .integer(3, toSql(row.until))
+            .integer(4, static_cast<int>(row.state));
+    if(row.result)
+    {
+        auto const& result = *row.result;
+        statement.text(5, result.chronicle)
+                .text(6, result.story)
+                .integer(7, toSql(result.time))
+                .integer(8, toSql(result.client_id))
+                .integer(9, result.index);
+    }
+    else
+        for(int field = 5; field <= 9; ++field) statement.null(field);
+    if(run(statement) == SQLITE_DONE && sqlite3_changes(db) == 1)
+        return true;
+    logTaskClaimSqlError(db, "update", row.task);
+    return false;
+}
+
+bool insertTaskClaim(sqlite3* db, ChronicleId id, TaskClaim& row)
+{
+    Statement insert(db,
+                     "INSERT INTO task_claims(chronicle_id,name,holder,note,request_id,claimed_at,until,state)"
+                     " VALUES(?1,?2,?3,?4,?5,?6,?7,?8)");
+    insert.integer(1, toSql(id))
+            .text(2, row.task)
+            .text(3, row.holder)
+            .text(4, row.note)
+            .text(5, row.request_id)
+            .integer(6, toSql(row.claimed_at))
+            .integer(7, toSql(row.until))
+            .integer(8, static_cast<int>(row.state));
+    if(run(insert) != SQLITE_DONE || sqlite3_changes(db) != 1)
+    {
+        logTaskClaimSqlError(db, "insert", row.task);
+        return false;
+    }
+    row.number = fromSql(sqlite3_last_insert_rowid(db));
+    return true;
+}
+
+// The inner seek finds the next name in the index. The outer lookup reads
+// its newest row even when the task has a long history.
+Statement seekTaskClaim(sqlite3* db, bool inclusive)
+{
+    std::string const comparison = inclusive ? ">=" : ">";
+    return taskClaimSelect(
+            db,
+            "WHERE chronicle_id=?1 AND name=(SELECT name FROM task_claims WHERE chronicle_id=?1 AND name " +
+                    comparison + " ?2 ORDER BY name LIMIT 1) ORDER BY number DESC LIMIT 1");
+}
 
 // Steps a select over its rows and calls row(select) for each. row returns
 // false, having logged why, to refuse the catalog.
@@ -380,6 +556,33 @@ int SqliteCatalogStore::openLocked()
         }
         if(!hasLease && !exec(db_, "ALTER TABLE clients ADD COLUMN lease_secs INTEGER NOT NULL DEFAULT 0"))
             return CL_ERR_INVALID_CONF;
+    }
+    if(!exec(db_, CREATE_TASK_CLAIMS) || !exec(db_, INDEX_TASK_CLAIMS))
+        return CL_ERR_INVALID_CONF;
+    // SQLite maintains this counter unless the file is changed outside the store.
+    {
+        Statement largest(db_, "SELECT COALESCE(MAX(number),0) FROM task_claims");
+        if(run(largest) != SQLITE_ROW)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot read task claim numbers in {}: {}", path_, sqlite3_errmsg(db_));
+            return CL_ERR_INVALID_CONF;
+        }
+        auto const highest = largest.column(0);
+        auto const initial = std::max<sqlite3_int64>(highest, initialClaimNumber());
+        Statement seed(db_,
+                       "INSERT INTO sqlite_sequence(name,seq) SELECT 'task_claims',?1 "
+                       "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='task_claims')");
+        Statement repair(db_,
+                         "UPDATE sqlite_sequence SET seq=MAX(COALESCE(CAST(seq AS INTEGER),?2),?1) "
+                         "WHERE name='task_claims' AND (typeof(seq)!='integer' OR seq<?1)");
+        if(run(seed.integer(1, initial)) != SQLITE_DONE ||
+           run(repair.integer(1, highest).integer(2, initial)) != SQLITE_DONE)
+        {
+            LOG_ERROR("[SqliteCatalogStore] Cannot initialize task claim numbers in {}: {}",
+                      path_,
+                      sqlite3_errmsg(db_));
+            return CL_ERR_INVALID_CONF;
+        }
     }
     if(stored < SCHEMA_VERSION)
     {
@@ -1504,6 +1707,212 @@ int SqliteCatalogStore::forgetRecordingGroup(RecordingGroupId group)
              counts[0],
              counts[1]);
     return CL_SUCCESS;
+}
+
+TaskClaimReply SqliteCatalogStore::claimTask(TaskClaimRequest const& request, uint64_t now)
+{
+    return startTaskClaim(request, now, false);
+}
+
+TaskClaimReply SqliteCatalogStore::takeOverTask(TaskClaimRequest const& request, uint64_t now)
+{
+    return startTaskClaim(request, now, true);
+}
+
+TaskClaimReply SqliteCatalogStore::startTaskClaim(TaskClaimRequest const& request, uint64_t now, bool takeover)
+{
+    namespace rules = task_claim_rules;
+    auto const until = rules::endTime(request.seconds, now);
+    if(checkTaskClaim(request) != CL_SUCCESS || !until)
+        return rules::reply(CL_ERR_INVALID_ARG, now, request.request_id);
+    auto failure = rules::reply(CL_ERR_UNKNOWN, now, request.request_id);
+    std::lock_guard<std::mutex> guard(mutex_);
+    if(db_ == nullptr)
+        return failure;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return failure;
+
+    ChronicleId id;
+    DestroyPending pending;
+    auto const status = findTaskChronicle(db_, request.chronicle, request.task, id, pending);
+    if(status != CL_SUCCESS)
+        return rules::reply(status, now, request.request_id);
+    std::optional<TaskClaim> current;
+    if(!findTaskClaim(db_, id, request.chronicle, request.task, current))
+        return failure;
+    auto const* row = current ? &*current : nullptr;
+    auto decision = rules::start(request, now, *until, row, takeover, pending != DestroyPending::None);
+    if(decision.write != rules::Write::Insert)
+    {
+        // A live repeat reads its predecessor in the same transaction.
+        if(decision.reply.status == CL_SUCCESS &&
+           !findTaskClaim(db_, id, request.chronicle, request.task, decision.reply.previous, 1))
+            return failure;
+        return std::move(decision.reply);
+    }
+
+    if(current)
+    {
+        Statement select(db_, "SELECT 1 FROM task_claims WHERE chronicle_id=?1 AND name=?2 AND request_id=?3 LIMIT 1");
+        auto const rc = run(select.integer(1, toSql(id)).text(2, request.task).text(3, request.request_id));
+        if(rc == SQLITE_ROW)
+            return rules::checkRequestHistory(std::move(decision), row, true).reply;
+        if(rc != SQLITE_DONE)
+        {
+            logTaskClaimSqlError(db_, "request history lookup", request.task);
+            return failure;
+        }
+    }
+
+    auto const& previous = decision.reply.previous;
+    if(previous && previous->state != current->state && !storeTaskClaimUpdate(db_, *previous))
+        return failure;
+    if(!insertTaskClaim(db_, id, *decision.reply.claim) || !txn.commit())
+        return failure;
+    return std::move(decision.reply);
+}
+
+TaskClaimReply SqliteCatalogStore::extendTaskClaim(std::string const& chronicle,
+                                                   std::string const& task,
+                                                   uint64_t number,
+                                                   uint64_t seconds,
+                                                   std::optional<std::string> const& note,
+                                                   uint64_t now)
+{
+    return changeTaskClaim(chronicle, task, {task_claim_rules::Change::Extend, number, note, seconds}, now);
+}
+
+TaskClaimReply SqliteCatalogStore::finishTaskClaim(std::string const& chronicle,
+                                                   std::string const& task,
+                                                   uint64_t number,
+                                                   TaskClaimState outcome,
+                                                   std::optional<EventId> const& result,
+                                                   std::optional<std::string> const& note,
+                                                   uint64_t now)
+{
+    return changeTaskClaim(chronicle, task, {task_claim_rules::Change::Finish, number, note, 0, outcome, result}, now);
+}
+
+TaskClaimReply SqliteCatalogStore::releaseTaskClaim(std::string const& chronicle,
+                                                    std::string const& task,
+                                                    uint64_t number,
+                                                    uint64_t now)
+{
+    return changeTaskClaim(chronicle, task, {task_claim_rules::Change::Release, number}, now);
+}
+
+TaskClaimReply SqliteCatalogStore::changeTaskClaim(std::string const& chronicle,
+                                                   std::string const& task,
+                                                   task_claim_rules::Update const& update,
+                                                   uint64_t now)
+{
+    namespace rules = task_claim_rules;
+    if(!rules::validUpdate(chronicle, task, update, now))
+        return rules::reply(CL_ERR_INVALID_ARG, now);
+    auto const failure = rules::reply(CL_ERR_UNKNOWN, now);
+    std::lock_guard<std::mutex> guard(mutex_);
+    if(db_ == nullptr)
+        return failure;
+    Transaction txn(db_);
+    if(!txn.begun())
+        return failure;
+
+    ChronicleId id;
+    DestroyPending pending;
+    auto const status = findTaskChronicle(db_, chronicle, task, id, pending);
+    if(status != CL_SUCCESS)
+        return rules::reply(status, now);
+    std::optional<TaskClaim> current;
+    if(!findTaskClaim(db_, id, chronicle, task, current))
+        return failure;
+    if(!current)
+        return rules::reply(CL_ERR_NOT_EXIST, now);
+
+    bool known = update.number == current->number;
+    if(!known && update.number < current->number)
+    {
+        Statement select(db_, "SELECT 1 FROM task_claims WHERE number=?1 AND chronicle_id=?2 AND name=?3");
+        auto const rc = run(select.integer(1, toSql(update.number)).integer(2, toSql(id)).text(3, task));
+        if(rc != SQLITE_ROW && rc != SQLITE_DONE)
+        {
+            logTaskClaimSqlError(db_, "number lookup", task);
+            return failure;
+        }
+        known = rc == SQLITE_ROW;
+    }
+
+    auto decision = rules::change(update, now, &*current, known);
+    if(decision.write == rules::Write::Update && (!storeTaskClaimUpdate(db_, *decision.reply.claim) || !txn.commit()))
+        return failure;
+    return std::move(decision.reply);
+}
+
+TaskClaimList SqliteCatalogStore::listTaskClaims(TaskClaimQuery const& query, uint64_t now)
+{
+    namespace rules = task_claim_rules;
+    if(auto const status = checkTaskQuery(query); status != CL_SUCCESS)
+        return {status, now, {}, false};
+    TaskClaimList const failure{CL_ERR_UNKNOWN, now, {}, false};
+    std::lock_guard<std::mutex> guard(mutex_);
+    if(db_ == nullptr)
+        return failure;
+    Transaction txn(db_, false);
+    if(!txn.begun())
+        return failure;
+
+    ChronicleId id;
+    DestroyPending pending;
+    auto const status = findTaskChronicle(db_, query.chronicle, query.prefix, id, pending);
+    if(status != CL_SUCCESS)
+        return {status, now, {}, false};
+    TaskClaimList list{CL_SUCCESS, now, {}, false};
+    if(query.exact)
+    {
+        auto select = taskClaimSelect(db_, "WHERE chronicle_id=?1 AND name=?2 ORDER BY number DESC");
+        for(int rc = run(select.integer(1, toSql(id)).text(2, query.prefix)); rc != SQLITE_DONE; rc = select.step())
+        {
+            if(rc != SQLITE_ROW)
+            {
+                logTaskClaimSqlError(db_, "list", query.prefix);
+                return failure;
+            }
+            auto row = readTaskClaim(select, query.chronicle);
+            if(!row)
+                return failure;
+            if(!rules::addToList(list, query, std::move(*row)))
+                break;
+        }
+        return list;
+    }
+
+    auto inclusive = seekTaskClaim(db_, true);
+    auto next = seekTaskClaim(db_, false);
+    auto* seek = query.after < query.prefix ? &inclusive : &next;
+    auto lowerBound = std::max(query.after, query.prefix);
+    // BINARY order puts every byte prefix in one range, including embedded NULs.
+    for(;;)
+    {
+        auto const rc = run(seek->integer(1, toSql(id)).text(2, lowerBound));
+        if(rc == SQLITE_DONE)
+            break;
+        if(rc != SQLITE_ROW)
+        {
+            logTaskClaimSqlError(db_, "list", query.prefix);
+            return failure;
+        }
+        auto row = readTaskClaim(*seek, query.chronicle);
+        if(!row)
+            return failure;
+        if(row->task.compare(0, query.prefix.size(), query.prefix) != 0)
+            break;
+        lowerBound = row->task;
+        if(!rules::addToList(list, query, std::move(*row)))
+            break;
+        seek->reset();
+        seek = &next;
+    }
+    return list;
 }
 
 std::string SqliteCatalogStore::pragmaValue(std::string const& name)

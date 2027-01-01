@@ -11,6 +11,11 @@ struct sqlite3;
 namespace chronolog
 {
 
+namespace task_claim_rules
+{
+struct Update;
+}
+
 // The visor's catalog in one SQLite database on a disk local to the visor's
 // node. One connection, opened by open() and used under one mutex. The
 // connection holds an exclusive lock on the file, so a second store on the
@@ -18,7 +23,7 @@ namespace chronolog
 class SqliteCatalogStore: public VisorCatalogStore
 {
 public:
-    static constexpr int SCHEMA_VERSION = 2;
+    static constexpr int SCHEMA_VERSION = 3;
     static constexpr int DEFAULT_BUSY_TIMEOUT_MS = 5000;
 
     // busy_timeout_ms: how long a statement waits for a lock held elsewhere.
@@ -60,12 +65,36 @@ public:
     int deletePendingDestroy(StoryId, RecordingGroupId, PendingDestroyDeleted* deleted) override;
     int forgetRecordingGroup(RecordingGroupId) override;
 
+    TaskClaimReply claimTask(TaskClaimRequest const&, uint64_t now) override;
+    TaskClaimReply extendTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   uint64_t seconds,
+                                   std::optional<std::string> const& note,
+                                   uint64_t now) override;
+    TaskClaimReply finishTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   TaskClaimState outcome,
+                                   std::optional<EventId> const& result,
+                                   std::optional<std::string> const& note,
+                                   uint64_t now) override;
+    TaskClaimReply
+    releaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number, uint64_t now) override;
+    TaskClaimReply takeOverTask(TaskClaimRequest const&, uint64_t now) override;
+    TaskClaimList listTaskClaims(TaskClaimQuery const&, uint64_t now) override;
+
     // Runs "PRAGMA <name>" on the store's connection and returns its first
     // column as text, or an empty string on error. For tests and logging.
     std::string pragmaValue(std::string const& name);
 
 private:
     int openLocked();
+    TaskClaimReply startTaskClaim(TaskClaimRequest const&, uint64_t now, bool takeover);
+    TaskClaimReply changeTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   task_claim_rules::Update const&,
+                                   uint64_t now);
     int setDestroyPending(char const* sql, uint64_t id, int state);
     // Runs update_sql, which sets ?2 on row ?1 only when it is flagged and
     // pending rows remain, and then covered_sql, when not null, on ?1 in the
