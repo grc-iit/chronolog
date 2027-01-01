@@ -147,7 +147,7 @@ int main(int argc, char** argv)
         {
             result = callConnected(
                     options,
-                    options.command == "start" && options.lookUp,
+                    options.command == "start" && options.lookUp && options.after == 0,
                     [&](Client& client, std::chrono::milliseconds left, Clock::time_point& ends)
                     { return changeClaim(client, options, left, ends); },
                     claimEnds);

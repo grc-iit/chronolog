@@ -949,6 +949,36 @@ class ClaimCliTest(unittest.TestCase):
             proc.stdout.close()
             proc.wait(timeout=10)
 
+    def test_only_a_lookup_opens_the_query_service(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen(1)
+            conf = json.loads(Path(self.config).read_text())
+            conf["chrono_client"]["ClientQueryService"] = {"rpc": {
+                "protocol_conf": "ofi+tcp", "service_ip": "127.0.0.1",
+                "service_base_port": taken.getsockname()[1], "service_provider_id": 57,
+            }}
+            config = str(Path(self.work) / "query-port.json")
+            Path(config).write_text(json.dumps(conf))
+            self.override("ListTaskClaims", wire("iQQ", 0, NOW, 1) + claim(1) + b"\0")
+            number = ("--number", str(NUMBER))
+            until = ("--until", str(time.time_ns() + 60_000_000_000))
+            for command, *options in (
+                ("list",), ("start", "--no-lookup"), ("start", "--after", "1"), ("confirm", *number, *until),
+                ("extend", *number), ("finish", *number, "--outcome", "done"), ("release", *number),
+                ("take-over", *number), ("free", *number),
+            ):
+                with self.subTest(command=command, options=options):
+                    self.answer(0, command, "--task", TASK, *options, config=config)
+            with self.subTest(command="run"):
+                proc = self.run_cli("run", "--task", TASK, *number, *until, "--", "echo", "ran", config=config,
+                                    timeout=60)
+                self.assertEqual((proc.returncode, proc.stdout), (0, "ran\n"), proc.stderr)
+            with self.subTest(command="start with a lookup"):
+                output = self.answer(4, "start", "--task", TASK, config=config)
+                self.assertEqual(output["status"], -32)
+                self.assertIn("CL_ERR_QUERY_SERVICE_UNAVAILABLE", output["reason"])
+
     def test_list_task_history_and_after(self):
         c1 = claim(2, note="second", number=NUMBER + 1)
         c2 = claim(1, note="", number=NUMBER)

@@ -547,12 +547,13 @@ std::unique_ptr<Client> makeClient(Options const& options, bool needsReader)
                                   log.LOGFILENUM,
                                   log.FLUSHLEVEL) != 0)
         throw UsageError("Could not initialize client logging");
-    bool const hasReader = configHasReader(options.config);
-    if(needsReader && !hasReader)
+    // A reader listens on the port of its query service, which another program
+    // can have. The other commands must work all the same.
+    if(!needsReader)
+        return std::make_unique<Client>(config.PORTAL_CONF);
+    if(!configHasReader(options.config))
         config.QUERY_CONF.PROTO_CONF = config.PORTAL_CONF.PROTO_CONF;
-    if(needsReader || hasReader)
-        return std::make_unique<Client>(config.PORTAL_CONF, config.QUERY_CONF);
-    return std::make_unique<Client>(config.PORTAL_CONF);
+    return std::make_unique<Client>(config.PORTAL_CONF, config.QUERY_CONF);
 }
 
 std::string defaultHolder()
