@@ -508,3 +508,16 @@ gtest_discover_tests(chronolog_client_task_claim_test TEST_PREFIX "Unit_Chronolo
 if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(chronolog_client_task_claim_test DESTINATION tests)
 endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(TASK_NAME_JSON REQUIRED IMPORTED_TARGET json-c)
+add_executable(chronolog_client_task_name_test task_name_test.cpp)
+target_compile_definitions(chronolog_client_task_name_test PRIVATE
+    TASK_NAME_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/task_name_cases.json")
+target_link_libraries(chronolog_client_task_name_test PRIVATE
+    GTest::gtest_main chronolog_client PkgConfig::TASK_NAME_JSON)
+set_target_properties(chronolog_client_task_name_test PROPERTIES OUTPUT_NAME chronolog-test-client-task-name)
+gtest_discover_tests(chronolog_client_task_name_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_task_name_test DESTINATION tests)
+endif()
