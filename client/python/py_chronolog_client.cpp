@@ -118,6 +118,12 @@ static T eventIdInteger(pybind11::handle value, char const* name)
     }
 }
 
+static pybind11::str eventIdRepr(EventId const& id, pybind11::str (*decodeText)(std::string const&))
+{
+    return pybind11::str("EventId(chronicle={!r}, story={!r}, time={}, client_id={}, index={})")
+            .format(decodeText(id.chronicle), decodeText(id.story), id.time, id.client_id, id.index);
+}
+
 void BindEventLink(pybind11::module& m)
 {
     pybind11::class_<EventId>(m, "EventId")
@@ -145,16 +151,7 @@ void BindEventLink(pybind11::module& m)
             .def_readonly("client_id", &EventId::client_id)
             .def_readonly("index", &EventId::index)
             .def(pybind11::self == pybind11::self)
-            .def("__repr__",
-                 [](EventId const& id)
-                 {
-                     return pybind11::str("EventId(chronicle={!r}, story={!r}, time={}, client_id={}, index={})")
-                             .format(decodeFieldText(id.chronicle),
-                                     decodeFieldText(id.story),
-                                     id.time,
-                                     id.client_id,
-                                     id.index);
-                 });
+            .def("__repr__", [](EventId const& id) { return eventIdRepr(id, decodeFieldText); });
 
     pybind11::class_<EventLink>(m, "EventLink")
             .def(pybind11::init([](pybind11::str const& type, EventId const& target)
@@ -1028,6 +1025,346 @@ void BindTailInfo(pybind11::module& m)
             .def_readwrite("holding_back", &BoundTailInfo::holding_back);
 }
 
+using chronolog::TaskClaim;
+using chronolog::TaskClaimList;
+using chronolog::TaskClaimReply;
+using chronolog::TaskClaimRequest;
+using chronolog::TaskClaimState;
+
+static uint64_t taskClaimInteger(pybind11::handle value, char const* name)
+{
+    if(!PyLong_Check(value.ptr()) || PyBool_Check(value.ptr()))
+        throw pybind11::type_error(std::string(name) + " must be an integer");
+    auto const number = PyLong_AsUnsignedLongLong(value.ptr());
+    if(PyErr_Occurred())
+    {
+        PyErr_Clear();
+        throw pybind11::type_error(std::string(name) + " must be between 0 and 2**64 - 1");
+    }
+    return number;
+}
+
+static std::string taskClaimText(pybind11::handle value)
+{
+    Py_ssize_t size = 0;
+    auto const* text = PyUnicode_AsUTF8AndSize(value.ptr(), &size);
+    if(!text)
+        throw pybind11::error_already_set();
+    return {text, static_cast<std::size_t>(size)};
+}
+
+static std::optional<std::string> taskClaimNote(std::optional<pybind11::str> const& note)
+{
+    if(!note)
+        return std::nullopt;
+    return taskClaimText(*note);
+}
+
+static std::vector<TaskClaimState> taskClaimStates(pybind11::handle value)
+{
+    if(value.is_none())
+        return {};
+    if(!pybind11::isinstance<pybind11::list>(value))
+        throw pybind11::type_error("states must be a list of TaskClaimState");
+    std::vector<TaskClaimState> states;
+    auto const items = pybind11::reinterpret_borrow<pybind11::list>(value);
+    states.reserve(items.size());
+    for(auto item: items)
+    {
+        if(!pybind11::isinstance<TaskClaimState>(item))
+            throw pybind11::type_error("states must contain only TaskClaimState values");
+        states.push_back(item.cast<TaskClaimState>());
+    }
+    return states;
+}
+
+static pybind11::str taskClaimReprText(std::string const& text)
+{
+    // Escape malformed UTF-8 from a reply so repr can still show the claim.
+    auto decoded = pybind11::reinterpret_steal<pybind11::str>(
+            PyUnicode_DecodeUTF8(text.data(), text.size(), "backslashreplace"));
+    if(!decoded)
+        throw pybind11::error_already_set();
+    return decoded;
+}
+
+static void BindTaskClaimTypes(pybind11::module& m)
+{
+    pybind11::enum_<TaskClaimState>(m, "TaskClaimState")
+            .value("Held", TaskClaimState::Held)
+            .value("Done", TaskClaimState::Done)
+            .value("Failed", TaskClaimState::Failed)
+            .value("Released", TaskClaimState::Released)
+            .value("Replaced", TaskClaimState::Replaced)
+            .value("Expired", TaskClaimState::Expired);
+
+    pybind11::class_<TaskClaim>(m, "TaskClaim")
+            .def_readonly("chronicle", &TaskClaim::chronicle)
+            .def_readonly("task", &TaskClaim::task)
+            .def_readonly("holder", &TaskClaim::holder)
+            .def_readonly("note", &TaskClaim::note)
+            .def_readonly("request_id", &TaskClaim::request_id)
+            .def_readonly("number", &TaskClaim::number)
+            .def_readonly("claimed_at", &TaskClaim::claimed_at)
+            .def_readonly("until", &TaskClaim::until)
+            .def_readonly("state", &TaskClaim::state)
+            .def_readonly("result", &TaskClaim::result)
+            .def("__repr__",
+                 [](TaskClaim const& claim)
+                 {
+                     pybind11::object result = pybind11::none();
+                     if(claim.result)
+                         result = eventIdRepr(*claim.result, taskClaimReprText);
+                     return pybind11::str(
+                                    "TaskClaim(chronicle={!r}, task={!r}, holder={!r}, note={!r}, request_id={!r}, "
+                                    "number={}, claimed_at={}, until={}, state={}, result={!s})")
+                             .format(taskClaimReprText(claim.chronicle),
+                                     taskClaimReprText(claim.task),
+                                     taskClaimReprText(claim.holder),
+                                     taskClaimReprText(claim.note),
+                                     taskClaimReprText(claim.request_id),
+                                     claim.number,
+                                     claim.claimed_at,
+                                     claim.until,
+                                     chronolog::to_string(claim.state),
+                                     result);
+                 });
+
+    pybind11::class_<TaskClaimReply>(m, "TaskClaimReply")
+            .def_readonly("status", &TaskClaimReply::status)
+            .def_readonly("own", &TaskClaimReply::own)
+            .def_readonly("now", &TaskClaimReply::now)
+            .def_readonly("request_id", &TaskClaimReply::request_id)
+            .def_readonly("claim", &TaskClaimReply::claim)
+            .def_readonly("previous", &TaskClaimReply::previous)
+            .def("left", &TaskClaimReply::left)
+            .def("__repr__",
+                 [](TaskClaimReply const& reply)
+                 {
+                     return pybind11::str("TaskClaimReply(status={}, own={}, now={}, request_id={!r}, "
+                                          "claim={!r}, previous={!r})")
+                             .format(reply.status,
+                                     reply.own,
+                                     reply.now,
+                                     taskClaimReprText(reply.request_id),
+                                     reply.claim,
+                                     reply.previous);
+                 });
+
+    pybind11::class_<TaskClaimList>(m, "TaskClaimList")
+            .def_readonly("status", &TaskClaimList::status)
+            .def_readonly("now", &TaskClaimList::now)
+            .def_readonly("claims", &TaskClaimList::claims)
+            .def_readonly("more", &TaskClaimList::more)
+            .def("__repr__",
+                 [](TaskClaimList const& list)
+                 {
+                     return pybind11::str("TaskClaimList(status={}, now={}, claims={!r}, more={})")
+                             .format(list.status, list.now, list.claims, list.more);
+                 });
+
+    m.attr("CL_ERR_TASK_CLAIM_HELD") = int(chronolog::CL_ERR_TASK_CLAIM_HELD);
+    m.attr("CL_ERR_TASK_DONE") = int(chronolog::CL_ERR_TASK_DONE);
+    m.attr("CL_ERR_TASK_FAILED_BEFORE") = int(chronolog::CL_ERR_TASK_FAILED_BEFORE);
+    m.attr("CL_ERR_TASK_CLAIM_LOST") = int(chronolog::CL_ERR_TASK_CLAIM_LOST);
+}
+
+static TaskClaimRequest taskClaimRequest(pybind11::str const& chronicle,
+                                         pybind11::str const& task,
+                                         pybind11::str const& holder,
+                                         pybind11::handle seconds,
+                                         pybind11::str const& note,
+                                         pybind11::str const& requestId,
+                                         pybind11::handle after)
+{
+    return {taskClaimText(chronicle),
+            taskClaimText(task),
+            taskClaimText(holder),
+            taskClaimInteger(seconds, "seconds"),
+            taskClaimText(note),
+            taskClaimText(requestId),
+            taskClaimInteger(after, "after")};
+}
+
+// For the calls whose success says that the caller holds the task now. The
+// client has compared the time the call took with the time the claim had left,
+// but another thread can keep the GIL until the claim is over. So compare once
+// more with the GIL back.
+template <typename Call>
+static TaskClaimReply holdTaskClaim(Call const& call)
+{
+    auto const start = std::chrono::steady_clock::now();
+    TaskClaimReply reply;
+    {
+        pybind11::gil_scoped_release release;
+        reply = call();
+    }
+    auto const taken =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    if(reply.status != CL_SUCCESS || static_cast<uint64_t>(taken) < reply.left())
+        return reply;
+    TaskClaimReply unconfirmed;
+    unconfirmed.status = CL_ERR_OUTCOME_UNCONFIRMED;
+    unconfirmed.request_id = std::move(reply.request_id);
+    return unconfirmed;
+}
+
+static void BindTaskClaimCalls(pybind11::class_<Client, std::shared_ptr<Client>>& client)
+{
+    client.def(
+                  "ClaimTask",
+                  [](Client& self,
+                     pybind11::str const& chronicle,
+                     pybind11::str const& task,
+                     pybind11::str const& holder,
+                     pybind11::handle seconds,
+                     pybind11::str const& note,
+                     pybind11::str const& requestId,
+                     pybind11::handle after)
+                  {
+                      auto const request = taskClaimRequest(chronicle, task, holder, seconds, note, requestId, after);
+                      return holdTaskClaim([&] { return self.ClaimTask(request); });
+                  },
+                  pybind11::arg("chronicle").noconvert(),
+                  pybind11::arg("task").noconvert(),
+                  pybind11::arg("holder").noconvert(),
+                  pybind11::arg("seconds"),
+                  pybind11::arg("note").noconvert() = "",
+                  pybind11::arg("request_id").noconvert() = "",
+                  pybind11::arg("after") = 0)
+            .def(
+                    "ExtendTaskClaim",
+                    [](Client& self,
+                       pybind11::str const& chronicle,
+                       pybind11::str const& task,
+                       pybind11::handle number,
+                       pybind11::handle seconds,
+                       std::optional<pybind11::str> const& note)
+                    {
+                        auto const nativeChronicle = taskClaimText(chronicle);
+                        auto const nativeTask = taskClaimText(task);
+                        auto const nativeNumber = taskClaimInteger(number, "number");
+                        auto const nativeSeconds = taskClaimInteger(seconds, "seconds");
+                        auto const nativeNote = taskClaimNote(note);
+                        return holdTaskClaim(
+                                [&] {
+                                    return self.ExtendTaskClaim(nativeChronicle,
+                                                                nativeTask,
+                                                                nativeNumber,
+                                                                nativeSeconds,
+                                                                nativeNote);
+                                });
+                    },
+                    pybind11::arg("chronicle").noconvert(),
+                    pybind11::arg("task").noconvert(),
+                    pybind11::arg("number"),
+                    pybind11::arg("seconds"),
+                    pybind11::arg("note").noconvert() = pybind11::none(),
+                    "Extend the task claim. None keeps the saved note. An empty string clears it.")
+            .def(
+                    "FinishTaskClaim",
+                    [](Client& self,
+                       pybind11::str const& chronicle,
+                       pybind11::str const& task,
+                       pybind11::handle number,
+                       TaskClaimState outcome,
+                       std::optional<EventId> const& result,
+                       std::optional<pybind11::str> const& note)
+                    {
+                        auto const nativeChronicle = taskClaimText(chronicle);
+                        auto const nativeTask = taskClaimText(task);
+                        auto const nativeNumber = taskClaimInteger(number, "number");
+                        auto const nativeNote = taskClaimNote(note);
+                        if(result)
+                        {
+                            // EventId can contain text encoded with surrogatepass.
+                            taskClaimText(decodeFieldText(result->chronicle));
+                            taskClaimText(decodeFieldText(result->story));
+                        }
+                        pybind11::gil_scoped_release release;
+                        return self.FinishTaskClaim(nativeChronicle,
+                                                    nativeTask,
+                                                    nativeNumber,
+                                                    outcome,
+                                                    result,
+                                                    nativeNote);
+                    },
+                    pybind11::arg("chronicle").noconvert(),
+                    pybind11::arg("task").noconvert(),
+                    pybind11::arg("number"),
+                    pybind11::arg("outcome").noconvert(),
+                    pybind11::arg("result").noconvert() = pybind11::none(),
+                    pybind11::arg("note").noconvert() = pybind11::none(),
+                    "Finish the task claim. None keeps the saved note. An empty string clears it.")
+            .def(
+                    "ReleaseTaskClaim",
+                    [](Client& self, pybind11::str const& chronicle, pybind11::str const& task, pybind11::handle number)
+                    {
+                        auto const nativeChronicle = taskClaimText(chronicle);
+                        auto const nativeTask = taskClaimText(task);
+                        auto const nativeNumber = taskClaimInteger(number, "number");
+                        pybind11::gil_scoped_release release;
+                        return self.ReleaseTaskClaim(nativeChronicle, nativeTask, nativeNumber);
+                    },
+                    pybind11::arg("chronicle").noconvert(),
+                    pybind11::arg("task").noconvert(),
+                    pybind11::arg("number"))
+            .def(
+                    "TakeOverTaskClaim",
+                    [](Client& self,
+                       pybind11::str const& chronicle,
+                       pybind11::str const& task,
+                       pybind11::str const& holder,
+                       pybind11::handle seconds,
+                       pybind11::handle after,
+                       pybind11::str const& note,
+                       pybind11::str const& requestId)
+                    {
+                        auto const request = taskClaimRequest(chronicle, task, holder, seconds, note, requestId, after);
+                        return holdTaskClaim([&] { return self.TakeOverTaskClaim(request); });
+                    },
+                    pybind11::arg("chronicle").noconvert(),
+                    pybind11::arg("task").noconvert(),
+                    pybind11::arg("holder").noconvert(),
+                    pybind11::arg("seconds"),
+                    pybind11::arg("after"),
+                    pybind11::arg("note").noconvert() = "",
+                    pybind11::arg("request_id").noconvert() = "",
+                    "Take over a task claim. Pass the claim number you expect to be current as after.")
+            .def(
+                    "ListTaskClaims",
+                    [](Client& self,
+                       pybind11::str const& chronicle,
+                       pybind11::str const& prefix,
+                       bool exact,
+                       pybind11::handle states,
+                       pybind11::str const& after,
+                       pybind11::handle limit)
+                    {
+                        chronolog::TaskClaimQuery query{taskClaimText(chronicle),
+                                                        taskClaimText(prefix),
+                                                        exact,
+                                                        taskClaimStates(states),
+                                                        taskClaimText(after)};
+                        auto const nativeLimit = taskClaimInteger(limit, "limit");
+                        if(nativeLimit > chronolog::kMaxTaskClaimListLimit)
+                        {
+                            TaskClaimList reply;
+                            reply.status = chronolog::CL_ERR_INVALID_ARG;
+                            return reply;
+                        }
+                        query.limit = static_cast<uint32_t>(nativeLimit);
+                        pybind11::gil_scoped_release release;
+                        return self.ListTaskClaims(query);
+                    },
+                    pybind11::arg("chronicle").noconvert(),
+                    pybind11::arg("prefix").noconvert() = "",
+                    pybind11::arg("exact").noconvert() = false,
+                    pybind11::arg("states") = pybind11::none(),
+                    pybind11::arg("after").noconvert() = "",
+                    pybind11::arg("limit") = chronolog::kDefaultTaskClaimListLimit);
+}
+
 // Client.AcquireStory and Client.AcquireExistingStory: `acquire` is the native
 // call and `name` its Python name.
 using NativeAcquire = std::pair<int, StoryHandle*> (Client::*)(std::string const&, std::string const&);
@@ -1070,8 +1407,8 @@ void BindChronologClient(pybind11::module& m)
 {
     // Held by shared_ptr so a handle from AcquireStory can keep the Client,
     // and with it the native context, alive.
-    pybind11::class_<Client, std::shared_ptr<Client>>(m, "Client")
-            .def(pybind11::init<const ClientPortalServiceConf&>())
+    auto client = pybind11::class_<Client, std::shared_ptr<Client>>(m, "Client");
+    client.def(pybind11::init<const ClientPortalServiceConf&>())
             .def(pybind11::init<const ClientPortalServiceConf&, const ClientQueryServiceConf&>())
             .def("client_id",
                  &Client::client_id,
@@ -1349,6 +1686,7 @@ void BindChronologClient(pybind11::module& m)
                     "An empty type returns CL_ERR_INVALID_ARG. With a valid type, empty targets returns CL_SUCCESS, "
                     "no links and complete_through 0 without reading.\n"
                     "Returns (status, list of FoundLink, complete_through, holding_back).");
+    BindTaskClaimCalls(client);
 };
 
 using chronolog::StoryTail;
@@ -1470,6 +1808,7 @@ PYBIND11_MODULE(py_chronolog_client, m)
     // Before Client.TailStory, whose signature names TailInfo.
     BindTailInfo(m);
     BindChronologStoryHandle(m);
+    BindTaskClaimTypes(m);
     BindChronologClient(m);
     // After Client: the constructor keeps that Client alive.
     BindStoryTail(m);

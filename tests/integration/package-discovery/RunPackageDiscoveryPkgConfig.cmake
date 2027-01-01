@@ -67,7 +67,7 @@ target_link_libraries(tiny PRIVATE \${CHRONOLOG_LIBRARIES})
 )
 file(WRITE "${SUBDIR}/CMakeLists.txt" "${CMAKE_LISTS}")
 
-set(TINY_CPP "#include <chronolog_client.h>\n#include <RpcPolicy.h>\n#include <EventFields.h>\nint main() { chronolog::RpcTimeoutPolicy policy; if(chronolog::validateRpcTimeoutPolicy(policy) != chronolog::CL_SUCCESS) return 1; chronolog::Client client(chronolog::ClientPortalServiceConf{}); return client.SetRpcTimeoutPolicy(policy) == chronolog::CL_SUCCESS ? 0 : 2; }\n")
+set(TINY_CPP "#include <chronolog_client.h>\n#include <RpcPolicy.h>\n#include <EventFields.h>\n#include <TaskClaim.h>\nint main() { chronolog::RpcTimeoutPolicy policy; if(chronolog::validateRpcTimeoutPolicy(policy) != chronolog::CL_SUCCESS) return 1; chronolog::Client client(chronolog::ClientPortalServiceConf{}); return client.SetRpcTimeoutPolicy(policy) == chronolog::CL_SUCCESS ? 0 : 2; }\n")
 file(WRITE "${SUBDIR}/tiny.cpp" "${TINY_CPP}")
 
 execute_process(

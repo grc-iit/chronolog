@@ -1400,7 +1400,7 @@ TYPED_TEST(CatalogStoreV2, ForgetGroupRefusesToDeleteAHeldStory)
     EXPECT_EQ(describeAcquisitions(snapshot), std::vector<std::string>{acquisition("c", "t", 7, 3, 300)});
 }
 
-TEST(SqliteCatalogStore, VersionOneMigratesToTwo)
+TEST(SqliteCatalogStore, VersionOneMigratesToThree)
 {
     TempDir dir;
     fs::path const file = dir.path() / "catalog.sqlite";
@@ -1419,9 +1419,18 @@ TEST(SqliteCatalogStore, VersionOneMigratesToTwo)
     v1 += "INSERT INTO stories(id, chronicle_id, name) VALUES (" + sqlId(chl::storyIdOf("c", "t")) + ", " + cid +
           ", 't');";
     rawExec(file, v1);
+    auto const microseconds = []() -> uint64_t
+    {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                .count();
+    };
+    auto const before = microseconds();
+    uint64_t after = 0;
     {
         chl::SqliteCatalogStore store(file.string());
         ASSERT_EQ(store.open(), chl::CL_SUCCESS);
+        after = microseconds();
         EXPECT_EQ(sorted(describe(loadOrFail(store))), sorted({"c*", "c/s*", "c/t"}));
         // The new tables are there.
         ASSERT_EQ(store.insertRecordingGroup(1), chl::CL_SUCCESS);
@@ -1435,18 +1444,26 @@ TEST(SqliteCatalogStore, VersionOneMigratesToTwo)
         sqlite3_stmt* stmt = nullptr;
         ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT version FROM schema_version", -1, &stmt, nullptr), SQLITE_OK);
         ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
-        EXPECT_EQ(sqlite3_column_int(stmt, 0), 2);
+        EXPECT_EQ(sqlite3_column_int(stmt, 0), 3);
         EXPECT_EQ(sqlite3_step(stmt), SQLITE_DONE);
         sqlite3_finalize(stmt);
         sqlite3_close(db);
     }
-    EXPECT_EQ(chl::SqliteCatalogStore::SCHEMA_VERSION, 2);
+    EXPECT_EQ(chl::SqliteCatalogStore::SCHEMA_VERSION, 3);
     chl::SqliteCatalogStore store(file.string());
     ASSERT_EQ(store.open(), chl::CL_SUCCESS);
     chl::CatalogSnapshot const snapshot = loadOrFail(store);
     EXPECT_EQ(sorted(describe(snapshot)), sorted({"c*", "c/s*", "c/t"}));
     EXPECT_EQ(describeAcquisitions(snapshot), std::vector<std::string>{acquisition("c", "t", 7, 1, 300)});
     EXPECT_EQ(describeDestroys(snapshot), std::vector<std::string>{"c/s@1"});
+
+    ASSERT_EQ(store.setChronicleDestroyPending(chl::catalogChronicleIdOf("c"), false), chl::CL_SUCCESS);
+    auto claim = store.claimTask({"c", "task", "holder", 5, "", "first"}, 1);
+    ASSERT_EQ(claim.status, chl::CL_SUCCESS);
+    ASSERT_TRUE(claim.claim);
+    // The migration started the numbers at the Unix time in microseconds.
+    EXPECT_GE(claim.claim->number, before);
+    EXPECT_LE(claim.claim->number, after + 1);
 }
 
 // A version 2 file written before the clients table had lease_secs: open
@@ -1461,6 +1478,9 @@ TEST(SqliteCatalogStore, VersionTwoClientsTableGainsLeaseSecs)
         ASSERT_EQ(store.open(), chl::CL_SUCCESS);
     }
     rawExec(file,
+            "DROP TABLE task_claims;"
+            "DELETE FROM sqlite_sequence WHERE name='task_claims';"
+            "UPDATE schema_version SET version=2;"
             "DROP TABLE clients;"
             "CREATE TABLE clients(client_id INTEGER PRIMARY KEY);"
             "INSERT INTO clients(client_id) VALUES (7);");

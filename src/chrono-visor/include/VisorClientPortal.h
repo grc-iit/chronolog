@@ -68,6 +68,28 @@ public:
         // operationMutex nor a slot, so it answers while a control action
         // runs.
         RenewAcquisitionsResponseMsg Renew(ClientId, std::vector<StoryId> const&);
+        void ClaimTask(thallium::request const&, ClientId, TaskClaimRequest const&, bool takeOver);
+        void ExtendTaskClaim(thallium::request const&,
+                             ClientId,
+                             std::string const& chronicle,
+                             std::string const& task,
+                             uint64_t number,
+                             uint64_t seconds,
+                             std::optional<std::string> const& note);
+        void FinishTaskClaim(thallium::request const&,
+                             ClientId,
+                             std::string const& chronicle,
+                             std::string const& task,
+                             uint64_t number,
+                             TaskClaimState,
+                             std::optional<EventId> const& result,
+                             std::optional<std::string> const& note);
+        void ReleaseTaskClaim(thallium::request const&,
+                              ClientId,
+                              std::string const& chronicle,
+                              std::string const& task,
+                              uint64_t number);
+        void ListTaskClaims(thallium::request const&, ClientId, TaskClaimQuery const&);
         // One pass of the lease timer: each expired hold is released, and
         // each client record with no holds left whose lease ran out is
         // removed, through Execute as a release or disconnect would be.
@@ -141,6 +163,7 @@ public:
         std::map<RequestKey, ArrivalEntry> arrivalEntries;
         std::atomic<bool> shuttingDown{false};
         std::atomic<std::size_t> incomingRequests{0};
+        std::atomic<std::size_t> taskClaimRequests{0};
         std::shared_ptr<KeeperRegistry> registry;
         std::shared_ptr<thallium::engine> engine;
         ClientPortalService* provider = nullptr;
@@ -150,6 +173,8 @@ public:
         // The lease length stored with each acquisition (acquisition_lease_secs).
         uint32_t leaseSecs = 300;
         VisorLeaseTable leases;
+        uint32_t taskClaimMaxSecs = 604800;
+        std::function<uint64_t()> taskClock;
         // For tests: runs in ExpireLeases after the expired entries are
         // listed and before the first of them is handled.
         std::function<void()> afterLeaseScan;

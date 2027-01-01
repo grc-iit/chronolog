@@ -39,7 +39,7 @@ TEST(ClientErrcode, TailFrontierCodeAndUniqueNames)
     EXPECT_STREQ(chronolog::to_string_client(-29), "UnknownClientErrorCode");
 
     std::set<std::string> names;
-    for(int code = -32; code <= 0; ++code)
+    for(int code = -36; code <= 0; ++code)
     {
         std::string const name = chronolog::to_string_client(code);
         if(code == -16 || code == -17 || code == -29)
@@ -50,4 +50,21 @@ TEST(ClientErrcode, TailFrontierCodeAndUniqueNames)
         EXPECT_NE(name, "UnknownClientErrorCode") << code;
         EXPECT_TRUE(names.insert(name).second) << "duplicate name " << name << " at " << code;
     }
+}
+
+TEST(ClientErrcode, TaskClaimCodes)
+{
+    using namespace chronolog;
+    EXPECT_EQ(CL_ERR_TASK_CLAIM_HELD, -33);
+    EXPECT_STREQ(to_string(CL_ERR_TASK_CLAIM_HELD), "CL_ERR_TASK_CLAIM_HELD");
+    EXPECT_STREQ(to_string_client(-33), "CL_ERR_TASK_CLAIM_HELD");
+    EXPECT_EQ(CL_ERR_TASK_DONE, -34);
+    EXPECT_STREQ(to_string(CL_ERR_TASK_DONE), "CL_ERR_TASK_DONE");
+    EXPECT_STREQ(to_string_client(-34), "CL_ERR_TASK_DONE");
+    EXPECT_EQ(CL_ERR_TASK_FAILED_BEFORE, -35);
+    EXPECT_STREQ(to_string(CL_ERR_TASK_FAILED_BEFORE), "CL_ERR_TASK_FAILED_BEFORE");
+    EXPECT_STREQ(to_string_client(-35), "CL_ERR_TASK_FAILED_BEFORE");
+    EXPECT_EQ(CL_ERR_TASK_CLAIM_LOST, -36);
+    EXPECT_STREQ(to_string(CL_ERR_TASK_CLAIM_LOST), "CL_ERR_TASK_CLAIM_LOST");
+    EXPECT_STREQ(to_string_client(-36), "CL_ERR_TASK_CLAIM_LOST");
 }

@@ -3,6 +3,7 @@
 
 #include <StoryIncarnation.h>
 
+#include <chrono>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "KeeperIdCard.h"
 #include "ServiceId.h"
 #include "StoryIdOf.h"
+#include "TaskClaim.h"
 #include "chronolog_types.h"
 
 namespace chronolog
@@ -167,8 +169,25 @@ struct CatalogSnapshot
 //   upsertRecording: CL_ERR_NOT_ACQUIRED when the story has no acquisition;
 //   delete*, set*, upsertRecording: CL_ERR_NOT_EXIST when the row, or the
 //                    story it belongs to, is not stored;
+//   task claims:     CL_ERR_INVALID_ARG for invalid input, CL_ERR_NOT_EXIST for
+//                    a missing chronicle or an unknown number on extend,
+//                    finish or release (or no current claim on takeover);
+//   claimTask, takeOverTask: CL_ERR_DESTROY_PENDING for a pending chronicle;
+//                    CL_ERR_TASK_CLAIM_LOST for a delayed request that would
+//                    create another number, or a takeover whose number differs;
+//   claimTask:       CL_ERR_TASK_CLAIM_HELD for a live task claim with a
+//                    different request id;
+//   claimTask, extendTaskClaim, releaseTaskClaim: CL_ERR_TASK_DONE or
+//                    CL_ERR_TASK_FAILED_BEFORE for a finished task, unless
+//                    claimTask names that claim number in after;
+//   extendTaskClaim, finishTaskClaim, releaseTaskClaim: CL_ERR_TASK_CLAIM_LOST
+//                    for an older number, and on extend or finish after release;
 //   open, load:      CL_ERR_INVALID_CONF with the reason logged;
 //   any other failure, such as a failed commit: CL_ERR_UNKNOWN.
+//
+// When a call gives a new number or repeats a live request, its reply includes
+// previous if there is a preceding claim for the task. The reply sets own
+// only with CL_ERR_TASK_CLAIM_HELD and a matching holder.
 class VisorCatalogStore
 {
 public:
@@ -272,7 +291,37 @@ public:
     // only its rows and keeps its catalog row and flag, so #750's path
     // destroys it on its next destroy, create or acquire.
     virtual int forgetRecordingGroup(RecordingGroupId) = 0;
+
+    virtual TaskClaimReply claimTask(TaskClaimRequest const&, uint64_t now) = 0;
+    virtual TaskClaimReply extendTaskClaim(std::string const& chronicle,
+                                           std::string const& task,
+                                           uint64_t number,
+                                           uint64_t seconds,
+                                           std::optional<std::string> const& note,
+                                           uint64_t now) = 0;
+    virtual TaskClaimReply finishTaskClaim(std::string const& chronicle,
+                                           std::string const& task,
+                                           uint64_t number,
+                                           TaskClaimState outcome,
+                                           std::optional<EventId> const& result,
+                                           std::optional<std::string> const& note,
+                                           uint64_t now) = 0;
+    virtual TaskClaimReply
+    releaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number, uint64_t now) = 0;
+    virtual TaskClaimReply takeOverTask(TaskClaimRequest const&, uint64_t now) = 0;
+    virtual TaskClaimList listTaskClaims(TaskClaimQuery const&, uint64_t now) = 0;
 };
+
+// The last claim number a new catalog counts as given: the Unix time in
+// microseconds. A claim in a catalog on disk takes longer than that, so its
+// numbers stay behind the clock, and a later catalog starts above all of them
+// unless the clock was set back. The catalog in memory, which tests use, can
+// give numbers faster than the clock for a short time.
+inline uint64_t initialClaimNumber()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+}
 
 // Ids are the name hashes, as ChronicleMetaDirectory computes them.
 inline ChronicleId catalogChronicleIdOf(std::string const& name) { return CityHash64(name.c_str(), name.length()); }

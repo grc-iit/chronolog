@@ -130,6 +130,17 @@ int chronolog::VisorConfiguration::parseJsonConf(json_object* json_conf)
             }
             ACQUISITION_LEASE_SECS = static_cast<size_t>(secs);
         }
+        else if(strcmp(key, "task_claim_max_secs") == 0)
+        {
+            int64_t secs = json_object_is_type(val, json_type_int) ? json_object_get_int64(val) : 0;
+            if(secs < 1 || secs > static_cast<int64_t>(UINT32_MAX))
+            {
+                std::cerr << "[VisorConfiguration] Invalid 'task_claim_max_secs': expected an integer from 1 to "
+                          << UINT32_MAX << std::endl;
+                return chl::CL_ERR_INVALID_CONF;
+            }
+            TASK_CLAIM_MAX_SECS = static_cast<uint32_t>(secs);
+        }
         else
         {
             std::cerr << "[VisorConfiguration] Unknown Visor configuration: " << key << std::endl;

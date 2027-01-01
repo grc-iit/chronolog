@@ -149,6 +149,43 @@ public:
         return change("forgetRecordingGroup " + std::to_string(group),
                       [&] { return inner.forgetRecordingGroup(group); });
     }
+    TaskClaimReply claimTask(TaskClaimRequest const& request, uint64_t now) override
+    {
+        return inner.claimTask(request, now);
+    }
+    TaskClaimReply extendTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   uint64_t seconds,
+                                   std::optional<std::string> const& note,
+                                   uint64_t now) override
+    {
+        return inner.extendTaskClaim(chronicle, task, number, seconds, note, now);
+    }
+    TaskClaimReply finishTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   TaskClaimState outcome,
+                                   std::optional<EventId> const& result,
+                                   std::optional<std::string> const& note,
+                                   uint64_t now) override
+    {
+        return inner.finishTaskClaim(chronicle, task, number, outcome, result, note, now);
+    }
+    TaskClaimReply
+    releaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number, uint64_t now) override
+    {
+        return inner.releaseTaskClaim(chronicle, task, number, now);
+    }
+    TaskClaimReply takeOverTask(TaskClaimRequest const& request, uint64_t now) override
+    {
+        return inner.takeOverTask(request, now);
+    }
+    TaskClaimList listTaskClaims(TaskClaimQuery const& query, uint64_t now) override
+    {
+        return inner.listTaskClaims(query, now);
+    }
+
     std::vector<std::string> log()
     {
         std::lock_guard<std::mutex> lock(mutex_);

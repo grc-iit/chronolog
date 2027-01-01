@@ -5,11 +5,15 @@
 #include <private/RpcReply.h>
 #include <ConnectResponseMsg.h>
 #include <InMemoryCatalogStore.h>
+#include <TaskClaimLogText.h>
+#include <TaskClaimRules.h>
 #include <chronolog_client.h>
 #include <thallium/serialization/stl/pair.hpp>
 #include <algorithm>
 #include <thread>
 #include <optional>
+#include <string_view>
+#include <type_traits>
 namespace chronolog
 {
 namespace
@@ -96,6 +100,109 @@ std::shared_ptr<VisorControlReply> failure(int status)
     r->acquisition = AcquireStoryResponseMsg(status, 0, {});
     return r;
 }
+
+// Count through the reply so public quiescence includes work outside the slot runtime.
+struct TaskClaimActivity
+{
+    explicit TaskClaimActivity(std::atomic<std::size_t>& count)
+        : count(count)
+    {
+        ++count;
+    }
+    ~TaskClaimActivity() { --count; }
+    TaskClaimActivity(TaskClaimActivity const&) = delete;
+    TaskClaimActivity& operator=(TaskClaimActivity const&) = delete;
+    std::atomic<std::size_t>& count;
+};
+
+struct TaskClaimLog
+{
+    char const* call;
+    ClientId client;
+    std::string_view chronicle, task;
+    uint64_t number = 0;
+    std::string_view holder = {};
+    bool infoOnSuccess = false;
+};
+
+template <typename Reply, typename Run>
+void answerTaskClaim(VisorClientPortal::Core& core,
+                     thallium::request const& request,
+                     TaskClaimLog const& log,
+                     Run run,
+                     std::string const* requestId = nullptr)
+{
+    Reply reply;
+    std::optional<TaskClaimActivity> activity;
+    if(!core.shuttingDown.load())
+        activity.emplace(core.taskClaimRequests);
+    // Publish the count before checking admission again. Quiesce either sees
+    // this count or closes admission before the recheck.
+    if(!activity || core.shuttingDown.load())
+    {
+        reply.status = CL_ERR_SHUTDOWN_INCOMPLETE;
+    }
+    else
+    {
+        try
+        {
+            reply.now = core.taskClock();
+            reply = run(reply.now);
+        }
+        catch(...)
+        {
+            reply.status = CL_ERR_UNKNOWN;
+        }
+    }
+    if constexpr(std::is_same_v<Reply, TaskClaimReply>)
+    {
+        if(requestId && reply.request_id != *requestId)
+            reply.request_id = *requestId;
+    }
+    bool const answered = respondToTaskClaim(request, reply);
+
+    try
+    {
+        if(!answered)
+        {
+            LOG_DEBUG("[VisorClientPortal] No answer sent for {}: ClientID={} chronicle=\"{}\" task=\"{}\" status={}",
+                      log.call,
+                      log.client,
+                      taskClaimLogText(log.chronicle),
+                      taskClaimLogText(log.task),
+                      reply.status);
+        }
+        if(reply.status != CL_SUCCESS)
+        {
+            LOG_DEBUG("[VisorClientPortal] {} refused: ClientID={} chronicle=\"{}\" task=\"{}\" number={} "
+                      "holder=\"{}\" status={}",
+                      log.call,
+                      log.client,
+                      taskClaimLogText(log.chronicle),
+                      taskClaimLogText(log.task),
+                      log.number,
+                      taskClaimLogText(log.holder),
+                      reply.status);
+        }
+        else if constexpr(std::is_same_v<Reply, TaskClaimReply>)
+        {
+            if(log.infoOnSuccess && reply.claim)
+            {
+                auto const& claim = *reply.claim;
+                LOG_INFO("[VisorClientPortal] {} accepted: ClientID={} chronicle=\"{}\" task=\"{}\" number={} "
+                         "holder=\"{}\"",
+                         log.call,
+                         log.client,
+                         taskClaimLogText(claim.chronicle),
+                         taskClaimLogText(claim.task),
+                         claim.number,
+                         taskClaimLogText(claim.holder));
+            }
+        }
+    }
+    catch(...)
+    {} // A logging error cannot escape the handler.
+}
 } // namespace
 VisorClientPortal::Core::Core()
     : Core(std::make_shared<InMemoryCatalogStore>())
@@ -104,6 +211,13 @@ VisorClientPortal::Core::Core()
 }
 VisorClientPortal::Core::Core(std::shared_ptr<VisorCatalogStore> store)
     : catalog(std::move(store))
+    , taskClock(
+              []
+              {
+                  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+              })
     , directory(*catalog)
 {
     clients.setChronicleMetaDirectory(&directory);
@@ -161,6 +275,108 @@ RenewAcquisitionsResponseMsg VisorClientPortal::Core::Renew(ClientId client, std
                   notHeld.size());
     return RenewAcquisitionsResponseMsg(status, std::move(notHeld));
 }
+
+void VisorClientPortal::Core::ClaimTask(thallium::request const& rpcRequest,
+                                        ClientId client,
+                                        TaskClaimRequest const& request,
+                                        bool takeOver)
+{
+    answerTaskClaim<TaskClaimReply>(
+            *this,
+            rpcRequest,
+            {takeOver ? "TakeOverTaskClaim" : "ClaimTask",
+             client,
+             request.chronicle,
+             request.task,
+             request.after,
+             request.holder,
+             true},
+            [&](uint64_t now)
+            {
+                if(checkTaskClaim(request) != CL_SUCCESS || request.seconds > taskClaimMaxSecs ||
+                   !task_claim_rules::endTime(request.seconds, now))
+                    return task_claim_rules::reply(CL_ERR_INVALID_ARG, now);
+                return takeOver ? catalog->takeOverTask(request, now) : catalog->claimTask(request, now);
+            },
+            &request.request_id);
+}
+
+void VisorClientPortal::Core::ExtendTaskClaim(thallium::request const& request,
+                                              ClientId client,
+                                              std::string const& chronicle,
+                                              std::string const& task,
+                                              uint64_t number,
+                                              uint64_t seconds,
+                                              std::optional<std::string> const& note)
+{
+    answerTaskClaim<TaskClaimReply>(*this,
+                                    request,
+                                    {"ExtendTaskClaim", client, chronicle, task, number},
+                                    [&](uint64_t now)
+                                    {
+                                        using namespace task_claim_rules;
+                                        if(seconds > taskClaimMaxSecs ||
+                                           !validUpdate(chronicle, task, {Change::Extend, number, note, seconds}, now))
+                                            return reply(CL_ERR_INVALID_ARG, now);
+                                        return catalog->extendTaskClaim(chronicle, task, number, seconds, note, now);
+                                    });
+}
+
+void VisorClientPortal::Core::FinishTaskClaim(thallium::request const& request,
+                                              ClientId client,
+                                              std::string const& chronicle,
+                                              std::string const& task,
+                                              uint64_t number,
+                                              TaskClaimState state,
+                                              std::optional<EventId> const& result,
+                                              std::optional<std::string> const& note)
+{
+    answerTaskClaim<TaskClaimReply>(
+            *this,
+            request,
+            {"FinishTaskClaim", client, chronicle, task, number, {}, true},
+            [&](uint64_t now)
+            {
+                using namespace task_claim_rules;
+                if(!validUpdate(chronicle, task, {Change::Finish, number, note, 0, state, result}, now))
+                    return reply(CL_ERR_INVALID_ARG, now);
+                return catalog->finishTaskClaim(chronicle, task, number, state, result, note, now);
+            });
+}
+
+void VisorClientPortal::Core::ReleaseTaskClaim(thallium::request const& request,
+                                               ClientId client,
+                                               std::string const& chronicle,
+                                               std::string const& task,
+                                               uint64_t number)
+{
+    answerTaskClaim<TaskClaimReply>(*this,
+                                    request,
+                                    {"ReleaseTaskClaim", client, chronicle, task, number},
+                                    [&](uint64_t now)
+                                    {
+                                        using namespace task_claim_rules;
+                                        if(!validUpdate(chronicle, task, {Change::Release, number}, now))
+                                            return reply(CL_ERR_INVALID_ARG, now);
+                                        return catalog->releaseTaskClaim(chronicle, task, number, now);
+                                    });
+}
+
+void VisorClientPortal::Core::ListTaskClaims(thallium::request const& request,
+                                             ClientId client,
+                                             TaskClaimQuery const& query)
+{
+    answerTaskClaim<TaskClaimList>(*this,
+                                   request,
+                                   {"ListTaskClaims", client, query.chronicle, query.prefix},
+                                   [&](uint64_t now)
+                                   {
+                                       if(auto status = checkTaskQuery(query); status != CL_SUCCESS)
+                                           return TaskClaimList{status, now, {}, false};
+                                       return catalog->listTaskClaims(query, now);
+                                   });
+}
+
 void VisorClientPortal::Core::ExpireLeases()
 {
     if(!registry || shuttingDown.load(std::memory_order_acquire))
@@ -265,7 +481,7 @@ int VisorClientPortal::LoadCatalog(CatalogSnapshot& loaded) { return core_->Load
 VisorClientPortal::~VisorClientPortal() { ShutdownServices(); }
 void VisorClientPortal::ShutdownServices()
 {
-    core_->shuttingDown.store(true, std::memory_order_release);
+    core_->shuttingDown.store(true);
     // An expiry under way finishes its stop first, within control_ms.
     core_->StopLeaseTimer();
 }
@@ -418,11 +634,16 @@ void VisorClientPortal::Core::depart(VisorControlAction action,
 }
 bool VisorClientPortal::Core::quiesce(rpc::RpcDeadline const& deadline)
 {
-    shuttingDown.store(true, std::memory_order_release);
+    shuttingDown.store(true);
     std::unique_lock<std::timed_mutex> admission(admissionMutex, std::defer_lock);
     // Joining this short admission gate observes every older reserve/copy/submit.
     // Original admitted work still settles on the same C32 before proof.
-    return admission.try_lock_until(deadline.expiresAt()) && !deadline.expired();
+    if(!admission.try_lock_until(deadline.expiresAt()))
+        return false;
+    admission.unlock();
+    while(taskClaimRequests.load() != 0 && !deadline.expired())
+        std::this_thread::sleep_for(std::min(deadline.remaining(), rpc::RpcDeadline::Clock::duration(1ms)));
+    return !deadline.expired();
 }
 std::shared_ptr<VisorControlReply> VisorClientPortal::Core::Invoke(VisorControlAction action,
                                                                    ClientId client,

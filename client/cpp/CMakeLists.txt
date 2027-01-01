@@ -97,6 +97,7 @@ set(PUBLIC_HEADER_FILES
     include/EventPredicate.h
     include/EventOrder.h
     include/TailPosition.h
+    include/TaskClaim.h
     include/StoryTail.h
     include/HoldingBack.h
     include/ClientConfiguration.h

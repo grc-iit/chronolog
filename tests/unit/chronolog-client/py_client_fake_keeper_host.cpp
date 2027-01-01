@@ -3,11 +3,77 @@
 // sharing C++ struct layouts across languages.
 #include "ClientNativePeer.h"
 #include "EventFields.h"
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
+
+namespace
+{
+using chronolog::test::PeerState;
+using chronolog::test::TaskClaimRpc;
+
+void taskClaimCommand(PeerState& state, std::string const& command, std::istream& in)
+{
+    std::string method;
+    in >> method;
+    constexpr std::pair<char const*, TaskClaimRpc> methods[] = {{"ClaimTask", TaskClaimRpc::Claim},
+                                                                {"ExtendTaskClaim", TaskClaimRpc::Extend},
+                                                                {"FinishTaskClaim", TaskClaimRpc::Finish},
+                                                                {"ReleaseTaskClaim", TaskClaimRpc::Release},
+                                                                {"TakeOverTaskClaim", TaskClaimRpc::TakeOver},
+                                                                {"ListTaskClaims", TaskClaimRpc::List}};
+    for(auto const& [name, rpcId]: methods)
+    {
+        if(method != name)
+            continue;
+        auto& rpc = state.taskClaim(rpcId);
+        if(command == "task_claim_request")
+        {
+            static constexpr char hex[] = "0123456789abcdef";
+            for(unsigned char byte: rpc.lastRequest()) std::cout << hex[byte >> 4] << hex[byte & 15];
+            std::cout << std::endl;
+            return;
+        }
+        if(command == "task_claim_delay")
+        {
+            unsigned ms;
+            if(!(in >> ms))
+                break;
+            rpc.delayMs = ms;
+            std::cout << "OK" << std::endl;
+            return;
+        }
+        std::string encoded;
+        if(!(in >> encoded))
+            break;
+        if(encoded == "-")
+            encoded.clear();
+        if(encoded.size() % 2 != 0 || encoded.size() > 2 * 8192)
+            break;
+        std::string decoded;
+        decoded.reserve(encoded.size() / 2);
+        for(std::size_t offset = 0; offset < encoded.size(); offset += 2)
+        {
+            unsigned byte;
+            auto const end = encoded.data() + offset + 2;
+            auto const parsed = std::from_chars(end - 2, end, byte, 16);
+            if(parsed.ec != std::errc{} || parsed.ptr != end)
+                break;
+            decoded.push_back(static_cast<char>(byte));
+        }
+        if(decoded.size() * 2 != encoded.size())
+            break;
+        rpc.replyOverride.store(decoded);
+        std::cout << "OK" << std::endl;
+        return;
+    }
+    std::cout << "ERR" << std::endl;
+}
+} // namespace
 
 int main(int argc, char** argv)
 {
@@ -294,6 +360,10 @@ int main(int argc, char** argv)
             std::cout << "TAIL " << peer.state().tailCalls.load() << " " << peer.state().tailMaxEvents.load() << " "
                       << peer.state().tailAfterTime.load() << " " << (peer.state().tailAfterHasId.load() ? 1 : 0) << " "
                       << peer.state().tailAfterClient.load() << " " << peer.state().tailAfterIndex.load() << std::endl;
+        }
+        else if(cmd == "task_claim_request" || cmd == "task_claim_reply" || cmd == "task_claim_delay")
+        {
+            taskClaimCommand(peer.state(), cmd, in);
         }
         else if(cmd == "gil_gate")
         {

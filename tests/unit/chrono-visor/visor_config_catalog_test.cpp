@@ -79,3 +79,39 @@ TEST(VisorConfig, EmptyCatalogPathRefused)
         EXPECT_EQ(parse(conf, text), chronolog::CL_ERR_INVALID_CONF) << text;
     }
 }
+
+TEST(VisorConfig, TaskClaimMaxSecsAcceptsUint32Bounds)
+{
+    chronolog::VisorConfiguration conf;
+    ASSERT_EQ(parse(conf, R"({"task_claim_max_secs":1})"), chronolog::CL_SUCCESS);
+    EXPECT_EQ(conf.TASK_CLAIM_MAX_SECS, 1u);
+    EXPECT_NE(conf.to_String().find("TASK_CLAIM_MAX_SECS: 1]"), std::string::npos);
+    ASSERT_EQ(parse(conf, R"({"task_claim_max_secs":4294967295})"), chronolog::CL_SUCCESS);
+    EXPECT_EQ(conf.TASK_CLAIM_MAX_SECS, 4294967295u);
+    EXPECT_NE(conf.to_String().find("TASK_CLAIM_MAX_SECS: 4294967295]"), std::string::npos);
+}
+
+TEST(VisorConfig, TaskClaimMaxSecsRejectsInvalidValues)
+{
+    for(auto text: {R"({"task_claim_max_secs":0})",
+                    R"({"task_claim_max_secs":-5})",
+                    R"({"task_claim_max_secs":"60"})",
+                    R"({"task_claim_max_secs":4294967296})",
+                    R"({"task_claim_max_secs":18446744073709551615})",
+                    R"({"task_claim_max_secs":1.0})",
+                    R"({"task_claim_max_secs":true})",
+                    R"({"task_claim_max_secs":1e3})",
+                    R"({"task_claim_max_secs":null})"})
+    {
+        chronolog::VisorConfiguration conf;
+        EXPECT_EQ(parse(conf, text), chronolog::CL_ERR_INVALID_CONF) << text;
+    }
+}
+
+TEST(VisorConfig, TaskClaimMaxSecsDefaultsWhenMissing)
+{
+    chronolog::VisorConfiguration conf;
+    ASSERT_EQ(parse(conf, R"({"rpc_slots":8})"), chronolog::CL_SUCCESS);
+    EXPECT_EQ(conf.TASK_CLAIM_MAX_SECS, 604800u);
+    EXPECT_NE(conf.to_String().find("TASK_CLAIM_MAX_SECS: 604800]"), std::string::npos);
+}

@@ -2,10 +2,13 @@
 #include "ClientQueryService.h"
 #include "ReplayInfoOutput.h"
 #include "StorytellerClient.h"
+#include "TaskClaimWire.h"
 #include "rpcVisorClient.h"
+#include <sys/random.h>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 namespace chronolog
 {
@@ -199,6 +202,7 @@ public:
                                                                                   owner_,
                                                                                   owner_->procedures);
                     owner_->connected = true;
+                    owner_->publishTaskClaimPolicy(snapshot_.policy());
                     // Renewing from Connect on keeps the client record alive
                     // while the client holds nothing.
                     owner_->startRenewal(reply.id, reply.leaseSecs, snapshot_.policy());
@@ -459,6 +463,267 @@ std::pair<int, std::vector<std::string>> ChronologClientImpl::ShowStories(std::s
     auto result = invoke(Action::ShowStories, c, "", start);
     return {result.status, std::move(result.names)};
 }
+
+namespace
+{
+template <typename Reply, typename... Args>
+class TaskClaimWork final: public rpc::OwnedRpcWork<Reply>
+{
+public:
+    TaskClaimWork(ClientRpcContext::NativeLease lease,
+                  RpcVisorClient& visor,
+                  ClientRpcProcedures::Name method,
+                  uint64_t attemptMs,
+                  ClientId client,
+                  Args const&... args)
+        : lease_(std::move(lease))
+        , visor_(visor)
+        , method_(method)
+        , attemptMs_(attemptMs)
+        , client_(client)
+        , args_(args...)
+    {}
+
+    rpc::RpcResult<Reply> run(rpc::OperationContext& operation) override
+    {
+        return std::apply([&](auto const&... args)
+                          { return visor_.call<Reply>(method_, operation, attemptMs_, native_, client_, args...); },
+                          args_);
+    }
+
+private:
+    ClientRpcContext::NativeLease lease_;
+    RpcVisorClient& visor_;
+    ClientRpcProcedures::Name method_;
+    uint64_t attemptMs_;
+    ClientId client_;
+    std::tuple<Args...> args_;
+    rpc::RpcCallState native_;
+};
+
+template <typename Reply>
+Reply taskClaimError(int status)
+{
+    Reply reply;
+    reply.status = status;
+    return reply;
+}
+
+TaskClaimReply checkedTaskClaimReply(TaskClaimReply reply,
+                                     std::string const& chronicle,
+                                     std::string const& task,
+                                     TaskClaimState state,
+                                     std::optional<uint64_t> number = std::nullopt,
+                                     std::string_view requestId = {})
+{
+    // An empty or short wire answer can decode as zeros, including a success
+    // status. Require the answer to identify the task claim we asked to change.
+    auto const& claim = reply.claim;
+    if(reply.status > CL_SUCCESS ||
+       (reply.status == CL_SUCCESS &&
+        (!claim || claim->number == 0 || claim->chronicle != chronicle || claim->task != task ||
+         claim->state != state || (number && claim->number != *number) ||
+         (!requestId.empty() && claim->request_id != requestId))))
+        return taskClaimError<TaskClaimReply>(CL_ERR_OUTCOME_UNCONFIRMED);
+    return reply;
+}
+
+// A success says that the caller holds the task now. The visor read its clock
+// after this call began, so once the call has taken as long as the claim had
+// left, the claim may be over and another holder may have the task.
+TaskClaimReply unconfirmedIfOver(TaskClaimReply reply, ChronologClientImpl::Clock::time_point start)
+{
+    if(reply.status != CL_SUCCESS)
+        return reply;
+    auto const taken =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(ChronologClientImpl::Clock::now() - start).count();
+    if(static_cast<uint64_t>(taken) >= reply.left())
+        return taskClaimError<TaskClaimReply>(CL_ERR_OUTCOME_UNCONFIRMED);
+    return reply;
+}
+
+template <typename Reply, typename... Args>
+Reply invokeTaskClaim(ClientRpcContext& context,
+                      ClientRpcProcedures::Name method,
+                      ChronologClientImpl::Clock::time_point start,
+                      Args const&... args)
+{
+    auto const* policy = context.taskClaimPolicy();
+    auto lease = context.acquireNative();
+    if(!policy || !lease)
+        return taskClaimError<Reply>(CL_ERR_NO_CONNECTION);
+    auto deadline = rpc::RpcDeadline::fromStart(start, std::chrono::milliseconds(policy->control_ms));
+    ClientId client;
+    {
+        std::unique_lock<std::timed_mutex> lock(context.metadataMutex, std::defer_lock);
+        if(!lock.try_lock_until(deadline.expiresAt()))
+            return taskClaimError<Reply>(CL_ERR_DEADLINE_EXCEEDED);
+        if(!context.connected)
+            return taskClaimError<Reply>(CL_ERR_NO_CONNECTION);
+        client = context.clientId.load(std::memory_order_relaxed);
+    }
+    auto [status, runtime] = context.taskClaimRuntime(deadline);
+    if(!runtime)
+        return taskClaimError<Reply>(status);
+    auto reservation = runtime->reserve(deadline);
+    if(!reservation)
+        return taskClaimError<Reply>(reservation.status());
+    std::shared_ptr<TaskClaimWork<Reply, Args...>> work;
+    try
+    {
+        work = std::make_shared<TaskClaimWork<Reply, Args...>>(std::move(*lease),
+                                                               *context.visor,
+                                                               method,
+                                                               policy->attempt_ms,
+                                                               client,
+                                                               args...);
+    }
+    catch(std::bad_alloc const&)
+    {
+        return taskClaimError<Reply>(CL_ERR_RPC_CAPACITY);
+    }
+    auto result = runtime->invoke<Reply>(std::move(reservation), std::move(work));
+    if(result.reply)
+        return std::move(*result.reply);
+    if(result.may_have_dispatched)
+        return taskClaimError<Reply>(method == ClientRpcProcedures::ListTaskClaims ? CL_ERR_DEADLINE_EXCEEDED
+                                                                                   : CL_ERR_OUTCOME_UNCONFIRMED);
+    return taskClaimError<Reply>(result.status);
+}
+
+bool generateTaskClaimId(std::string& id)
+{
+    unsigned char bytes[16];
+    if(getrandom(bytes, sizeof(bytes), GRND_NONBLOCK) != sizeof(bytes))
+        return false;
+    constexpr char hex[] = "0123456789abcdef";
+    id.resize(2 * sizeof(bytes));
+    for(size_t i = 0; i < sizeof(bytes); ++i)
+    {
+        id[2 * i] = hex[bytes[i] >> 4];
+        id[2 * i + 1] = hex[bytes[i] & 0xf];
+    }
+    return true;
+}
+
+bool validTaskClaimTarget(std::string const& chronicle,
+                          std::string const& task,
+                          std::optional<std::string> const& note = std::nullopt)
+{
+    using task_claim_detail::validText;
+    return !chronicle.empty() && !task.empty() && validText(task, kMaxTaskNameBytes) &&
+           (!note || validText(*note, kMaxTaskNoteBytes));
+}
+} // namespace
+
+TaskClaimReply ChronologClientImpl::claimTask(std::shared_ptr<ClientRpcContext> context,
+                                              TaskClaimRequest const& request,
+                                              bool takeOver,
+                                              Clock::time_point start)
+{
+    std::optional<TaskClaimRequest> generated;
+    if(request.request_id.empty())
+    {
+        generated = request;
+        if(!generateTaskClaimId(generated->request_id))
+            return taskClaimError<TaskClaimReply>(CL_ERR_UNKNOWN);
+    }
+    auto const& outgoing = generated ? *generated : request;
+    auto const method = takeOver ? ClientRpcProcedures::TakeOverTaskClaim : ClientRpcProcedures::ClaimTask;
+    auto const status = checkTaskClaim(outgoing);
+    if(status != CL_SUCCESS)
+    {
+        auto reply = taskClaimError<TaskClaimReply>(status);
+        reply.request_id = outgoing.request_id;
+        return reply;
+    }
+    auto reply = checkedTaskClaimReply(invokeTaskClaim<TaskClaimReply>(*context, method, start, outgoing),
+                                       outgoing.chronicle,
+                                       outgoing.task,
+                                       TaskClaimState::Held,
+                                       std::nullopt,
+                                       outgoing.request_id);
+    reply = unconfirmedIfOver(std::move(reply), start);
+    reply.request_id = outgoing.request_id;
+    return reply;
+}
+
+TaskClaimReply ChronologClientImpl::extendTaskClaim(std::shared_ptr<ClientRpcContext> context,
+                                                    std::string const& chronicle,
+                                                    std::string const& task,
+                                                    uint64_t number,
+                                                    uint64_t seconds,
+                                                    std::optional<std::string> const& note,
+                                                    Clock::time_point start)
+{
+    if(seconds == 0 || !validTaskClaimTarget(chronicle, task, note))
+        return taskClaimError<TaskClaimReply>(CL_ERR_INVALID_ARG);
+    auto reply = invokeTaskClaim<TaskClaimReply>(*context,
+                                                 ClientRpcProcedures::ExtendTaskClaim,
+                                                 start,
+                                                 chronicle,
+                                                 task,
+                                                 number,
+                                                 seconds,
+                                                 TaskClaimWireNote{note});
+    return unconfirmedIfOver(checkedTaskClaimReply(std::move(reply), chronicle, task, TaskClaimState::Held, number),
+                             start);
+}
+
+TaskClaimReply ChronologClientImpl::finishTaskClaim(std::shared_ptr<ClientRpcContext> context,
+                                                    std::string const& chronicle,
+                                                    std::string const& task,
+                                                    uint64_t number,
+                                                    TaskClaimState outcome,
+                                                    std::optional<EventId> const& result,
+                                                    std::optional<std::string> const& note,
+                                                    Clock::time_point start)
+{
+    if((outcome != TaskClaimState::Done && outcome != TaskClaimState::Failed) ||
+       !validTaskClaimTarget(chronicle, task, note))
+        return taskClaimError<TaskClaimReply>(CL_ERR_INVALID_ARG);
+    auto reply = invokeTaskClaim<TaskClaimReply>(*context,
+                                                 ClientRpcProcedures::FinishTaskClaim,
+                                                 start,
+                                                 chronicle,
+                                                 task,
+                                                 number,
+                                                 outcome,
+                                                 TaskClaimWireResult{result},
+                                                 TaskClaimWireNote{note});
+    return checkedTaskClaimReply(std::move(reply), chronicle, task, outcome, number);
+}
+
+TaskClaimReply ChronologClientImpl::releaseTaskClaim(std::shared_ptr<ClientRpcContext> context,
+                                                     std::string const& chronicle,
+                                                     std::string const& task,
+                                                     uint64_t number,
+                                                     Clock::time_point start)
+{
+    if(!validTaskClaimTarget(chronicle, task))
+        return taskClaimError<TaskClaimReply>(CL_ERR_INVALID_ARG);
+    auto reply = invokeTaskClaim<TaskClaimReply>(*context,
+                                                 ClientRpcProcedures::ReleaseTaskClaim,
+                                                 start,
+                                                 chronicle,
+                                                 task,
+                                                 number);
+    return checkedTaskClaimReply(std::move(reply), chronicle, task, TaskClaimState::Released, number);
+}
+
+TaskClaimList ChronologClientImpl::listTaskClaims(std::shared_ptr<ClientRpcContext> context,
+                                                  TaskClaimQuery const& query,
+                                                  Clock::time_point start)
+{
+    auto const status = checkTaskQuery(query);
+    if(status != CL_SUCCESS)
+        return taskClaimError<TaskClaimList>(status);
+    auto reply = invokeTaskClaim<TaskClaimList>(*context, ClientRpcProcedures::ListTaskClaims, start, query);
+    if(reply.status > CL_SUCCESS)
+        return taskClaimError<TaskClaimList>(CL_ERR_DEADLINE_EXCEEDED);
+    return reply;
+}
+
 template <typename Invoke>
 int ChronologClientImpl::withReaderCall(Clock::time_point started,
                                         bool checkCallback,

@@ -16,6 +16,7 @@
 #include "EventPredicate.h"
 #include "HoldingBack.h"
 #include "TailPosition.h"
+#include "TaskClaim.h"
 #include "chronolog_types.h"
 #include "client_errcode.h"
 
@@ -37,7 +38,8 @@ namespace chronolog
 // identifier to distinguish query numbers reused after a reader restart.
 // Version 8: LogEvent and Event carry the encoded fields block after the record.
 // Version 9: replay and tail requests carry an EventPredicate.
-static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 9;
+// Version 10: the visor serves six task claim RPCs.
+static constexpr uint32_t CLIENT_PROTOCOL_VERSION = 10;
 
 // 64-bit ClientId layout. The high 48 bits are the client's network endpoint
 // (IPv4 + port) so a downstream consumer reading back events can identify the
@@ -335,6 +337,44 @@ public:
     std::pair<int, std::vector<std::string>> ShowChronicles();
 
     std::pair<int, std::vector<std::string>> ShowStories(std::string const& chronicle_name);
+
+    // Task claim calls require a connected visor. They work without an open
+    // story or a keeper. Each uses one control_ms budget.
+    //
+    // CL_SUCCESS means you hold the task claim and may start work. An empty
+    // request ID is generated and returned even on failure. If the outcome
+    // is unconfirmed, repeat the same request with the returned request ID.
+    // Every new task claim needs a new request ID. An answer that arrives when
+    // the time of the claim is already over is unconfirmed as well, also for
+    // an extension and a takeover.
+    TaskClaimReply ClaimTask(TaskClaimRequest const&);
+
+    // CL_SUCCESS confirms the extension. An absent note keeps the old note.
+    // An empty note clears it.
+    TaskClaimReply ExtendTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   uint64_t seconds,
+                                   std::optional<std::string> const& note = std::nullopt);
+
+    // CL_SUCCESS confirms the saved outcome (Done or Failed).
+    TaskClaimReply FinishTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   TaskClaimState outcome,
+                                   std::optional<EventId> const& result = std::nullopt,
+                                   std::optional<std::string> const& note = std::nullopt);
+
+    // CL_SUCCESS confirms that this task claim was released.
+    TaskClaimReply ReleaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number);
+
+    // CL_SUCCESS means you hold the task claim and may start work. For an
+    // unconfirmed outcome, repeat the request with the returned request ID.
+    // Every takeover that creates a new task claim needs a new request ID.
+    TaskClaimReply TakeOverTaskClaim(TaskClaimRequest const&);
+
+    // CL_SUCCESS returns one page of matching task claims.
+    TaskClaimList ListTaskClaims(TaskClaimQuery const&);
 
     // One replay_ms budget (180000 ms by default) covers query admission,
     // map/queue waits, lookup, submission and response completion. Each native

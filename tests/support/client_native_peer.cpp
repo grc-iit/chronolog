@@ -5,6 +5,7 @@
 #include <EventFields.h>
 #include <EventPredicate.h>
 #include <RenewAcquisitionsResponseMsg.h>
+#include <TaskClaimWire.h>
 #include <PlaybackQueryResponse.h>
 #include <private/RpcBulkSerialization.h>
 #include <private/PlaybackSubmitAck.h>
@@ -108,6 +109,87 @@ bool gilGateOpen(test::PeerState* state, margo_instance_id mid)
     }
     return true;
 }
+
+template <typename... Args>
+void respondToTaskClaim(margo_instance_id mid, thallium::request const& req, Args const&... values)
+{
+    auto args = std::make_tuple(std::cref(values)...);
+    std::tuple<> context;
+    thallium::meta_proc_fn encode = [&](hg_proc_t proc)
+    { return thallium::proc_object_encode(proc, args, mid, context); };
+    // The caller may have reached its deadline and retired its MID.
+    margo_respond_timed(req.native_handle(), &encode, 100);
+}
+
+TaskClaimReply taskClaimReply(std::string const& chronicle,
+                              std::string const& task,
+                              uint64_t number,
+                              TaskClaimState state,
+                              uint64_t seconds = 0)
+{
+    constexpr uint64_t nsPerSecond = 1000000000;
+    TaskClaimReply reply;
+    reply.now =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+    auto& claim = reply.claim.emplace();
+    claim.chronicle = chronicle;
+    claim.task = task;
+    claim.number = number;
+    claim.state = state;
+    claim.claimed_at = reply.now;
+    claim.until = reply.now + std::min(seconds, (UINT64_MAX - reply.now) / nsPerSecond) * nsPerSecond;
+    return reply;
+}
+
+// Each task claim handler uses its own settings and records its arguments
+// before the test sees the call count advance.
+template <typename Reply, typename... Args>
+void answerTaskClaim(test::PeerState& state,
+                     margo_instance_id mid,
+                     thallium::request const& req,
+                     test::TaskClaimRpc method,
+                     Reply reply,
+                     Args const&... args)
+{
+    auto& control = state.taskClaim(method);
+    auto const delay = control.delayMs.load();
+    auto const format = control.replyFormat.load();
+    reply.status = control.status.load();
+    if constexpr(std::is_same_v<Reply, TaskClaimReply>)
+    {
+        if(reply.status != CL_SUCCESS)
+        {
+            reply.claim.reset();
+            reply.own = false;
+        }
+    }
+    auto const serializedReply = control.replyOverride.load();
+    if(!serializedReply.empty() && !rpc::deserializeBulk(serializedReply.data(), serializedReply.size(), reply))
+        throw std::runtime_error("Invalid task claim peer reply override");
+    auto drop = control.dropReplies.load();
+    while(drop && !control.dropReplies.compare_exchange_weak(drop, drop - 1)) {}
+    control.saveRequest(rpc::serializeBulk(std::tie(args...)));
+    ++control.calls;
+    if(drop)
+    {
+        // Make no reply available during the test. At shutdown attempt the
+        // response so Mercury frees the incoming handle.
+        while(!state.stop.load()) margo_thread_sleep(mid, 1);
+        respondToTaskClaim(mid, req, reply);
+        return;
+    }
+    auto const until = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay);
+    while(!state.stop.load() && std::chrono::steady_clock::now() < until) margo_thread_sleep(mid, 1);
+    if(!state.stop.load() && !gilGateOpen(&state, mid))
+        reply.status = CL_ERR_UNKNOWN;
+    if(format == test::TaskClaimReplyFormat::Empty)
+        respondToTaskClaim(mid, req);
+    else if(format == test::TaskClaimReplyFormat::StatusOnly)
+        respondToTaskClaim(mid, req, reply.status);
+    else
+        respondToTaskClaim(mid, req, reply);
+}
 } // namespace
 int main(int argc, char** argv)
 {
@@ -192,6 +274,93 @@ int main(int argc, char** argv)
                                                      state->renewNotHeld.load() ? stories : std::vector<StoryId>{}));
                 ++state->renewalReplies;
             },
+            provider));
+    using test::TaskClaimRpc;
+    auto claim = [state, mid](TaskClaimRpc method)
+    {
+        return [state, mid, method](thallium::request const& req, ClientId id, TaskClaimRequest const& request)
+        {
+            auto const number = request.after == UINT64_MAX ? 1 : request.after + 1;
+            auto reply = taskClaimReply(request.chronicle, request.task, number, TaskClaimState::Held, request.seconds);
+            reply.own = true;
+            reply.request_id = request.request_id;
+            reply.claim->request_id = request.request_id;
+            reply.claim->holder = request.holder;
+            reply.claim->note = request.note;
+            answerTaskClaim(*state, mid, req, method, std::move(reply), id, request);
+        };
+    };
+    calls.push_back(engine.define("ClaimTask", claim(TaskClaimRpc::Claim), provider));
+    calls.push_back(engine.define("TakeOverTaskClaim", claim(TaskClaimRpc::TakeOver), provider));
+    calls.push_back(engine.define(
+            "ExtendTaskClaim",
+            [state, mid](thallium::request const& req,
+                         ClientId id,
+                         std::string const& chronicle,
+                         std::string const& task,
+                         uint64_t number,
+                         uint64_t seconds,
+                         TaskClaimWireNote const& note)
+            {
+                auto reply = taskClaimReply(chronicle, task, number, TaskClaimState::Held, seconds);
+                reply.claim->note = note.value.value_or("");
+                answerTaskClaim(*state,
+                                mid,
+                                req,
+                                TaskClaimRpc::Extend,
+                                std::move(reply),
+                                id,
+                                chronicle,
+                                task,
+                                number,
+                                seconds,
+                                note);
+            },
+            provider));
+    calls.push_back(engine.define(
+            "FinishTaskClaim",
+            [state, mid](thallium::request const& req,
+                         ClientId id,
+                         std::string const& chronicle,
+                         std::string const& task,
+                         uint64_t number,
+                         TaskClaimState outcome,
+                         TaskClaimWireResult const& result,
+                         TaskClaimWireNote const& note)
+            {
+                auto reply = taskClaimReply(chronicle, task, number, outcome);
+                reply.claim->note = note.value.value_or("");
+                reply.claim->result = result.value;
+                answerTaskClaim(*state,
+                                mid,
+                                req,
+                                TaskClaimRpc::Finish,
+                                std::move(reply),
+                                id,
+                                chronicle,
+                                task,
+                                number,
+                                outcome,
+                                result,
+                                note);
+            },
+            provider));
+    calls.push_back(engine.define(
+            "ReleaseTaskClaim",
+            [state, mid](thallium::request const& req,
+                         ClientId id,
+                         std::string const& chronicle,
+                         std::string const& task,
+                         uint64_t number)
+            {
+                auto reply = taskClaimReply(chronicle, task, number, TaskClaimState::Released);
+                answerTaskClaim(*state, mid, req, TaskClaimRpc::Release, std::move(reply), id, chronicle, task, number);
+            },
+            provider));
+    calls.push_back(engine.define(
+            "ListTaskClaims",
+            [state, mid](thallium::request const& req, ClientId id, TaskClaimQuery const& query)
+            { answerTaskClaim(*state, mid, req, TaskClaimRpc::List, TaskClaimList{}, id, query); },
             provider));
     calls.push_back(engine.define(
             "ReleaseStory",
@@ -607,6 +776,7 @@ int main(int argc, char** argv)
                                                                              std::string const& story)
         {
             ++count;
+            while(state->blockAcquires.load()) margo_thread_sleep(mid, 1);
             if(!gilGateOpen(state, mid))
             {
                 req.respond(AcquireStoryResponseMsg(CL_ERR_UNKNOWN, 0, {}, ServiceId(), 0));

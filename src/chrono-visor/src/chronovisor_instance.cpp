@@ -192,6 +192,7 @@ int main(int argc, char** argv)
     auto data = std::make_shared<VisorData>(conf, actual, catalog);
     chl::CatalogSnapshot loaded;
     data->portal.core()->leaseSecs = static_cast<uint32_t>(conf.ACQUISITION_LEASE_SECS);
+    data->portal.core()->taskClaimMaxSecs = conf.TASK_CLAIM_MAX_SECS;
     int startupStatus = data->portal.LoadCatalog(loaded);
     // Checked after the load returns: a slow load is not interrupted.
     if(startupStatus == chl::CL_SUCCESS && startup.expired())
@@ -226,6 +227,7 @@ int main(int argc, char** argv)
                                 std::this_thread::sleep_for(1ms);
                             // Finalize each MID before releasing the Thallium objects it owns.
                             // Cleanup releases the last reference after those objects are gone.
+                            // The portal fence includes task claim handlers on either pool.
                             data->mids[1]->finalize();
                             data->portal.core()->releaseOwnedServices();
                             data->mids[1]->awaitApplicationReferences();

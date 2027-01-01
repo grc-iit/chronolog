@@ -363,6 +363,14 @@ add_dependencies(client_lease_renewal_test client_native_peer)
 gtest_discover_tests(client_lease_renewal_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
 
+add_executable(task_claim_client_test task_claim_client_test.cpp)
+target_include_directories(task_claim_client_test PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src ${CMAKE_SOURCE_DIR}/tests/support)
+target_compile_definitions(task_claim_client_test PRIVATE CHRONOLOG_NATIVE_PEER_PATH="$<TARGET_FILE:client_native_peer>")
+target_link_libraries(task_claim_client_test PRIVATE GTest::gtest_main chronolog_client chrono_rpc thallium)
+add_dependencies(task_claim_client_test client_native_peer)
+gtest_discover_tests(task_claim_client_test TEST_PREFIX "Unit_ChronologClient_"
+    PROPERTIES TIMEOUT 30 ENVIRONMENT "FI_TCP_IFACE=lo")
+
 # Python binding of Durability, LogEventOptions and log_event(record, options)
 if(TARGET py_chronolog_client)
     find_package(Python COMPONENTS Interpreter REQUIRED)
@@ -430,6 +438,13 @@ if(TARGET py_chronolog_client)
         TIMEOUT 60
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 
+    add_test(NAME Unit_PyClient_TaskClaim
+        COMMAND ${Python_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/py_client_task_claim_test.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_TaskClaim PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
     # GIL released around each blocking Python client call, against a delayed
     # answer from py_client_fake_keeper_host. Also checks TailPosition fields.
     add_test(NAME Unit_PyClient_GilRelease
@@ -481,3 +496,15 @@ target_link_libraries(find_links_test PRIVATE GTest::gtest_main chronolog_client
 add_dependencies(find_links_test client_native_peer)
 gtest_discover_tests(find_links_test TEST_PREFIX "Unit_ChronologClient_"
     PROPERTIES TIMEOUT 60 ENVIRONMENT "FI_TCP_IFACE=lo")
+
+add_executable(chronolog_client_task_claim_test task_claim_test.cpp)
+target_include_directories(chronolog_client_task_claim_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/client/cpp/include
+    ${JSON-C_INCLUDE_DIRS}
+)
+target_link_libraries(chronolog_client_task_claim_test PRIVATE GTest::gtest_main thallium)
+set_target_properties(chronolog_client_task_claim_test PROPERTIES OUTPUT_NAME chronolog-test-client-task-claim)
+gtest_discover_tests(chronolog_client_task_claim_test TEST_PREFIX "Unit_ChronologClient_")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(chronolog_client_task_claim_test DESTINATION tests)
+endif()

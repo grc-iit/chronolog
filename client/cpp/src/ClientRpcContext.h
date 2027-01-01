@@ -46,6 +46,12 @@ struct ClientRpcProcedures
         PlaybackRequest,
         // the player's story_tail_request (TailStory)
         StoryTailRequest,
+        ClaimTask,
+        ExtendTaskClaim,
+        FinishTaskClaim,
+        ReleaseTaskClaim,
+        TakeOverTaskClaim,
+        ListTaskClaims,
         Count
     };
     explicit ClientRpcProcedures(thallium::engine&);
@@ -122,6 +128,12 @@ public:
     void observeLease(uint32_t leaseSecs);
     void stopRenewal() noexcept;
     bool renewalRunning() const;
+    // Connect publishes the frozen policy once. Task claims read it without
+    // taking the policy mutex that writes and other control calls try to take.
+    void publishTaskClaimPolicy(RpcTimeoutPolicy const&) noexcept;
+    RpcTimeoutPolicy const* taskClaimPolicy() const noexcept;
+    // Caller retains a NativeLease while admitting and submitting the call.
+    std::pair<int, std::shared_ptr<rpc::RpcRuntime>> taskClaimRuntime(rpc::RpcDeadline const&);
     // Runs the test observer, if any, on the worker after a metadata mutation
     // was admitted and before it is sent to the Visor.
     void observeMetadataSend() const
@@ -160,6 +172,10 @@ private:
     std::shared_ptr<rpc::RpcRuntime> renewalRuntime_;
     std::chrono::milliseconds renewalBudget_{0};
     uint64_t renewalAttemptMs_ = 0;
+    RpcTimeoutPolicy taskClaimPolicy_;
+    std::atomic<bool> taskClaimPolicyPublished_{false};
+    std::timed_mutex taskClaimRuntimeMutex_;
+    std::shared_ptr<rpc::RpcRuntime> taskClaimRuntime_;
     // Last, so it is destroyed, and its thread joined, before the members its
     // thread uses.
     LeaseRenewal renewal_;

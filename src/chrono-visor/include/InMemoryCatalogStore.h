@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "TaskClaimRules.h"
 #include "VisorCatalogStore.h"
 #include "chronolog_errcode.h"
 
@@ -369,12 +370,173 @@ public:
         return changed ? CL_SUCCESS : CL_ERR_NOT_EXIST;
     }
 
+    TaskClaimReply claimTask(TaskClaimRequest const& request, uint64_t now) override
+    {
+        return startTaskClaim(request, now, false);
+    }
+
+    TaskClaimReply takeOverTask(TaskClaimRequest const& request, uint64_t now) override
+    {
+        return startTaskClaim(request, now, true);
+    }
+
+    TaskClaimReply extendTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   uint64_t seconds,
+                                   std::optional<std::string> const& note,
+                                   uint64_t now) override
+    {
+        return changeTaskClaim(chronicle, task, {task_claim_rules::Change::Extend, number, note, seconds}, now);
+    }
+
+    TaskClaimReply finishTaskClaim(std::string const& chronicle,
+                                   std::string const& task,
+                                   uint64_t number,
+                                   TaskClaimState outcome,
+                                   std::optional<EventId> const& result,
+                                   std::optional<std::string> const& note,
+                                   uint64_t now) override
+    {
+        return changeTaskClaim(chronicle,
+                               task,
+                               {task_claim_rules::Change::Finish, number, note, 0, outcome, result},
+                               now);
+    }
+
+    TaskClaimReply
+    releaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number, uint64_t now) override
+    {
+        return changeTaskClaim(chronicle, task, {task_claim_rules::Change::Release, number}, now);
+    }
+
+    TaskClaimList listTaskClaims(TaskClaimQuery const& query, uint64_t now) override
+    {
+        TaskClaimList list{checkTaskQuery(query), now, {}, false};
+        if(list.status != CL_SUCCESS)
+            return list;
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto* chronicle = chronicleNamed(query.chronicle);
+        if(!chronicle)
+        {
+            list.status = CL_ERR_NOT_EXIST;
+            return list;
+        }
+
+        auto const& tasks = chronicle->claims;
+        if(query.exact)
+        {
+            auto const task = tasks.find(query.prefix);
+            if(task != tasks.end())
+            {
+                auto const& history = task->second;
+                for(auto row = history.rbegin(); row != history.rend(); ++row)
+                    if(!task_claim_rules::addToList(list, query, *row))
+                        break;
+            }
+            return list;
+        }
+        auto it = query.after < query.prefix ? tasks.lower_bound(query.prefix) : tasks.upper_bound(query.after);
+        for(; it != tasks.end() && it->first.compare(0, query.prefix.size(), query.prefix) == 0; ++it)
+            if(!task_claim_rules::addToList(list, query, it->second.back()))
+                break;
+        return list;
+    }
+
 private:
     struct ChronicleRow
     {
         std::string name;
         DestroyPending destroyPending;
+        std::map<std::string, std::vector<TaskClaim>> claims = {};
     };
+    ChronicleRow* chronicleNamed(std::string const& name)
+    {
+        auto it = chronicles_.find(catalogChronicleIdOf(name));
+        return it != chronicles_.end() && it->second.name == name ? &it->second : nullptr;
+    }
+
+    TaskClaimReply startTaskClaim(TaskClaimRequest const& request, uint64_t now, bool takeover)
+    {
+        namespace rules = task_claim_rules;
+        auto const until = rules::endTime(request.seconds, now);
+        if(checkTaskClaim(request) != CL_SUCCESS || !until)
+            return rules::reply(CL_ERR_INVALID_ARG, now, request.request_id);
+
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto* chronicle = chronicleNamed(request.chronicle);
+        if(!chronicle)
+            return rules::reply(CL_ERR_NOT_EXIST, now, request.request_id);
+
+        auto& tasks = chronicle->claims;
+        auto task = tasks.find(request.task);
+        auto* history = task != tasks.end() ? &task->second : nullptr;
+        auto const* current = history ? &history->back() : nullptr;
+        auto decision = rules::start(request,
+                                     now,
+                                     *until,
+                                     current,
+                                     takeover,
+                                     chronicle->destroyPending != DestroyPending::None);
+        if(decision.write != rules::Write::Insert)
+        {
+            if(decision.reply.status == CL_SUCCESS && history && history->size() > 1)
+                decision.reply.previous = (*history)[history->size() - 2];
+            return std::move(decision.reply);
+        }
+
+        if(history && std::any_of(history->rbegin(),
+                                  history->rend(),
+                                  [&](TaskClaim const& row) { return row.request_id == request.request_id; }))
+            return rules::checkRequestHistory(std::move(decision), current, true).reply;
+
+        if(lastClaimNumber_ == std::numeric_limits<int64_t>::max())
+            return rules::reply(CL_ERR_UNKNOWN, now, request.request_id);
+        decision.reply.claim->number = lastClaimNumber_ + 1;
+        if(history)
+        {
+            history->push_back(*decision.reply.claim);
+            (*history)[history->size() - 2].state = decision.reply.previous->state;
+        }
+        else
+            tasks.emplace(request.task, std::vector<TaskClaim>{*decision.reply.claim});
+        ++lastClaimNumber_;
+        return std::move(decision.reply);
+    }
+
+    TaskClaimReply changeTaskClaim(std::string const& chronicleName,
+                                   std::string const& taskName,
+                                   task_claim_rules::Update const& update,
+                                   uint64_t now)
+    {
+        namespace rules = task_claim_rules;
+        if(!rules::validUpdate(chronicleName, taskName, update, now))
+            return rules::reply(CL_ERR_INVALID_ARG, now);
+
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto* chronicle = chronicleNamed(chronicleName);
+        if(!chronicle)
+            return rules::reply(CL_ERR_NOT_EXIST, now);
+        auto const task = chronicle->claims.find(taskName);
+        if(task == chronicle->claims.end())
+            return rules::reply(CL_ERR_NOT_EXIST, now);
+
+        auto& history = task->second;
+        auto& current = history.back();
+        auto const stored = std::lower_bound(history.begin(),
+                                             history.end(),
+                                             update.number,
+                                             [](TaskClaim const& row, uint64_t number) { return row.number < number; });
+        bool const known = stored != history.end() && stored->number == update.number;
+        auto decision = rules::change(update, now, &current, known);
+        if(decision.write == rules::Write::Update)
+        {
+            TaskClaim row = *decision.reply.claim;
+            current = std::move(row);
+        }
+        return std::move(decision.reply);
+    }
+
     struct StoryRow
     {
         ChronicleId chronicleId;
@@ -547,6 +709,7 @@ private:
     }
 
     std::mutex mutex_;
+    uint64_t lastClaimNumber_ = initialClaimNumber();
     std::map<ChronicleId, ChronicleRow> chronicles_;
     uint64_t lastIncarnation_ = 0;
     std::map<StoryId, StoryRow> stories_;

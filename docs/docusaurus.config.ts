@@ -10,6 +10,7 @@ const config: Config = {
     // Documents which sidebar IDs belong to each version — kept in sync with
     // versioned_sidebars/ and the swizzled DocSidebarNavbarItem component.
     navbarSidebarsByVersion: {
+      '3.12.0': ['gettingStartedSidebar', 'userGuideSidebar', 'clientApiSidebar', 'pluginsSidebar', 'tutorialsSidebar', 'contributingSidebar'],
       '3.11.0': ['gettingStartedSidebar', 'userGuideSidebar', 'clientApiSidebar', 'pluginsSidebar', 'tutorialsSidebar', 'contributingSidebar'],
       '3.10.0': ['gettingStartedSidebar', 'userGuideSidebar', 'clientApiSidebar', 'pluginsSidebar', 'tutorialsSidebar', 'contributingSidebar'],
       '3.9.0': ['gettingStartedSidebar', 'userGuideSidebar', 'clientApiSidebar', 'pluginsSidebar', 'tutorialsSidebar', 'contributingSidebar'],
@@ -86,12 +87,17 @@ const config: Config = {
           sidebarPath: './sidebars.ts',
           editUrl:
             'https://github.com/grc-iit/ChronoLog/tree/main/docs/',
-          lastVersion: '3.11.0',
+          lastVersion: '3.12.0',
           includeCurrentVersion: false,
           versions: {
+            '3.12.0': {
+              label: '3.12.0',
+              path: '',
+              badge: true,
+            },
             '3.11.0': {
               label: '3.11.0',
-              path: '',
+              path: '3.11.0',
               badge: true,
             },
             '3.10.0': {
