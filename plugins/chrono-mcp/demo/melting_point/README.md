@@ -95,6 +95,28 @@ plugins/chrono-mcp/demo/melting_point/compare.py --pairs 5 \
 With a model five pairs took about four hours. `--read DIR` compares campaigns
 that `--keep` has saved, without running any.
 
+### With task claims
+
+With `--claims` the runner claims a run's task before it starts the run, as a
+launcher would (see [dividing work between agents](../../../../docs/versioned_docs/version-3.12.0/user-guide/dividing-work.md)).
+The task is the temperature in steps of 5 K: `melt/temperature_k=1350`. When
+another run holds or has finished that step, `submit_run` starts nothing and
+says who holds the task or where its result is. A refused run does not use up
+one of the agent's 4 runs, and `after` takes a claim number to run a finished
+or failed step again. The prompts are the same as without claims. A claim lasts
+1,800 s and is not extended, so a run that takes longer can lose it.
+
+`compare.py --arms shared claims` compares three agents that share a chronicle
+with and without claims:
+
+```sh
+plugins/chrono-mcp/demo/melting_point/compare.py --arms shared claims --pairs 5 \
+    --lammps-python ~/lammps/bin/python --keep ~/melting-claims
+```
+
+`compare.py` ends no session and asks no auditor, so `check.py` reports `audit`
+and `resume` as not holding for the campaigns it saves.
+
 ### With ChronoLog in containers
 
 `distributed.py` runs the same campaign with ChronoLog on seven containers.
@@ -138,6 +160,15 @@ reason, and `compare.py` leaves out the pair of a campaign that does not count.
 | `sharing` | at least one run fits what the session that submitted it had read from others before: their findings rule out the middle of the agent's own range, where it would have gone alone, and the run lies in the range that is left; or another agent had planned a temperature in that range, and the run takes neither that one nor the middle |
 | `resume` | agent B's session was ended during B's first run, and the new session wrote a finding or a failure for that run and did not run its temperature again |
 | `durable` | every record that ChronoLog acknowledged as durable is read back with the same kind, actor, content, content type, attributes and links |
+
+A campaign with claims has one more check, `claims`: every run has the task
+name of its 5 K step and a claim number that no other run has, and no two runs
+of a task ran at the same time. `compare.py` also counts `clashes`, the runs
+that started without `after` when their 5 K step was running or had finished
+without failing. A clash fails a campaign with claims. `compare.py` calls the
+seed of a campaign with a clash or a failed `claims` check failed, says why,
+and does not count the campaign as right. Its pair stays in the comparison
+unless something else leaves it out.
 
 A finding or conclusion that a later record replaces does not count. For
 `sharing` it is enough that the session could not know of the replacement when
@@ -309,4 +340,4 @@ takes the same `--lammps-python`.
 | `check.py` | the checks |
 | `reference.py`, `reference.json` | the reference runs |
 | `distributed.py` | runs the campaign with ChronoLog in containers |
-| `compare.py` | agents that share their records against agents that do not |
+| `compare.py` | pairs of campaigns: shared against separate records, or without against with task claims |

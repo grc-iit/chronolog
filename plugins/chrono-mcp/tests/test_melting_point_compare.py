@@ -135,3 +135,108 @@ def test_saved_campaigns_can_be_compared_later(tmp_path, monkeypatch, capsys):
     assert "1 pair" in capsys.readouterr().out
     (tmp_path / "empty").mkdir()
     assert compare.main(["--read", str(tmp_path / "empty")]) == 1
+
+
+def test_arms_shared_and_claims_and_clashes_fail(monkeypatch, tmp_path, capsys):
+    assert plan(2, 1, ("shared", "claims")) == [
+        ("shared", 1), ("claims", 1), ("claims", 2), ("shared", 2)]
+    rows = [one("shared", 1, 8, 1, ranges=1, clashes=2, redone=0, refused=0, repeated_seconds=200),
+            one("claims", 1, 6, 1, ranges=1, clashes=0, redone=0, refused=2, repeated_seconds=0)]
+    text = table(rows, ("shared", "claims"))
+    assert "Sharing" not in text
+    assert "claims" in text and "shared" in text
+    assert "2 fewer of 8 runs" in text
+
+    rows[1]["clashes"] = 1
+    bad = table(rows, ("shared", "claims"))
+    assert "clash" in bad.lower()
+
+    monkeypatch.setenv("WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(compare, "load_reference", lambda: REFERENCE)
+    repeated = _with_claims(good())
+    first, again = repeated["runs"][0], repeated["runs"][-1]
+    again.update(temperature_k=first["temperature_k"], task=first["task"])
+    # One after the other, and the first is complete: only the rule on clashes objects.
+    assert first["state"] == "completed" and first["ended_at_ns"] < again["started_at_ns"] and "after" not in again
+    made = row(repeated, REFERENCE)
+    assert (made["clashes"], made["claims_problems"], made["technical"]) == (1, [], [])
+    for number, campaign in enumerate((dict(good(), arm="shared"), repeated)):
+        (tmp_path / f"c/{number}").mkdir(parents=True)
+        (tmp_path / f"c/{number}/campaign.json").write_text(json.dumps(campaign))
+    assert compare.main(["--arms", "shared", "claims", "--read", str(tmp_path / "c")]) == 1
+    printed = capsys.readouterr().out.splitlines()
+    assert "Seed 1 failed: claims: 1 clash" in printed
+    assert "Comparison failed: claims had clashes." in printed
+
+
+def _with_claims(campaign):
+    made = dict(campaign, arm="claims", runs=[dict(run) for run in campaign["runs"]])
+    for number, run in enumerate(made["runs"], 1):
+        run["claim_number"] = number
+        run["task"] = f"melt/temperature_k={int(round(run['temperature_k'] / 5) * 5)}"
+    return made
+
+
+def test_claims_arm_allows_shared_chronicle():
+    assert row(_with_claims(good()), REFERENCE)["technical"] == []
+
+
+def test_unknown_claim_refusal_makes_pair_technical():
+    shared = dict(good(), arm="shared")
+    claims = _with_claims(good())
+    drop = [r["run"] for r in claims["runs"] if r["agent"] == "agent-c"][-1:]
+    claims["runs"] = [r for r in claims["runs"] if r["run"] not in drop]
+    claims["records"] = [r for r in claims["records"] if r["attributes"].get("run") not in drop]
+    at = claims["runs"][-1]["ended_at_ns"]
+    for n in range(3):
+        claims["calls"].append({
+            "agent": "agent-c", "session": "c-1", "tool": "submit_run",
+            "started_at_ns": at + n, "finished_at_ns": at + n + 1,
+            "arguments": {"temperature_k": 1300},
+            "answer": {"refused": "The run was not started because the task claim could not be checked.",
+                       "reason": "unknown"}})
+    rows = [row(c, REFERENCE) for c in (shared, claims)]
+    assert rows[0]["technical"] == []
+    assert rows[1]["technical"]
+    text = table(rows, ("shared", "claims"))
+    assert "Seed 1 is left out" in text
+    assert "There is no complete pair to compare." in text
+    assert "fewer" not in text
+
+
+def test_a_claims_campaign_that_fails_its_checks_is_not_right():
+    rows = [entry for seed in range(1, 6) for entry in (
+        one("shared", seed, 12, 1, ranges=1), one("claims", seed, 6, 1, ranges=1, clashes=0, claims_problems=[]))]
+    rows[1]["claims_problems"] = ["agent-a-1 has no claim number"]
+    lines = table(rows, ("shared", "claims")).splitlines()
+    assert "Seed 1 failed: claims: agent-a-1 has no claim number" in lines
+    assert "claims used 30 fewer of 60 runs than shared, but was right less often." in lines
+    assert "Comparison failed: claims did not pass their checks." in lines
+
+
+def test_a_failed_claims_check_is_named_when_the_pair_is_left_out():
+    rows = [one("shared", 1, 8, 1, ranges=1), one("claims", 1, 6, 1, ranges=1, claims_problems=["no number"])]
+    rows[0]["technical"] = ["broke off"]
+    lines = table(rows, ("shared", "claims")).splitlines()
+    assert "Seed 1 is left out: shared: broke off" in lines
+    assert "Seed 1 failed: claims: no number" in lines
+    assert "Comparison failed: claims did not pass their checks." in lines
+
+
+def test_compare_refuses_claims_campaign_without_claim_numbers(tmp_path, monkeypatch, capsys):
+    shared = dict(good(), arm="shared")
+    claims = dict(good(), arm="claims")  # no claim_number or task on runs
+    rows = [row(c, REFERENCE) for c in (shared, claims)]
+    assert any("has no claim number" in reason for reason in rows[1]["claims_problems"])
+    text = table(rows, ("shared", "claims"))
+    lines = text.splitlines()
+    assert any(line.startswith("Seed 1 failed: claims: ") and "has no claim number" in line for line in lines)
+    assert "Comparison failed: claims did not pass their checks." in lines
+    assert "left out" not in text and "clash" not in text.split("ranges right")[1]
+
+    monkeypatch.setattr(compare, "load_reference", lambda: REFERENCE)
+    for number, made in enumerate((shared, claims)):
+        (tmp_path / f"c/{number}").mkdir(parents=True)
+        (tmp_path / f"c/{number}/campaign.json").write_text(json.dumps(made))
+    assert compare.main(["--arms", "shared", "claims", "--read", str(tmp_path / "c")]) == 1
+    assert "has no claim number" in capsys.readouterr().out
