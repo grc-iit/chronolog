@@ -382,6 +382,48 @@ clash.
 - The outcome records lie in the agents' chronicle, in the story
   `task.outcomes`. Some agents saw its name, and none opened it.
 
+### Agents that claim by themselves
+
+One campaign with the same model on 2027-01-01, made with
+`demo.py --agent-claims`: the agents claimed their temperatures and the runner
+did not. It is one campaign, so it shows what can happen and not how often.
+
+Six of the 7 checks held. `findings` failed: agent a's finding for its 1305 K
+run says `freezes`, and the run's energy trend of -0.0080 counts as
+`undecided`. The agent wrote that the run froze weakly, close to the melting
+point, and ended its task claim as `done` with that finding. A task claim says
+who did the work and where the record is, not that the record is right. The
+range, 1275 to 1350 K, overlaps the reference.
+
+| Counted by `claim_use.py` | |
+| --- | ---: |
+| Runs | 6 |
+| Runs with a claim before them | 6 |
+| Runs within 5 K of an earlier one | 0 |
+| Refused claims (`held`) | 2 |
+| Task claims never ended | 0 |
+| Calls with a number the agent was not given, `unknown` answers | 0, 0 |
+| `context_task_claim`: `start`, `held`, `already_yours`, `invalid_argument` | 6, 2, 1, 1 |
+| `context_task_end`: `ended`, `invalid_argument` | 6, 2 |
+| `context_task_extend`, `context_tasks` | 0, 6 |
+
+- **The model claimed and ended its claims.** All six runs were claimed first
+  and all six claims ended as `done`, also the claim of the run that was stopped
+  early.
+- **A refused agent did not try the neighbouring temperature**, as in the
+  pairs above: one went from 1350 to 1525 K, the other from 1175 to 1260 K.
+- **An interrupted agent went on with its run.** The new session of agent b
+  claimed 1350 K again, got `already_yours` with the number, and did not submit
+  the run a second time.
+- **Three calls were wrong at first.** One claim passed both `task` and `type`,
+  and two `done` calls left out `event_id`. In each case the agent's next call
+  of that tool was right.
+
+The agents had the prompt's lines and the tool descriptions. The plugin's skill
+was not loaded, so the campaign says nothing about it. In the pairs above the
+runner made the claims, and this campaign also had the interruption and the
+auditor, so its time, tokens and number of runs cannot be compared with theirs.
+
 ### Task claims and lock files
 
 [`lock_file_comparison.py`](../../../../client/python/examples/lock_file_comparison.py)
