@@ -224,7 +224,7 @@ int main(int argc, char** argv)
                     return;
                 }
                 if(state->delayConnect.load())
-                    margo_thread_sleep(mid, 150);
+                    margo_thread_sleep(mid, state->connectDelayMs.load());
                 int status = CL_SUCCESS;
                 if(state->registryFaithful.load())
                 {
@@ -246,7 +246,7 @@ int main(int argc, char** argv)
                     return;
                 }
                 if(state->delayDisconnect.load())
-                    margo_thread_sleep(mid, 150);
+                    margo_thread_sleep(mid, state->disconnectDelayMs.load());
                 if(state->registryFaithful.load())
                 {
                     // Match the Visor's Disconnect contract: release every

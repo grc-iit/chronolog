@@ -124,6 +124,7 @@ struct PeerState
     std::atomic<uint64_t> registeredClient{0};
     std::atomic<unsigned> liveAcquisitions{0};
     std::atomic<bool> delayConnect{false}, delayDisconnect{false}, dropRecordReply{false};
+    std::atomic<unsigned> connectDelayMs{150}, disconnectDelayMs{150};
     std::atomic<unsigned> keeperCount{3}, sequenceCalls{0}, payloadCalls{0}, sequenceReplies{0}, payloadReplies{0},
             releases{0};
     std::atomic<int> sequenceDelayMs{0}, payloadDelayMs{0};
