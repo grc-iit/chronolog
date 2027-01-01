@@ -36,6 +36,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME Unit_LocalCI_TaskClaims
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tests/distributed/task-claims/test_claim_test.py)
     set_tests_properties(Unit_LocalCI_TaskClaims PROPERTIES TIMEOUT 120)
+    add_test(NAME Unit_TaskClaimSpeed
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tests/performance/test_task_claim_speed.py)
+    set_tests_properties(Unit_TaskClaimSpeed PROPERTIES TIMEOUT 300)
 endif()
 
 #------------------------------------------------------------------------------
