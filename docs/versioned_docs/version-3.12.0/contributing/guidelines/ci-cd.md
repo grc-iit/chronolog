@@ -104,6 +104,8 @@ docker/local_distributed_ci.sh -i IMAGE --wal-restart   # also run stage 11c, th
 docker/local_distributed_ci.sh -i IMAGE --wal-restart-only  # stage 11c alone, after the setup stages
 docker/local_distributed_ci.sh -i IMAGE --visor-restart      # also run stage 11d, the visor kill and restart
 docker/local_distributed_ci.sh -i IMAGE --visor-restart-only # stage 11d alone, after the setup stages
+docker/local_distributed_ci.sh -i IMAGE --task-claims        # also run stage 11e, task claims across containers
+docker/local_distributed_ci.sh -i IMAGE --task-claims-only   # stage 11e alone, after the setup stages
 ```
 
 `IMAGE` is the base image above. `--nfs` needs sudo: it exports a directory (`/srv/chronolog-nfs-localci` by default) to `127.0.0.1`, turns file leases off while it runs, and undoes both on exit. `--nfs-only` skips stages 3 to 7 to try mount options, and `--nfs-profile NAME=OPTIONS`, `--nfs-pass PROFILE:clean|omission[:warn|nowarn]`, `--nfs-destroy-profile` and `--nfs-cache-secs` match the dispatch inputs. A full run with `--nfs` takes about 22 minutes.
@@ -112,7 +114,9 @@ Stage 11c redeploys with the keeper WAL on a volume in each keeper container, wr
 
 Stage 11d kills the visor with SIGKILL while writers on two other containers hold stories and write, relaunches it with `--restart-visor`, and checks that the writer's calls during the outage succeed, that all six other daemons register again, that a client connected before the outage can acquire, release and disconnect, that a hold its killed writer no longer renews expires after one lease, that the releases reach the keepers, and that a replay returns every acknowledged event exactly once. It needs the default seven containers and `ofi+tcp`, takes about 2 minutes after the deploy and prints 8 PASS lines. The Distributed Pipeline leaves it out.
 
-Run it before a pull request that changes RPC endpoints, ports, configuration plumbing, the deploy scripts or the workflow itself, with `--nfs` for changes to the archive layout, the manifest, the player's archive reads or destroy, with `--wal-restart` for changes to the keeper WAL, durable writes or a keeper restart, and with `--visor-restart` for changes to visor recovery.
+Stage 11e starts a deployment, has clients on three containers race for 50 tasks, and restarts the visor with `--restart-visor`. It checks that each task had one winner and a claim number of its own, that only the visor was restarted, that the visor still lists every claim as before, that another container and a new request id of the holder are refused, and that the holder's request id gets its claim again with the same times. A round counts only if at least two containers sent their claim before the first answer. It needs at least four containers and prints 4 PASS lines. The Distributed Pipeline leaves it out.
+
+Run it before a pull request that changes RPC endpoints, ports, configuration plumbing, the deploy scripts or the workflow itself, with `--nfs` for changes to the archive layout, the manifest, the player's archive reads or destroy, with `--wal-restart` for changes to the keeper WAL, durable writes or a keeper restart, with `--visor-restart` for changes to visor recovery, and with `--task-claims` for changes to task claims.
 
 ## Nightly Integration
 

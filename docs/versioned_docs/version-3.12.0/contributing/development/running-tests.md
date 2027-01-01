@@ -255,6 +255,8 @@ Shell tests that check scripts without deploying anything. Each is one CTest ent
 | `Unit_NFS_Classify` | `nfs_classify_test.sh` | How the NFS pass classifies a replay |
 | `Unit_NFS_Args` | `nfs_args_test.sh` | The NFS pass scripts refuse an option with no value |
 | `Unit_LocalCI_BadNfsProfile` | `local_ci_bad_profile_test.sh` | `local_distributed_ci.sh` refuses a bad `--nfs-profile` before touching anything |
+| `Unit_LocalCI_TaskClaims` | `test_claim_test.py` | Stage 11e fails on stand-ins for a visor that forgets or changes claims, and `local_distributed_ci.sh` calls it |
+| `Unit_TaskClaimSpeed` | `test_task_claim_speed.py` | The task claim speed program ends with 1, hangs on nothing and leaves no process when a call or a client process fails or a signal stops it |
 
 ---
 
@@ -472,6 +474,8 @@ docker/local_distributed_ci.sh -i IMAGE --wal-restart      # also run stage 11c,
 docker/local_distributed_ci.sh -i IMAGE --wal-restart-only # run stage 11c alone, skipping stages 7-11
 docker/local_distributed_ci.sh -i IMAGE --visor-restart      # also run stage 11d, the visor kill and restart
 docker/local_distributed_ci.sh -i IMAGE --visor-restart-only # run stage 11d alone, skipping stages 7-11
+docker/local_distributed_ci.sh -i IMAGE --task-claims        # also run stage 11e, task claims across containers
+docker/local_distributed_ci.sh -i IMAGE --task-claims-only   # run stage 11e alone, skipping stages 7-11
 ```
 
 `IMAGE` is the base image with Spack and the dependencies, as CI builds it (`ghcr.io/grc-iit/chronolog-base:sha-<hash>`). A full run with `--nfs` takes about 22 minutes. See [CI/CD](../guidelines/ci-cd.md#distributed-pipeline) for what each stage checks and what the NFS pass expects.

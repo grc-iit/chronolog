@@ -97,13 +97,15 @@ Client.Connect() -> int
 - In reader mode, returns `-32` (`CL_ERR_QUERY_SERVICE_UNAVAILABLE`) if the query service cannot bind or start. The log names the requested address and the failing Margo call. Writer mode is unaffected.
 
 :::warning
-A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.11.0, and run the visor, keepers, graphers and players at the same version.
+A client (C++ or Python) built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.12.0, and run the visor, keepers, graphers and players at the same version.
 
 3.7.0 raises the client protocol to 4, so a 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
 3.8.0 raises the client protocol to 7. `ReplayStory` and `TailStory` share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults. Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Install the Python client built with the servers, and upgrade the visor, keepers, graphers and players with it. In 3.10.0 the internal keeper range fetch carries an extra field for live replay. Upgrade ChronoPlayers and ChronoKeepers together.
 
 3.11.0 uses client protocol 9 for [event fields](#event-fields) and for [event predicates](#event-predicate) in replay and tail requests. A 3.11.0 visor rejects older clients at `Connect()` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
+
+3.12.0 uses client protocol 10 for the [task claim calls](#task-claims). A 3.12.0 visor rejects older clients at `Connect()` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Upgrade the visor, keepers, graphers, players and clients together.
 :::
 
 ```python
@@ -372,6 +374,66 @@ The example [Gap-free Tail Reader](./examples.md#gap-free-tail-reader-storytail)
 to a file and resumes from it.
 
 ---
+
+### Task claims
+
+A task claim is the right of one holder to do a named task until a set time. The rules, the limits, the
+states and the codes are the same as in the [C++ API](../cpp/api.md#task-claims). The calls need a
+connected client, and release the GIL while they wait.
+
+```python
+Client.ClaimTask(chronicle, task, holder, seconds, note="", request_id="", after=0) -> TaskClaimReply
+Client.ExtendTaskClaim(chronicle, task, number, seconds, note=None) -> TaskClaimReply
+Client.FinishTaskClaim(chronicle, task, number, outcome, result=None, note=None) -> TaskClaimReply
+Client.ReleaseTaskClaim(chronicle, task, number) -> TaskClaimReply
+Client.TakeOverTaskClaim(chronicle, task, holder, seconds, after, note="", request_id="") -> TaskClaimReply
+Client.ListTaskClaims(chronicle, prefix="", exact=False, states=None, after="", limit=100) -> TaskClaimList
+```
+
+`outcome` is `TaskClaimState.Done` or `TaskClaimState.Failed`, `result` an `EventId`, and `states` a list
+of `TaskClaimState` values. A `note` of `None` keeps the saved note and `""` clears it. When a list has
+`more` set, continue with `after` set to its last task name. With `exact=True` there is no next page:
+`after` is refused with -2, and `more` means that the oldest claims of the task are missing.
+
+Start the work only on status 0. If a claim gets no answer, send it again with the request id of the
+reply, for a limited time, and do not start without an answer. When a claim is refused, `claim` says why.
+
+```python
+import time
+
+task = "simulate/temperature_k=1350"
+reply = client.ClaimTask("MyChronicle", task, "agent-a", 600)
+give_up = time.monotonic() + 60
+while reply.status == -23 and time.monotonic() < give_up:  # CL_ERR_OUTCOME_UNCONFIRMED
+    time.sleep(1)
+    # The same request id, so at most one claim.
+    reply = client.ClaimTask("MyChronicle", task, "agent-a", 600, request_id=reply.request_id)
+
+if reply.status == 0:  # CL_SUCCESS
+    # Do the work, then report how it ended.
+    client.FinishTaskClaim("MyChronicle", task, reply.claim.number, py_chronolog_client.TaskClaimState.Done)
+elif reply.claim:
+    print("not started:", reply.claim.holder, reply.claim.state, "claim", reply.claim.number)
+else:
+    print("not started:", reply.status)
+```
+
+| Type | Members |
+|------|---------|
+| `TaskClaimState` | `Held`, `Done`, `Failed`, `Released`, `Replaced`, `Expired` |
+| `TaskClaim` | `chronicle`, `task`, `holder`, `note`, `request_id`, `number`, `claimed_at`, `until`, `state`, `result` |
+| `TaskClaimReply` | `status`, `own`, `now`, `request_id`, `claim`, `previous`, `left()` |
+| `TaskClaimList` | `status`, `now`, `claims`, `more` |
+
+`claim` and `previous` are `None` when there is none, and `result` is `None` without one. Every new claim
+needs a new request id; with `request_id=""` the client makes one. Times are nanoseconds on the visor's
+clock. `left()` is the time a held claim had left when the visor read its clock, so count it from a time
+you took before the call. A claim, takeover or extension whose answer arrives after that time returns -23
+as well. Repeat a claim or takeover with the same request id, and do not start without status 0. Claim again
+with a new request id only when the repeat returns -36 (`CL_ERR_TASK_CLAIM_LOST`) and `claim.state` is
+`Expired` or `Released`. With other codes `claim` can be `None`; the [C++ API](../cpp/api.md#claim) lists
+every answer. Repeat an extension with the same number, and with more `seconds` if
+the answers are slow. A claim does not stop the work of a holder that lost it, and a new visor catalog has no claims.
 
 ## `StoryHandle` Class
 

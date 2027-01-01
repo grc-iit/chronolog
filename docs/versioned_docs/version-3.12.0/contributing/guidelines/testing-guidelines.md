@@ -16,7 +16,7 @@ Every new feature and bug fix should include tests. ChronoLog uses **Google Test
 | Integration | `tests/integration/<scope>/` | Two or more components talking to each other | Some: `Integration_Client_*`, `Integration_KeeperGrapher_*` and the plugin tests; the rest start in-process servers |
 | Integration scripts | `tests/integration/*.sh` | Scenarios across keepers, graphers and players; each deploys and stops its own daemons | No (they start one) |
 | End-to-end | `tests/end-to-end/` | Client APIs against a deployment: playback, destroy, data integrity | Yes |
-| Distributed | `tests/distributed/` | The NFS pass that the distributed pipeline runs, and the visor kill and restart of `docker/local_distributed_ci.sh --visor-restart` | The NFS pass by the pipeline; the visor restart only locally |
+| Distributed | `tests/distributed/` | The NFS pass that the distributed pipeline runs, the visor kill and restart of `docker/local_distributed_ci.sh --visor-restart` and the task claims of `--task-claims` | The NFS pass by the pipeline; the others only locally |
 | Communication | `tests/communication/` | Thallium RPC and MPI; each test starts its own processes | No |
 | Overhead | `tests/overhead/` | Clock and lock costs | No |
 
@@ -84,6 +84,7 @@ A scenario that needs control over the daemons themselves (stopping a grapher, f
 | Archive layout, manifest, archive reads or destroy | `docker/local_distributed_ci.sh --nfs` |
 | Visor catalog, or `--clean` in the deploy scripts | `visor_reboot_test.sh`, with its result in the PR; it wipes its `WORK_DIR` |
 | Visor recovery: a visor restart while the other daemons run | `visor_restart_test.sh`, with its result in the PR, and `docker/local_distributed_ci.sh --visor-restart`; the script wipes its `WORK_DIR` |
+| Task claims | `docker/local_distributed_ci.sh --task-claims` |
 | All PRs | Existing tests must continue to pass |
 
 ## Disabled Tests

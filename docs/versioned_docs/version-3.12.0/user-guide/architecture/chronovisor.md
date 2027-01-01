@@ -254,6 +254,36 @@ replay and tail requests carry an [event predicate](../../client/cpp/api.md#even
 A 3.11.0 visor rejects older clients at `Connect` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 All clients and all servers of a deployment run the same version.
 
+3.12.0 uses client protocol 10, which adds the [task claim calls](../../client/cpp/api.md#task-claims).
+A 3.12.0 visor rejects older clients at `Connect` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
+Upgrade the visor, keepers, graphers, players and clients together.
+
+## Task claims
+
+ChronoVisor answers the [task claim calls](../../client/cpp/api.md#task-claims) from its catalog alone,
+without keepers, graphers or players. The catalog table `task_claims` keeps one row for each claim number:
+chronicle, task name, holder, note, request id, claimed and end times, state and result. The current claim
+of a task is the row with the highest number. Each change is one transaction, committed before the answer
+is sent, so claims survive a visor restart.
+
+- **Its own thread.** Task claim calls run on a handler stream of their own, so they do not wait behind a
+  story acquire that is waiting for a keeper, and they take no RPC slot. They do not share the thread of
+  lease renewals, because they wait for a disk sync. If the stream cannot be created, the visor logs it
+  and serves claims on the shared handler threads.
+- **Clock.** All task claim times are the visor's system clock, stored as absolute times. A restart neither
+  ends nor extends a claim; if the clock is set back, claims last longer by that much. Expiry needs no
+  timer: a held claim past its time counts as expired when it is next read.
+- **Limit.** `seconds` is from 1 to `chrono_visor.task_claim_max_secs`; 0 and a larger value are refused.
+- **Chronicles.** Claims are deleted with their chronicle. A live claim does not block a destroy, and a
+  chronicle with a pending destroy refuses claims and takeovers.
+- **Schema.** The catalog schema is version 3. A visor with task claims upgrades a version 1 or 2 catalog
+  when it opens it. An older visor refuses a version 3 catalog, so keep a copy of the file before an
+  upgrade you may have to undo.
+- **A new catalog.** A visor that starts with an empty catalog has forgotten every claim, including
+  finished and failed ones, so those tasks can be claimed again. Claim numbers then start at the current
+  Unix time in microseconds, above every number of an earlier catalog unless the visor's clock was set
+  back, so that a number from an earlier catalog is not given out again for the same task.
+
 ## Pending destroys
 
 A destroy returns `CL_SUCCESS` once all registered graphers confirm and the

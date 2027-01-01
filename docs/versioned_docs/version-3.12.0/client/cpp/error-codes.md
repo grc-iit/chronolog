@@ -45,6 +45,10 @@ Client API methods that report a status use an `int`, either directly or in thei
 | `CL_ERR_DESTROY_PENDING` | -30 | The name is blocked while a recording group still owes a destroy. Retry later. |
 | `CL_ERR_FRONTIER_UNAVAILABLE` | -31 | A tail call: a keeper of the story answered that it runs `ingest_window_mode` `off` and reports no frontier, so the tail cannot say which events are complete. No events are returned and the position does not move. Retrying does not help until every keeper of the story runs `reject` (see [TailStory](./api.md#tailstory)) |
 | `CL_ERR_QUERY_SERVICE_UNAVAILABLE` | -32 | `Connect`, `ReplayStory` or `TailStory`: the reader's query service could not bind or start. The log names the requested address and failing Margo call. The failure remains in this client context; correct the configuration and create a new client or process before retrying. Writer mode is unaffected. |
+| `CL_ERR_TASK_CLAIM_HELD` | -33 | Claim: a [task claim](./api.md#task-claims) on the task is still running. It can be the same holder's; the reply then has `own` set |
+| `CL_ERR_TASK_DONE` | -34 | The task is done. To do it again, claim it with `after` set to that claim's number |
+| `CL_ERR_TASK_FAILED_BEFORE` | -35 | The task failed before. To try again, claim it with `after` set to that claim's number |
+| `CL_ERR_TASK_CLAIM_LOST` | -36 | The claim number is not, or is no longer, the current task claim, or the request ID was used by an earlier claim of the task |
 
 :::note Reserved range
 Codes `-16`, `-17`, and `-29` are reserved.
@@ -211,6 +215,24 @@ ChronoVisor itself settles a story whose start or stop it could not confirm on t
 - [`TailStory`](./api.md#tailstory) reports a keeper fetch that missed its deadline as
   `NO_ANSWER` in `holding_back`. If no keeper reports `mode_off`, the stalled tail still returns
   `CL_SUCCESS`. It leaves the position where it was. Wait before retrying.
+
+## Task claim codes
+
+The [task claim calls](./api.md#task-claims) also return `CL_ERR_INVALID_ARG` (-2) for a value outside its
+limits, `CL_ERR_NOT_EXIST` (-3) for a missing chronicle or an unknown claim number,
+`CL_ERR_DESTROY_PENDING` (-30) for a claim or takeover in a chronicle that is being destroyed, and
+`CL_ERR_SHUTDOWN_INCOMPLETE` (-27) from a visor that is shutting down.
+
+A call that changes a claim and gets no answer returns `CL_ERR_OUTCOME_UNCONFIRMED` (-23). It may have
+taken effect. A claim, takeover or extension returns it also when the answer arrives after the time of the
+claim is over. For a claim or a takeover, repeat the same request with the `request_id` of the reply, and do
+not start without `CL_SUCCESS`. Claim again with a new request id only when the repeat returns
+`CL_ERR_TASK_CLAIM_LOST` (-36) and the state of `claim` is `Expired` or `Released`; the
+[C++ API](./api.md#claim) lists every answer. Repeat an extension with the same number, and with more
+`seconds` if the answers are slow. An unconfirmed call does not block later calls on the chronicle, unlike
+an unconfirmed create or destroy.
+`ListTaskClaims` returns `CL_ERR_DEADLINE_EXCEEDED` (-22) instead. A client has two slots for task claim
+calls; with both taken, a call returns `CL_ERR_RPC_CAPACITY` (-24) and sends nothing.
 
 ## Error Handling
 

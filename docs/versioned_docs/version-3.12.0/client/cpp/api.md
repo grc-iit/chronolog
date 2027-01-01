@@ -20,13 +20,15 @@ static constexpr uint32_t chronolog::CLIENT_PROTOCOL_VERSION;
 The wire-protocol version exchanged on `Connect()`. The Visor returns `CL_ERR_PROTOCOL_VERSION_MISMATCH` if a connecting client's version doesn't match the server's expected version. The constant is bumped whenever the wire format between the client and any ChronoLog server component changes in an incompatible way.
 
 :::warning
-A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.11.0, and run the visor, keepers, graphers and players at the same version.
+A client built against ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer servers at all, and the reverse holds too. 3.5.0 moved from Mercury 2.2.0 and Margo 0.13.1 to Mercury 2.4.1 and Margo 0.24.4, which receive RPC requests in a different form, so an older client's `Connect()` waits without an answer instead of returning `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Rebuild clients against 3.12.0, and run the visor, keepers, graphers and players at the same version.
 
 3.7.0 raises `CLIENT_PROTOCOL_VERSION` to 4: the Connect and Acquire replies carry the client's lease. A 3.7.0 visor answers the `Connect()` of a 3.6.0 client (protocol 3) with `CL_ERR_PROTOCOL_VERSION_MISMATCH`.
 
 3.8.0 raises `CLIENT_PROTOCOL_VERSION` to 7. `ReplayStory` and [`TailStory`](#tailstory) share a reply format that carries `complete_through`, `holding_back`, `next`, `frontier` and `status`. A replay reply carries the last three at their defaults (`FromStart`, 0 and 0). Requests and replies also carry a reader session ID. A 3.8.0 visor answers the `Connect()` of a 3.7.0 client (protocol 4) or a client from a development snapshot using protocols 5 or 6 with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Mixed versions are not supported. Upgrade the visor, keepers, graphers, players and clients together.
 
 3.11.0 uses client protocol 9. Events carry their [fields](#event-fields) after the record, and replay and tail requests carry an [event predicate](#eventpredicate). A 3.11.0 visor rejects older clients at `Connect()` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. All clients and all servers of a deployment run the same version.
+
+3.12.0 uses client protocol 10 for the [task claim calls](#task-claims). A 3.12.0 visor rejects older clients at `Connect()` with `CL_ERR_PROTOCOL_VERSION_MISMATCH`. Upgrade the visor, keepers, graphers, players and clients together.
 :::
 
 ---
@@ -543,6 +545,178 @@ int follow(chronolog::Client& client)
 
 ---
 
+### Task claims
+
+A task claim is the right of one holder to do a named task until a set time. A program claims a task
+before it starts expensive work: at most one request is told to start, and a later one is told who holds
+the task or how it ended. The visor keeps the claims, so these calls need a connected client and no open
+story, keeper, grapher or player. A writer-only client can use them. The types are in `TaskClaim.h`,
+which `chronolog_client.h` includes.
+
+```cpp
+TaskClaimReply ClaimTask(TaskClaimRequest const& request);
+TaskClaimReply ExtendTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number,
+                               uint64_t seconds, std::optional<std::string> const& note = std::nullopt);
+TaskClaimReply FinishTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number,
+                               TaskClaimState outcome, std::optional<EventId> const& result = std::nullopt,
+                               std::optional<std::string> const& note = std::nullopt);
+TaskClaimReply ReleaseTaskClaim(std::string const& chronicle, std::string const& task, uint64_t number);
+TaskClaimReply TakeOverTaskClaim(TaskClaimRequest const& request);
+TaskClaimList ListTaskClaims(TaskClaimQuery const& query);
+```
+
+Start the work only on `CL_SUCCESS`. If a claim gets no answer, send it again with the request id of the
+reply, for a limited time, and do not start without an answer. When a claim is refused, `claim` says why.
+
+```cpp
+chronolog::TaskClaimRequest request;
+request.chronicle = "MyChronicle"; // must exist
+request.task = "simulate/temperature_k=1350";
+request.holder = "agent-a";
+request.seconds = 600;
+
+chronolog::TaskClaimReply reply = client.ClaimTask(request);
+auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+while (reply.status == chronolog::CL_ERR_OUTCOME_UNCONFIRMED && std::chrono::steady_clock::now() < give_up) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    request.request_id = reply.request_id; // the same request, so at most one claim
+    reply = client.ClaimTask(request);
+}
+
+if (reply.status == chronolog::CL_SUCCESS) {
+    // Do the work, then report how it ended.
+    client.FinishTaskClaim(request.chronicle, request.task, reply.claim->number,
+                           chronolog::TaskClaimState::Done);
+} else if (reply.claim) {
+    std::cout << "not started: " << reply.claim->holder << ", " << chronolog::to_string(reply.claim->state)
+              << ", claim " << reply.claim->number << "\n";
+} else {
+    std::cout << "not started: " << chronolog::to_string_client(reply.status) << "\n";
+}
+```
+
+#### What a task claim is
+
+| Field of `TaskClaim` | Meaning |
+|-------|---------|
+| `chronicle`, `task` | The task. A name is 1 to 1,024 bytes of UTF-8, compared byte for byte; `/` and `.` are allowed |
+| `holder` | 1 to 256 bytes of text given by the client. It is not checked |
+| `note` | 0 to 256 bytes, such as a scheduler's job id |
+| `request_id` | 1 to 64 bytes: the id of the request that created the claim |
+| `number` | From one counter for the whole catalog, never reused. A later claim has a higher number |
+| `claimed_at`, `until` | Nanoseconds since the epoch on the visor's clock |
+| `state` | `TaskClaimState::Held`, `Done`, `Failed`, `Released`, `Replaced` or `Expired` |
+| `result` | Optional `EventId` of the record that shows the result or the failure |
+
+A held claim whose `until` has passed is reported as `Expired`. All texts must be valid UTF-8. A value
+outside its limits is refused with `CL_ERR_INVALID_ARG` and is never shortened.
+
+A `TaskClaimReply` has `status`, `now` (the visor's clock), `request_id`, `claim` (the current claim of
+the task, if there is one), `previous` (the claim before a new one, also filled when a repeated request gets its held claim again) and `own`, which is set when a claim
+was refused because the same holder already has the task. `left()` is the number of nanoseconds a held
+claim had left when the visor read its clock (`now`), or 0. The answer takes time to arrive, so count
+`left()` from a time you took before the call.
+
+#### Claim
+
+A `TaskClaimRequest` has `chronicle`, `task`, `holder`, `seconds`, `note`, `request_id` and `after`.
+`seconds` runs from 1 to the visor's
+[`task_claim_max_secs`](../../user-guide/configuration/server-configuration.md). `CL_SUCCESS` means only
+one thing: you hold the task, start now.
+
+| Current claim of the task | Answer |
+|---------------------------|--------|
+| any, when a new claim would be made and an earlier claim of the task used this request id | `CL_ERR_TASK_CLAIM_LOST` |
+| none, `Released` or `Expired` | `CL_SUCCESS`, new claim |
+| `Held`, same request id | `CL_SUCCESS`, the same claim |
+| `Held`, any other request | `CL_ERR_TASK_CLAIM_HELD` |
+| `Done`, `after` is its number | `CL_SUCCESS`, new claim |
+| `Done`, otherwise | `CL_ERR_TASK_DONE` |
+| `Failed`, `after` is its number | `CL_SUCCESS`, new claim |
+| `Failed`, otherwise | `CL_ERR_TASK_FAILED_BEFORE` |
+
+If `request_id` is empty, the client makes a random one and returns it in the reply, also when the call
+failed. When the outcome is unconfirmed, repeat the call with that id. **Every new claim needs a new
+request id**, so that a late copy of a request cannot create a claim that nobody holds.
+
+An answer can also arrive too late: the claim was made, but its time is over when the answer comes. A
+claim, a takeover or an extension then returns `CL_ERR_OUTCOME_UNCONFIRMED` too, because someone else may
+have the task by now.
+
+Repeat an unconfirmed claim or takeover with the same request id, and look at `status` first:
+
+- `CL_SUCCESS`: you hold the task.
+- `CL_ERR_TASK_CLAIM_HELD`, `CL_ERR_TASK_DONE`, `CL_ERR_TASK_FAILED_BEFORE` or `CL_ERR_TASK_CLAIM_LOST`:
+  `claim` is set, and the table below says what to do.
+- `CL_ERR_OUTCOME_UNCONFIRMED`, `CL_ERR_DEADLINE_EXCEEDED`, `CL_ERR_RPC_CAPACITY`, `CL_ERR_NO_CONNECTION` or
+  `CL_ERR_SHUTDOWN_INCOMPLETE`: your claim may exist, so do not start. Repeat with the same request id, up to
+  a time limit of your own. Without a connection, call `Connect` first.
+- `CL_ERR_NOT_EXIST`: there is no such chronicle or, for a takeover, no claim of the task to take over.
+- `CL_ERR_DESTROY_PENDING`: the chronicle is being destroyed. Do not claim again, whatever `claim` says.
+- Any other status: do not start.
+
+| `claim->state` | What it means | Status of a claim | Status of a takeover |
+|------|------|------|------|
+| `Held` | another request holds the task, possibly one of your own | `CL_ERR_TASK_CLAIM_HELD` | `CL_ERR_TASK_CLAIM_LOST` |
+| `Done` | the task is finished | `CL_ERR_TASK_DONE` | `CL_ERR_TASK_CLAIM_LOST` |
+| `Failed` | the task has failed | `CL_ERR_TASK_FAILED_BEFORE` | `CL_ERR_TASK_CLAIM_LOST` |
+| `Expired`, `Released` | nobody holds the task, and your claim, if it was made, is over | `CL_ERR_TASK_CLAIM_LOST` | `CL_ERR_TASK_CLAIM_LOST` |
+
+Only in the last case claim again, with a new request id, and with more `seconds` if the answers are slow.
+
+An extension has no request id. Repeat it with the same number, and with more `seconds` if the answers are
+slow. If the claim is no longer the current one, or has been released or finished, the repeat returns the
+code given in the next section.
+
+#### Extend, finish and release
+
+These act on the current claim, named by its number. A number that was replaced returns
+`CL_ERR_TASK_CLAIM_LOST`, an unknown one `CL_ERR_NOT_EXIST`. All three still work after the time is
+over, as long as nobody has claimed the task since.
+
+- `ExtendTaskClaim` sets `until` to the visor's time plus `seconds`, but never earlier than it was.
+  A missing `note` keeps the old note, an empty one clears it.
+- `FinishTaskClaim` records `Done` or `Failed` with an optional result and note. A missing `note` keeps the
+  old note, an empty one clears it. It can be repeated, and then replaces outcome and result.
+- `ReleaseTaskClaim` gives the task up without an outcome.
+
+| Call on the current claim | `Held` or `Expired` | `Done` | `Failed` | `Released` |
+|------|------|------|------|------|
+| extend | `CL_SUCCESS` | `CL_ERR_TASK_DONE` | `CL_ERR_TASK_FAILED_BEFORE` | `CL_ERR_TASK_CLAIM_LOST` |
+| finish | `CL_SUCCESS` | `CL_SUCCESS` | `CL_SUCCESS` | `CL_ERR_TASK_CLAIM_LOST` |
+| release | `CL_SUCCESS` | `CL_ERR_TASK_DONE` | `CL_ERR_TASK_FAILED_BEFORE` | `CL_SUCCESS` |
+
+#### Take over
+
+`TakeOverTaskClaim` gives a new claim whatever the state of the current one, if `after` is its number;
+otherwise it returns `CL_ERR_TASK_CLAIM_LOST`, or `CL_ERR_NOT_EXIST` for a task that was never claimed. To
+repeat an unanswered takeover, send the same request: the request id of the current held claim is checked
+before `after`, so the repeat gets that claim again. Of two takeovers at once, one wins. The old holder finds
+out at its next call. **A claim does not stop the work of a holder that lost it**: the program that holds
+a claim must stop itself.
+
+#### List
+
+`ListTaskClaims` returns the current claim of each task of a chronicle, in byte order of the task names.
+A `TaskClaimQuery` has `chronicle`, `prefix` (matched as plain bytes), `states` (empty for all), `after`
+(the task name to continue after), `limit` (default 100, at most 1,000) and `exact`. With `exact`,
+`prefix` is a whole task name and the list holds the claims of that task, newest first: every one if
+`states` is empty, otherwise those in one of the states. The reply has
+`status`, `now`, `claims` and `more`, which is true when there are more claims than `limit`. Without
+`exact`, continue with `after` set to the last task name of the page. A list with `exact` has no next page:
+`after` is refused with `CL_ERR_INVALID_ARG`, and `more` means that the oldest claims of the task are
+missing from the list.
+
+A filter for a state that few tasks are in reads all tasks of the chronicle and holds the catalog
+meanwhile, about 0.15 s at 100,000 tasks, so other catalog calls wait that long.
+
+#### What the visor keeps
+
+The claims are in the visor's catalog and survive a visor restart. Times are the visor's clock. A claim
+is not tied to a client connection: `Disconnect` does not release it, and any client that knows its
+number can act on it. A visor that starts with a new catalog has forgotten every claim, including
+finished and failed ones. There is no access control on task claims.
+
 ## `StoryHandle` Class
 
 `StoryHandle` is obtained from `Client::AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story. It is owned by the `Client` and must not be deleted by the caller.
@@ -696,7 +870,7 @@ Its default implementation sends Accepted through `log_event(record)` and answer
 the two `log_event` overloads adds `using StoryHandle::log_event;` so it does not hide the other.
 The new virtual changes the client library's ABI: code built against an earlier `libchronolog_client`
 that calls `log_event`, including the plugins, needs a rebuild but no source change.
-The durable write did not change `CLIENT_PROTOCOL_VERSION`. Release 3.8.0 uses protocol 7 for replay and tail. Release 3.11.0 uses protocol 9 for event fields and filtered reads. See [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
+The durable write did not change `CLIENT_PROTOCOL_VERSION`. Release 3.8.0 uses protocol 7 for replay and tail. Release 3.11.0 uses protocol 9 for event fields and filtered reads, and Release 3.12.0 uses protocol 10 for task claims. See [Wire-protocol version](#wire-protocol-version). A durable write uses a new keeper RPC, which an older
 keeper does not register. The client returns `CL_ERR_DURABILITY_UNAVAILABLE` for the resulting
 `HG_NO_MATCH` only while that keeper has never answered a durable call from this client and still
 answers a playback of no story; otherwise it counts as an unanswered attempt (see [Durability error codes](./error-codes.md#durability-error-codes)).
