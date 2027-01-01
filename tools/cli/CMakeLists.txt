@@ -34,7 +34,7 @@ set_target_properties(client_cli PROPERTIES
 find_package(Thallium REQUIRED)
 pkg_check_modules(CLAIM_JSON REQUIRED IMPORTED_TARGET json-c)
 
-add_executable(claim_cli claim_cli.cpp ClaimCommand.cpp)
+add_executable(claim_cli claim_cli.cpp ClaimCommand.cpp ClaimRun.cpp)
 target_include_directories(claim_cli PRIVATE ${CMAKE_SOURCE_DIR}/client/cpp/src
     ${CMAKE_SOURCE_DIR}/src/chrono-common/include ${MARGO_INCLUDE_DIRS})
 target_link_directories(claim_cli PRIVATE ${MARGO_LIBRARY_DIRS})

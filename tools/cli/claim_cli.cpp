@@ -1,4 +1,5 @@
 #include "ClaimCommand.h"
+#include "ClaimRun.h"
 
 #include <cstdio>
 #include <exception>
@@ -132,6 +133,8 @@ int main(int argc, char** argv)
             }
             return 0;
         }
+        if(options.command == "run")
+            return runCommand(options);
         output = reserveOutput();
         TaskResult result;
         auto claimEnds = Clock::time_point::max();
@@ -185,6 +188,11 @@ int main(int argc, char** argv)
     }
     catch(UsageError const& error)
     {
+        if(options.command == "run")
+        {
+            sayRun(visible(error.what()) + ". See --help.");
+            return static_cast<int>(RunExit::WrongUse);
+        }
         if(options.json)
         {
             TaskResult result;
@@ -203,6 +211,11 @@ int main(int argc, char** argv)
     }
     catch(std::exception const& error)
     {
+        if(options.command == "run")
+        {
+            sayRun(visible(error.what()));
+            return static_cast<int>(RunExit::Unknown);
+        }
         TaskResult result;
         result.task = options.task;
         result.reason = error.what();

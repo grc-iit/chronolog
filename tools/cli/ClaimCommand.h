@@ -39,6 +39,9 @@ struct Options
     TaskClaimState outcome = TaskClaimState::Done;
     TaskClaimQuery query;
     bool json = false, lookUp = true, help = false;
+    // run
+    std::chrono::seconds checkEvery{60}, killAfter{30};
+    std::vector<std::string> commandArgs;
 };
 
 struct CloseOutput

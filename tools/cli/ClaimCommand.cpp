@@ -74,13 +74,24 @@ constexpr char help[] =
         "  take-over --number N [--seconds S] [--holder NAME] [--note TEXT] [--request-id ID]\n"
         "  free      --number N [--holder NAME] [--note TEXT] [--request-id ID]\n"
         "  list      [--prefix PREFIX] [--state STATE] [--after NAME] [--limit N]\n"
+        "  run       --number N --until NS [--seconds S] [--check-every S] [--kill-after S]\n"
+        "            [--text TEXT] -- COMMAND [ARGUMENT...]\n"
+        "            Confirms the task claim, runs the command and finishes the task: done for\n"
+        "            exit code 0, failed otherwise. Asks every --check-every seconds (60) whether\n"
+        "            the task claim was lost. Then the command gets SIGTERM and, after\n"
+        "            --kill-after seconds (30), SIGKILL. A task that someone finishes with this\n"
+        "            number meanwhile is not lost: the outcome of the command replaces that one.\n"
+        "            --json cannot be used.\n"
         "\n"
         "Times for --until are nanoseconds since the epoch. Percent-encode slashes and percent signs\n"
         "inside result parts. The default duration is 600 seconds and the default holder is login@host.\n"
         "extend, finish, release and free print ok when they were carried out, list only with --json.\n"
         "With --json, number is there only with the answer start; other task claims are in claim.\n"
         "Exit codes: 0 proceed or success, 1 wrong use or refused, 3 held, done, failed before or lost,\n"
-        "            4 unknown.\n";
+        "            4 unknown.\n"
+        "run returns the exit code of the command, or 128 plus its signal, or 115 wrong use, 116 not\n"
+        "started because refused, 117 not started because unknown, 118 stopped because the task claim\n"
+        "was lost, 119 stopped because its time ended without an answer.\n";
 
 std::string environment(char const* name)
 {
@@ -307,7 +318,8 @@ void parseOptions(int argc, char** argv, Options& options)
                 {"release", {"--number"}},
                 {"take-over", {"--number", "--holder", "--seconds", "--note", "--request-id"}},
                 {"free", {"--number", "--holder", "--note", "--request-id"}},
-                {"list", {"--prefix", "--state", "--after", "--limit"}}};
+                {"list", {"--prefix", "--state", "--after", "--limit"}},
+                {"run", {"--number", "--seconds", "--until", "--check-every", "--kill-after", "--text"}}};
         auto const entry = commandOptions.find(command);
         if(entry == commandOptions.end())
             throw UsageError("Unknown command " + std::string(command));
@@ -324,11 +336,18 @@ void parseOptions(int argc, char** argv, Options& options)
         {
             std::string_view const argument = argv[i];
             if(argument == "--")
-                throw UsageError("Unexpected -- for " + std::string(command));
+            {
+                if(command != "run")
+                    throw UsageError("Unexpected -- for " + std::string(command));
+                options.commandArgs.assign(argv + i + 1, argv + argc);
+                break;
+            }
             auto const equals = argument.find('=');
             auto const key = argument.substr(0, equals);
             if(argument == "--json")
             {
+                if(command == "run")
+                    throw UsageError("--json cannot be used with run");
                 if(options.json)
                     throw UsageError("Duplicate option --json");
                 options.json = true;
@@ -368,6 +387,9 @@ void parseOptions(int argc, char** argv, Options& options)
                 throw UsageError("Duplicate option " + std::string(key));
             }
         }
+
+        if(command == "run" && options.commandArgs.empty())
+            throw UsageError("run needs a command after --");
 
         auto get = [&](std::string_view key, std::string fallback = {})
         {
@@ -409,12 +431,26 @@ void parseOptions(int argc, char** argv, Options& options)
 
         if(command != "start" && command != "list")
             options.number = decimal<uint64_t>(require("--number"), "--number", 1);
-        if(command == "confirm")
+        if(command == "confirm" || command == "run")
             options.until = decimal<uint64_t>(require("--until"), "--until", 1);
         if(values.count("--seconds"))
             options.seconds = decimal<uint64_t>(values.at("--seconds"), "--seconds", 1);
         if(command == "start" && values.count("--after"))
             options.after = decimal<uint64_t>(values.at("--after"), "--after", 1);
+
+        if(command == "run")
+        {
+            auto readTime = [&](std::string_view key, std::chrono::seconds& time)
+            {
+                if(values.count(key))
+                    time = std::chrono::seconds(decimal<uint32_t>(values.at(key), key, 1));
+                if(time > 24h)
+                    invalid(key);
+            };
+            readTime("--check-every", options.checkEvery);
+            readTime("--kill-after", options.killAfter);
+            options.text = get("--text");
+        }
 
         options.holder = get("--holder");
         if(values.count("--holder") &&
