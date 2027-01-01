@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 2324 CTest entries: 2011 unit tests, 8 functional tests (5 disabled), 200 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 2529 CTest entries: 2216 unit tests, 8 functional tests (5 disabled), 200 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -217,6 +217,11 @@ One row per test binary. **Cases** is the number of CTest entries it registers.
 | `Unit_PyClient_TailStory` | 1 | `py_client_tail_test.py` | The Python `TailStory`, `TailPosition` and `StoryTail` bindings against a fake player; a Python script, registered only when the Python module is built |
 | `Unit_PyClient_TailGapfreeReader` | 1 | `py_tail_gapfree_reader_test.py` | `client/python/examples/tail_gapfree_reader.py` against a stand-in module: it waits one poll after a stall or a capacity refusal, prints a record that is not UTF-8 escaped, and writes its position file through a unique temporary file; a Python script, registered only when the Python module is built |
 | `Unit_PyClient_GilRelease` | 1 | `py_client_gil_test.py` | Python threads run during blocking RPCs. `AcquireExistingStory` returns `CL_ERR_NOT_EXIST` and `None` for a missing story. Handle calls coordinate with acquire, release, destroy and disconnect, and `Event.log_record_bytes()` preserves the payload. Uses `py_client_fake_keeper_host.cpp` and registers only when the Python module is built. |
+| `Unit_ChronologClient_TaskName` | 5 | `task_name_test.cpp` | `makeTaskName`: the spelling of numbers, rounding to a step, percent-encoding and refused input. The shared cases are in `task_name_cases.json`, which the Python and the shell tests read too |
+| `Unit_ChronologClient_TaskClaimsHelper` | 77 | `task_claims_helper_test.cpp` | `TaskClaims` against a fake visor, keeper and player: `start` repeats an unanswered claim with the same request id, looks for an earlier outcome and never says start after an incomplete read or after the claim ended; `finish` writes the outcome record and finishes the claim also without one; the time rules of `confirm` |
+| `Unit_PyClient_TaskHelper` | 1 | `py_client_task_helper_test.py` | `task_name` and `TaskClaims` in Python: arguments, results, calls beside `ReleaseStory` and `Disconnect`, and no start after another thread kept the GIL until the claim was over; a Python script, registered only when the Python module is built |
+| `Unit_ClaimCLI` | 1 | `claim_cli_test.py` | `chronolog-claim` against a fake visor: options, exit codes, JSON, waiting for a visor, answers that come after the claim ended, and broken or stopped child processes. `side_by_side.py` runs 8 of its tests at once; registered only when the Python module is built |
+| `Unit_ClaimRun` | 1 | `claim_run_test.py` | `chronolog-claim run`: the outcome and the exit code of the command, a lost claim, a silent visor, a full standard error, signals and job control in a terminal. Also runs 8 tests at once; registered only when the Python module is built |
 
 ### RPC runtime (`tests/unit/chrono-rpc/`)
 

@@ -81,6 +81,7 @@ constexpr char help[] =
         "            the task claim was lost. Then the command gets SIGTERM and, after\n"
         "            --kill-after seconds (30), SIGKILL. A task that someone finishes with this\n"
         "            number meanwhile is not lost: the outcome of the command replaces that one.\n"
+        "            --check-every and --kill-after can be at most 86400 seconds (24 hours).\n"
         "            --json cannot be used.\n"
         "\n"
         "Times for --until are nanoseconds since the epoch. Percent-encode slashes and percent signs\n"

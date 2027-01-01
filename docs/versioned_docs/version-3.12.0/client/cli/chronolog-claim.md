@@ -49,6 +49,10 @@ These options work with every command:
 - `--state` is `held`, `done`, `failed`, `released`, `replaced` or `expired` and can be repeated. `--limit`
   is 100 if it is missing and at most 1,000.
 - `list` with a task name shows all claims of that task, the newest first.
+- `--check-every` and `--kill-after` are at most 86,400 seconds (24 hours).
+- Only `start` with a lookup reads records, so only it listens on the port of `ClientQueryService` in the
+  configuration. If another program has that port, `start` answers `unknown` with
+  `CL_ERR_QUERY_SERVICE_UNAVAILABLE`. Port 0 takes any free port.
 - Write `--option=VALUE` for a value that begins with `--`.
 
 ## Exit codes
