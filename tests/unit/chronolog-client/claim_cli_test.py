@@ -834,13 +834,14 @@ class ClaimCliTest(unittest.TestCase):
     def test_confirm_is_unknown_if_every_child_breaks(self):
         self.lose_claim()
         self.freeze_visor()
-        # Each try lasts 3 s. After the second one, 3 s are left until only an
-        # answer will do, but a third try would last longer.
-        proc = self.start_confirm(40, config=self.patient_config())
-        for _ in range(2):
+        # 14 s are left until only an answer will do. There is a second try if the
+        # first one takes less than 6.5 s. The second one lasts 6 s and ends 7 s
+        # after the start, so a third one of that length would end too late.
+        proc = self.start_confirm(44, config=self.patient_config())
+        for seconds in (0, 6):
             child, = self.wait_for(lambda: self.children(proc.pid), "a try")
             os.kill(child, signal.SIGSTOP)
-            time.sleep(3)
+            time.sleep(seconds)
             os.kill(child, signal.SIGKILL)
             self.wait_for(lambda: child not in self.children(proc.pid), "the end of the try")
         self.assertEqual(self.confirm_answer(proc, 4), "unknown")

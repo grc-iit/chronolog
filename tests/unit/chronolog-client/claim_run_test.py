@@ -844,12 +844,13 @@ class ClaimRunTest(unittest.TestCase):
 
     def test_not_started_if_every_call_breaks(self):
         self.freeze_visor()
-        # Each call lasts 3 s. After the second one, 3 s are left until only an
-        # answer will do, but a third call would last longer.
-        proc = self.start("bash", "-c", "echo > ran", until=time.time_ns() + 40 * SECOND)
-        for _ in range(2):
+        # 14 s are left until only an answer will do. There is a second call if the
+        # first one takes less than 6.5 s. The second one lasts 6 s and ends 7 s
+        # after the start, so a third one of that length would end too late.
+        proc = self.start("bash", "-c", "echo > ran", until=time.time_ns() + 44 * SECOND)
+        for seconds in (0, 6):
             call = self.stop_call(proc)
-            time.sleep(3)
+            time.sleep(seconds)
             os.kill(call, signal.SIGKILL)
             self.wait_for(lambda: proc.poll() is not None or call not in self.children(proc), "the end of the call")
         self.finish(proc, 117)
