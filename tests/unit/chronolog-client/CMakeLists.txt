@@ -449,7 +449,7 @@ if(TARGET py_chronolog_client)
         COMMAND ${Python_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/py_client_task_helper_test.py
                 $<TARGET_FILE:py_client_fake_keeper_host>)
     set_tests_properties(Unit_PyClient_TaskHelper PROPERTIES
-        TIMEOUT 60
+        TIMEOUT 180
         ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
 
     add_test(NAME Unit_ClaimCLI

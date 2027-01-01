@@ -489,6 +489,10 @@ client.Disconnect()
 `Done`, `FailedBefore`, `Lost`, `Unknown` and `Refused`. The calls release the GIL while they wait, and the
 helper keeps its client alive.
 
+Another thread can keep the GIL after the visor has answered. `start` and `confirm` therefore compare the time
+once more when they have the GIL back. If the claim is over by then, they answer `Unknown` with
+`CL_ERR_TASK_CLAIM_LOST` (-36). If `confirm` got no answer and 30 s or less are left, it answers `Unknown` too.
+
 A process whose first `Connect` got no answer cannot connect again. A Python job script that meets this
 must start a new process to ask again, or run its work under
 [`chronolog-claim run`](../cli/chronolog-claim.md#run), which does so itself.

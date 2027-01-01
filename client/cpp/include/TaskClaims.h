@@ -8,6 +8,7 @@
 namespace chronolog
 {
 class Client;
+class PythonTaskClaims;
 
 enum class TaskAnswer : uint8_t
 {
@@ -85,6 +86,18 @@ public:
     TaskResult confirm(std::string const& task, uint64_t number, uint64_t seconds, uint64_t valid_until);
 
 private:
+    // The Python module can hand an answer on only some time after the call, so
+    // it has to compare the time again. With Start and StartUnconfirmed these
+    // set mayStartUntil to the time until which work may start, by the steady
+    // clock. Otherwise they leave it as it is.
+    friend class PythonTaskClaims;
+    TaskResult startWithin(StartTask const&, std::chrono::steady_clock::time_point& mayStartUntil);
+    TaskResult confirmWithin(std::string const& task,
+                             uint64_t number,
+                             uint64_t seconds,
+                             uint64_t valid_until,
+                             std::chrono::steady_clock::time_point& mayStartUntil);
+
     Client& client_;
     std::string chronicle_;
     TaskClaimsTiming timing_;

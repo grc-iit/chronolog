@@ -1480,70 +1480,106 @@ static PythonTaskName pythonTaskName(pybind11::str const& type,
 using chronolog::TaskAnswer;
 using chronolog::TaskResult;
 
+namespace chronolog
+{
+// In this namespace, because it is a friend of TaskClaims.
 class PythonTaskClaims
 {
 public:
-    enum class StoryHandleUse : bool
-    {
-        None,
-        Borrowed
-    };
-    enum class ConnectionCheck : bool
-    {
-        Skip,
-        Require
-    };
-
-    PythonTaskClaims(Client& client, std::string chronicle, chronolog::TaskClaimsTiming timing)
+    PythonTaskClaims(Client& client, std::string chronicle, TaskClaimsTiming timing)
         : client_(client)
         , helper_(client, std::move(chronicle), timing)
     {}
 
-    template <typename Call>
-    TaskResult call(std::string const& task,
-                    std::string const& requestId,
-                    StoryHandleUse storyHandle,
-                    ConnectionCheck connection,
-                    Call&& invoke)
+    // start and confirm touch no StoryHandle and each native call takes its
+    // own lifetime guard, so holding handleLifetime across their long
+    // retries would block ReleaseStory and Disconnect unnecessarily.
+    // While start acquires task.outcomes, Disconnect or ReleaseStory of
+    // task.outcomes can answer CL_ERR_OUTCOME_UNCONFIRMED; the client is
+    // then still connected and the call should be repeated.
+    TaskResult start(StartTask const& input)
+    {
+        return startInTime(
+                [&](Until& mayStartUntil)
+                {
+                    if(client_.client_id() == 0)
+                        return notCalled(input.task, input.request_id, CL_ERR_NO_CONNECTION, disconnected);
+                    return helper_.startWithin(input, mayStartUntil);
+                });
+    }
+
+    TaskResult confirm(std::string const& task, uint64_t number, uint64_t seconds, uint64_t validUntil)
+    {
+        return startInTime([&](Until& mayStartUntil)
+                           { return helper_.confirmWithin(task, number, seconds, validUntil, mayStartUntil); });
+    }
+
+    TaskResult finish(FinishTask const& input)
     {
         pybind11::gil_scoped_release release;
-        // Only finish uses a borrowed StoryHandle (for the outcome write).
-        // start and confirm touch no StoryHandle and each native call takes its
-        // own lifetime guard, so holding handleLifetime across their long
-        // retries would block ReleaseStory and Disconnect unnecessarily.
-        // While start acquires task.outcomes, Disconnect or ReleaseStory of
-        // task.outcomes can answer CL_ERR_OUTCOME_UNCONFIRMED; the client is
-        // then still connected and the call should be repeated.
-        std::optional<SharedLifetime> lifetime;
-        if(storyHandle == StoryHandleUse::Borrowed)
-        {
-            lifetime.emplace(handleRegistry().handleLifetime, controlBudget());
-            if(!lifetime->held())
-            {
-                TaskResult result;
-                result.task = task;
-                result.request_id = requestId;
-                result.status = chronolog::CL_ERR_DEADLINE_EXCEEDED;
-                result.reason = "The client is busy ending story handles.";
-                return result;
-            }
-        }
-        if(connection == ConnectionCheck::Require && client_.client_id() == 0)
-        {
-            TaskResult result;
-            result.task = task;
-            result.request_id = requestId;
-            result.status = chronolog::CL_ERR_NO_CONNECTION;
-            result.reason = "The client is disconnected.";
-            return result;
-        }
-        return invoke(helper_);
+        TaskResult result;
+        // The outcome write uses a borrowed StoryHandle.
+        SharedLifetime lifetime(handleRegistry().handleLifetime, controlBudget());
+        if(!lifetime.held())
+            result = notCalled(input.task, {}, CL_ERR_DEADLINE_EXCEEDED, "The client is busy ending story handles.");
+        else if(client_.client_id() == 0)
+            result = notCalled(input.task, {}, CL_ERR_NO_CONNECTION, disconnected);
+        else
+            return helper_.finish(input);
+        result.record_missing = true;
+        return result;
     }
 
 private:
+    using Until = std::chrono::steady_clock::time_point;
+    static constexpr char const* disconnected = "The client is disconnected.";
+
+    // For the calls whose answer can say that work may start. The helper has
+    // compared the time, but another thread can keep the GIL until the claim is
+    // over. So compare once more with the GIL back, as holdTaskClaim does.
+    template <typename Call>
+    static TaskResult startInTime(Call const& call)
+    {
+        auto mayStartUntil = Until::max();
+        TaskResult result;
+        {
+            pybind11::gil_scoped_release release;
+            result = call(mayStartUntil);
+        }
+        if(std::chrono::steady_clock::now() < mayStartUntil)
+            return result;
+        // The same answers as those of chronolog-claim.
+        if(result.answer == TaskAnswer::StartUnconfirmed)
+            // It keeps the status of the question that got no answer.
+            result.reason = "Too little time was left on the task claim to start without an answer.";
+        else
+        {
+            result.status = CL_ERR_TASK_CLAIM_LOST;
+            result.reason = "The time of the task claim was over before this answer.";
+            // No time is left on it.
+            if(result.claim)
+                result.now = std::max(result.now, result.claim->until);
+        }
+        result.answer = TaskAnswer::Unknown;
+        return result;
+    }
+
+    static TaskResult notCalled(std::string const& task, std::string const& requestId, int status, char const* reason)
+    {
+        TaskResult result;
+        result.task = task;
+        result.request_id = requestId;
+        result.status = status;
+        result.reason = reason;
+        return result;
+    }
+
     Client& client_;
-    chronolog::TaskClaims helper_;
+    TaskClaims helper_;
 };
+} // namespace chronolog
+
+using chronolog::PythonTaskClaims;
 
 static std::chrono::milliseconds taskHelperMilliseconds(pybind11::handle value, char const* name)
 {
@@ -1648,11 +1684,7 @@ static void BindTaskHelper(pybind11::module& m)
                                                    taskHelperText(request_id, "request_id"),
                                                    taskClaimInteger(after, "after"),
                                                    look_up};
-                        return self.call(input.task,
-                                         input.request_id,
-                                         PythonTaskClaims::StoryHandleUse::None,
-                                         PythonTaskClaims::ConnectionCheck::Require,
-                                         [&](auto& helper) { return helper.start(input); });
+                        return self.start(input);
                     },
                     arg("task").noconvert(),
                     arg("holder").noconvert(),
@@ -1673,12 +1705,7 @@ static void BindTaskHelper(pybind11::module& m)
                         auto claimNumber = taskClaimInteger(number, "number");
                         auto duration = taskClaimInteger(seconds, "seconds");
                         auto until = taskClaimInteger(valid_until, "valid_until");
-                        return self.call(name,
-                                         {},
-                                         PythonTaskClaims::StoryHandleUse::None,
-                                         PythonTaskClaims::ConnectionCheck::Skip,
-                                         [&](auto& helper)
-                                         { return helper.confirm(name, claimNumber, duration, until); });
+                        return self.confirm(name, claimNumber, duration, until);
                     },
                     arg("task").noconvert(),
                     arg("number"),
@@ -1705,11 +1732,7 @@ static void BindTaskHelper(pybind11::module& m)
                                                     result,
                                                     taskHelperText(text, "text"),
                                                     taskHelperText(error_type, "error_type")};
-                        return self.call(input.task,
-                                         {},
-                                         PythonTaskClaims::StoryHandleUse::Borrowed,
-                                         PythonTaskClaims::ConnectionCheck::Require,
-                                         [&](auto& helper) { return helper.finish(input); });
+                        return self.finish(input);
                     },
                     arg("task").noconvert(),
                     arg("number"),

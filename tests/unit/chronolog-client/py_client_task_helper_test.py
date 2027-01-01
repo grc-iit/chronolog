@@ -1,3 +1,4 @@
+import ctypes
 from decimal import Decimal
 from fractions import Fraction
 import json
@@ -16,9 +17,12 @@ from py_client_task_claim_test import CHRONICLE, HOLDER, REQUEST, TARGET, TASK, 
 CL_ERR_INVALID_ARG = -2
 CL_ERR_NO_CONNECTION = -8
 CL_ERR_NOT_READER_MODE = -11
+CL_ERR_DEADLINE_EXCEEDED = -22
 CL_ERR_OUTCOME_UNCONFIRMED = -23
 CL_ERR_RPC_CAPACITY = -24
+CL_ERR_TASK_CLAIM_LOST = -36
 CLAIM_NUMBER = 2**64 - 1
+SECOND = 10**9
 
 
 class Index:
@@ -364,6 +368,143 @@ class TaskHelperTest(unittest.TestCase):
         self.assertEqual(results["start"].request_id, "long-start")
         self.assertEqual(results["confirm"].answer, m.TaskAnswer.StartUnconfirmed)
 
+    def answer_claims(self, rpc, reply, delay_ms):
+        """The peer answers each call of that kind with these bytes after delay_ms."""
+        self.assertEqual(self.host.command(f"task_claim_delay {rpc} {delay_ms}"), "OK")
+        self.addCleanup(self.host.command, f"task_claim_delay {rpc} 0")
+        self.assertEqual(self.host.command(f"task_claim_reply {rpc} {reply.hex()}"), "OK")
+        self.addCleanup(self.host.command, f"task_claim_reply {rpc} -")
+
+    def held(self, left_s):
+        """An answer with a held task claim that has left_s seconds left."""
+        now = CLAIM_NUMBER - int(left_s * SECOND)
+        return wire("iBQ", 0, 1, now) + wire_text(REQUEST) + b"\1" + wire_claim(1) + b"\0"
+
+    def without_gil(self, hold_s, call):
+        """Another thread takes the GIL when the call releases it, and keeps it for hold_s seconds."""
+        interval = sys.getswitchinterval()
+        usleep = ctypes.PyDLL(None).usleep  # keeps the GIL
+        go, kept = threading.Event(), []
+
+        def keep():
+            go.wait()
+            usleep(int(hold_s * 1_000_000))
+            kept.append(True)
+
+        thread = threading.Thread(target=keep)
+        try:
+            # Before the start, so that no wait of the thread for the GIL has the old interval: it gets the GIL
+            # from the call, not before it.
+            sys.setswitchinterval(60)
+            thread.start()
+            go.set()
+            result = call()
+            self.assertTrue(kept, "the call had the GIL back before the other thread took it")
+        finally:
+            sys.setswitchinterval(interval)
+            go.set()
+            thread.join()
+        return result
+
+    def check_ended(self, result):
+        self.assertEqual((result.answer, result.status), (m.TaskAnswer.Unknown, CL_ERR_TASK_CLAIM_LOST))
+        self.assertEqual(result.request_id, REQUEST)
+        self.assertEqual(result.claim.number, CLAIM_NUMBER)
+        self.assertEqual(result.now, result.claim.until)
+        self.assertEqual(result.reason, "The time of the task claim was over before this answer.")
+
+    def test_gil_held_until_the_claim_ended(self):
+        helper = m.TaskClaims(self.client, CHRONICLE, ask_for_ms=0)
+        for name, rpc, call in (
+            ("start", "ClaimTask", lambda: helper.start(TASK, HOLDER, request_id=REQUEST, look_up=False)),
+            ("confirm", "ExtendTaskClaim", lambda: helper.confirm(TASK, CLAIM_NUMBER, 1, 0)),
+        ):
+            with self.subTest(call=name):
+                # The visor's answer comes after 0.5 s. That leaves 2.5 s for a busy host before the client itself
+                # sees the end, and the other thread keeps the GIL for 2 s longer than the claim lasts.
+                self.answer_claims(rpc, self.held(3), 500)
+                self.check_ended(self.without_gil(5, call))
+                self.answer_claims(rpc, self.held(60), 500)
+                in_time = self.without_gil(1, call)
+                self.assertEqual((in_time.answer, in_time.status, in_time.request_id, in_time.reason),
+                                 (m.TaskAnswer.Start, 0, REQUEST, ""))
+                self.assertEqual(in_time.claim.until - in_time.now, 60 * SECOND)
+
+    def test_gil_held_until_an_unconfirmed_claim_has_too_little_time(self):
+        helper = m.TaskClaims(self.client, CHRONICLE)
+        silent = wire("iBQ", CL_ERR_OUTCOME_UNCONFIRMED, 0, 0) + wire_text("") + b"\0\0"
+        # The question takes 2 s. 4.8 s are left until an unconfirmed claim is no longer enough, so there is no
+        # time for a second question of 2 s after the pause of 1 s.
+        self.answer_claims("ExtendTaskClaim", silent, 2000)
+        for hold_s, answer, reason in (
+            (6, m.TaskAnswer.Unknown, "Too little time was left on the task claim to start without an answer."),
+            (2.3, m.TaskAnswer.StartUnconfirmed, "The visor did not confirm the task claim."),
+        ):
+            with self.subTest(hold_s=hold_s):
+                valid_until = time.time_ns() + int(34.8 * SECOND)
+                result = self.without_gil(hold_s, lambda: helper.confirm(TASK, CLAIM_NUMBER, 600, valid_until))
+                self.assertEqual((result.answer, result.status, result.reason),
+                                 (answer, CL_ERR_OUTCOME_UNCONFIRMED, reason))
+
+    def test_start_counts_the_time_from_the_call_that_was_answered(self):
+        """The claim lasts less than the whole start with its first call, which got no answer."""
+        silent = wire("iBQ", CL_ERR_OUTCOME_UNCONFIRMED, 0, 0) + wire_text("") + b"\0\0"
+        self.answer_claims("ClaimTask", silent, 1500)
+        helper = m.TaskClaims(self.client, CHRONICLE)
+
+        def calls():
+            return int(self.host.command("task_claim_calls ClaimTask"))
+
+        before = calls()
+        results = {}
+
+        def run_start():
+            started = time.monotonic()
+            results["start"] = helper.start(TASK, HOLDER, request_id=REQUEST, look_up=False)
+            results["seconds"] = time.monotonic() - started
+
+        starting = threading.Thread(target=run_start)
+        starting.start()
+        try:
+            deadline = time.monotonic() + 30
+            while calls() == before and time.monotonic() < deadline:
+                time.sleep(0.01)
+            # The first call has its answer already. The next one comes 1 s after it and also takes 1.5 s.
+            self.answer_claims("ClaimTask", self.held(3.9), 1500)
+        finally:
+            starting.join()
+        self.assertGreater(calls(), before + 1)
+        self.assertGreater(results["seconds"], 3.9)
+        self.assertEqual((results["start"].answer, results["start"].status), (m.TaskAnswer.Start, 0))
+
+    def test_finish_while_story_handles_are_ended(self):
+        """finish writes nothing if it cannot use a story handle within 5 s."""
+        client = self.client
+        helper = m.TaskClaims(client, CHRONICLE)
+        records = self.host.command("counts")
+        # While a story is destroyed, no story handle can be used. Each call gets its answer after 3 s, and one
+        # waits for the other, so they take 9 s together.
+        self.assertEqual(self.host.command("gil_gate 1000000 3000"), "OK")
+        self.addCleanup(self.host.command, "gil_gate 0 0")
+
+        def destroy(after_s):
+            time.sleep(after_s)
+            client.DestroyStory(CHRONICLE, "other.story")
+
+        destroying = [threading.Thread(target=destroy, args=(after_s,)) for after_s in (0, 1, 3.5)]
+        for thread in destroying:
+            thread.start()
+        try:
+            time.sleep(1.5)
+            finished = helper.finish(TASK, CLAIM_NUMBER, m.TaskClaimState.Done)
+        finally:
+            for thread in destroying:
+                thread.join()
+        self.assertEqual((finished.answer, finished.status, finished.record_missing),
+                         (m.TaskAnswer.Unknown, CL_ERR_DEADLINE_EXCEEDED, True))
+        self.assertIsNone(finished.outcome_record)
+        self.assertEqual(self.host.command("counts"), records)
+
     def test_keep_alive_and_disconnect_waits_for_helper(self):
         client = self.client
         helper = m.TaskClaims(client, CHRONICLE, ask_for_ms=0)
@@ -416,10 +557,11 @@ class TaskHelperTest(unittest.TestCase):
             (started_after.answer, started_after.status, started_after.task, started_after.request_id),
             (m.TaskAnswer.Unknown, CL_ERR_NO_CONNECTION, TASK, "disconnected"),
         )
+        self.assertFalse(started_after.record_missing)
         finished_after = helper.finish(TASK, 1, m.TaskClaimState.Done)
         self.assertEqual(
-            (finished_after.answer, finished_after.status, finished_after.task),
-            (m.TaskAnswer.Unknown, CL_ERR_NO_CONNECTION, TASK),
+            (finished_after.answer, finished_after.status, finished_after.task, finished_after.record_missing),
+            (m.TaskAnswer.Unknown, CL_ERR_NO_CONNECTION, TASK, True),
         )
         confirmed_after = helper.confirm(TASK, 1, 600, time.time_ns() + 30_900_000_000)
         self.assertEqual(
@@ -467,8 +609,9 @@ class TaskHelperReaderTest(unittest.TestCase):
             before = time.monotonic()
             finished_before = helper.finish(TASK, 1, m.TaskClaimState.Done)
             self.assertLess(time.monotonic() - before, 2.0)
-            self.assertEqual((finished_before.answer, finished_before.status, finished_before.task),
-                             (m.TaskAnswer.Unknown, CL_ERR_NO_CONNECTION, TASK))
+            self.assertEqual((finished_before.answer, finished_before.status, finished_before.task,
+                              finished_before.record_missing),
+                             (m.TaskAnswer.Unknown, CL_ERR_NO_CONNECTION, TASK, True))
 
         with self.subTest("unconnected_confirm"):
             before = time.monotonic()

@@ -233,6 +233,12 @@ TaskClaims::TaskClaims(Client& client, std::string chronicle, TaskClaimsTiming t
 
 TaskResult TaskClaims::start(StartTask const& input)
 {
+    Clock::time_point mayStartUntil;
+    return startWithin(input, mayStartUntil);
+}
+
+TaskResult TaskClaims::startWithin(StartTask const& input, Clock::time_point& mayStartUntil)
+{
     auto askUntil = deadlineAfter(steadyNow(), timing_.ask_for);
     TaskClaimRequest
             request{chronicle_, input.task, input.holder, input.seconds, input.note, input.request_id, input.after};
@@ -277,6 +283,7 @@ TaskResult TaskClaims::start(StartTask const& input)
     if(!input.look_up || input.after != 0)
     {
         answer.answer = TaskAnswer::Start;
+        mayStartUntil = claimUntil;
         return answer;
     }
 
@@ -375,6 +382,7 @@ TaskResult TaskClaims::start(StartTask const& input)
     if(!earlier)
     {
         answer.answer = TaskAnswer::Start;
+        mayStartUntil = claimUntil;
         return answer;
     }
 
@@ -511,6 +519,16 @@ TaskResult TaskClaims::finish(FinishTask const& input)
 
 TaskResult TaskClaims::confirm(std::string const& task, uint64_t number, uint64_t seconds, uint64_t valid_until)
 {
+    Clock::time_point mayStartUntil;
+    return confirmWithin(task, number, seconds, valid_until, mayStartUntil);
+}
+
+TaskResult TaskClaims::confirmWithin(std::string const& task,
+                                     uint64_t number,
+                                     uint64_t seconds,
+                                     uint64_t valid_until,
+                                     Clock::time_point& mayStartUntil)
+{
     if(number == 0)
         return invalidInput(task, "The task claim number must be greater than zero.");
 
@@ -522,10 +540,11 @@ TaskResult TaskClaims::confirm(std::string const& task, uint64_t number, uint64_
     auto longestUntil = deadlineAfter(started, timing_.confirm_longest);
 
     TaskClaimReply reply;
+    Clock::time_point sent;
     bool mayStartUnconfirmed = false;
     for(;;)
     {
-        auto sent = steadyNow();
+        sent = steadyNow();
         reply = client_.ExtendTaskClaim(chronicle_, task, number, seconds);
         if(!noAnswer(reply.status))
             break;
@@ -550,9 +569,13 @@ TaskResult TaskClaims::confirm(std::string const& task, uint64_t number, uint64_
         }
     }
 
+    auto claimUntil = deadlineAfter(sent, Nanoseconds{reply.left()});
     auto answer = resultFromReply(task, std::move(reply));
     if(answer.status == CL_SUCCESS)
+    {
         answer.answer = TaskAnswer::Start;
+        mayStartUntil = claimUntil;
+    }
     else if(claimLost(answer.status))
     {
         answer.answer = TaskAnswer::Lost;
@@ -561,6 +584,8 @@ TaskResult TaskClaims::confirm(std::string const& task, uint64_t number, uint64_
     else if(noAnswer(answer.status))
     {
         answer.answer = mayStartUnconfirmed ? TaskAnswer::StartUnconfirmed : TaskAnswer::Unknown;
+        if(mayStartUnconfirmed)
+            mayStartUntil = marginUntil;
         answer.reason = "The visor did not confirm the task claim.";
     }
     else
