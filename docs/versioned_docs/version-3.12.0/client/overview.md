@@ -37,6 +37,8 @@ See [Python Client](./python/overview.md) for setup instructions and the API ref
 
 See [CLI Tool](./cli/overview.md) for the full command reference and usage examples.
 
+A second command, `chronolog-claim`, manages [task claims](./cpp/api.md#task-claims) from shell and job scripts. See [chronolog-claim](./cli/chronolog-claim.md).
+
 ---
 
 ## Event Consumption Modes

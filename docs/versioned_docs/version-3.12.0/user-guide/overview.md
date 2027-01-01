@@ -24,6 +24,10 @@ Formal definitions of ChronoLog's core abstractions and how data moves through t
 - [Data Model Overview](./data-model/overview.md) — Event, Story, Chronicle, and StoryChunk as data structures
 - [Distributed Story Pipeline](./data-model/story-pipeline.md) — story chunks, pipelines, and event sequencing across storage tiers
 
+### Dividing work between agents
+
+- [Dividing work between agents](./dividing-work.md) — claim a task before expensive work starts, so that it runs once, with a pattern for batch jobs
+
 ### Configuration
 
 ChronoLog is configured through a single JSON file that controls every component in the system. The configuration sub-section explains:

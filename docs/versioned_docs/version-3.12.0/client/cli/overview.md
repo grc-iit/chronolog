@@ -36,3 +36,7 @@ A `chrono-client-cli` from ChronoLog 3.4.0 or older cannot reach 3.5.0 or newer 
 - **Replay** — read events back from a Story over a time range (the client starts in WRITER + READER mode)
 
 See [API Reference](./api) for the full command reference and [Examples](./examples) for walkthroughs.
+
+## Task claims
+
+`chrono-client-cli` has no commands for task claims. The separate command [`chronolog-claim`](./chronolog-claim.md) claims, finishes and lists tasks and runs a command under a claim.

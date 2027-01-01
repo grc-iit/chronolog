@@ -717,6 +717,179 @@ is not tied to a client connection: `Disconnect` does not release it, and any cl
 number can act on it. A visor that starts with a new catalog has forgotten every claim, including
 finished and failed ones. There is no access control on task claims.
 
+### Task helper
+
+`TaskClaims` in `TaskClaims.h` puts the rules for starting, confirming and finishing a task on top of the
+[task claim calls](#task-claims). It repeats a request that got no answer, writes an outcome record when a
+task ends, and looks for such a record before it says "start". `makeTaskName` in `TaskName.h` builds task
+names. [Dividing work between agents](../../user-guide/dividing-work.md) explains when to use them and what
+their limits are.
+
+```cpp
+class TaskClaims {
+public:
+    TaskClaims(Client&, std::string chronicle, TaskClaimsTiming = {});
+    TaskResult start(StartTask const&);
+    TaskResult confirm(std::string const& task, uint64_t number, uint64_t seconds, uint64_t valid_until);
+    TaskResult finish(FinishTask const&);
+};
+
+int makeTaskName(TaskNameInput const& input, std::string& name,
+                 std::vector<RoundedParameter>* rounded = nullptr, std::string* why = nullptr);
+std::string taskNumber(double value); // shortest text that reads back as the same double
+```
+
+```cpp title="claim_example.cpp"
+#include <chronolog_client.h>
+#include <ClientConfiguration.h>
+#include <TaskClaims.h>
+#include <TaskName.h>
+
+#include <iostream>
+
+int main(int argc, char** argv)
+{
+    chronolog::ClientConfiguration config;
+    if(argc < 2 || !config.load_from_file(argv[1]))
+        return 1;
+    // start reads earlier outcomes, so the client needs the query service too.
+    chronolog::Client client(config.PORTAL_CONF, config.QUERY_CONF);
+    if(client.Connect() != chronolog::CL_SUCCESS)
+        return 1;
+
+    std::string task, why;
+    if(chronolog::makeTaskName({"melt", {{"temperature_k", "1348"}}, {{"temperature_k", "5"}}}, task, nullptr, &why) !=
+       chronolog::CL_SUCCESS)
+    {
+        std::cerr << why << "\n";
+        return 1;
+    }
+    // task is "melt/temperature_k=1350"
+
+    chronolog::TaskClaims claims(client, "MeltingPoint"); // the chronicle must exist
+    chronolog::StartTask request;
+    request.task = task;
+    request.holder = "agent-a";
+    request.seconds = 600;
+    auto const started = claims.start(request);
+    if(started.answer == chronolog::TaskAnswer::Start)
+    {
+        // Do the work here, then say how it ended.
+        chronolog::FinishTask outcome;
+        outcome.task = task;
+        outcome.number = started.claim->number;
+        outcome.text = "melted after 40 ps";
+        auto const finished = claims.finish(outcome);
+        std::cout << "finished: " << (finished.answer == chronolog::TaskAnswer::Done) << "\n";
+    }
+    else
+    {
+        std::cout << "not started: " << started.reason << "\n";
+    }
+    client.Disconnect();
+}
+```
+
+#### Answers
+
+`TaskResult` has `answer`, `status` (the code that fits the answer), `task`, `request_id`, `reason` (a sentence),
+`now`, `claim`, `previous`, `outcome_record` (the `EventId` of the record that `finish` wrote or `start`
+found) and `record_missing`. `status` is not always the code of the last call: a `start` that finds an earlier
+outcome gives `CL_ERR_TASK_DONE` or `CL_ERR_TASK_FAILED_BEFORE`, also when it has just saved that outcome.
+
+| `TaskAnswer` | From | Meaning |
+|---|---|---|
+| `Start` | `start`, `confirm` | You hold the task. Start the work |
+| `StartUnconfirmed` | `confirm` | The visor did not answer, but more than 30 s are left until `valid_until`. Start the work |
+| `AlreadyYours` | `start` | A claim of the same holder is running. Check whether the work is running |
+| `Held` | `start` | Another holder has the task |
+| `Done`, `FailedBefore` | `start` | The task has ended before. `claim->result` names the result. If `start` found the outcome in a record, `outcome_record` names that record; if the visor did not confirm saving it on the new claim, `reason` says so, and `claim` is the new claim as it was before, held and without a `result`. Someone else may have the task by now |
+| `Done`, `FailedBefore` | `finish` | The claim is finished with this outcome |
+| `Lost` | `confirm`, `finish` | The number is not the current claim, or `confirm` found that the task has ended |
+| `Unknown` | all | Nobody could tell. Do not start |
+| `Refused` | all | Wrong input, a missing chronicle, or another error that asking again does not change |
+
+#### Start
+
+`StartTask` has `task`, `holder`, `seconds` (default 600), `note`, `request_id`, `after` and `look_up`
+(default true).
+
+- Without an answer, `start` repeats the request with the same request id for `ask_for` (60 s).
+- After a new claim it reads the story `task.outcomes` for an earlier outcome of the task. If there is one,
+  it finishes the new claim with that outcome and answers `Done` or `FailedBefore`. Of several records the
+  one with the highest claim number counts, and of those with the same number the newest.
+- The read must be complete to 60 s before the claim. If the previous claim ran out of time, the read must
+  also be complete to the end of that claim. If the previous claim was released, the read must be complete to
+  the `until` of that claim or to the start of the new one, whichever is earlier. So a `start` that follows such
+  a claim within a few seconds typically takes 9 to 12 s with the shipped settings.
+- `start` waits for a complete read for `look_up_for` (30 s), but not longer than the claim lasts, so do not claim
+  for less than 30 s. If the read cannot be completed, it releases the claim and answers `Unknown`. A claim of a
+  few seconds that is asked for again directly after that gets `Unknown` each time. A writer-only client always
+  gets `Unknown`.
+  The first read gets at most `read_for` (10 s). If it gets no answer, for example because the player is just
+  starting, the next read gets the time that is left.
+- With `look_up` false, or with `after` set, nothing is read.
+
+If the lookup finds no outcome, `start` asks once more whether the claim is still held. If someone released the
+claim or took the task over meanwhile, it answers `Unknown` with `CL_ERR_TASK_CLAIM_LOST`. Without an answer to
+this question it answers `Start`, because ChronoVisor confirmed the claim and its time is not over. The claim can
+still be lost between the answer and the start of the work; the holder finds out at its next call.
+
+#### Confirm
+
+`confirm` extends the claim. Call it at the start of a job that got its claim from another process, with
+`valid_until` set to the `until` of the claim. If the visor does not answer, it asks for up to 30 s
+(`confirm_first`) and then answers `StartUnconfirmed`, as long as more than 30 s are left until
+`valid_until`. With less time left it asks for up to 5 minutes (`confirm_longest`) and then answers
+`Unknown`.
+
+A process whose first `Connect` got no answer cannot connect again, so it cannot confirm later either. Start
+a new process, or use [`chronolog-claim`](../cli/chronolog-claim.md), which asks from short-lived processes.
+
+#### Finish
+
+`FinishTask` has `task`, `number`, `outcome` (`TaskClaimState::Done` or `Failed`), `result` (the `EventId`
+of a record that shows the result, optional), `text` and `error_type`.
+
+`finish` first writes the outcome record to `task.outcomes`, durable if the keeper has a WAL and accepted
+otherwise, and then finishes the claim. The record has the kind `task.done` or `task.failed`, the holder as
+its actor, the attributes `task.name`, `task.claim_number` and, for a failure, `error.type`, and a link of
+type `result` if you gave one. Its content is `text`, or `done` or `failed` without one. The result of the
+claim is the record you named, or else the outcome record.
+
+While no keeper is registered, as directly after a restart of ChronoVisor, `finish` tries again for up to 15 s.
+After a quick restart a keeper can need about 10 s to register again.
+The durable write that follows has a budget of its own, the default of `LogEventOptions` (30 s), and can use
+it up if the keeper does not answer. `record_missing` is set if no keeper confirmed the record. `finish` asks to
+finish the claim all the same, so `record_missing` can come with any answer, also `Unknown` and `Lost`. If a keeper
+got the record but its answer did not arrive, the record exists although `record_missing` is set. Without a record
+the outcome is forgotten with the catalog. If the claim was lost, the record is still written and the answer is `Lost`.
+
+A record that is written after the claim has ended, because the time ran out or the claim was released or taken
+over, can be missed by a `start` that comes soon after. The task is then started again. Extend the claim in
+time, or run the work under [`chronolog-claim run`](../cli/chronolog-claim.md#run), which stops it when somebody
+else has the task.
+
+#### Threads
+
+Calls on one `TaskClaims` can run at the same time. The `Client` must live longer than the helper. The helper
+acquires `task.outcomes` when it needs it and leaves it acquired. Do not release that story or disconnect
+while `finish` runs. While `start` acquires it, `Disconnect` or `ReleaseStory` of that story can return
+`CL_ERR_OUTCOME_UNCONFIRMED`: the client is then still connected, and the call should be repeated.
+
+#### Task names
+
+| Input of `makeTaskName` | Name |
+|---|---|
+| type `melt`, `temperature_k` = `1350.0` | `melt/temperature_k=1350` |
+| type `melt`, `temperature_k` = `1348` with step `5` | `melt/temperature_k=1350` |
+| type `melt`, `temperature_k` = `1350`, `seed` = `1` | `melt/seed=1,temperature_k=1350` |
+| type `melt`, `file` = `a/b=c` | `melt/file=a%2Fb%3Dc` |
+
+A value is a number if all of it has the form of a JSON number, so `007` stays text. `rounded` lists each
+parameter whose value the step changed: its key, the value asked for and the value used. `1350` with step `5` is
+not in it. For a bad input the call returns `CL_ERR_INVALID_ARG`, and `why` names the parameter.
+
 ## `StoryHandle` Class
 
 `StoryHandle` is obtained from `Client::AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story. It is owned by the `Client` and must not be deleted by the caller.
