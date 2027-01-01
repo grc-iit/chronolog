@@ -9,8 +9,9 @@ import time
 import pytest
 
 
-DEMO = Path(__file__).resolve().parents[1] / "demo"
-sys.path.insert(0, str(DEMO))
+HERE = Path(__file__).resolve().parent
+DEMO = HERE.parent / "demo"
+sys.path[:0] = [str(DEMO), str(HERE)]
 
 from melting_point import scripted
 from melting_point.prompts import auditor_answer
@@ -32,12 +33,14 @@ class World:
 
     def __init__(self, melting=1329.0, budget=4):
         self.melting, self.budget = melting, budget
-        self.records, self.runs, self.failing = [], {}, set()
+        self.records, self.runs, self.failing, self.not_starting = [], {}, set(), set()
         self.unfinished_search = 1
         self.last_time = self.covered = 0
+        self.operations = {}
 
     def store(self, story, kind, attributes, content="", links=(), actor="runner"):
-        self.last_time = max(self.last_time + 1, time.time_ns())
+        # The next search looks exactly up to this record, which is then not in its answer.
+        self.last_time = self.covered = max(self.last_time + 1, time.time_ns())
         event = {"story": story, "time": str(self.last_time), "client_id": "7", "index": str(len(self.records))}
         self.records.append({"id": event, "story": story, "kind": kind, "actor": actor, "links": list(links),
                              "attributes": {key: value if isinstance(value, str) else json.dumps(value)
@@ -53,13 +56,14 @@ class World:
             name = f"{agent}-{len(mine) + 1}"
             story = f"run-{name}"
             event = self.store(story, "run.start", {"run": name}, "{}")
-            failed = temperature_k in self.failing
-            for when in range(0, 101, 2):
+            error = ("start_error" if temperature_k in self.not_starting
+                     else "lost_atoms" if temperature_k in self.failing else None)
+            status, simulated = "failed" if error else "completed", 0 if error == "start_error" else 100
+            for when in range(0, simulated + 1, 2) if simulated else ():
                 energy = -20000 + (temperature_k - self.melting) * 0.00116 * 64 * when
                 self.store(story, "run.sample", {"run": name}, json.dumps({"time_ps": when, "energy_ev": energy}))
-            self.store(story, "run.end", {"run": name, "status": "failed" if failed else "completed",
-                                          **({"error.type": "lost_atoms"} if failed else {})},
-                       json.dumps({"status": "failed" if failed else "completed", "simulated_ps": 100}))
+            self.store(story, "run.end", {"run": name, "status": status, **({"error.type": error} if error else {})},
+                       json.dumps({"status": status, "simulated_ps": simulated}))
             self.runs[name] = {"run": name, "story": story, "start_event": {"chronicle": "melting", **event},
                                "agent": agent, "temperature_k": temperature_k, "state": "completed"}
             return self.runs[name]
@@ -81,6 +85,10 @@ class World:
                 return {**answer, "verdict": "open", "session_handle": arguments["name"],
                         "unresolved_operation_ids": []}
             if tool == "context_remember":
+                # The MCP server keeps the operations of an agent, also for its next session.
+                digest = json.dumps({key: value for key, value in arguments.items() if key != "session_handle"})
+                if self.operations.setdefault((agent, arguments["operation_id"]), digest) != digest:
+                    return {**answer, "verdict": "rejected", "message": "this operation id has other content"}
                 event = self.store("campaign", arguments["kind"], arguments["attributes"], arguments["content"],
                                    arguments["links"], f'agent-context/v1:["{agent}","self"]')
                 return {**answer, "verdict": "durable", "receipt": event}
@@ -89,14 +97,14 @@ class World:
                 if self.unfinished_search:
                     self.unfinished_search -= 1
                     return {**answer, "verdict": "incomplete: a keeper is starting", "events": []}
-                # A search does not see the newest records yet, and says up to which time it looked.
+                # A search does not see the newest records yet, and says before which time it looked.
                 through, self.covered = self.covered, time.time_ns()
                 keys = [{key: value for key, value in event.items() if key != "chronicle"}
                         for event in arguments.get("event_ids") or ()]
                 found = [record for record in reversed(self.records)
                          if ("kinds" not in arguments or record["kind"] in arguments["kinds"])
                          and (not keys or record["id"] in keys)
-                         and int(record["id"]["time"]) < int(arguments.get("until", through + 1))]
+                         and int(record["id"]["time"]) < int(arguments.get("until", through))]
                 return {**answer, "verdict": f"complete through {through}", "searched_through": str(through),
                         "events": found[:3], "has_more": len(found) > 3,
                         "searched_from": found[:3][-1]["id"]["time"] if found else "0"}
@@ -210,6 +218,17 @@ def test_a_failed_run_gives_a_failure_and_no_finding():
     assert "agent-b-1" not in {found["attributes"]["run"] for found in kinds(world, "finding")}
 
 
+def test_a_run_that_failed_before_its_first_sample_gives_a_failure_and_the_agent_goes_on():
+    world = World()
+    world.not_starting = {1350}
+    work(world, "agent-b")
+    assert [record["kind"] for record in world.records if record["story"] == "run-agent-b-1"] == [
+        "run.start", "run.end"]
+    [record] = kinds(world, "failure")
+    assert (record["attributes"]["run"], record["attributes"]["error.type"]) == ("agent-b-1", "start_error")
+    assert "agent-b-2" in {found["attributes"]["run"] for found in kinds(world, "finding")}
+
+
 def test_the_auditor_checks_the_runs_and_answers():
     world = World()
     work(world, "agent-a", "agent-b", "agent-c")
@@ -270,3 +289,166 @@ def test_a_search_that_stays_behind_is_an_error():
         return {"verdict": "complete through 5", "searched_through": "5", "events": [], "has_more": False}
     with pytest.raises(RuntimeError, match="complete through 5"):
         asyncio.run(Auditor(behind, 0.012).run())
+
+
+def test_two_agents_asking_for_the_same_temperature_one_runs_and_the_refused_goes_on():
+    world = World()
+    claimed = set()
+    refusals = []
+
+    def claiming_tools(agent):
+        base_call = world.tools(agent)
+
+        async def call(server, tool, **arguments):
+            if server == "lammps" and tool == "submit_run":
+                step = round(arguments["temperature_k"] / 5) * 5
+                if step in claimed:
+                    reply = {"refused": f"The run was not started because melt/temperature_k={step} is held.",
+                             "reason": "held", "task": f"melt/temperature_k={step}", "number": 1,
+                             "holder": "agent-a", "minutes_left": 29.0, "note": "agent-a-1", "result": None}
+                    refusals.append((agent, arguments["temperature_k"], reply))
+                    return reply
+                claimed.add(step)
+            return await base_call(server, tool, **arguments)
+        return call
+
+    async def race():
+        # Both agents have index 0 so both pick 1175 K first.
+        return await asyncio.gather(
+            Agent("agent-a", 0, claiming_tools("agent-a"), 0.012).run(),
+            Agent("agent-b", 0, claiming_tools("agent-b"), 0.012).run(),
+        )
+
+    answers = asyncio.run(asyncio.wait_for(race(), 20))
+    assert len(refusals) >= 1
+    assert sum(run["temperature_k"] == 1175 for run in world.runs.values()) == 1
+    assert all(any(run["agent"] == agent for run in world.runs.values()) for agent in ("agent-a", "agent-b"))
+    assert all(answers)
+
+
+def test_a_plan_after_a_refusal_and_an_interruption_gets_a_number_of_its_own():
+    class Interrupted(Exception):
+        pass
+
+    world, asked = World(), []
+    base_call = world.tools("agent-b")
+
+    async def call(server, tool, **arguments):
+        if tool == "submit_run":
+            asked.append(arguments["temperature_k"])
+            if len(asked) == 1:
+                return {"refused": "The run was not started because the task is held.", "reason": "held"}
+            await base_call(server, tool, **arguments)
+            raise Interrupted
+        return await base_call(server, tool, **arguments)
+
+    with pytest.raises(Interrupted):
+        asyncio.run(Agent("agent-b", 1, call, 0.012).run())
+    asyncio.run(asyncio.wait_for(Agent("agent-b", 1, base_call, 0.012).run(), 20))
+    plans = [operation for _, operation in world.operations if operation.startswith("plan-")]
+    assert plans == [f"plan-{number}" for number in range(1, len(plans) + 1)] and len(plans) > 2
+
+
+def test_a_search_sees_the_record_that_was_written_before_it():
+    async def write_and_look():
+        agent = Agent("agent-b", 1, World().tools("agent-b"), 0.012)
+        await agent.remember("plan-1", "plan", {"temperature_k": 1350}, [], "")
+        return await agent.records()
+    assert [row["kind"] for row in asyncio.run(asyncio.wait_for(write_and_look(), 5))] == ["plan"]
+
+
+def test_a_plan_number_is_not_used_again_when_no_search_shows_the_plan():
+    world, refused = World(), []
+    base_call = world.tools("agent-b")
+
+    async def call(server, tool, **arguments):
+        if tool == "submit_run" and not refused:
+            refused.append(arguments["temperature_k"])
+            return {"refused": "The run was not started because the task is held.", "reason": "held"}
+        answer = await base_call(server, tool, **arguments)
+        if tool == "context_search":
+            answer["events"] = [row for row in answer["events"] if row["kind"] != "plan"]
+        return answer
+    asyncio.run(asyncio.wait_for(Agent("agent-b", 1, call, 0.012).run(), 20))
+    plans = [operation for _, operation in world.operations if operation.startswith("plan-")]
+    assert plans == [f"plan-{number}" for number in range(1, len(plans) + 1)] and len(plans) > 2
+
+
+def slow_to_finish(world, agent, shown):
+    """The runner goes on for some calls after run.end, because it still finishes the task claim."""
+    base_call, left = world.tools(agent), {}
+
+    async def call(server, tool, **arguments):
+        answer = await base_call(server, tool, **arguments)
+        if tool == "submit_run":
+            if any(left.values()):
+                return {"refused": "a run is still running; wait for it or stop it"}
+            left[answer["run"]] = shown
+        if tool == "list_my_runs":
+            answer = {**answer, "runs": [{**run, "state": "running" if left[run["run"]] else "completed"}
+                                         for run in answer["runs"]]}
+            left.update((name, count - 1) for name, count in left.items() if count)
+        return answer
+    return call
+
+
+def test_an_agent_waits_until_the_runner_has_finished_the_last_run():
+    world = World()
+    asyncio.run(asyncio.wait_for(Agent("agent-b", 1, slow_to_finish(world, "agent-b", 4), 0.012).run(), 20))
+    assert len(world.runs) > 1
+
+
+def test_a_run_that_the_runner_never_finishes_is_an_error(monkeypatch):
+    monkeypatch.setattr(scripted, "RUN_END_SECONDS", 0.1, raising=False)
+    world = World()
+    with pytest.raises(RuntimeError, match="agent-b-1 is still running after"):
+        asyncio.run(asyncio.wait_for(Agent("agent-b", 1, slow_to_finish(world, "agent-b", 10**9), 0.012).run(), 20))
+
+
+def test_one_scripted_run_matches_with_and_without_claims(tmp_path):
+    """Without refusals, a scripted agent sees the same tool answers and writes the same records with or without claims."""
+    from melting_point.runner import Runs
+    from test_melting_point_runner import FakeClaimRecorder, FakeRecorder, FakeSimulation
+
+    def execute_one(with_claims):
+        world = World(budget=1)
+        rec = FakeClaimRecorder() if with_claims else FakeRecorder()
+        out = tmp_path / ("claims" if with_claims else "plain")
+        out.mkdir()
+        runs = Runs("agent-a", 1, 100, None, rec, out, simulate=FakeSimulation, claims=with_claims)
+        base_call = world.tools("agent-a")
+        seen = []
+
+        async def call(server, tool, **arguments):
+            if server == "lammps":
+                if tool == "submit_run":
+                    ans = runs.submit_run(**arguments)
+                    seen.append((tool, ans))
+                    # Mirror the runner's records into World so Agent.follow reads them.
+                    while runs.run_status(ans["run"])["state"] == "running":
+                        await asyncio.sleep(0.005)
+                    for entry in rec.records:
+                        if entry["story"] == ans["story"]:
+                            world.store(entry["story"], entry["kind"], entry["attributes"],
+                                        json.dumps(entry["content"]))
+                    return ans
+                if tool == "list_my_runs":
+                    ans = runs.list_my_runs()
+                    seen.append((tool, ans))
+                    return ans
+            return await base_call(server, tool, **arguments)
+
+        try:
+            answer = asyncio.run(asyncio.wait_for(Agent("agent-a", 0, call, 0.012).run(), 10))
+        finally:
+            runs.close()
+        saved_runs = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+        return answer, seen, saved_runs, rec
+
+    plain_ans, plain_seen, [plain_run], _ = execute_one(False)
+    claim_ans, claim_seen, [claim_run], claim_rec = execute_one(True)
+    assert plain_ans == claim_ans
+    assert plain_seen == claim_seen
+    assert "task" not in plain_run and "claim_number" not in plain_run
+    assert claim_run["task"] == "melt/temperature_k=1175" and claim_run["claim_number"] == 11
+    assert claim_rec.finished_claims[0]["outcome"] == "done"

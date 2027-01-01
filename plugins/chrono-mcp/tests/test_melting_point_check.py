@@ -574,7 +574,133 @@ def test_a_failed_run_may_be_repeated():
 def test_measures():
     assert measures(good(), REFERENCE) == {
         "runs": 6, "core_seconds": 2400, "rounds": 2, "repeated_temperatures": 0,
+        "clashes": 0, "redone": 0, "refused": 0, "claim_refused": 0, "repeated_seconds": 0,
         "tokens_input": 0, "tokens_output": 0, "right": 1, "conclusions": 1, "runs_until_right": 6}
+
+
+def test_measures_clashes_redone_refused_and_repeated_seconds():
+    made = Campaign()
+    # Run 1 at 1350 K (100 s), then overlapping Run 2 at 1348 K (same 5 K step, no after -> clash + repeated).
+    made.run("agent-a", "a-1", 1350, 0.05)
+    first_start = made.data["runs"][0]["started_at_ns"]
+    made.at = first_start + 10 * SECOND
+    made.run("agent-b", "b-1", 1348, 0.05)
+    # Run 3 at 1350 K after Run 1 finished, WITH after -> redone, not a clash, still repeated_temperatures.
+    made.at = first_start + 200 * SECOND
+    made.run("agent-c", "c-1", 1350, 0.05)
+    made.data["runs"][-1]["after"] = 1
+    # Run 4 at 1200 K fails, then Run 5 at 1200 K after it failed (no after) -> not a clash.
+    made.run("agent-a", "a-1", 1200, -0.05, state="failed")
+    made.run("agent-b", "b-1", 1200, -0.05)
+    # One claim refusal and one budget refusal (not a claim refusal).
+    made.call("agent-c", "c-1", "submit_run", {"temperature_k": 1350}, {"refused": "held", "reason": "held"})
+    made.call("agent-c", "c-1", "submit_run", {"temperature_k": 1250}, {"refused": "your budget of 4 runs is used up"})
+    found = measures(made.data, REFERENCE)
+    assert (found["clashes"], found["redone"], found["refused"], found["claim_refused"]) == (1, 1, 2, 1)
+    assert found["repeated_temperatures"] == 3
+    assert found["repeated_seconds"] == 300
+
+
+def test_clashes_covers_finished_running_and_stopped_earlier_runs():
+    # 1. Finished earlier run without failure, non-overlapping, without after -> clash.
+    finished_case = Campaign()
+    finished_case.run("agent-a", "a-1", 1350, 0.05, state="completed")
+    finished_case.run("agent-b", "b-1", 1349, 0.05, state="completed")
+    assert measures(finished_case.data, REFERENCE)["clashes"] == 1
+
+    # 2. Running earlier run that later fails, overlapping, without after -> clash.
+    running_failed = Campaign()
+    running_failed.run("agent-a", "a-1", 1350, 0.05, state="failed")
+    running_failed.at = running_failed.data["runs"][0]["started_at_ns"] + 10 * SECOND
+    running_failed.run("agent-b", "b-1", 1350, 0.05, state="completed")
+    assert measures(running_failed.data, REFERENCE)["clashes"] == 1
+
+    # 3. Stopped earlier run, non-overlapping, without after -> clash.
+    stopped_case = Campaign()
+    stopped_case.run("agent-a", "a-1", 1350, 0.05, state="stopped")
+    stopped_case.run("agent-b", "b-1", 1350, 0.05, state="completed")
+    assert measures(stopped_case.data, REFERENCE)["clashes"] == 1
+
+
+def test_report_counts_claim_errors_and_ignores_normal_refusals(capsys):
+    from melting_point.check import report
+
+    campaign = good()
+    campaign["arm"] = "claims"
+    for number, run in enumerate(campaign["runs"], 1):
+        run["claim_number"] = number
+        run["task"] = f"melt/temperature_k={round(run['temperature_k'] / 5) * 5}"
+    campaign["calls"].append({
+        "agent": "agent-c", "session": "c-1", "tool": "submit_run", "started_at_ns": 1, "finished_at_ns": 2,
+        "arguments": {"temperature_k": 1350}, "answer": {"refused": "held", "reason": "held"}})
+    assert report(campaign, REFERENCE) is True
+    assert "claim errors" not in capsys.readouterr().out
+
+    campaign["claim_errors"] = [
+        {"run": "agent-c-1", "temperature_k": 1300, "asked": "start", "answer": "unknown", "reason": "no answer"},
+        {"run": "agent-c-1", "temperature_k": 1300, "asked": "start", "answer": "unknown", "reason": "no answer"},
+        {"run": "agent-a-1", "temperature_k": 1250, "asked": "finish", "answer": "unknown", "reason": "no answer"},
+    ]
+    assert report(campaign, REFERENCE) is False
+    out = capsys.readouterr().out
+    assert "claim errors: 3" in out and "start unknown: 2" in out and "finish unknown: 1" in out
+
+
+def test_report_fallback_counts_refused_submit_run_without_claim_errors(capsys):
+    from melting_point.check import report
+
+    campaign = good()
+    campaign["calls"].append({
+        "agent": "agent-a", "session": "a-1", "tool": "submit_run", "started_at_ns": 1, "finished_at_ns": 2,
+        "arguments": {"temperature_k": 1350}, "answer": {"refused": "destroy pending", "reason": "refused"}})
+    assert report(campaign, REFERENCE) is False
+    out = capsys.readouterr().out
+    assert "claim errors: 1 (start refused: 1)" in out
+
+
+def test_report_notes_missing_claim_outcome_records_without_failing(capsys):
+    from melting_point.check import report
+
+    campaign = good()
+    assert report(campaign, REFERENCE) is True
+    assert "claim outcome records missing" not in capsys.readouterr().out
+
+    campaign["runs"][0]["record_missing"] = True
+    campaign["runs"][2]["record_missing"] = True
+    assert report(campaign, REFERENCE) is True
+    out = capsys.readouterr().out
+    assert "claim outcome records missing: 2" in out
+    assert "does not count" not in out
+
+
+def test_claims_check_requires_claim_numbers_and_no_overlapping_tasks():
+    campaign = good()
+    campaign["arm"] = "claims"
+    for number, run in enumerate(campaign["runs"], 1):
+        run["claim_number"] = number
+        run["task"] = f"melt/temperature_k={round(run['temperature_k'] / 5) * 5}"
+    assert problems(campaign, REFERENCE) == {**PASSED, "claims": []}
+
+    missing = copy.deepcopy(campaign)
+    del missing["runs"][0]["claim_number"]
+    assert problems(missing, REFERENCE)["claims"]
+
+    overlap = copy.deepcopy(campaign)
+    overlap["runs"][1]["task"] = overlap["runs"][0]["task"]
+    overlap["runs"][1]["started_at_ns"] = overlap["runs"][0]["started_at_ns"] + 5 * SECOND
+    assert problems(overlap, REFERENCE)["claims"]
+
+    # The claim is on the 5 K step of the run's temperature: 1352 K belongs to 1350, whatever was claimed.
+    other = copy.deepcopy(campaign)
+    first = other["runs"][0]
+    first["task"] = f"melt/temperature_k={first['temperature_k'] + 2}"
+    assert problems(other, REFERENCE)["claims"] == [
+        f"{first['run']} claimed {first['task']}, not melt/temperature_k={first['temperature_k']}"]
+
+    twice = copy.deepcopy(campaign)
+    twice["runs"][1]["claim_number"] = twice["runs"][0]["claim_number"]
+    assert problems(twice, REFERENCE)["claims"] == [
+        f"{twice['runs'][1]['run']} and {twice['runs'][0]['run']} have the claim number 1"]
 
 
 def test_measures_of_a_wrong_conclusion_and_a_repeat():

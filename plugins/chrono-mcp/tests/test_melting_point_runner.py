@@ -637,6 +637,61 @@ def test_ended_at_is_before_slow_finish_and_run_stays_active_until_answered(clai
         runs.close()
 
 
+def test_late_finish_answer_causes_no_false_overlap(tmp_path):
+    from melting_point import check
+
+    table, lock, numbers = {}, threading.Lock(), iter(range(100, 999))
+
+    class SharedTableRecorder(FakeRecorder):
+        def __init__(self, delay=0.0):
+            super().__init__()
+            self.delay = delay
+
+        def start_task(self, task_type, parameters, steps, holder, seconds, note="", after=0):
+            task = f"{task_type}/temperature_k={int(round(parameters['temperature_k'] / 5) * 5)}"
+            with lock:
+                current = table.get(task)
+                if current and not (current["state"] in ("done", "failed") and after == current["number"]) and current["state"] != "released":
+                    ans = {"held": "already_yours" if current["holder"] == holder else "held",
+                           "done": "done", "failed": "failed_before"}[current["state"]]
+                    return {"answer": ans, "task": task, "now": time.time_ns(), "reason": "", "claim": dict(current)}
+                current = table[task] = {
+                    "number": next(numbers), "holder": holder, "note": note, "state": "held",
+                    "until": time.time_ns() + seconds * 10**9, "result": None}
+                return {"answer": "start", "task": task, "now": time.time_ns(), "reason": "", "claim": dict(current)}
+
+        def finish_task(self, task, number, outcome, result=None, text="", error_type=""):
+            with lock:
+                table[task].update(state=outcome, result=result)
+            if self.delay:
+                time.sleep(self.delay)
+            return {"answer": "failed_before" if outcome == "failed" else "done", "status": 0}
+
+    da, db = tmp_path / "a", tmp_path / "b"
+    da.mkdir()
+    db.mkdir()
+    a = Runs("agent-a", 4, 100, None, SharedTableRecorder(delay=0.3), da, simulate=FakeSimulation, claims=True)
+    b = Runs("agent-b", 4, 200, None, SharedTableRecorder(delay=0.0), db, simulate=FakeSimulation, claims=True)
+    try:
+        a.submit_run(1500)
+        deadline = time.monotonic() + 5
+        while table.get("melt/temperature_k=1500", {}).get("state") != "done":
+            assert time.monotonic() < deadline
+            time.sleep(0.002)
+        first = b.submit_run(1500)
+        assert first["reason"] == "done"
+        second = b.submit_run(1500, after=first["number"])
+        assert "run" in second
+        finish(a)
+        finish(b)
+    finally:
+        a.close()
+        b.close()
+    all_runs = sorted(saved(da) + saved(db), key=lambda r: r["started_at_ns"])
+    view = type("V", (), {"runs": {r["run"]: r for r in all_runs}})
+    assert check._check_claims(view, None) == []
+
+
 def test_refusal_message_omits_holder_for_earlier_record_and_notes_gone_recorder(claimed_runs, claim_recorder):
     earlier = {"number": 130, "holder": "agent-c", "note": "from an earlier record",
                "result": {"story": "run-agent-a-1"}}
