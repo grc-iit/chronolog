@@ -202,6 +202,27 @@ if(CHRONOLOG_INSTALL_TESTS)
     chronolog_install_target(visor_lease_test DESTINATION tests)
 endif()
 
+# Task claim RPCs against an owned portal on loopback.
+add_executable(task_claim_portal_test
+    task_claim_portal_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/KeeperRegistry.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/VisorAdminRuntime.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/VisorClientPortal.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/VisorLeaseTable.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/ClientRegistryManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/src/ChronicleMetaDirectory.cpp)
+target_include_directories(task_claim_portal_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-visor/include
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include
+    ${CMAKE_SOURCE_DIR}/client/cpp/include)
+target_link_libraries(task_claim_portal_test PRIVATE GTest::gtest chrono_rpc chrono_common chronolog_client thallium)
+set_target_properties(task_claim_portal_test PROPERTIES OUTPUT_NAME chronolog-test-task-claim-portal)
+gtest_discover_tests(task_claim_portal_test TEST_PREFIX "Unit_ChronoVisor_"
+    PROPERTIES RUN_SERIAL TRUE TIMEOUT 120 ENVIRONMENT "FI_TCP_IFACE=lo;FI_SOCKETS_IFACE=lo")
+if(CHRONOLOG_INSTALL_TESTS)
+    chronolog_install_target(task_claim_portal_test DESTINATION tests)
+endif()
+
 # Held stories rebuilt from the catalog's rosters and started on their own
 # group's grapher, keepers and player as they register (GTest), with the same
 # loopback peers.

@@ -33,6 +33,7 @@ struct VisorConfiguration
     // Seconds an acquisition lasts without a renewal. Clients renew every
     // third of it, so it is at least 3; it goes to clients as a uint32_t.
     size_t ACQUISITION_LEASE_SECS = 300;
+    uint32_t TASK_CLAIM_MAX_SECS = 604800;
 
     VisorConfiguration()
     {
@@ -59,7 +60,8 @@ struct VisorConfiguration
                ", VISOR_LOG: " + VISOR_LOG_CONF.to_String() +
                ", DELAYED_DATA_ADMIN_EXIT_IN_SECS: " + std::to_string(DELAYED_DATA_ADMIN_EXIT_IN_SECS) +
                ", RPC_SLOTS: " + std::to_string(RPC_SLOTS) + ", CATALOG_DB_PATH: " + CATALOG_DB_PATH +
-               ", ACQUISITION_LEASE_SECS: " + std::to_string(ACQUISITION_LEASE_SECS) + "]";
+               ", ACQUISITION_LEASE_SECS: " + std::to_string(ACQUISITION_LEASE_SECS) +
+               ", TASK_CLAIM_MAX_SECS: " + std::to_string(TASK_CLAIM_MAX_SECS) + "]";
     }
 };
 
