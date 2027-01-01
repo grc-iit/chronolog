@@ -260,6 +260,56 @@ archive directory, and only works if the outcome record was written and has reac
 finished with `record_missing` can be started again. A claim that was still held is forgotten, and its task can
 be started again too.
 
+## What we measured
+
+### Agents with and without claims
+
+In the [melting point demo](https://github.com/grc-iit/ChronoLog/tree/develop/plugins/chrono-mcp/demo/melting_point)
+three agents with a model (Qwen4-35B-A3B) look for a melting point with simulations and share their records.
+Five pairs of campaigns ran with and without claims on one host, with a step of 5 K.
+
+| Sum over five campaigns | Without claims | With claims |
+|---|---:|---:|
+| Runs | 27 | 24 |
+| Runs within 5 K of an earlier one | 5 | 0 |
+| Rounds (the most runs of one agent, summed over the five campaigns) | 12 | 15 |
+| Minutes to the first right range, mean | 13.0 | 13.3 |
+| Tokens read, millions | 22.2 | 25.7 |
+
+Claims stopped the repeated runs. They did not make the search faster, and they did not show a saving of runs:
+by pair the runs fell twice, stayed the same twice and rose once. Nine of the 12 refusals were followed by
+another request from the same agent, for a temperature 40 to 200 K away and not a neighbouring step; after the
+other three the agent asked for no further run. Some refused agents waited for the holder's result and ran
+nothing. The launcher claimed, so the agents had nothing new to learn. Five pairs with one model and one
+problem are few.
+
+### Task claims and lock files
+
+Programs that share a directory can also divide work with a lock file that is created exclusively.
+[`lock_file_comparison.py`](https://github.com/grc-iit/ChronoLog/blob/develop/client/python/examples/lock_file_comparison.py)
+runs the same cases both ways. "With an end time" is a lock file that says how long it holds and that another
+program may take over after that. Where the holder was killed or the time ran out, the holder asked for 1 s.
+For a finished task and a new batch job both sides asked for 600 s. The times are from one host, with the lock
+files in a local directory.
+
+| Case | Task claim | Lock file | Lock file with an end time |
+|---|---|---|---|
+| Two ask at once | one starts, 200 of 200 rounds | one starts, 200 of 200 | one starts, 200 of 200 |
+| The holder is killed | free after 12.1 s | stays taken | free after 2.0 s |
+| The time runs out | one starts, 30 of 30 rounds | nobody starts | one starts, 200 of 200 |
+| The task is already finished | refused with the result, 2.6 ms | 0.3 ms | 0.3 ms |
+| A new batch job, new catalog | refused with the result, 2.04 s | under 1 ms | under 1 ms |
+| Needs | a running ChronoLog | a shared directory | a shared directory, clocks that agree |
+
+For these cases a lock file with an end time does as well or better, and answers sooner. Task claims are for
+programs that share no directory: the claim's times are ChronoVisor's clock, and the outcome is stored with
+the records of the work.
+
+These runs had one host and one clock. The lock files were also measured on NFS, exported to the same host.
+Every case ended the same way there, but the answers for a finished task and a new batch job took 0.7 to 1.8 ms
+instead of 0.1 to 0.4 ms. ChronoLog's archive was not on NFS. On that mount a file that a program had looked for
+before it existed was seen 29 to 58 s late.
+
 ## Limits
 
 - Each new claim needs a new request id. The command and the helper make one for every `start`. Pass
