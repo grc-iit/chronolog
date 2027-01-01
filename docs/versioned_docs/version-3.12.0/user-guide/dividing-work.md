@@ -43,6 +43,37 @@ outcomes. Many starts at the same moment take longer, because ChronoPlayer runs 
 `start` asks again after a second. In our measurements with eight programs that start tasks without a pause,
 the median was between 0.1 and 1.2 s, in most runs about 1 s, and the slowest start took 3.2 s.
 
+## Agents that claim by themselves
+
+An agent that starts expensive work itself, with no script in between, can claim it with the task tools of the
+[ChronoLog MCP server](../plugins/chrono-mcp.md#tools). It calls `context_task_claim` before the work, starts only
+on the verdict `start`, and calls `context_task_end` with the record of the result when the work is over. The
+server's `--identity` and the `agent` argument name the holder, so agents that work at the same time need different
+values. Each other verdict says what to do next:
+
+| Verdict | Next step |
+|---|---|
+| `already_yours` | Go on with its number only if the work is running. If not, end the claim as `released` and claim again |
+| `held` | Do not start. Choose other work, or ask again after the time the answer names |
+| `done` | Do not start. Read the result. To do the task again, claim it with `after` |
+| `failed_before` | Do not start. Read about the failure. To try again, claim it with `after` |
+| `unknown` | Do not start. Ask again; if the answer says the claim may be yours, release it first |
+
+`lost`, from `context_task_extend` or `context_task_end`, means that the task is no longer the agent's: it stops the
+work and keeps what is done. `refused` means that nothing was changed.
+
+After ChronoLog was started with a new catalog, `context_search` does not look into the story of an old result
+until someone opens it, and can find nothing although `done` named the record. Open the story with
+`context_open`, with its name, `create=true` and `access="read_only"`, and search again. `context_open`
+opens stories of the server's own chronicle.
+
+This depends on the agent doing it. Where a program starts the work, let the program claim, and tell the agent not
+to claim as well.
+
+`context_task_end` answers within `--timeout` (10 s by default), while the finish can go on for about 15 s, or longer
+if a keeper does not answer. `unknown` there does not mean that it failed. The agent can call again with the same
+arguments.
+
 ## A batch job
 
 Set the client configuration and the chronicle once. The chronicle must exist, also after ChronoLog was
