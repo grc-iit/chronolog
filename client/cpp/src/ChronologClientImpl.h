@@ -96,6 +96,7 @@ public:
     std::shared_ptr<rpc::RpcRuntime> runtime() const noexcept { return runtime_; }
 
 private:
+    friend class TaskClaims;
     enum class Action
     {
         Connect,
@@ -128,7 +129,8 @@ private:
                             EventPredicate const&,
                             std::vector<Event>&,
                             ReplayInfo*,
-                            Clock::time_point);
+                            Clock::time_point started,
+                            Clock::time_point cap = Clock::time_point::max());
     // Reader-mode admission shared by ReplayStory and TailStory: native lease,
     // reader mode, optional callback check, policy snapshot, replay deadline
     // and reader admission. Invoke runs only after those succeed.
@@ -136,7 +138,8 @@ private:
     int withReaderCall(Clock::time_point started,
                        bool checkCallback,
                        Client::EventCallback const* callback,
-                       Invoke&& invoke);
+                       Invoke&& invoke,
+                       Clock::time_point cap = Clock::time_point::max());
     static MetadataOperationState::Kind mutationKind(Action);
     static bool acquires(Action action)
     {

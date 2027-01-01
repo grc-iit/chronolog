@@ -32,6 +32,7 @@ add_library(chronolog_client
     src/ClientNativeRuntime.cpp
     src/ClientConfiguration.cpp
     src/TaskName.cpp
+    src/TaskClaims.cpp
     src/QueryServiceAddress.h
     src/QueryServiceAddress.cpp
     src/ClientLoginName.h
@@ -99,6 +100,7 @@ set(PUBLIC_HEADER_FILES
     include/EventOrder.h
     include/TailPosition.h
     include/TaskClaim.h
+    include/TaskClaims.h
     include/TaskName.h
     include/StoryTail.h
     include/HoldingBack.h

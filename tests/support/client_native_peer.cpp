@@ -614,8 +614,8 @@ int main(int argc, char** argv)
                                                          StoryId,
                                                          std::string const&,
                                                          std::string const&,
-                                                         uint64_t,
-                                                         uint64_t,
+                                                         uint64_t start,
+                                                         uint64_t end,
                                                          EventPredicate const& predicate)
             {
                 ++state->replayCalls;
@@ -644,15 +644,23 @@ int main(int argc, char** argv)
                 PlaybackQueryResponse response(query);
                 response.complete = state->replayComplete.load();
                 response.complete_through = state->replayCompleteThrough.load();
+                bool filterRange = state->replayFilterRange.load();
+                if(filterRange)
+                    response.complete_through = std::min(response.complete_through, end);
                 unsigned const eventCount = std::min(state->replayEventCount.load(), 16u);
                 for(unsigned i = 0; i < eventCount; ++i)
+                {
+                    auto time = filterRange ? state->replayTimes[i] : 150 + i;
+                    if(filterRange && (time < start || time >= end))
+                        continue;
                     response.events.emplace_back(
-                            150 + i,
+                            time,
                             1,
                             i,
                             "ev-" + std::to_string(i),
                             std::string(state->replayFields[i].bytes,
                                         std::min(state->replayFields[i].size, sizeof(state->replayFields[i].bytes))));
+                }
                 unsigned const hbCount = std::min(state->replayHoldingBackCount.load(), 8u);
                 for(unsigned i = 0; i < hbCount; ++i)
                 {

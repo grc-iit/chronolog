@@ -537,6 +537,7 @@ public:
                     ReplayInfo& info);
 
 private:
+    friend class TaskClaims;
     std::shared_ptr<ChronologClientImpl> chronologClientImpl;
 };
 
