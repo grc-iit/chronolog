@@ -23,7 +23,8 @@ enum class RunExit
 // configuration cannot be read; then nothing was started.
 int runCommand(Options const& options);
 
-// Writes one line for a person to standard error. It waits if nobody reads that.
+// Writes one line for a person to standard error. It waits if nobody reads that,
+// unless a signal interrupts it.
 void sayRun(std::string const& text);
 } // namespace chronolog::claim_cli
 

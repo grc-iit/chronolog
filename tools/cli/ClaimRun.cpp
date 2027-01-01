@@ -18,6 +18,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -351,6 +352,23 @@ void logWithoutWaiting()
     close(log);
 }
 
+// From now on a write of this process that has to wait ends after a second at
+// most, whatever it writes to. Standard error can belong to another user, and
+// then it cannot be opened again to get a descriptor that does not wait.
+void interruptWrites()
+{
+    struct sigaction action
+    {
+    };
+    action.sa_handler = [](int) {}; // without SA_RESTART
+    sigaction(SIGALRM, &action, nullptr);
+    auto const alarm = setOf({SIGALRM});
+    sigprocmask(SIG_UNBLOCK, &alarm, nullptr);
+    // Again each second, in case one comes before the write has begun.
+    itimerval const second{{1, 0}, {1, 0}};
+    setitimer(ITIMER_REAL, &second, nullptr);
+}
+
 // One contact with the visor, in a child process.
 class VisorCall
 {
@@ -532,15 +550,12 @@ private:
             auto const error = errno;
             // A closed or a full standard error must not change the exit code.
             std::signal(SIGPIPE, SIG_IGN);
-            pollfd writable{STDERR_FILENO, POLLOUT, 0};
-            if(poll(&writable, 1, 0) > 0 && (writable.revents & POLLOUT))
-            {
-                // A pipe that is writable takes at least 4096 bytes.
-                auto name = visible(options_.commandArgs[0]);
-                if(name.size() > 3000)
-                    name = name.substr(0, 3000) + "...";
-                sayRun("Cannot start " + name + ": " + std::strerror(error));
-            }
+            interruptWrites();
+            // A pipe takes up to 4096 bytes as a whole or not at all.
+            auto name = visible(options_.commandArgs[0]);
+            if(name.size() > 3000)
+                name = name.substr(0, 3000) + "...";
+            sayRun("Cannot start " + name + ": " + std::strerror(error));
             _exit(error == ENOENT ? 127 : 126);
         }
         setpgid(command_, command_); // Both do it, because either can be first.
