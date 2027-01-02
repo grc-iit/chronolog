@@ -14,6 +14,7 @@
 #include <private/ServiceLifecycle.h>
 #include <private/LifecyclePublisher.h>
 #include <private/ManagedStopBarrier.h>
+#include <private/StopRounds.h>
 namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 using namespace std::chrono_literals;
@@ -373,38 +374,48 @@ int main(int argc, char** argv)
             return false;
         return playbackRuntime->drain(stopDeadline) == chl::CL_SUCCESS;
     };
-    sig_atomic_t observed = 0;
-    bool first = true;
+    rpc::StopRounds rounds;
     std::optional<rpc::RpcDeadline> previous;
+    rpc::RpcDeadline::Clock::time_point signalledAt;
+    uint64_t attempt = 0, lastRequest = 0;
     for(;;)
     {
-        if(!first && observed == stop_requests)
+        // A round that did not complete the stop is followed by another one
+        // without a new signal (StopRounds.h).
+        auto const now = rpc::RpcDeadline::Clock::now();
+        auto const begin = rounds.next(now, stop_requests);
+        if(begin == rpc::StopRounds::Begin::Wait)
         {
-            // Admission of a refused status write ends with its attempt.
+            // Admission of a refused status write ends with its round.
             publisher->pump(*adminRuntime, *previous, data);
             pollQueries();
             std::this_thread::sleep_for(100ms);
             continue;
         }
-        first = false;
-        observed = stop_requests;
-        auto start = rpc::RpcDeadline::Clock::now();
-        auto stopDeadline = rpc::RpcDeadline::fromStart(start, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
+        bool const signalled = begin == rpc::StopRounds::Begin::Attempt;
+        if(signalled)
+        {
+            attempt = ++lifecycle.attempts;
+            signalledAt = now;
+        }
+        auto stopDeadline = rpc::RpcDeadline::fromStart(now, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
         previous = stopDeadline;
-        auto attempt = ++lifecycle.attempts;
-        publisher->beginAttempt(attempt, start);
+        publisher->beginAttempt(attempt, signalledAt);
         lifecycle.quiesce();
         // Close query admission before any status write is requested. Recording
         // stays open: dual-endpoint extractors still need it.
         playback->quiesce();
-        publisher->request(
-                rpc::LifecyclePublisher::record(rpc::ShutdownState::Quiescing,
-                                                chl::CL_ERR_SHUTDOWN_INCOMPLETE,
-                                                attempt,
-                                                start,
-                                                generation->snapshot(),
-                                                data->store.nativeHandleCount() + data->reader.nativeHandleCount(),
-                                                startupProof));
+        // The record changes with the attempt, not with each of its rounds. A
+        // later round asks for it again only if its last write failed.
+        if(signalled || publisher->failed(lastRequest))
+            lastRequest = publisher->request(
+                    rpc::LifecyclePublisher::record(rpc::ShutdownState::Quiescing,
+                                                    chl::CL_ERR_SHUTDOWN_INCOMPLETE,
+                                                    attempt,
+                                                    signalledAt,
+                                                    generation->snapshot(),
+                                                    data->store.nativeHandleCount() + data->reader.nativeHandleCount(),
+                                                    startupProof));
         publisher->pump(*adminRuntime, stopDeadline, data);
         // The Stopped record is written by the playback owner's cleanup callback.
         if(stop(stopDeadline) && publisher->terminalPublished())
@@ -413,14 +424,17 @@ int main(int argc, char** argv)
             return exitCode;
         }
         lifecycle.draining();
-        // An expired attempt admits no more work; it stays Draining in memory.
-        if(!stopDeadline.expired())
+        auto const failed = rpc::RpcDeadline::Clock::now();
+        bool const expired = stopDeadline.expired();
+        bool const log = rounds.failed(failed, expired);
+        // An expired round admits no more work; it stays Draining in memory.
+        if(signalled && !expired)
         {
-            publisher->request(rpc::LifecyclePublisher::record(
+            lastRequest = publisher->request(rpc::LifecyclePublisher::record(
                     rpc::ShutdownState::Draining,
                     chl::CL_ERR_SHUTDOWN_INCOMPLETE,
                     attempt,
-                    start,
+                    signalledAt,
                     generation->snapshot(),
                     data->store.nativeHandleCount() + data->reader.nativeHandleCount(),
                     startupProof,
@@ -430,5 +444,11 @@ int main(int argc, char** argv)
                     }));
             publisher->pump(*adminRuntime, stopDeadline, data);
         }
+        else if(log)
+            LOG_WARNING("[ChronoPlayer] stop attempt {} not complete after round {}, {} s after the signal; the "
+                        "stop goes on by itself",
+                        attempt,
+                        rounds.round(),
+                        std::chrono::duration_cast<std::chrono::seconds>(failed - signalledAt).count());
     }
 }

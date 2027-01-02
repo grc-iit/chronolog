@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 #include <private/ManagedStopBarrier.h>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
+#include <thread>
 #include <unistd.h>
 namespace
 {
@@ -135,6 +137,78 @@ protected:
         write(keeper + ".retirement-permit.json", value.get());
     }
 };
+// A keeper that takes an unreadable deployment record for "no managed stop"
+// would leave without its permit.
+TEST_F(ManagedBarrier, AnUnreadableDeploymentRecordIsNotTakenForNoManagedStop)
+{
+    auto const path = (work / "monitor/lifecycle/deployment.json").string();
+    auto asked = [&] { return rpc::ManagedStopBarrier::StopRequested(keeper); };
+    EXPECT_EQ(std::optional<bool>(true), asked());
+    string(manifest.get(), "state", "running");
+    write(path, manifest.get());
+    EXPECT_EQ(std::optional<bool>(false), asked());
+    string(manifest.get(), "state", "stopping");
+    string(manifest.get(), "id", "another-deployment");
+    write(path, manifest.get());
+    EXPECT_EQ(std::optional<bool>(false), asked());
+    std::ofstream(path, std::ios::trunc) << R"({"id":"unit-managed-deployment","sta)";
+    EXPECT_EQ(std::nullopt, asked());
+    std::filesystem::permissions(path, std::filesystem::perms::none);
+    EXPECT_EQ(std::nullopt, asked());
+    // The controller writes the record before it signals a daemon, so without
+    // a record there is no managed stop.
+    std::filesystem::remove(path);
+    EXPECT_EQ(std::optional<bool>(false), asked());
+    // The configuration only leads to the record. If it is away for a moment,
+    // nothing is known about the record.
+    string(manifest.get(), "id", "unit-managed-deployment");
+    write(path, manifest.get());
+    std::filesystem::rename(keeper, keeper + ".away");
+    EXPECT_EQ(std::nullopt, asked());
+    // A managed launch names the directory, and the configuration does not matter.
+    setenv("CHRONOLOG_DEPLOYMENT_ROOT", work.c_str(), 1);
+    EXPECT_EQ(std::optional<bool>(true), asked());
+    std::filesystem::remove(path);
+    EXPECT_EQ(std::optional<bool>(false), asked());
+    // Not launched by a controller: nothing to read, and nothing to wait for.
+    unsetenv("CHRONOLOG_DEPLOYMENT_ID");
+    EXPECT_EQ(std::optional<bool>(false), asked());
+}
+
+// The evidence counts only while a controller holds the deployment lock. Every
+// daemon looks at that lock in each round of its stop, so the look of another
+// daemon must not count as a controller.
+TEST_F(ManagedBarrier, AnotherDaemonsLookAtTheLockIsNotTakenForAController)
+{
+    json_object_object_add(manifest.get(), "keepers", json_object_new_array());
+    auto const path = (work / "monitor/lifecycle/deployment.json").string();
+    write(path, manifest.get());
+    auto evidence = parse(
+            R"({"deployment_id":"unit-managed-deployment","stop_attempt":"stable-stop","recipient_attempt":1,"group":1,"keepers":[]})");
+    string(evidence.get(), "managed_fence_bytes", bytes(path));
+    string(evidence.get(), "recipient_config_bytes", bytes(grapher));
+    json_object_object_add(evidence.get(), "recipient", json_object_get(grapherRecord.get()));
+    write(grapher + ".stop-evidence.json", evidence.get());
+    int held = open((work / "monitor/lifecycle/control.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    ASSERT_GE(held, 0);
+    auto look = [&] { return rpc::StopDependencyEvidence::Load(grapher, 1, 1); };
+    ASSERT_EQ(flock(held, LOCK_EX | LOCK_NB), 0);
+    EXPECT_TRUE(look().valid()) << look().reason();
+    ASSERT_EQ(flock(held, LOCK_SH | LOCK_NB), 0);
+    EXPECT_EQ("No active managed stop fence", look().reason());
+    close(held);
+    EXPECT_EQ("No active managed stop fence", look().reason());
+    std::atomic<unsigned> taken{0};
+    auto rounds = [&]
+    {
+        for(int i = 0; i != 1000; ++i) taken += look().valid();
+    };
+    std::thread other(rounds);
+    rounds();
+    other.join();
+    EXPECT_EQ(0u, taken.load());
+}
+
 TEST_F(ManagedBarrier, EveryDataGateMustCompleteBeforeAnImmutableReadyRecordExists)
 {
     for(unsigned missing = 0; missing != 5; ++missing)
@@ -404,6 +478,9 @@ TEST_F(ManagedBarrier, EmptyKeeperPartialPlayerNeedsCompleteHostInventoryAndClos
     json_object_object_add(manifest.get(), "stop_inventory_complete", json_object_new_boolean(true));
     write((work / "monitor/lifecycle/deployment.json").string(), manifest.get());
     ASSERT_EQ(flock(held, LOCK_UN), 0);
+    EXPECT_FALSE(rpc::ManagedStopBarrier::PermitPlayerIngestionStop(player, 1, 7));
+    // Another daemon that looks at the lock is not a controller.
+    ASSERT_EQ(flock(held, LOCK_SH | LOCK_NB), 0);
     EXPECT_FALSE(rpc::ManagedStopBarrier::PermitPlayerIngestionStop(player, 1, 7));
 }
 

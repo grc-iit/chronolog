@@ -25,14 +25,17 @@ struct Peer
         std::atomic<bool> hold{true};
         std::atomic<unsigned> entries{0};
         std::atomic<unsigned> statsEntries{0};
+        std::atomic<unsigned> unregisterEntries{0};
+        std::atomic<bool> holdUnregister{false}, knowsUnregister{true};
         std::atomic<uint16_t> registerPort{0}, statsPort{0}, unregisterPort{0};
     };
     Shared* shared;
     pid_t pid;
     uint16_t port;
-    explicit Peer(std::string const& protocol)
+    explicit Peer(std::string const& protocol, bool knowsUnregister = true)
     {
         shared = new(mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0)) Shared;
+        shared->knowsUnregister = knowsUnregister;
         int ready[2];
         if(pipe(ready) != 0)
             throw std::runtime_error("peer pipe");
@@ -66,16 +69,29 @@ struct Peer
                         request.respond(int(chl::CL_SUCCESS));
                     },
                     uint16_t{25});
-            auto unreg = server.define(
-                    "unregister_keeper",
-                    [this](thallium::request const& request, chl::KeeperIdCard const&)
-                    {
-                        shared->unregisterPort = portOf(request.get_endpoint());
-                        request.respond(int(chl::CL_SUCCESS));
-                    },
-                    uint16_t{25});
+            auto defineUnregister = [&]
+            {
+                server.define(
+                        "unregister_keeper",
+                        [this, &server](thallium::request const& request, chl::KeeperIdCard const&)
+                        {
+                            shared->unregisterPort = portOf(request.get_endpoint());
+                            ++shared->unregisterEntries;
+                            while(shared->holdUnregister) margo_thread_sleep(server.get_margo_instance(), 1);
+                            request.respond(int(chl::CL_SUCCESS));
+                        },
+                        uint16_t{25});
+            };
+            if(knowsUnregister)
+                defineUnregister();
             write(ready[1], &servicePort, sizeof(servicePort));
             close(ready[1]);
+            while(!shared->knowsUnregister) std::this_thread::sleep_for(1ms);
+            if(!knowsUnregister)
+            {
+                defineUnregister();
+                shared->knowsUnregister = false; // Tells the test that it is there.
+            }
             for(;;) std::this_thread::sleep_for(1s);
         }
         close(ready[1]);
@@ -253,6 +269,59 @@ TEST_P(RegistryLifecycle, UnansweredStatsAndRegistrationAgainSettleAfterTheirAtt
     owner->retirementReady = true;
     owner.reset();
     EXPECT_EQ(chl::CL_SUCCESS, runtime->drain(rpc::RpcDeadline::after(5s)));
+}
+// Each round of a stop asks for the unregister. One that ended without an
+// answer is sent again; one still in flight, or answered, is not.
+TEST_P(RegistryLifecycle, UnregisterIsSentAgainOnlyOnceTheLastOneEndedWithoutAnAnswer)
+{
+    chl::chrono_monitor::initialize("console", "", chl::LogLevel::critical, "registry_lifecycle");
+    // A peer that does not know the procedure yet ends the forward with an error.
+    Peer peer(GetParam(), false);
+    peer.shared->holdUnregister = true;
+    chl::RpcTimeoutPolicy policy;
+    policy.attempt_ms = 200;
+    auto runtime = std::make_shared<rpc::RpcRuntime>();
+    auto process = std::make_shared<rpc::NativeProcessGeneration>();
+    auto owner = rpc::RpcBulkOwner::Prepare(runtime, policy, false, std::make_unique<rpc::NativeMidRuntime>(process));
+    auto made = runtime->invoke<int>(rpc::RpcDeadline::after(5s), std::make_shared<Construct>(owner, GetParam()));
+    ASSERT_TRUE(made.reply);
+    ASSERT_EQ(chl::CL_SUCCESS, *made.reply);
+    std::string address = std::string(GetParam()) + "://127.0.0.1:" + std::to_string(peer.port);
+    auto client = std::unique_ptr<chl::KeeperRegistryClient>(
+            chl::KeeperRegistryClient::CreateKeeperRegistryClient(*owner->engine, address, 25));
+    ASSERT_TRUE(client);
+    // Releases the held handler on every exit.
+    struct Release
+    {
+        Peer& peer;
+        ~Release() { peer.shared->holdUnregister = false; }
+    } release{peer};
+    chl::KeeperIdCard id(1, chl::ServiceId(GetParam(), "127.0.0.1", 6666, 66));
+    auto within = [](auto done)
+    {
+        // Ask nothing more after the first success: asking here sends a message.
+        for(auto end = std::chrono::steady_clock::now() + 5s; std::chrono::steady_clock::now() < end;)
+        {
+            if(done())
+                return true;
+            std::this_thread::sleep_for(1ms);
+        }
+        return false;
+    };
+    ASSERT_TRUE(within([&] { return client->send_unregister_msg(id) == chl::CL_ERR_OUTCOME_UNCONFIRMED; }));
+    peer.shared->knowsUnregister = true;
+    ASSERT_TRUE(within([&] { return !peer.shared->knowsUnregister; }));
+    for(int round = 0; round != 3; ++round) EXPECT_EQ(chl::CL_ERR_DEADLINE_EXCEEDED, client->send_unregister_msg(id));
+    EXPECT_EQ(1u, peer.shared->unregisterEntries.load());
+    peer.shared->holdUnregister = false;
+    EXPECT_TRUE(within([&] { return client->send_unregister_msg(id) == chl::CL_SUCCESS; }));
+    EXPECT_EQ(chl::CL_SUCCESS, client->send_unregister_msg(id));
+    EXPECT_EQ(1u, peer.shared->unregisterEntries.load());
+    client.reset();
+    owner->retirementReady = true;
+    owner.reset();
+    EXPECT_EQ(chl::CL_SUCCESS, runtime->drain(rpc::RpcDeadline::after(5s)));
+    EXPECT_TRUE(process->cleanupComplete());
 }
 INSTANTIATE_TEST_SUITE_P(Transports, RegistryLifecycle, ::testing::Values("ofi+sockets", "ofi+tcp"));
 } // namespace

@@ -21,6 +21,7 @@
 #include <private/ServiceLifecycle.h>
 #include <private/LifecyclePublisher.h>
 #include <private/ManagedStopBarrier.h>
+#include <private/StopRounds.h>
 namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 using namespace std::chrono_literals;
@@ -313,10 +314,17 @@ int main(int argc, char** argv)
             std::this_thread::sleep_for(100ms);
         }
     }
-    // Why the current attempt returned early; logged by its Draining step.
+    // Why the current round returned early, for the log.
     std::string incomplete;
-    auto stop = [&](rpc::RpcDeadline const& deadline)
+    auto stop = [&](rpc::RpcDeadline const& deadline, std::chrono::milliseconds pollInterval)
     {
+        // Ends with the deadline, so that the next round begins on time.
+        auto pause = [&]
+        {
+            std::this_thread::sleep_for(
+                    std::min(deadline.remaining(),
+                             std::chrono::duration_cast<rpc::RpcDeadline::Clock::duration>(pollInterval)));
+        };
         data->portal.ShutdownServices();
         data->registry->quiescePublic(); // Also closes a provider whose init is still admitted.
         auto const& sending = data->initialized[2];
@@ -396,8 +404,7 @@ int main(int argc, char** argv)
             }
             data->publicProved = true;
         }
-        while(!deadline.expired() && !data->registry->dependenciesUnregistered(deadline))
-            std::this_thread::sleep_for(10ms);
+        while(!deadline.expired() && !data->registry->dependenciesUnregistered(deadline)) pause();
         if(deadline.expired())
             return false;
         if(!data->finalProved)
@@ -431,7 +438,7 @@ int main(int argc, char** argv)
                         return false;
                     if(data->finalPermit && data->finalPermit->unsafe)
                         return false;
-                    std::this_thread::sleep_for(10ms);
+                    pause();
                 }
             }
             else
@@ -447,52 +454,65 @@ int main(int argc, char** argv)
         }
         return actual->drain(deadline) == chl::CL_SUCCESS && data->cleanupComplete.load(std::memory_order_acquire);
     };
-    bool first = true;
-    sig_atomic_t observed = 0;
+    rpc::StopRounds rounds;
     std::optional<rpc::RpcDeadline> previous;
+    rpc::RpcDeadline::Clock::time_point signalledAt;
+    uint64_t attempt = 0, lastRequest = 0;
     for(;;)
     {
-        if(!first && observed == stop_requests)
+        // A round that did not complete the stop is followed by another one
+        // without a new signal (StopRounds.h).
+        auto const now = rpc::RpcDeadline::Clock::now();
+        auto const begin = rounds.next(now, stop_requests);
+        if(begin == rpc::StopRounds::Begin::Wait)
         {
-            // Admission of a refused status write ends with its attempt.
+            // Admission of a refused status write ends with its round.
             publisher->pump(*actual, *previous, data);
             std::this_thread::sleep_for(100ms);
             continue;
         }
-        first = false;
-        observed = stop_requests;
-        auto entered = rpc::RpcDeadline::Clock::now();
-        auto deadline = rpc::RpcDeadline::fromStart(entered, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
+        bool const signalled = begin == rpc::StopRounds::Begin::Attempt;
+        if(signalled)
+        {
+            attempt = ++lifecycle.attempts;
+            signalledAt = now;
+        }
+        auto deadline = rpc::RpcDeadline::fromStart(now, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
         previous = deadline;
-        auto attempt = ++lifecycle.attempts;
-        publisher->beginAttempt(attempt, entered);
+        publisher->beginAttempt(attempt, signalledAt);
         lifecycle.quiesce();
         data->portal.ShutdownServices();
         data->registry->quiescePublic();
-        publisher->request(
-                rpc::LifecyclePublisher::record(rpc::ShutdownState::Quiescing,
-                                                chl::CL_ERR_SHUTDOWN_INCOMPLETE,
-                                                attempt,
-                                                entered,
-                                                data->generation->snapshot(),
-                                                data->portal.core()->incomingRequests.load(std::memory_order_acquire)));
+        // The record changes with the attempt, not with each of its rounds. A
+        // later round asks for it again only if its last write failed.
+        if(signalled || publisher->failed(lastRequest))
+            lastRequest = publisher->request(rpc::LifecyclePublisher::record(
+                    rpc::ShutdownState::Quiescing,
+                    chl::CL_ERR_SHUTDOWN_INCOMPLETE,
+                    attempt,
+                    signalledAt,
+                    data->generation->snapshot(),
+                    data->portal.core()->incomingRequests.load(std::memory_order_acquire)));
         publisher->pump(*actual, deadline, data);
         incomplete.clear();
         // The Stopped record is written by the C32 owner cleanup callback.
-        if(stop(deadline) && publisher->terminalPublished())
+        if(stop(deadline, signalled ? 10ms : 250ms) && publisher->terminalPublished())
         {
             lifecycle.stopped();
             return exitCode;
         }
         lifecycle.draining();
-        // An expired attempt admits no more work; it stays Draining in memory.
-        if(!deadline.expired())
+        auto const failed = rpc::RpcDeadline::Clock::now();
+        bool const expired = deadline.expired();
+        bool const log = rounds.failed(failed, expired);
+        // An expired round admits no more work; it stays Draining in memory.
+        if(signalled && !expired)
         {
-            publisher->request(rpc::LifecyclePublisher::record(
+            lastRequest = publisher->request(rpc::LifecyclePublisher::record(
                     rpc::ShutdownState::Draining,
                     chl::CL_ERR_SHUTDOWN_INCOMPLETE,
                     attempt,
-                    entered,
+                    signalledAt,
                     data->generation->snapshot(),
                     data->portal.core()->incomingRequests.load(std::memory_order_acquire),
                     std::nullopt,
@@ -505,5 +525,13 @@ int main(int argc, char** argv)
                     }));
             publisher->pump(*actual, deadline, data);
         }
+        else if(log)
+            LOG_WARNING("[ChronoVisor] stop attempt {} not complete after round {}, {} s after the signal; the "
+                        "stop goes on by itself{}{}",
+                        attempt,
+                        rounds.round(),
+                        std::chrono::duration_cast<std::chrono::seconds>(failed - signalledAt).count(),
+                        incomplete.empty() ? "" : ": ",
+                        incomplete);
     }
 }

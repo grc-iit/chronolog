@@ -323,7 +323,7 @@ Parsed by `KeeperConfiguration` (`src/chrono-keeper/include/ChronoKeeperConfigur
 | `DataStoreInternals`          | object  | See [`DataStoreInternals`](#datastoreinternals--story-chunk-tuning).                       |
 | `ExtractionModule`            | object  | See [`ExtractionModule`](#extractionmodule).                                               |
 | `WAL`                         | object  | Write-ahead log for durable writes. Optional; off by default. See [`WAL`](#wal--keeper-write-ahead-log). |
-| `RpcPolicy`                   | object  | See [`RpcPolicy`](#rpcpolicy--rpc-deadlines). Bounds the keeper's chunk sends, its registration and each stop attempt (`shutdown_ms`). |
+| `RpcPolicy`                   | object  | See [`RpcPolicy`](#rpcpolicy--rpc-deadlines). Bounds the keeper's chunk sends, its registration and each round of its stop (`shutdown_ms`). |
 
 `KeeperRecordingService` carries an `IngestionThreadCount` field — see [`IngestionThreadCount`](#ingestionthreadcount--ingestion-thread-parallelism).
 

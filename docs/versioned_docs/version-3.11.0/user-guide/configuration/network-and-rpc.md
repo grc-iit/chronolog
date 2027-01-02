@@ -97,10 +97,17 @@ native completion and other stop overhead, including the keepers' 150 s
 confirmation wait. A query still waiting on an archive read when stop starts
 can use its remaining replay time before posting a reply.
 
-Managed stop quiesces queries first. Sending `SIGTERM` directly to the
-player gives each shutdown attempt `shutdown_ms` (30 s by default). If a
-dead reader holds a posted reply until a closing cutoff of 35 s, the first
-attempt ends in `Draining` and the player needs a second TERM.
+Managed stop quiesces queries first. Once a component has `SIGTERM`, it
+works on its stop in rounds of `shutdown_ms` each (30 s by default) until
+the stop is complete. If a dead reader holds a posted reply
+until a closing cutoff of 35 s, the player's first round runs out and the
+next one goes on by itself; no second `SIGTERM` is needed.
+
+In a deployment made by the deploy scripts, a visor, player or grapher that
+gets `SIGTERM` from elsewhere does not exit, because other components may
+still need it. It waits, with at most one warning per minute, until the
+scripts' `--stop` stops the deployment. A visor that runs alone, with no other
+component recorded, exits.
 
 If a posted call is still pending at its deadline, the player calls
 `HG_Cancel` once, logs a Mercury error if cancellation fails, and waits for
@@ -159,7 +166,7 @@ Since 3.6.0 every RPC that a client or a server component makes has a deadline. 
 | `replay_ms` | 180000 | One `ReplayStory` or `TailStory` query, including the player's answer |
 | `attempt_ms` | 5000 | The cap on any single RPC attempt inside an operation; a component's answer to another also uses it |
 | `startup_ms` | 30000 | A server component's startup: its RPC services, its registration with ChronoVisor and, on a keeper, the WAL replay |
-| `shutdown_ms` | 30000 | One stop attempt of a component |
+| `shutdown_ms` | 30000 | One round of a component's stop |
 | `transfer_ms` | 30000 | One chunk or replay transfer (the bulk pull and its answer) |
 
 The block and each key are optional; a missing key takes the default above. A value must be a positive integer no larger than the steady clock can hold, or the component refuses its configuration. An operation's budget starts when the call is made and covers lookup, serialization, waiting for a free RPC slot and the wait for the answer; each attempt within it is also capped at `attempt_ms`. Durable writes keep their own budget, `attempts × timeout_ms` from `LogEventOptions`.
