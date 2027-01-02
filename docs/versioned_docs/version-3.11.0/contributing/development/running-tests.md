@@ -11,7 +11,7 @@ ChronoLog's tests come in three groups:
 - **Integration scripts** in `tests/integration/*.sh` that deploy their own daemons, run a scenario and stop them. They are not registered with CTest.
 - **The distributed pipeline**, a 7-container deployment that CI runs on every pull request and that `docker/local_distributed_ci.sh` runs locally. See [CI/CD](../guidelines/ci-cd.md).
 
-A Debug build registers 2335 CTest entries: 2022 unit tests, 8 functional tests (5 disabled), 200 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
+A Debug build registers 2337 CTest entries: 2022 unit tests, 8 functional tests (5 disabled), 202 integration tests, 12 end-to-end tests and their fixtures, 4 package discovery tests, 84 communication tests and 5 overhead tests. `ctest -N` lists them for your build; a Release build has fewer, because some logger tests exist only in Debug.
 
 ---
 
@@ -303,7 +303,7 @@ These need no deployment; each runs its own engines in the test process, over bo
 | `Integration_ClientAcquireDeadline_` | 17 | `tests/integration/client/client_acquire_deadline_test.cpp` | `AcquireStory` against ChronoVisor's portal: the confirmed roster, saturation, lost replies |
 | `Integration_ChronologRpcColdLifecycle_` | 10 | `tests/unit/chrono-rpc/rpc_native_cold_lifecycle_probe.cpp` | Starting and retiring native engines: blocked constructors and cleanup, two engines retired in either order |
 | `Integration_ChronologNativeRuntime_` | 6 | `tests/unit/chrono-rpc/native_runtime_test.cpp` | The native runtime keeps its constructor and cleanup after a caller expires, several engines share one generation, and a failed MID init retires cleanly and allows the next generation |
-| `Integration_ChronologRegistryLifecycle_` | 7 | `tests/unit/chrono-keeper/registry_lifecycle_test.cpp` | A registration that expires does not replace the live native call, the separate sending engine is used and retired, unanswered stats and registrations settle after their attempt, and the registry reply limit is parsed in libfabric's integer syntax |
+| `Integration_ChronologRegistryLifecycle_` | 9 | `tests/unit/chrono-keeper/registry_lifecycle_test.cpp` | A registration that expires does not replace the live native call, the separate sending engine is used and retired, unanswered stats and registrations settle after their attempt, an unregister is sent again after one that ended without an answer, but not while one is in flight or after `CL_SUCCESS`, and the registry reply limit is parsed in libfabric's integer syntax |
 
 ### End-to-end
 
@@ -456,12 +456,12 @@ Between scripts it stops any daemon left running from `WORK_DIR`'s `bin/`, and p
 | `visor_reboot_test.sh` | A full restart of every component keeps the visor's chronicles and stories from its catalog, with every written event replayed once. A destroyed story stays destroyed across another restart, a `--clean` refused by a keeper WAL directory leaves the catalog, and a `--clean` that runs removes it. It also checks the catalog path in the conf, that the catalog stays after `--stop` with no `-wal` file, and that the visor logs no NFS warning. It runs `deploy_local.sh --clean` on `WORK_DIR` three times (at its start and in checks 14 and 15), which deletes that tree's archive, generated confs, logs and catalog. It refuses to start when `WORK_DIR/wal` exists or daemons of `WORK_DIR` are running. `run_integration_tests.sh` runs every `*_test.sh`, so it wipes the tree too. It needs `BUILD_DIR`, and `H5DUMP` when the source tree has no `.spack-env`. |
 | `visor_restart_test.sh` | The visor alone is killed with SIGKILL and relaunched with `deploy_local.sh --restart-visor` while the keepers, graphers, players and clients keep running, and later restarted twice more, once while running. The relaunched visor rebuilds its holds, leases, client records, rosters, pending stops and pending destroys from its catalog: every daemon registers again, a writer's calls during the outage succeed and a replay returns every acknowledged event once, a hold nobody renews and a stopped client's record expire after one lease, a destroy sent while a grapher is not registered blocks the name until that grapher registers and finishes it, and a stop owed to a keeper that was down reaches it when it registers. It runs with each transport. Like `visor_reboot_test.sh` it runs `deploy_local.sh --clean` on `WORK_DIR` and refuses to start when daemons of `WORK_DIR` run or `WORK_DIR/wal` exists. It needs `BUILD_DIR` for its probe. |
 
-`rpc_one_signal_stop_test.py` is a Python script, which `run_integration_tests.sh` does not run. It sends one SIGTERM to a keeper, grapher or player and the usual two to the visor, holds its stop past the first round (a late permit, a deployment record or stop evidence that cannot be read, a `Quiescing` record written late, an engine finalized late, a `Stopped` record written late or failing once, a paused visor), and expects the daemon to end by itself once nothing holds it. A grapher, player or visor that gets SIGTERM from outside the deploy scripts must stay, without spinning, until they stop the deployment. It needs `BUILD_DIR` for the libraries it preloads:
+`rpc_one_signal_stop_test.py` is a Python script, which `run_integration_tests.sh` does not run. It sends one SIGTERM to a keeper, grapher or player and the usual two to the visor, holds its stop past the first round (a late permit, a deployment record or stop evidence that cannot be read, a `Quiescing` record written late, an engine finalized late, a `Stopped` record written late or failing once, a paused visor, a visor killed before the stop and started again), and expects the daemon to end by itself once nothing holds it. A grapher, player or visor that gets SIGTERM from outside the deploy scripts must stay, without spinning, until they stop the deployment. It needs `BUILD_DIR` for the libraries it preloads:
 
 ```bash
 WORK_DIR=~/chronolog-install/chronolog BUILD_DIR=~/chronolog-build/Debug \
   flock /tmp/chronolog-daemons.lock \
-  python3 tests/integration/rpc_one_signal_stop_test.py --logs NEW_DIR   # ~4 min, expect 20/20
+  python3 tests/integration/rpc_one_signal_stop_test.py --logs NEW_DIR   # ~5 min, expect 23/23
 ```
 
 Name cases after the options to run only those, and add `--protocol ofi+sockets` for the other transport.

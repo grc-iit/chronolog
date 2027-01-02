@@ -24,6 +24,8 @@ the test counts the signals and can delay a permit.
   retire-last:ROLE     The Stopped record is written after the deadline.
   stopped-fail:ROLE    The first write of the Stopped record fails.
   unregister-late:ROLE The visor is paused and answers after the deadline.
+  unregister-lost:ROLE The visor is killed before the stop, so the unregister
+                       ends without an answer; a new visor is then started.
   visor-late           The visor writes its Stopped record after the first
                        round that the controller's last signal began.
   direct:ROLE          ROLE gets a SIGTERM from outside the controller. It must
@@ -52,7 +54,8 @@ from rpc_lifecycle_deadline_test import identity, signal_owned, patch, fixture_p
 
 ROLES = ('keeper', 'grapher', 'player')
 CASES = (['permit-late', 'record-unreadable', 'evidence-unreadable', 'quiescing-late']
-         + [name+':'+role for name in ('retire-first', 'retire-last', 'stopped-fail', 'unregister-late') for role in ROLES]
+         + [name+':'+role for name in ('retire-first', 'retire-last', 'stopped-fail',
+                                       'unregister-late', 'unregister-lost') for role in ROLES]
          + ['visor-late', 'direct:grapher', 'direct:player', 'direct:visor'])
 SHUTDOWN_MS = 3000
 # How long an obstacle outlasts the first round that it made fail.
@@ -353,6 +356,31 @@ class Fixture:
         self.signal('visor', signal.SIGCONT)
         self.finished(released)
         self.stopped()
+
+    def unregister_lost(self):
+        def kill():
+            self.signal('visor', signal.SIGKILL)
+            wait(lambda: self.gone('visor'), 5, 'the visor did not die')
+        self.before_term = kill
+        self.start_stop()
+        self.termed()
+        self.outlast()
+        # A new visor at the same address, outside the deployment: the old
+        # one's record stays as the controller knows it.
+        again = self.work/'conf/chrono-visor-again-conf.json'
+        again.write_bytes(self.config('visor').read_bytes())
+        env = {key: value for key, value in self.env.items() if key != 'LD_PRELOAD'}
+        with (self.logs/'visor-again.log').open('w') as output:
+            child = subprocess.Popen([str(self.work/'bin/chrono-visor'), '--config', str(again)], env=env,
+                                     cwd=self.work, stdout=output, stderr=subprocess.STDOUT)
+        status = Path(str(again)+'.lifecycle.json')
+        wait(lambda: status.exists() and json.loads(status.read_text())['state'] == 'Running', 30,
+             'the new visor did not start')
+        self.owned[child.pid] = identity(child.pid)
+        released = time.monotonic()
+        self.finished(released)
+        # The controller lost its visor; only this daemon's end is checked.
+        self.require([role for role, _ in self.terms].count(self.role) == 1, 'more than one signal')
 
     def direct(self):
         before = self.cpu(3)

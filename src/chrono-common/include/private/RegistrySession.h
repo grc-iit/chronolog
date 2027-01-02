@@ -101,8 +101,20 @@ public:
         savedReplyLimit_ = ofiTcpSavedReplyLimit();
         initialized_.store(true, std::memory_order_release);
     }
-    // The startup registration and the unregister keep an untimed forward:
-    // an unknown call stays the one call of its action (see start()).
+    // The startup registration and the unregister keep an untimed forward, and
+    // a call in flight stays the one call of its action (see start()). A
+    // registration that ended without an answer also stays. An unregister that
+    // did is sent again by the next call: the caller waits for its answer before
+    // it ends, and the visor that lost it may have been replaced by one that
+    // answers. Repeating it is safe, since a visor that no longer has the process
+    // answers CL_SUCCESS.
+    //
+    // What remains: the visor finds a keeper by its recording group, address and
+    // port, and a grapher or player by its recording group only. If the first
+    // message is still on its way although its forward ended, and arrives after
+    // this process has ended and a new one registered in its place, the visor
+    // removes the new one. Its next stats message, sent every 10 s, is
+    // answered with CL_ERR_NOT_REGISTERED and it registers again.
     template <class Message>
     int send(Action action,
              Message const& message,
@@ -185,8 +197,8 @@ private:
             if((wait ? !lock.try_lock_until(deadline.expiresAt()) : !lock.try_lock()) || deadline.expired())
                 return CL_ERR_DEADLINE_EXCEEDED;
             auto& current = pending_[action];
-            if(current && current->done.load(std::memory_order_acquire) && current->known &&
-               (action == Stats || current->status != CL_SUCCESS))
+            if(current && current->done.load(std::memory_order_acquire) &&
+               (current->known ? action == Stats || current->status != CL_SUCCESS : action == Unregister))
                 current.reset();
             if(!current)
             {
