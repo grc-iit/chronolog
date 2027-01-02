@@ -435,6 +435,68 @@ with a new request id only when the repeat returns -36 (`CL_ERR_TASK_CLAIM_LOST`
 every answer. Repeat an extension with the same number, and with more `seconds` if
 the answers are slow. A claim does not stop the work of a holder that lost it, and a new visor catalog has no claims.
 
+### Task helper
+
+`TaskClaims` and `task_name` are the [C++ task helper](../cpp/api.md#task-helper) with the same rules and
+answers. [Dividing work between agents](../../user-guide/dividing-work.md) explains when to use them.
+
+```python
+task_name(type, parameters=None, steps=None) -> TaskName
+TaskClaims(client, chronicle, ask_for_ms=60000, look_up_for_ms=30000)
+TaskClaims.start(task, holder, seconds=600, note="", request_id="", after=0, look_up=True) -> TaskResult
+TaskClaims.confirm(task, number, seconds, valid_until) -> TaskResult
+TaskClaims.finish(task, number, outcome, result=None, text="", error_type="") -> TaskResult
+```
+
+```python title="claim_example.py"
+import json
+import sys
+
+import py_chronolog_client as chronolog
+
+with open(sys.argv[1]) as conf:
+    rpc = json.load(conf)["chrono_client"]["VisorClientPortalService"]["rpc"]
+portal = chronolog.ClientPortalServiceConf(rpc["protocol_conf"], rpc["service_ip"],
+                                           rpc["service_base_port"], rpc["service_provider_id"])
+# start reads earlier outcomes, so the client needs a query service too.
+query = chronolog.ClientQueryServiceConf(rpc["protocol_conf"], "127.0.0.1", 0, 57)
+client = chronolog.Client(portal, query)
+if client.Connect() != 0:
+    sys.exit("no connection")
+
+named = chronolog.task_name("melt", {"temperature_k": 1348}, {"temperature_k": 5})
+print(named.name)     # melt/temperature_k=1350
+print(named.rounded)  # [('temperature_k', '1348', '1350')]
+
+claims = chronolog.TaskClaims(client, "MeltingPoint")  # the chronicle must exist
+started = claims.start(named.name, "agent-a", seconds=600)
+if started.answer == chronolog.TaskAnswer.Start:
+    # Do the work here, then say how it ended.
+    finished = claims.finish(named.name, started.claim.number, chronolog.TaskClaimState.Done,
+                             text="melted after 40 ps")
+    print("finished:", finished.answer, "record missing:", finished.record_missing)
+else:
+    print("not started:", started.answer, started.reason)
+client.Disconnect()
+```
+
+`TaskName` has `name` and `rounded`, a list of `(key, asked, used)`. A parameter or step can be an `int`, a
+`float` or a `str`, and a parameter also a `bool`, written as `true` or `false`. `nan` and infinity raise
+`ValueError`, other types `TypeError`; the message names the key.
+
+`TaskResult` has `answer`, `status`, `task`, `request_id`, `reason`, `now`, `claim`, `previous`,
+`outcome_record` and `record_missing`. `TaskAnswer` has `Start`, `StartUnconfirmed`, `AlreadyYours`, `Held`,
+`Done`, `FailedBefore`, `Lost`, `Unknown` and `Refused`. The calls release the GIL while they wait, and the
+helper keeps its client alive.
+
+Another thread can keep the GIL after the visor has answered. `start` and `confirm` therefore compare the time
+once more when they have the GIL back. If the claim is over by then, they answer `Unknown` with
+`CL_ERR_TASK_CLAIM_LOST` (-36). If `confirm` got no answer and 30 s or less are left, it answers `Unknown` too.
+
+A process whose first `Connect` got no answer cannot connect again. A Python job script that meets this
+must start a new process to ask again, or run its work under
+[`chronolog-claim run`](../cli/chronolog-claim.md#run), which does so itself.
+
 ## `StoryHandle` Class
 
 `StoryHandle` is obtained from `Client.AcquireStory` and provides write access as well as low-latency on-demand reading of the last events in keeper memory (`playback`) for a story.

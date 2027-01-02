@@ -124,6 +124,7 @@ struct PeerState
     std::atomic<uint64_t> registeredClient{0};
     std::atomic<unsigned> liveAcquisitions{0};
     std::atomic<bool> delayConnect{false}, delayDisconnect{false}, dropRecordReply{false};
+    std::atomic<unsigned> connectDelayMs{150}, disconnectDelayMs{150};
     std::atomic<unsigned> keeperCount{3}, sequenceCalls{0}, payloadCalls{0}, sequenceReplies{0}, payloadReplies{0},
             releases{0};
     std::atomic<int> sequenceDelayMs{0}, payloadDelayMs{0};
@@ -158,6 +159,9 @@ struct PeerState
     std::atomic<bool> replayDropResponse{false};
     std::atomic<bool> replayBadAck{false};
     std::atomic<uint64_t> replayCompleteThrough{0};
+    // Tests can supply event times and apply the requested half-open range.
+    std::atomic<bool> replayFilterRange{false};
+    uint64_t replayTimes[16]{};
     std::atomic<unsigned> replayEventCount{0};
     std::atomic<unsigned> replayHoldingBackCount{0};
     std::atomic<unsigned> replayCalls{0};

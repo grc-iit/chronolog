@@ -728,7 +728,8 @@ template <typename Invoke>
 int ChronologClientImpl::withReaderCall(Clock::time_point started,
                                         bool checkCallback,
                                         Client::EventCallback const* callback,
-                                        Invoke&& invoke)
+                                        Invoke&& invoke,
+                                        Clock::time_point cap)
 {
     auto lease = context_->acquireNative();
     if(!lease)
@@ -741,6 +742,15 @@ int ChronologClientImpl::withReaderCall(Clock::time_point started,
     if(!snapshot)
         return CL_ERR_RPC_CAPACITY;
     auto deadline = rpc::RpcDeadline::fromStart(started, std::chrono::milliseconds(snapshot->policy().replay_ms));
+    if(cap < deadline.expiresAt())
+    {
+        if(cap <= started)
+            return CL_ERR_QUERY_TIMED_OUT;
+        auto budget = std::chrono::duration_cast<std::chrono::milliseconds>(cap - started);
+        if(budget.count() == 0)
+            return CL_ERR_QUERY_TIMED_OUT;
+        deadline = rpc::RpcDeadline::fromStart(started, budget);
+    }
     auto admission = context_->admitReader(deadline);
     if(admission.first != CL_SUCCESS)
         return admission.first;
@@ -754,7 +764,8 @@ int ChronologClientImpl::replay_story_vector(ChronicleName const& c,
                                              EventPredicate const& predicate,
                                              std::vector<Event>& events,
                                              ReplayInfo* info,
-                                             Clock::time_point started)
+                                             Clock::time_point started,
+                                             Clock::time_point cap)
 {
     resetReplayInfo(info);
     if(predicate.validate() != CL_SUCCESS)
@@ -768,7 +779,8 @@ int ChronologClientImpl::replay_story_vector(ChronicleName const& c,
                 if(info)
                     return service.replay_story(c, s, begin, end, predicate, events, *info, deadline, std::move(entry));
                 return service.replay_story(c, s, begin, end, predicate, events, deadline, std::move(entry));
-            });
+            },
+            cap);
     return finishReplay(info, status);
 }
 int ChronologClientImpl::replay_story(ChronicleName const& c,

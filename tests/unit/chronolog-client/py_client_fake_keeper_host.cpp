@@ -38,6 +38,11 @@ void taskClaimCommand(PeerState& state, std::string const& command, std::istream
             std::cout << std::endl;
             return;
         }
+        if(command == "task_claim_calls")
+        {
+            std::cout << rpc.calls.load() << std::endl;
+            return;
+        }
         if(command == "task_claim_delay")
         {
             unsigned ms;
@@ -361,7 +366,8 @@ int main(int argc, char** argv)
                       << peer.state().tailAfterTime.load() << " " << (peer.state().tailAfterHasId.load() ? 1 : 0) << " "
                       << peer.state().tailAfterClient.load() << " " << peer.state().tailAfterIndex.load() << std::endl;
         }
-        else if(cmd == "task_claim_request" || cmd == "task_claim_reply" || cmd == "task_claim_delay")
+        else if(cmd == "task_claim_request" || cmd == "task_claim_reply" || cmd == "task_claim_delay" ||
+                cmd == "task_claim_calls")
         {
             taskClaimCommand(peer.state(), cmd, in);
         }
@@ -397,6 +403,18 @@ int main(int argc, char** argv)
                 continue;
             }
             peer.state().acquireStatus = status;
+            std::cout << "OK" << std::endl;
+        }
+        else if(cmd == "connect_delay_ms" || cmd == "disconnect_delay_ms")
+        {
+            // For how long delay_connect and delay_disconnect hold a call.
+            unsigned ms = 0;
+            if(!(in >> ms))
+            {
+                std::cout << "ERR" << std::endl;
+                continue;
+            }
+            (cmd == "connect_delay_ms" ? peer.state().connectDelayMs : peer.state().disconnectDelayMs) = ms;
             std::cout << "OK" << std::endl;
         }
         else if(cmd == "metadata_delay" || cmd == "delay_connect" || cmd == "delay_disconnect")
