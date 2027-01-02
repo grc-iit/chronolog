@@ -26,11 +26,29 @@ STARTUP_EXITED = 3
 # How long a stop keeps observing a process that reads as unknown before it
 # gives up: long enough for an exiting process to finish exiting.
 UNKNOWN_GRACE_SECS = 2.0
+# How long a controller asks for the deployment lock before it gives up.
+FENCE_WAIT_SECS = 1.0
 
 
 class StartupExited(RuntimeError):
     """The launched service process exited before it reported Running."""
 COMPONENTS = ('keeper', 'player', 'grapher', 'visor')
+
+
+def take_fence(lock):
+    """Take the deployment lock, or raise BlockingIOError if another controller has it.
+
+    A daemon whose stop is incomplete holds the lock shared for an instant in
+    each round, to see whether a controller has it. So one refusal says nothing.
+    """
+    deadline = time.monotonic()+FENCE_WAIT_SECS
+    while True:
+        try:
+            return fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.01)
 
 
 def emit(value):
@@ -557,7 +575,7 @@ def require_closed_empty_keeper_inventory(work, manifest):
         raise RuntimeError('empty Keeper roster lacks closed authoritative start/host inventory')
     with (Path(work)/'monitor/lifecycle/control.lock').open('r+') as fence:
         try:
-            fcntl.flock(fence,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fcntl.flock(fence,fcntl.LOCK_SH|fcntl.LOCK_NB) # Only a controller refuses it.
         except BlockingIOError:
             pass
         else:
@@ -704,7 +722,7 @@ def stop(work, hosts, budget_ms, worker=call_worker, now=time.monotonic, sleep=t
         lock_path = Path(work)/'monitor/lifecycle/control.lock'
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock = lock_path.open('a+')
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take_fence(lock)
         manifest_path = Path(work)/'monitor/lifecycle/deployment.json'
         manifest = json.loads(manifest_path.read_text())
         if manifest.get('state') not in ('running', 'stopping', 'starting', 'stopped') or not manifest.get('id'):
@@ -819,7 +837,7 @@ def fenced_command(work, hosts, budget_ms, operation, command, worker=call_worke
         root = Path(work)/'monitor/lifecycle'
         root.mkdir(parents=True, exist_ok=True)
         lock = (root/'control.lock').open('a+')
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take_fence(lock)
         path = manifest_path(work)
         # A deployment whose stop did not finish (or whose start or stop was
         # killed) leaves its record in another state. It is over once every
@@ -898,7 +916,7 @@ def validate_guard(work):
         raise RuntimeError('deployment mutation has no inherited fence')
     with expected.open('a+') as other:
         try:
-            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(other.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)  # Only a controller refuses it.
         except BlockingIOError:
             pass
         else:
@@ -1012,7 +1030,7 @@ def restart_keeper(work, host, budget_ms, executable, config, output, worker=cal
         root = Path(work)/'monitor/lifecycle'
         root.mkdir(parents=True, exist_ok=True)
         lock = (root/'control.lock').open('a+')
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take_fence(lock)
         path = manifest_path(work)
         manifest = json.loads(path.read_text())
         if (manifest.get('state') != 'running' or 'pending_launch' in manifest
@@ -1086,7 +1104,7 @@ def restart_visor(work, host, budget_ms, executable, config, output, grace_ms=30
         root = Path(work)/'monitor/lifecycle'
         root.mkdir(parents=True, exist_ok=True)
         lock = (root/'control.lock').open('a+')
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take_fence(lock)
         path = manifest_path(work)
         manifest = json.loads(path.read_text())
         if manifest.get('state') != 'running' or 'pending_launch' in manifest:

@@ -272,15 +272,23 @@ stops, so one answered `CL_SUCCESS` is collected. A durable write already waitin
 still synced and answered.
 
 The keeper then waits for ChronoGrapher to confirm its chunks, up to `shutdown_confirm_timeout_secs`
-counted from the first stop attempt. A grapher that has not confirmed them by then is taken as gone:
+counted from when it began to wait. A grapher that has not confirmed them by then is taken as gone:
 the stop goes on, and the events it did not confirm are listed in the WAL's `exit-summary` (with the
 WAL off, they are lost). The keeper then stops the WAL, which syncs and answers everything queued and
 writes `exit-summary`, and closes its RPC services once every handler has answered.
 
-Each stop attempt has the keeper's `shutdown_ms` (30 s by default). A step still running when an
-attempt runs out, usually the wait for the grapher, keeps running; the keeper logs
-`stop attempt N ran out with K step(s) still running; the stop goes on when they finish` and
-finishes the stop by itself once the step is done, without a second SIGTERM.
+The keeper works on the stop in rounds of `shutdown_ms` each (30 s by default) until it is complete,
+without a second SIGTERM. A step still running when a round runs out, usually the wait for the
+grapher, keeps running. The next round begins after 100 ms, or after a longer pause, up to 5 s, if
+rounds fail early. If the first round uses all of its time, the keeper logs
+`stop attempt N not complete after round R, S s after the signal, with K step(s) still running; the stop goes on by itself`,
+and then at most one such line per minute. `N` counts the signals, `R` the rounds since the last one.
+If the first round fails early, the keeper logs `stop attempt N incomplete; retaining data and native owners`
+instead, and the line with the round follows at most once per minute while the stop is still not complete.
+
+In a stop by the deploy scripts' `--stop`, the keeper exits only with the scripts' permit. If the
+permit comes late, or the keeper cannot read the deployment record that tells it who stops it, it
+goes on asking and does not exit without an answer. A SIGTERM from elsewhere needs no permit.
 
 Once its services are closed, the keeper answers nothing. A durable write then fails as it does
 against a dead keeper: the client's probe gets no answer, so it waits, retries and returns
@@ -324,7 +332,7 @@ burst of writes, against 0.27 ms in 3.3.0 without the syncs.
 | Bad record in an older segment | The keeper refuses to start and names the segment and offset. |
 | WAL from a build with another format | The keeper refuses to start and names the segment and both versions. |
 | WAL directory locked | The keeper exits and names the directory. |
-| Keeper receives SIGTERM | New durable writes get `CL_ERR_DURABILITY_UNAVAILABLE` and new accepted writes `CL_ERR_UNKNOWN`, with nothing stored. Durable writes already queued are synced and answered. The keeper finishes the stop by itself, also when a stop attempt runs out. See [Shutdown](#shutdown). |
+| Keeper receives SIGTERM | New durable writes get `CL_ERR_DURABILITY_UNAVAILABLE` and new accepted writes `CL_ERR_UNKNOWN`, with nothing stored. Durable writes already queued are synced and answered. The keeper finishes the stop by itself, also when a round of it runs out. See [Shutdown](#shutdown). |
 | Keeper exits with unconfirmed durable events | It logs how many and writes them to `exit-summary`. `deploy_cluster.sh --stop` reads that file; a missing one means the keeper crashed. |
 | Story destroyed | The keeper writes a `D` record and releases the story's events. A power loss before the `D` record synced can bring the story's events back from a WAL replay; a grapher that still holds the story's tombstone refuses them. When the `D` record's group fails, or the WAL has already failed, the keeper records the destroy in `dropped-unlogged` instead, and recovery discards the story's events from the segments up to the active one. A `D` record whose segment is deleted before an older segment is added to `dropped-unlogged` first. |
 | Durable event the pipeline cannot place | The keeper answers `CL_SUCCESS` once the event is synced, before the story's pipeline merges it into a chunk. The pipeline drops an event only when it cannot add a chunk for its time, which takes a timestamp so far off that chunk start times wrap around; long before that, the pipeline's chunk-by-chunk extension toward such a timestamp stalls the story. The dropped event is released from the WAL, so a restart does not bring it back: a durable `CL_SUCCESS` for such a timestamp is not kept. With `ingest_window_mode` `reject`, such a timestamp is refused as too early before anything is written. |

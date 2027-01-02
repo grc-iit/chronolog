@@ -3,6 +3,7 @@
 #include <private/StopDependencyEvidence.h>
 #include <private/StopPublicationProof.h>
 #include <private/LifecycleStatus.h>
+#include <optional>
 #include <vector>
 namespace chronolog::rpc
 {
@@ -234,7 +235,8 @@ class ManagedStopBarrier
         auto work = IO::deploymentRoot(config_);
         int lock = open((work / "monitor/lifecycle/control.lock").c_str(), O_RDWR | O_CLOEXEC);
         IO::require(lock >= 0, "Closed-start fence is missing");
-        int claimed = flock(lock, LOCK_EX | LOCK_NB);
+        // Shared, as in StopDependencyEvidence::Load: only a controller refuses it.
+        int claimed = flock(lock, LOCK_SH | LOCK_NB);
         int error = errno;
         if(claimed == 0)
             flock(lock, LOCK_UN);
@@ -398,20 +400,33 @@ public:
     // marks the record "stopping" before it sends any TERM. A daemon sent
     // SIGTERM directly finds it "running" and stops on its own, without the
     // barrier, which only a controller completes.
-    static bool StopRequested(std::string const& config) noexcept
+    //
+    // No value: the record is there but cannot be read now, or the configuration
+    // that leads to it cannot be resolved. That is not a "no": a daemon that took
+    // it for one would leave without its permit. The caller asks again. Without a
+    // record there is no managed stop, since the controller would have written it.
+    static std::optional<bool> StopRequested(std::string const& config) noexcept
     {
         try
         {
             auto deployment = std::getenv("CHRONOLOG_DEPLOYMENT_ID");
             if(!deployment || !*deployment)
                 return false;
-            auto work = IO::deploymentRoot(std::filesystem::canonical(config));
-            auto manifest = IO::parse(IO::bytes(work / "monitor/lifecycle/deployment.json"));
+            // A managed launch names the directory, so the configuration is not
+            // needed then.
+            auto root = std::getenv("CHRONOLOG_DEPLOYMENT_ROOT");
+            auto path = (root && *root ? std::filesystem::path(root)
+                                       : IO::deploymentRoot(std::filesystem::canonical(config))) /
+                        "monitor/lifecycle/deployment.json";
+            std::error_code error;
+            if(!std::filesystem::exists(path, error))
+                return error ? std::nullopt : std::optional<bool>(false);
+            auto manifest = IO::parse(IO::bytes(path));
             return IO::string(manifest.get(), "id") == deployment && IO::string(manifest.get(), "state") == "stopping";
         }
         catch(...)
         {
-            return false;
+            return std::nullopt;
         }
     }
     static bool PublishReady(std::string const& config,

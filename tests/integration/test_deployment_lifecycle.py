@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import subprocess
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -233,6 +234,51 @@ class ManagedStartFence(unittest.TestCase):
             self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.calls, [('host-A','inventory')])
         self.assertEqual(json.loads(self.manifest.read_text())['state'], 'running')
+
+    def hold_lock(self, kind):
+        """The deployment lock in another process's hand: a second open file, which flock tells apart."""
+        path = self.work/'monitor/lifecycle/control.lock'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = path.open('a+')
+        self.addCleanup(lock.close)
+        lifecycle.fcntl.flock(lock, kind | lifecycle.fcntl.LOCK_NB)
+        return lock
+
+    # A daemon whose stop is incomplete looks at the lock in each round.
+    def test_lock_held_for_an_instant_by_a_daemon_does_not_refuse_the_controller(self):
+        lock = self.hold_lock(lifecycle.fcntl.LOCK_SH)
+        release = threading.Timer(.2, lifecycle.fcntl.flock, (lock, lifecycle.fcntl.LOCK_UN))
+        release.start()
+        self.addCleanup(release.join)
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(json.loads(self.manifest.read_text())['state'], 'running')
+
+    def test_lock_held_by_another_controller_refuses_start_and_every_stop(self):
+        lifecycle.atomic_json(self.manifest, {'id':'old','state':'running','records':[]})
+        self.hold_lock(lifecycle.fcntl.LOCK_EX)
+        commands = {
+            'start': lambda: lifecycle.fenced_command(self.work, ['host-A'], 500, 'start', ['/bin/true'],
+                                                      worker=self.worker),
+            'stop': lambda: lifecycle.stop(self.work, ['host-A'], 500, worker=self.worker),
+            'restart-keeper': lambda: lifecycle.restart_keeper(self.work, 'host-A', 500, 'x', 'x', 'x',
+                                                               worker=self.worker),
+            'restart-visor': lambda: lifecycle.restart_visor(self.work, 'host-A', 500, 'x', 'x', 'x',
+                                                             worker=self.worker)}
+        for name, command in commands.items():
+            with self.subTest(command=name):
+                output, started = io.StringIO(), lifecycle.time.monotonic()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(command(), 27)
+                self.assertIn('Resource temporarily unavailable', output.getvalue())
+                self.assertLess(lifecycle.time.monotonic()-started, 5)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(self.manifest.read_text())['state'], 'running')
+
+    def test_a_daemons_look_at_the_lock_is_not_the_inherited_fence(self):
+        lock = self.hold_lock(lifecycle.fcntl.LOCK_SH)
+        with mock.patch.dict(lifecycle.os.environ, {'CHRONOLOG_DEPLOYMENT_GUARD':str(lock.fileno())}):
+            with self.assertRaisesRegex(RuntimeError, 'deployment fence is not held'):
+                lifecycle.validate_guard(self.work)
 
     def live_record(self):
         """A recorded process that is alive: this test process."""
@@ -741,6 +787,9 @@ class FailedStartTerminal(unittest.TestCase):
 
     def test_partial_proof_requires_actual_closed_start_fence(self):
         lifecycle.fcntl.flock(self.lock,lifecycle.fcntl.LOCK_UN)
+        with self.assertRaises(RuntimeError):self.retain()
+        # Another daemon that looks at the lock does not hold the fence.
+        lifecycle.fcntl.flock(self.lock,lifecycle.fcntl.LOCK_SH|lifecycle.fcntl.LOCK_NB)
         with self.assertRaises(RuntimeError):self.retain()
 
     def test_normal_four_mid_proof_is_not_reduced_to_two(self):

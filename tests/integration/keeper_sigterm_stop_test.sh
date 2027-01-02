@@ -6,11 +6,11 @@
 # 40 s. One accepted write is sent and the keeper is sent SIGTERM right after
 # it. The keeper waits for the grapher to confirm the chunk holding the
 # write, which takes longer than 3 s: the grapher's merged chunks here are
-# 10 s with a 10 s acceptance window. So the first stop attempt runs out
-# while that wait is still going.
+# 10 s with a 10 s acceptance window. So the first round of the stop
+# runs out while that wait is still going.
 #
-#   1. The keeper's first stop attempt ran out with a step still running
-#      ("stop attempt 1 ran out").
+#   1. The first round of the keeper's stop ran out with a step still running
+#      ("stop attempt 1 not complete after round 1").
 #   2. The keeper exits by itself, with no second SIGTERM, once the grapher
 #      has confirmed the chunk.
 #   3. The grapher confirmed inside the 40 s cap: the keeper did not log that
@@ -121,10 +121,10 @@ run_phase() {
 
 # ------------------------------------------------------- slow grapher ----
 run_phase slow SigtermStopStory
-if grep -q 'stop attempt 1 ran out' "$RUN_DIR/slow.keeper.log"; then
-    ok "slow: the first ${SHUTDOWN_MS} ms stop attempt ran out while the write was unconfirmed"
+if grep -q 'stop attempt 1 not complete after round 1,' "$RUN_DIR/slow.keeper.log"; then
+    ok "slow: the first ${SHUTDOWN_MS} ms round of the stop ran out while the write was unconfirmed"
 else
-    bad "slow: no 'stop attempt 1 ran out' in the keeper log, so the wait never outlasted one attempt"
+    bad "slow: no 'stop attempt 1 not complete after round 1' in the keeper log, so the wait never outlasted one round"
 fi
 if kill -0 "$pid" 2> /dev/null; then
     bad "slow: keeper $pid still running ${EXIT_WAIT_SECS}s after its only SIGTERM"

@@ -143,7 +143,7 @@ These matter only for durable writes, with `chrono_keeper.WAL.enabled` set. See 
 
 A keeper stopped with SIGTERM waits up to `shutdown_confirm_timeout_secs` for ChronoGrapher to confirm its chunks written, then logs any chunk still unconfirmed and exits. Keep it above the grapher's `story_chunk_duration_secs` plus `acceptance_window_secs` (90 s in the template), stop the graphers only after the keepers have exited, and give a keeper more time to stop than this timeout. See [Durable Chunk Retention](../architecture/durable-retention.md#failure-behavior).
 
-The deploy scripts' `--stop` gives the whole stop one budget of `shutdown_confirm_timeout_secs` plus 180 s, so raising it also lengthens how long a stop may take. Each stop attempt of a keeper has its `RpcPolicy.shutdown_ms` (30 s); the wait for the grapher keeps running across attempts.
+The deploy scripts' `--stop` gives the whole stop one budget of `shutdown_confirm_timeout_secs` plus 180 s, so raising it also lengthens how long a stop may take. A keeper works on its stop in rounds of `RpcPolicy.shutdown_ms` (30 s) each; the wait for the grapher keeps running across rounds.
 
 ChronoVisor's `delayed_data_admin_exit_in_secs` (template `3`) is not a data setting: it is how long the visor keeps its admin RPC client for a process that left before destroying it, and it holds no events.
 

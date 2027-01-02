@@ -11,18 +11,25 @@
 namespace chronolog::rpc
 {
 // One status and diagnostic publisher per daemon. The coordinator thread
-// never opens, writes, renames or logs. It replaces the wanted record and
+// never opens, writes or renames the record. It replaces the wanted record and
 // admits at most one retained LifecycleStep, on an existing runtime and under
 // the caller's own deadline, to write it. A write held by a stalled file
 // system or logger keeps that one step and its slot. Later requests replace
 // the wanted record but admit nothing until the held step settles, and no
 // step is admitted after the deadline it is given has expired.
 //
+// The coordinator logs one line itself: that a stop is not complete after a
+// round, at most once per minute (StopRounds::failed). A step could not log it
+// when it matters most, because its runtime may already be closed. A stalled
+// log file system can hold the coordinator there. The record lies in the same
+// work directory, so such a stall holds the stop in any case.
+//
 // The Stopped record is written by publishTerminal() from the cleanup callback
 // of the last original native owner, after its physical cleanup, so it carries
 // the final native snapshot. A known local write failure there is retried on
-// the same worker, with the same content, once per later stop attempt. A held
-// write is never retried. The coordinator reports the daemon stopped only once
+// the same worker, with the same content, once per later beginAttempt(): a
+// signal's, or the next round of the same attempt (StopRounds.h). A held write
+// is never retried. The coordinator reports the daemon stopped only once
 // terminalPublished() is true.
 class LifecyclePublisher: public std::enable_shared_from_this<LifecyclePublisher>
 {
@@ -38,7 +45,7 @@ public:
         std::size_t applicationHandles = 0;
         std::optional<LifecycleStatus::Startup> startup;
         // Runs on the publishing worker after the write, whether or not it
-        // succeeded. Daemons put their warning log here, never on the caller.
+        // succeeded. Daemons put the warning of a Draining record here.
         std::function<void()> diagnostic;
     };
     // Returns true only when the record is known to be in place.
@@ -75,7 +82,8 @@ public:
         return std::shared_ptr<LifecyclePublisher>(new LifecyclePublisher(std::move(writer)));
     }
 
-    // Coordinator, at each explicit stop request. Never waits.
+    // Coordinator, at each explicit stop request, and with the same number and
+    // time at each further round of that attempt. Never waits.
     void beginAttempt(uint64_t attempt, Clock::time_point entered) noexcept
     {
         version_.fetch_add(1, std::memory_order_acq_rel);
@@ -113,6 +121,15 @@ public:
 
     bool published(uint64_t sequence) const noexcept { return written_.load(std::memory_order_acquire) >= sequence; }
 
+    // The request settled without being written. A later round asks for the
+    // record again only then: while the write is held or not admitted yet, a new
+    // request would only make it later, and a write that always takes longer
+    // than a round would never catch up.
+    bool failed(uint64_t sequence) const noexcept
+    {
+        return !published(sequence) && failed_.load(std::memory_order_acquire) >= sequence;
+    }
+
     // Coordinator. Polls without I/O until the record of this sequence or a
     // later one is written, its write fails, or the deadline expires.
     bool waitPublished(uint64_t sequence, RpcRuntime& runtime, RpcDeadline const& deadline, std::shared_ptr<void> root)
@@ -122,7 +139,7 @@ public:
             pump(runtime, deadline, root);
             if(published(sequence))
                 return true;
-            if(failed_.load(std::memory_order_acquire) >= sequence || deadline.expired())
+            if(failed(sequence) || deadline.expired())
                 return false;
             std::this_thread::sleep_for(
                     std::min(deadline.remaining(),
@@ -146,15 +163,16 @@ public:
         for(;;)
         {
             auto current = currentAttempt();
-            record.attempt = current.first;
-            record.entered = current.second;
+            record.attempt = current.attempt;
+            record.entered = current.entered;
             if(write(record))
             {
                 terminal_.store(true, std::memory_order_release);
                 return;
             }
-            // Known local failure: try again only after a new stop request.
-            while(attempt_.load(std::memory_order_acquire) == current.first)
+            // Known local failure: try again only after the next beginAttempt().
+            // Its number may be the same, so the version tells.
+            while(version_.load(std::memory_order_acquire) == current.version)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
@@ -198,7 +216,12 @@ private:
         }
         return written ? CL_SUCCESS : CL_ERR_SHUTDOWN_INCOMPLETE;
     }
-    std::pair<uint64_t, Clock::time_point> currentAttempt() const noexcept
+    struct Attempt
+    {
+        uint64_t version, attempt;
+        Clock::time_point entered;
+    };
+    Attempt currentAttempt() const noexcept
     {
         for(;;)
         {
@@ -206,7 +229,7 @@ private:
             auto attempt = attempt_.load(std::memory_order_acquire);
             auto entered = entered_.load(std::memory_order_acquire);
             if(!(before & 1) && version_.load(std::memory_order_acquire) == before)
-                return {attempt, Clock::time_point(Clock::duration(entered))};
+                return {before, attempt, Clock::time_point(Clock::duration(entered))};
             std::this_thread::yield();
         }
     }

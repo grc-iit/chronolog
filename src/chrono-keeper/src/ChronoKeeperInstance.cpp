@@ -32,6 +32,7 @@
 #include <private/ServiceLifecycle.h>
 #include <private/LifecyclePublisher.h>
 #include <private/ManagedStopBarrier.h>
+#include <private/StopRounds.h>
 namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 using namespace std::chrono_literals;
@@ -672,8 +673,10 @@ int main(int argc, char** argv)
             std::this_thread::sleep_for(100ms);
         }
     }
-    bool waitingForWalStop = false;
-    auto stop = [&](rpc::RpcDeadline const& deadline)
+    // Once the deployment record said that a controller stops this keeper, it
+    // needs the controller's permit, also when a later look at the record fails.
+    bool managedStop = false;
+    auto stop = [&](rpc::RpcDeadline const& deadline, std::chrono::milliseconds permitInterval)
     {
         owners[1]->quiesce();
         owners[2]->quiesce(); // Also closes providers whose construction is still running.
@@ -705,12 +708,7 @@ int main(int argc, char** argv)
             {
                 int admitted = rpc::startLifecycleStep(*runtimes[1], deadline, record, data, action);
                 if(admitted == chl::CL_SUCCESS)
-                {
-                    int const status = rpc::waitLifecycleStep(record, deadline);
-                    if(&record == &data->walStop && status == chl::CL_ERR_SHUTDOWN_INCOMPLETE)
-                        waitingForWalStop = true;
-                    return status == chl::CL_SUCCESS;
-                }
+                    return rpc::waitLifecycleStep(record, deadline) == chl::CL_SUCCESS;
                 if(admitted != chl::CL_ERR_RPC_CAPACITY)
                     return false;
                 std::this_thread::sleep_for(1ms);
@@ -727,13 +725,13 @@ int main(int argc, char** argv)
         if(!phase(data->durable,
                   [data]
                   {
-                      // The wait runs on its worker across stop attempts, so a
-                      // slow grapher gets the whole shutdown_confirm_timeout_secs,
-                      // counted from the first attempt, however short shutdown_ms
-                      // is. A grapher that has not confirmed by then is taken as
-                      // gone: the stop goes on, the WAL exit summary lists the
-                      // events it did not confirm, and with the WAL off they are
-                      // lost.
+                      // The wait runs on its worker across the rounds of the
+                      // stop, so a slow grapher gets the whole
+                      // shutdown_confirm_timeout_secs, counted from here, however
+                      // short shutdown_ms is. A grapher that has not confirmed by
+                      // then is taken as gone: the stop goes on, the WAL exit
+                      // summary lists the events it did not confirm, and with the
+                      // WAL off they are lost.
                       int const confirmSecs = data->conf.DATA_STORE_CONF.shutdown_confirm_timeout_secs;
                       if(!data->retained.waitUntilDurable(
                                  std::chrono::seconds(confirmSecs),
@@ -789,7 +787,14 @@ int main(int argc, char** argv)
             // a node agent) stops on its own, as v3.4.0 did: its data is
             // already confirmed or in its WAL's exit summary, and a grapher
             // still sending it reports gets a bounded failure.
-            if(rpc::ManagedStopBarrier::StopRequested(config))
+            if(!managedStop)
+            {
+                auto const requested = rpc::ManagedStopBarrier::StopRequested(config);
+                if(!requested)
+                    return false; // The record cannot be read now; the next round asks again.
+                managedStop = *requested;
+            }
+            if(managedStop)
             {
                 if(!rpc::allControlIdle(*runtimes[2], 2, deadline))
                     return false;
@@ -798,7 +803,7 @@ int main(int argc, char** argv)
                    !data->publisherPermit->unsafe && data->publisherPermit->status != chl::CL_SUCCESS)
                     data->publisherPermit.reset(); // Only a completed local proof observation is retried.
                 if(!phase(data->publisherPermit,
-                          [data, config, native, deadline]
+                          [data, config, native, deadline, permitInterval]
                           {
                               std::string target;
                               data->admin.get_service_as_string(target);
@@ -812,7 +817,12 @@ int main(int argc, char** argv)
                               while(!deadline.expired() && !rpc::ManagedStopBarrier::Permit(config,
                                                                                             data->conf.RECORDING_GROUP,
                                                                                             native.generation))
-                                  std::this_thread::sleep_for(10ms);
+                                  // No longer than the deadline, so that this step has
+                                  // ended when the next round begins one.
+                                  std::this_thread::sleep_for(
+                                          std::min(deadline.remaining(),
+                                                   std::chrono::duration_cast<rpc::RpcDeadline::Clock::duration>(
+                                                           permitInterval)));
                               return deadline.expired() ? int(chl::CL_ERR_SHUTDOWN_INCOMPLETE) : int(chl::CL_SUCCESS);
                           }))
                     return false;
@@ -836,16 +846,14 @@ int main(int argc, char** argv)
         }
         return rpc::retireServices(owners, runtimes, deadline);
     };
-    // The steps a stop attempt left running when its deadline passed. Each
-    // keeps running on its worker; the wait for the grapher to confirm every
-    // chunk often outlasts one attempt (shutdown_ms), since the grapher's
+    // How many steps a round left running when its deadline passed, for the
+    // log. Each keeps running on its worker; the wait for the grapher to confirm
+    // every chunk often outlasts one round (shutdown_ms), since the grapher's
     // merged chunks close on their own longer window.
     auto unsettledSteps = [&]
     {
-        std::vector<std::shared_ptr<rpc::LifecycleStep>> steps;
-        for(auto const& step: data->initialized)
-            if(step && !step->done.load(std::memory_order_acquire))
-                steps.push_back(step);
+        std::size_t steps = 0;
+        for(auto const& step: data->initialized) steps += step && !step->done.load(std::memory_order_acquire);
         for(auto const* step: {&data->walStart,
                                &data->start,
                                &data->stopCollection,
@@ -853,57 +861,55 @@ int main(int argc, char** argv)
                                &data->stopExtraction,
                                &data->walStop,
                                &data->publisherPermit})
-            // Keep a timed-out WAL stop even if the writer joined just after
-            // the stop checked it.
-            if(*step &&
-               (!(*step)->done.load(std::memory_order_acquire) || (step == &data->walStop && waitingForWalStop)))
-                steps.push_back(*step);
-        waitingForWalStop = false;
+            steps += *step && !(*step)->done.load(std::memory_order_acquire);
         return steps;
     };
-    sig_atomic_t observed = 0;
-    bool first = true;
+    rpc::StopRounds rounds;
     std::optional<rpc::RpcDeadline> previous;
-    std::vector<std::shared_ptr<rpc::LifecycleStep>> leftRunning;
+    rpc::RpcDeadline::Clock::time_point signalledAt;
+    uint64_t attempt = 0, lastRequest = 0;
     for(;;)
     {
-        // Once a step the last attempt left running has finished, the stop
-        // goes on by itself, as after another SIGTERM: the deployment
-        // controller, and whoever else sent the first one, sends it once.
-        bool settled = std::any_of(leftRunning.begin(),
-                                   leftRunning.end(),
-                                   [](auto const& step) { return step->done.load(std::memory_order_acquire); });
-        if(!first && observed == stop_requests && !settled)
+        // A round that did not complete the stop is followed by another one
+        // without a new signal (StopRounds.h).
+        auto const now = rpc::RpcDeadline::Clock::now();
+        auto const begin = rounds.next(now, stop_requests);
+        if(begin == rpc::StopRounds::Begin::Wait)
         {
             // A status write refused for capacity may still be admitted, but
-            // only before the deadline of the attempt that requested it.
+            // only before the deadline of the round.
             publisher->pump(*runtimes[1], *previous, data);
             std::this_thread::sleep_for(100ms);
             continue;
         }
-        first = false;
-        observed = stop_requests;
-        auto entered = rpc::RpcDeadline::Clock::now();
-        auto deadline = rpc::RpcDeadline::fromStart(entered, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
+        bool const signalled = begin == rpc::StopRounds::Begin::Attempt;
+        if(signalled)
+        {
+            attempt = ++lifecycle.attempts;
+            signalledAt = now;
+        }
+        auto deadline = rpc::RpcDeadline::fromStart(now, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
         previous = deadline;
-        auto attempt = ++lifecycle.attempts;
-        publisher->beginAttempt(attempt, entered);
+        publisher->beginAttempt(attempt, signalledAt);
         lifecycle.quiesce();
         // Close public admission before any status write is requested. The
-        // write itself runs on an admin worker under this attempt's deadline.
+        // write itself runs on an admin worker under this round's deadline.
         owners[1]->quiesce();
         owners[2]->quiesce();
-        publisher->request(rpc::LifecyclePublisher::record(rpc::ShutdownState::Quiescing,
-                                                           chl::CL_ERR_SHUTDOWN_INCOMPLETE,
-                                                           attempt,
-                                                           entered,
-                                                           generation->snapshot(),
-                                                           data->store.nativeHandleCount() +
-                                                                   data->extraction.nativeHandleCount()));
+        // The record changes with the attempt, not with each of its rounds. A
+        // later round asks for it again only if its last write failed.
+        if(signalled || publisher->failed(lastRequest))
+            lastRequest = publisher->request(rpc::LifecyclePublisher::record(
+                    rpc::ShutdownState::Quiescing,
+                    chl::CL_ERR_SHUTDOWN_INCOMPLETE,
+                    attempt,
+                    signalledAt,
+                    generation->snapshot(),
+                    data->store.nativeHandleCount() + data->extraction.nativeHandleCount()));
         publisher->pump(*runtimes[1], deadline, data);
         // The Stopped record is written by the recording owner's cleanup
         // callback; a drained runtime alone does not prove it is in place.
-        if(stop(deadline) && publisher->terminalPublished())
+        if(stop(deadline, signalled ? 10ms : 250ms) && publisher->terminalPublished())
         {
             lifecycle.stopped();
             data->ingestion.shutDown();
@@ -913,20 +919,17 @@ int main(int argc, char** argv)
             return exitCode;
         }
         lifecycle.draining();
-        leftRunning = unsettledSteps();
-        if(!leftRunning.empty())
-            LOG_WARNING("[ChronoKeeper] stop attempt {} ran out with {} step(s) still running; the stop goes on when "
-                        "they finish",
-                        attempt,
-                        leftRunning.size());
-        // An expired attempt admits no more work; it stays Draining in memory.
-        if(!deadline.expired())
+        auto const failed = rpc::RpcDeadline::Clock::now();
+        bool const expired = deadline.expired();
+        bool const log = rounds.failed(failed, expired);
+        // An expired round admits no more work; it stays Draining in memory.
+        if(signalled && !expired)
         {
-            publisher->request(rpc::LifecyclePublisher::record(
+            lastRequest = publisher->request(rpc::LifecyclePublisher::record(
                     rpc::ShutdownState::Draining,
                     chl::CL_ERR_SHUTDOWN_INCOMPLETE,
                     attempt,
-                    entered,
+                    signalledAt,
                     generation->snapshot(),
                     data->store.nativeHandleCount() + data->extraction.nativeHandleCount(),
                     std::nullopt,
@@ -936,5 +939,12 @@ int main(int argc, char** argv)
                     }));
             publisher->pump(*runtimes[1], deadline, data);
         }
+        else if(log)
+            LOG_WARNING("[ChronoKeeper] stop attempt {} not complete after round {}, {} s after the signal, with {} "
+                        "step(s) still running; the stop goes on by itself",
+                        attempt,
+                        rounds.round(),
+                        std::chrono::duration_cast<std::chrono::seconds>(failed - signalledAt).count(),
+                        unsettledSteps());
     }
 }

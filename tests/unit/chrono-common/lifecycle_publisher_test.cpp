@@ -158,6 +158,62 @@ TEST(LifecyclePublisher, FailedWriteIsRetriedOnlyForANewRequest)
     EXPECT_EQ(2u, sink.calls.load());
 }
 
+// What a daemon does in each round of its stop: a signal asks for the record,
+// and a later round asks again only if the last request failed.
+struct Stop
+{
+    std::shared_ptr<rpc::LifecyclePublisher> publisher;
+    std::shared_ptr<rpc::RpcRuntime> runtime = std::make_shared<rpc::RpcRuntime>(2);
+    std::shared_ptr<int> root = std::make_shared<int>(0);
+    uint64_t last = 0;
+    bool round(rpc::RpcDeadline const& deadline = rpc::RpcDeadline::after(1s))
+    {
+        if(last == 0 || publisher->failed(last))
+            last = publisher->request(quiescing(1));
+        return publisher->waitPublished(last, *runtime, deadline, root);
+    }
+};
+
+TEST(LifecyclePublisher, LaterRoundAsksAgainForAFailedWriteOnly)
+{
+    Sink sink;
+    sink.failures = 2;
+    Stop stop{rpc::LifecyclePublisher::Create(sink.writer())};
+    EXPECT_FALSE(stop.round());
+    EXPECT_TRUE(stop.publisher->failed(stop.last));
+    EXPECT_FALSE(stop.round());
+    EXPECT_EQ(2u, sink.calls.load());
+    EXPECT_TRUE(stop.round());
+    EXPECT_FALSE(stop.publisher->failed(stop.last));
+    EXPECT_FALSE(stop.publisher->failed(1)); // A later record covers it.
+    EXPECT_TRUE(stop.round());
+    EXPECT_EQ(3u, sink.calls.load());
+    EXPECT_EQ(rpc::ShutdownState::Quiescing, sink.last().first);
+}
+
+// A write that takes longer than a round must not be asked for again: the new
+// request would be just as late, and the record would never be there in time.
+TEST(LifecyclePublisher, WriteSlowerThanARoundStaysTheOneRequest)
+{
+    Sink sink;
+    Stop stop{rpc::LifecyclePublisher::Create(sink.writer())};
+    // Not admitted: the round has no time left for it.
+    EXPECT_FALSE(stop.round(rpc::RpcDeadline::fromStart(Clock::now() - 1s, 1ms)));
+    EXPECT_EQ(0u, sink.calls.load());
+    sink.hold = true;
+    for(int i = 0; i != 4; ++i)
+    {
+        EXPECT_FALSE(stop.round(rpc::RpcDeadline::after(50ms)));
+        EXPECT_FALSE(stop.publisher->failed(stop.last));
+    }
+    EXPECT_EQ(1u, stop.last);
+    EXPECT_EQ(1u, sink.calls.load());
+    sink.hold = false;
+    EXPECT_TRUE(stop.round());
+    EXPECT_TRUE(rpc::allControlIdle(*stop.runtime, 2, rpc::RpcDeadline::after(1s)));
+    EXPECT_EQ(1u, sink.calls.load());
+}
+
 // The terminal write runs in a real owner cleanup callback. A known failure
 // keeps the callback, its slot and the same content; only a new stop attempt
 // tries once more. The runtime drain stays incomplete until it succeeds.
@@ -195,6 +251,40 @@ TEST(LifecyclePublisher, TerminalFailureRetriesOncePerNewAttemptInTheOwnerCallba
     EXPECT_EQ(3u, sink.calls.load());
     EXPECT_EQ(rpc::ShutdownState::Stopped, sink.last().first);
     EXPECT_EQ(3u, sink.last().second);
+}
+
+// A round that begins without a new signal has the same attempt number. It
+// also tries a failed terminal write once more.
+TEST(LifecyclePublisher, TerminalFailureIsRetriedInANewRoundOfTheSameAttempt)
+{
+    Sink sink;
+    sink.failures = 2;
+    auto publisher = rpc::LifecyclePublisher::Create(sink.writer());
+    auto runtime = std::make_shared<rpc::RpcRuntime>(2);
+    auto root = std::make_shared<int>(0);
+    runtime->retainOwner(root,
+                         [publisher]
+                         {
+                             publisher->publishTerminal(rpc::LifecyclePublisher::record(rpc::ShutdownState::Stopped,
+                                                                                        chronolog::CL_SUCCESS,
+                                                                                        0,
+                                                                                        {},
+                                                                                        {},
+                                                                                        0));
+                         });
+    auto const entered = Clock::now();
+    publisher->beginAttempt(1, entered);
+    EXPECT_EQ(chronolog::CL_ERR_SHUTDOWN_INCOMPLETE, runtime->drain(rpc::RpcDeadline::after(100ms)));
+    EXPECT_EQ(1u, sink.calls.load());
+    publisher->beginAttempt(1, entered);
+    EXPECT_EQ(chronolog::CL_ERR_SHUTDOWN_INCOMPLETE, runtime->drain(rpc::RpcDeadline::after(100ms)));
+    EXPECT_EQ(2u, sink.calls.load());
+    publisher->beginAttempt(1, entered);
+    EXPECT_EQ(chronolog::CL_SUCCESS, runtime->drain(rpc::RpcDeadline::after(2s)));
+    EXPECT_TRUE(publisher->terminalPublished());
+    EXPECT_EQ(3u, sink.calls.load());
+    EXPECT_EQ(rpc::ShutdownState::Stopped, sink.last().first);
+    EXPECT_EQ(1u, sink.last().second);
 }
 
 TEST(LifecyclePublisher, HeldTerminalWriteIsNeverRetried)

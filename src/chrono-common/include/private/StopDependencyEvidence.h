@@ -106,9 +106,11 @@ public:
             // The controller holds this shared deployment lock while publishing
             // evidence and signaling this exact recipient. A later managed start
             // must also own it and must refuse any occupied/unverified process.
+            // This look is shared: the looks of two daemons do not refuse each
+            // other, so only a controller's exclusive lock refuses this one.
             int lock = open((work / "monitor/lifecycle/control.lock").c_str(), O_RDWR | O_CLOEXEC);
             require(lock >= 0, "Managed stop fence is missing");
-            int claimed = flock(lock, LOCK_EX | LOCK_NB);
+            int claimed = flock(lock, LOCK_SH | LOCK_NB);
             int error = errno;
             if(claimed == 0)
                 flock(lock, LOCK_UN);

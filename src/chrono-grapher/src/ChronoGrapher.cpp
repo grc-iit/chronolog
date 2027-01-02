@@ -15,6 +15,7 @@
 #include <private/ServiceLifecycle.h>
 #include <private/LifecyclePublisher.h>
 #include <private/ManagedStopBarrier.h>
+#include <private/StopRounds.h>
 namespace chl = chronolog;
 namespace rpc = chronolog::rpc;
 using namespace std::chrono_literals;
@@ -44,6 +45,7 @@ struct GrapherData
     std::array<std::shared_ptr<rpc::LifecycleStep>, 3> initialized;
     std::shared_ptr<rpc::LifecycleStep> start, stopCollection, stopExtraction, parkPoll, terminalRead;
     rpc::StopDependencyEvidence terminal;
+    std::optional<bool> managedStop; // Read together with terminal.
     bool started = false, extractionReady = false, unregistered = false;
     explicit GrapherData(chl::GrapherConfiguration const& c)
         : conf(c)
@@ -289,6 +291,8 @@ int main(int argc, char** argv)
             std::this_thread::sleep_for(100ms);
         }
     }
+    // What the deployment record said in this attempt; no value: not read yet.
+    std::optional<bool> managedStop;
     auto stop = [&](rpc::RpcDeadline const& deadline, uint64_t attempt, uint64_t quiescing)
     {
         owners[0]->quiescePublic(); // Needed receipt/report paths remain open.
@@ -325,12 +329,14 @@ int main(int argc, char** argv)
                    data,
                    [data, config, attempt]
                    {
+                       data->managedStop = rpc::ManagedStopBarrier::StopRequested(config);
                        data->terminal = rpc::StopDependencyEvidence::Load(config, attempt, data->conf.RECORDING_GROUP);
                        return chl::CL_SUCCESS;
                    }) != chl::CL_SUCCESS ||
            rpc::waitLifecycleStep(data->terminalRead, deadline) != chl::CL_SUCCESS)
             return false;
         auto terminal = data->terminal;
+        managedStop = data->managedStop;
         if(owners[1]->provider && !terminal.valid())
         {
             // A live/unknown Keeper may still need ingestion/archive/reporting.
@@ -406,36 +412,55 @@ int main(int argc, char** argv)
         }
         return rpc::retireServices(owners, runtimes, deadline);
     };
-    bool first = true;
-    sig_atomic_t observed = 0;
+    rpc::StopRounds rounds;
     std::optional<rpc::RpcDeadline> previous;
+    rpc::RpcDeadline::Clock::time_point signalledAt;
+    uint64_t attempt = 0, quiescing = 0, lastRequest = 0;
+    bool draining = false; // Requested after the Quiescing record.
     for(;;)
     {
-        if(!first && observed == stop_requests)
+        // A round that did not complete the stop is followed by another one
+        // without a new signal (StopRounds.h).
+        auto const now = rpc::RpcDeadline::Clock::now();
+        auto const begin = rounds.next(now, stop_requests);
+        if(begin == rpc::StopRounds::Begin::Wait)
         {
-            // Admission of a refused status write ends with its attempt.
+            // Admission of a refused status write ends with its round.
             publisher->pump(*runtimes[0], *previous, data);
             pollPark();
             std::this_thread::sleep_for(100ms);
             continue;
         }
-        first = false;
-        observed = stop_requests;
-        auto entered = rpc::RpcDeadline::Clock::now();
-        auto deadline = rpc::RpcDeadline::fromStart(entered, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
+        bool const signalled = begin == rpc::StopRounds::Begin::Attempt;
+        if(signalled)
+        {
+            attempt = ++lifecycle.attempts;
+            signalledAt = now;
+            managedStop.reset();
+        }
+        auto deadline = rpc::RpcDeadline::fromStart(now, std::chrono::milliseconds(conf.RPC_POLICY.shutdown_ms));
         previous = deadline;
-        auto attempt = ++lifecycle.attempts;
-        publisher->beginAttempt(attempt, entered);
+        publisher->beginAttempt(attempt, signalledAt);
         lifecycle.quiesce();
         // Close public admission before any status write is requested.
         owners[0]->quiescePublic();
-        auto quiescing = publisher->request(rpc::LifecyclePublisher::record(
-                rpc::ShutdownState::Quiescing,
-                chl::CL_ERR_SHUTDOWN_INCOMPLETE,
-                attempt,
-                entered,
-                generation->snapshot(),
-                data->store.nativeHandleCount() + data->extraction.nativeHandleCount()));
+        // The record changes with the attempt, not with each of its rounds. A
+        // later round asks for it again only if its last write failed.
+        // StopDependencyEvidence accepts it only as Quiescing, so a round that
+        // may still find that evidence writes it again over a Draining one. A
+        // grapher sent SIGTERM directly has no evidence to find: its record
+        // stays Draining until the controller's signal.
+        if(signalled || publisher->failed(lastRequest) || (draining && managedStop != false))
+        {
+            lastRequest = quiescing = publisher->request(rpc::LifecyclePublisher::record(
+                    rpc::ShutdownState::Quiescing,
+                    chl::CL_ERR_SHUTDOWN_INCOMPLETE,
+                    attempt,
+                    signalledAt,
+                    generation->snapshot(),
+                    data->store.nativeHandleCount() + data->extraction.nativeHandleCount()));
+            draining = false;
+        }
         publisher->pump(*runtimes[0], deadline, data);
         // The Stopped record is written by the recording owner's cleanup callback.
         if(stop(deadline, attempt, quiescing) && publisher->terminalPublished())
@@ -444,14 +469,18 @@ int main(int argc, char** argv)
             return exitCode;
         }
         lifecycle.draining();
-        // An expired attempt admits no more work; it stays Draining in memory.
-        if(!deadline.expired())
+        auto const failed = rpc::RpcDeadline::Clock::now();
+        bool const expired = deadline.expired();
+        bool const log = rounds.failed(failed, expired);
+        // An expired round admits no more work; it stays Draining in memory.
+        if(signalled && !expired)
         {
-            publisher->request(rpc::LifecyclePublisher::record(
+            draining = true;
+            lastRequest = publisher->request(rpc::LifecyclePublisher::record(
                     rpc::ShutdownState::Draining,
                     chl::CL_ERR_SHUTDOWN_INCOMPLETE,
                     attempt,
-                    entered,
+                    signalledAt,
                     generation->snapshot(),
                     data->store.nativeHandleCount() + data->extraction.nativeHandleCount(),
                     std::nullopt,
@@ -461,5 +490,11 @@ int main(int argc, char** argv)
                     }));
             publisher->pump(*runtimes[0], deadline, data);
         }
+        else if(log)
+            LOG_WARNING("[ChronoGrapher] stop attempt {} not complete after round {}, {} s after the signal; the "
+                        "stop goes on by itself",
+                        attempt,
+                        rounds.round(),
+                        std::chrono::duration_cast<std::chrono::seconds>(failed - signalledAt).count());
     }
 }

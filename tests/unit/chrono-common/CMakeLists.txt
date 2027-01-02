@@ -329,6 +329,13 @@ target_include_directories(lifecycle_publisher_test PRIVATE
 target_link_libraries(lifecycle_publisher_test PRIVATE GTest::gtest_main chrono_common chronolog_client)
 gtest_discover_tests(lifecycle_publisher_test TEST_PREFIX "Unit_ChronoCommon_" PROPERTIES TIMEOUT 30)
 
+# When a daemon begins the next round of a stop; the test passes the time.
+add_executable(stop_rounds_test stop_rounds_test.cpp)
+target_include_directories(stop_rounds_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/chrono-common/include ${CMAKE_SOURCE_DIR}/client/cpp/include)
+target_link_libraries(stop_rounds_test PRIVATE GTest::gtest_main chrono_common chronolog_client)
+gtest_discover_tests(stop_rounds_test TEST_PREFIX "Unit_ChronoCommon_")
+
 add_executable(extraction_configuration_ownership_test extraction_configuration_ownership_test.cpp)
 target_include_directories(extraction_configuration_ownership_test PRIVATE
     ${CMAKE_SOURCE_DIR}/src/chrono-common/include ${CMAKE_SOURCE_DIR}/client/cpp/include)
