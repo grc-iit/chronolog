@@ -1,4 +1,5 @@
-"""ChronoLog MCP server: open, close, list, status, recall, latest, follow, search, checkpoint, remember, and reconcile.
+"""ChronoLog MCP server: open, close, list, status, recall, latest, follow, search, checkpoint, remember, reconcile,
+and task claims.
 
 ``MCPServer("chronolog")`` serves stdio and streamable HTTP. The process starts without a ChronoLog
 stack; a tool whose backend is not connected returns verdict ``unbound``. Writable opens need
@@ -80,6 +81,7 @@ from chronomcp.results import (
 from chronomcp.search import SearchAnswer, SearchFailed, SearchResult, search
 from chronomcp.search_query import SearchQuery, parse_search, short_repr
 from chronomcp.state import State, StateError, processed_key
+from chronomcp.tasks import TaskService
 from chronomcp.tokens import context_id, decode_follow, decode_ref, encode_checkpoint, encode_ref
 
 # Stories a search verdict names; not_covered lists them all.
@@ -372,6 +374,7 @@ class ChronologApp:
                 self.state = State.open(identity, home=home)
             except StateError as error:
                 self.state_error = error.verdict
+        backend.uses_task_helper = self._write_refused() is None  # as claiming and finishing a task
         self._remember = RememberService(
             self,
             wall_ns=wall_ns,
@@ -380,6 +383,7 @@ class ChronologApp:
             write_attempts=write_attempts,
             reconcile_page_size=reconcile_page_size,
         )
+        self._tasks = TaskService(self)
         # Follow's own clock. Idle close keeps ``_monotonic``. Tests replace these two.
         self._follow_clock = time.monotonic
         self._follow_sleep = asyncio.sleep
@@ -690,17 +694,11 @@ class ChronologApp:
             error = _label_error(value, what)
             if error:
                 return self._fail("invalid_argument", error)
-        if access == "read_write" and not self.identity:
-            text = "writable tools need a stable --identity (CHRONOLOG_MCP_IDENTITY)"
-            return self._fail(text, text)
+        refused = self._write_refused() if access == "read_write" else None
+        if refused is not None:
+            return refused
         if (resume or checkpoint_id is not None) and not self.identity:
             text = "resume needs a stable --identity (CHRONOLOG_MCP_IDENTITY)"
-            return self._fail(text, text)
-        if access == "read_write" and self.state_error:
-            return self._fail(self.state_error, self.state_error)
-        if access == "read_write" and self.state is not None and not self.state.writable:
-            text = self.state.verdict or (
-                f"identity lock held by pid {self.state.holder_pid or os.getpid()}; state is read-only")
             return self._fail(text, text)
         if checkpoint_id is not None:
             # Before the lookup: an open context refuses any checkpoint, a missing one included.
@@ -1437,6 +1435,47 @@ class ChronologApp:
             await self.observe_frontier(chronicle, story, frontier, status=status, holding_back=holding)
 
         return observe
+
+    def _write_refused(self) -> str | None:
+        """The answer to a tool that writes, unless this server holds a stable identity it may write for."""
+        text = None
+        if not self.identity:
+            text = "writable tools need a stable --identity (CHRONOLOG_MCP_IDENTITY)"
+        elif self.state_error:
+            text = self.state_error
+        elif self.state is not None and not self.state.writable:
+            text = self.state.verdict or (
+                f"identity lock held by pid {self.state.holder_pid or os.getpid()}; state is read-only")
+        return None if text is None else self._fail(text, text)
+
+    # Task claims
+
+    @_context_tool
+    async def context_task_claim(self, task: str | None = None, type: str | None = None,
+                                 parameters: dict | None = None, steps: dict | None = None, minutes: float = 10,
+                                 note: str = "", after: int | None = None, agent: str = "self",
+                                 chronicle: str | None = None) -> str:
+        """Claim a task and look for an earlier outcome of it. Only verdict ``start`` allows the work."""
+        return await self._tasks.claim(task, type, parameters, steps, minutes, note, after, agent, chronicle)
+
+    @_context_tool
+    async def context_task_extend(self, task: str, number: int, minutes: float, note: str | None = None,
+                                  agent: str = "self", chronicle: str | None = None) -> str:
+        """Extend the agent's own task claim. ``note`` None keeps the saved note."""
+        return await self._tasks.extend(task, number, minutes, note, agent, chronicle)
+
+    @_context_tool
+    async def context_task_end(self, task: str, number: int, outcome: str, event_id: dict | None = None,
+                               error_type: str | None = None, text: str | None = None, agent: str = "self",
+                               chronicle: str | None = None) -> str:
+        """End the agent's own task claim as done, failed or released."""
+        return await self._tasks.end(task, number, outcome, event_id, error_type, text, agent, chronicle)
+
+    @_context_tool
+    async def context_tasks(self, prefix: str = "", states: list | None = None, max_results: int = 100,
+                            after: str | None = None, chronicle: str | None = None) -> str:
+        """List the current claim of each task. Needs no identity."""
+        return await self._tasks.list(prefix, states, max_results, after, chronicle)
 
     # Remember and reconcile
 
@@ -2344,9 +2383,9 @@ def _checked_tool_call(app: ChronologApp, tool: Any) -> Callable[[dict[str, Any]
     metadata = tool.fn_metadata
     search_tool = tool.name == "context_search"
     remember_tool = tool.name == "context_remember"
-    reject_unknown = search_tool or remember_tool
+    reject_unknown = search_tool or remember_tool or tool.name.startswith("context_task")
     if reject_unknown:
-        # Dropping an argument can broaden a search or lose a fact from a write.
+        # Dropping an argument can broaden a search, lose a fact from a write or claim another task.
         tool.parameters["additionalProperties"] = False
     known = list(tool.parameters.get("properties") or {})
     validator = Draft202012Validator(_runtime_parameters(tool.parameters))
@@ -2568,6 +2607,54 @@ def build_mcp(app: ChronologApp):
         only with the full id of a LANDED write.
         """
         return await app.context_reconcile(session_handle, operation_ids, max_read_calls)
+
+    # Task claim tools
+
+    @mcp.tool()
+    async def context_task_claim(task: str | None = None, type: str | None = None,
+                                 parameters: dict[str, Any] | None = None, steps: dict[str, Any] | None = None,
+                                 minutes: float = 10, note: str = "", after: int | None = None, agent: str = "self",
+                                 chronicle: str | None = None) -> str:
+        """Claim a task before expensive work that another agent might also do, unless the tool that starts the
+        work claims the task itself.
+
+        Name it with task, or type and parameters; steps gives a parameter's rounding step, so near values are
+        one task. Only verdict "start" lets you begin. already_yours: you hold it; go on if its work is
+        running, otherwise release it and claim again. held, done, failed_before: do not start, read the
+        message. unknown: do not start, ask again. Agents working at once need different agent values.
+        after=<claim number> repeats a done or failed task. note: what runs, like a job id.
+        Normally fast, but up to 45 s if an earlier task claim just ended.
+        """
+        return await app.context_task_claim(task, type, parameters, steps, minutes, note, after, agent, chronicle)
+
+    @mcp.tool()
+    async def context_task_extend(task: str, number: int, minutes: float, note: str | None = None,
+                                  agent: str = "self", chronicle: str | None = None) -> str:
+        """Extend your own task claim to minutes from now, for example to a submitted job's time limit. It never gets
+        shorter. Without note the saved one stays."""
+        return await app.context_task_extend(task, number, minutes, note, agent, chronicle)
+
+    @mcp.tool()
+    async def context_task_end(task: str, number: int, outcome: str, event_id: dict[str, Any] | None = None,
+                               error_type: str | None = None, text: str | None = None, agent: str = "self",
+                               chronicle: str | None = None) -> str:
+        """End your own task claim as soon as the work is over.
+
+        outcome "done" needs event_id, the receipt of the record with the result. "failed" may have one, and
+        an error_type. Both are kept, so others do not repeat the task by accident. "released" gives the task up
+        without an outcome. text may name an output file.
+        """
+        return await app.context_task_end(task, number, outcome, event_id, error_type, text, agent, chronicle)
+
+    @mcp.tool()
+    async def context_tasks(prefix: str = "", states: list[str] | None = None, max_results: int = 100,
+                            after: str | None = None, chronicle: str | None = None) -> str:
+        """List the newest task claim of each task by name. Needs no identity and changes nothing.
+
+        states: held, done, failed, released, replaced, expired. Continue with after=next_cursor. To begin a task,
+        claim it: a free one in this list may be taken by then.
+        """
+        return await app.context_tasks(prefix, states, max_results, after, chronicle)
 
     # Instance tools
 

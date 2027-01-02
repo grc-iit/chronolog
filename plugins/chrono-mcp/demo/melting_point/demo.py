@@ -29,7 +29,7 @@ from failure_memory.demo import (
 )
 from melting_point import clio
 from melting_point.check import format_claim_error, lost_samples, measures, read_records, report
-from melting_point.prompts import AGENT_PROMPT, AGENTS, AUDIT_PROMPT
+from melting_point.prompts import AGENT_CLAIM_PROMPT, AGENT_PROMPT, AGENTS, AUDIT_PROMPT
 from melting_point.recorder import ANSWER_SECONDS, CLAIM_ANSWER_SECONDS, CLOSE_SECONDS
 from melting_point.reference import load_reference
 from melting_point.scripted import ScriptedSessions
@@ -154,10 +154,12 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
     """Run the three agents, and the auditor after them, and return everything the checks need."""
     # Separate agents must not find each other, so no name can be guessed from another one.
     names = [f"melting-{uuid4().hex[:12]}" for _ in AGENTS]
-    chronicles = {agent: names[0] if arm in ("shared", "claims") else name for agent, name in zip(AGENTS, names)}
+    shares = arm in ("shared", "claims", "agent-claims")
+    chronicles = {agent: names[0] if shares else name for agent, name in zip(AGENTS, names)}
     campaign = {"arm": arm, "seed": seed, "chronicles": chronicles, "records": [], "runs": [], "calls": [],
                 "answers": {}, "sessions": [], "interrupted": None, "technical": [], "unfinished": []}
     owners, current, runners, memories, shown = {}, {}, {}, {}, set()
+    agent_prompt = AGENT_CLAIM_PROMPT if arm == "agent-claims" else AGENT_PROMPT
 
     def start(agent, servers, prompt):
         session = sessions.start(agent, servers, prompt)
@@ -192,7 +194,7 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
             stop(memories[INTERRUPTED][0])
             memories[INTERRUPTED] = servers.memory(INTERRUPTED, chronicles[INTERRUPTED])
             current[INTERRUPTED] = start(INTERRUPTED, {"chronolog": memories[INTERRUPTED][1],
-                                                       "lammps": runners[INTERRUPTED][1]}, AGENT_PROMPT)
+                                                       "lammps": runners[INTERRUPTED][1]}, agent_prompt)
 
     with ExitStack() as exits:
         servers = _Servers(exits, stack, lammps, work)
@@ -202,7 +204,7 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
                                             claims=(arm == "claims"))
             memories[agent] = servers.memory(agent, chronicles[agent])
         for agent in AGENTS:
-            current[agent] = start(agent, {"chronolog": memories[agent][1], "lammps": runners[agent][1]}, AGENT_PROMPT)
+            current[agent] = start(agent, {"chronolog": memories[agent][1], "lammps": runners[agent][1]}, agent_prompt)
         in_time = wait(current.values, timeout, watch)
         for process, _ in (*runners.values(), *memories.values()):
             stop(process)
@@ -254,12 +256,12 @@ def stored_records(stack, chronicles, work):
     return records
 
 
-def make_sessions(args, stack, directory, reference):
+def make_sessions(args, stack, directory, reference, *, agent_claims=False):
     if args.agent == "clio":
         return clio.ClioSessions(args.clio_python, args.clio_home, directory, model_url=args.model_url,
                                  model=args.model, context_window=args.context_window, tag=stack.env[CHILD_TAG],
-                                 thinking=args.thinking)
-    return ScriptedSessions(stack.python, directory, reference["threshold"], stack.env)
+                                 thinking=args.thinking, agent_claims=agent_claims)
+    return ScriptedSessions(stack.python, directory, reference["threshold"], stack.env, agent_claims=agent_claims)
 
 
 def required_programs(install):
@@ -307,7 +309,8 @@ def run_campaigns(args, plan, reference, place):
             stack.env[CHILD_TAG] = uuid4().hex
             sessions = None
             try:
-                sessions = make_sessions(args, stack, directory, reference)
+                claiming = {"agent_claims": True} if settings["arm"] == "agent-claims" else {}
+                sessions = make_sessions(args, stack, directory, reference, **claiming)
                 campaign = run_campaign(sessions, stack, args.lammps_python, directory, **settings)
                 (directory / "campaign.json").write_text(json.dumps(campaign), encoding="utf-8")
                 campaigns.append(campaign)
@@ -390,7 +393,8 @@ def check_work_dir(parser):
 
 def run(args, place=on_this_host):
     """Run one campaign with every part of the demo, show it, and return the exit code."""
-    arm = "claims" if getattr(args, "claims", False) else "shared"
+    arm = ("claims" if getattr(args, "claims", False)
+           else "agent-claims" if getattr(args, "agent_claims", False) else "shared")
     plan = [{"arm": arm, "seed": args.seed, "interrupt": True, "audit": True}]
     return execute(args, plan, lambda campaigns, reference: 0 if all(
         [print_campaign(campaign, reference) for campaign in campaigns]) else 1, place)
@@ -398,8 +402,11 @@ def run(args, place=on_this_host):
 
 def main(argv=None):
     parser = options(__doc__)
-    parser.add_argument("--claims", action="store_true",
-                        help="claim each 5 K temperature step before starting a run")
+    claiming = parser.add_mutually_exclusive_group()
+    claiming.add_argument("--claims", action="store_true",
+                          help="the runner claims each 5 K temperature step before it starts a run")
+    claiming.add_argument("--agent-claims", action="store_true",
+                          help="the agents claim each 5 K temperature step with the task tools, the runner does not")
     args = parser.parse_args(argv)
     check_options(parser, args)
     check_work_dir(parser)

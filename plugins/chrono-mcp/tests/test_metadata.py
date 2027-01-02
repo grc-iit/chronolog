@@ -182,6 +182,10 @@ def test_package_metadata_uses_bsd_2_clause_and_ships_root_license():
         "context_remember",
         "context_reconcile",
         "context_search",
+        "context_task_claim",
+        "context_task_extend",
+        "context_task_end",
+        "context_tasks",
         "instance_list",
         "instance_control",
     ):

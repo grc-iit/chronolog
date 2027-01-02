@@ -29,6 +29,10 @@ _REQUIRED = {
     "context_remember": {"session_handle", "operation_id", "content"},
     "context_reconcile": {"session_handle"},
     "context_search": set(),
+    "context_task_claim": set(),
+    "context_task_extend": {"task", "number", "minutes"},
+    "context_task_end": {"task", "number", "outcome"},
+    "context_tasks": set(),
     "instance_list": set(),
     "instance_control": {"action"},
 }
@@ -54,6 +58,14 @@ _PROPERTIES = {
         "chronicle", "stories", "kinds", "actors", "attributes", "link_to", "event_ids", "since", "until",
         "max_results", "max_json_bytes", "view",
     },
+    "context_task_claim": {
+        "task", "type", "parameters", "steps", "minutes", "note", "after", "agent", "chronicle",
+    },
+    "context_task_extend": {"task", "number", "minutes", "note", "agent", "chronicle"},
+    "context_task_end": {
+        "task", "number", "outcome", "event_id", "error_type", "text", "agent", "chronicle",
+    },
+    "context_tasks": {"prefix", "states", "max_results", "after", "chronicle"},
     "instance_list": {"probe"},
     "instance_control": {
         "action", "name", "create", "keepers", "groups", "wal", "live_tail", "keeper", "force",
@@ -203,7 +215,7 @@ def open_session(request):
     return open_session
 
 
-def test_list_tools_returns_the_thirteen_schemas(tmp_path, open_session):
+def test_list_tools_returns_the_seventeen_schemas(tmp_path, open_session):
     async def scenario():
         async with open_session(tmp_path, portal_up=False) as session:
             assert (session.client.protocol_version == "2026-07-28") == (session.mode == "2026-07-28")
@@ -248,12 +260,25 @@ def test_list_tools_returns_the_thirteen_schemas(tmp_path, open_session):
         types = _types(tools[name].input_schema["properties"][field])
         assert "string" in types, (name, field, types)
         assert "integer" not in types, (name, field, types)
-    # The validation envelope does not change the published schemas.
+    said = {
+        "context_task_claim": ("before expensive work", "unknown", "do not start", "claims the task itself",
+                               "already_yours", "different agent values"),
+        "context_task_extend": ("your own task claim",),
+        "context_task_end": ("done", "failed", "released", "event_id"),
+        "context_tasks": ("no identity",),
+    }
+    for name, phrases in said.items():
+        words = " ".join(tools[name].description.split())
+        assert len(words.split()) <= 120, words
+        assert "take over" not in words and "take-over" not in words, words
+        for phrase in phrases:
+            assert phrase in words, (name, phrase, words)
+    # The validation envelope does not change the published schemas of the tools without task claims.
     blob = [{
         "name": tool.name,
         "input": tool.input_schema,
         "output": tool.output_schema,
-    } for tool in sorted(listed.tools, key=lambda item: item.name)]
+    } for tool in sorted(listed.tools, key=lambda item: item.name) if tool.name not in said]
     forms = "pass as a string: a decimal string of int64 nanoseconds, or RFC 3339"
     # recall and latest accept the string "now" only on until (reads._recall_start, _latest_upper).
     until_forms = forms + ', or "now"'
@@ -342,6 +367,36 @@ def test_argument_checks_return_structured_errors(tmp_path, open_session):
             assert {tool.name for tool in listed.tools} == set(_REQUIRED)
             status = _body(await session.call("context_status", {}))
             assert status["verdict"]
+
+    _run(scenario())
+
+
+def test_task_tools_through_the_protocol(tmp_path, open_session):
+    """A misspelt argument would name another task or drop a result, so nothing is sent."""
+
+    async def scenario():
+        async with open_session(tmp_path) as session:
+            named = {"type": "melt", "parameters": {"t": 1348}}
+            refused = _body(await session.call("context_task_claim", {**named, "step": {"t": 5}}))
+            assert refused["verdict"] == "invalid_argument" and "step" in refused["message"], refused
+            for tool, arguments, field in (
+                ("context_task_claim", {"task": 1}, "task"),
+                ("context_task_claim", {"task": "a", "minutes": "ten"}, "minutes"),
+                ("context_task_extend", {"task": "a", "number": True, "minutes": 1}, "number"),
+                ("context_task_end", {"task": "a", "number": 1}, "outcome"),
+                ("context_tasks", {"states": "held"}, "states"),
+            ):
+                _protocol_error(await session.call(tool, arguments), tool, field)
+            assert session.cluster.task_calls == []
+            started = _body(await session.call("context_task_claim", {
+                **named, "steps": {"t": 5}, "wait_for_previous": True}))
+            assert (started["verdict"], started["task"]) == ("start", "melt/t=1350"), started
+            target = {"task": started["task"], "number": started["number"]}
+            assert _body(await session.call("context_task_extend", {**target, "minutes": 20}))["verdict"] == "extended"
+            ended = _body(await session.call("context_task_end", {**target, "outcome": "released"}))
+            assert ended["verdict"] == "ended"
+            listed = _body(await session.call("context_tasks"))
+            assert [task["state"] for task in listed["tasks"]] == ["released"]
 
     _run(scenario())
 

@@ -142,7 +142,7 @@ def test_the_server_gets_only_the_listed_environment(start, fake, tmp_path):
     [server] = fake.seen("server")
     environment = {key: value for key, value in server["environment"].items() if key != "LC_CTYPE"}  # Python sets it.
     permissions = json.loads(environment.pop("CLIO_TOOLS_PERMISSIONS"))
-    assert permissions == dict.fromkeys(DENIED_TOOLS, "deny")
+    assert permissions == dict.fromkeys((*DENIED_TOOLS, *clio.TASK_TOOLS), "deny")
     assert environment == {
         "PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home/user"), "CLIO_AGENT_HOME": str(tmp_path / "home/clio"),
         "TMPDIR": str(tmp_path / "work/clio-tmp"), "LANG": "C.UTF-8", "CLIO_LM_PROVIDER": "llama_cpp",
@@ -386,3 +386,42 @@ def test_the_test_data_is_not_changed_by_reading_it():
     before = copy.deepcopy(export)
     tool_calls(export, "agent-a"), toolset_problems(export, SERVERS)
     assert export == before
+
+
+TASK_TOOL_NAMES = ("chronolog_context_task_claim", "chronolog_context_task_extend", "chronolog_context_task_end",
+                   "chronolog_context_tasks")
+
+
+def test_the_task_tools_are_denied_unless_the_agents_claim(start, fake):
+    start()
+    permissions = json.loads(fake.seen("server")[0]["environment"]["CLIO_TOOLS_PERMISSIONS"])
+    assert all(permissions[name] == "deny" for name in TASK_TOOL_NAMES)
+    assert not any(clio.allowed(name, SERVERS) for name in TASK_TOOL_NAMES)
+
+
+def test_agents_that_claim_get_the_task_tools(start, fake):
+    start(agent_claims=True)
+    permissions = json.loads(fake.seen("server")[0]["environment"]["CLIO_TOOLS_PERMISSIONS"])
+    assert not set(TASK_TOOL_NAMES) & set(permissions)
+    assert permissions["web_search"] == "deny"
+    assert all(clio.allowed(name, SERVERS, agent_claims=True) for name in TASK_TOOL_NAMES)
+    assert not clio.allowed("web_search", SERVERS, agent_claims=True)
+
+
+def test_a_missing_or_extra_task_tool_is_a_toolset_problem():
+    servers = ("chronolog",)
+    offered = [*clio.NEEDED["chronolog"]]
+
+    def export(names):
+        return {"semantic_events": [{"event_type": "lm.call", "payload": {"prompt_shape": {"tools": names}}}]}
+
+    assert toolset_problems(export(offered), servers) == []
+    assert toolset_problems(export(offered + [TASK_TOOL_NAMES[0]]), servers) == [
+        "chronolog_context_task_claim was offered"]
+    assert toolset_problems(export(offered + list(TASK_TOOL_NAMES)), servers, agent_claims=True) == []
+    both = ("chronolog", "lammps")
+    working = [name for server in both for name in clio.NEEDED[server]]
+    assert toolset_problems(export(working), both, agent_claims=True) == [
+        f"{name} was not offered" for name in TASK_TOOL_NAMES]
+    # The auditor has no runner and no identity, so it need not be offered them.
+    assert toolset_problems(export(offered), servers, agent_claims=True) == []

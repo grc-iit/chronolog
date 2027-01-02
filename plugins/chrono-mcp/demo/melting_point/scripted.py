@@ -24,6 +24,8 @@ READ_SECONDS = 60
 RUN_END_SECONDS = 120  # The runner waits up to 60 s for the answer to a finished task claim.
 WRITE_TRIES = 5
 PAUSE_SECONDS = 2
+STEP_K = 5
+CLAIM_MINUTES = 30
 
 
 def choose(low, high, tried, index):
@@ -91,8 +93,11 @@ class _Tools:
 class Agent(_Tools):
     """Look at the shared records, take a temperature nobody has, run it and write down what happened."""
 
-    def __init__(self, name, index, call, threshold):
+    def __init__(self, name, index, call, threshold, *, claims=False):
         super().__init__(call, threshold)
+        self.claims = claims
+        self._claimed = {}
+        self._claim_ends = {}  # by this host's steady clock
         self.name = name
         self.index = index
         self.handle = None
@@ -121,18 +126,66 @@ class Agent(_Tools):
             temperature = choose(low[0], high[0], [value for value in tried if value is not None], self.index)
             if temperature is None:
                 return f"No untried temperature left. The range is {low[0]:g} to {high[0]:g} K."
+            # Before the claim, so that a wait that ends in an error leaves no task claim held.
+            await self.runner_is_free()
+            if self.claims and not await self.may_run(temperature):
+                self._refused.append(temperature)
+                continue
             # Also counts the plans of refused runs and of a session that was ended: their operation ids are used.
             saved = sum(row["kind"] == "plan" and self._is_mine(row) for row in rows)
             self._plans = max(self._plans, saved) + 1
             await self.remember(f"plan-{self._plans}", "plan", {"temperature_k": temperature}, [],
                                 f"Next run at {temperature:g} K, inside {low[0]:g} to {high[0]:g} K.")
-            await self.runner_is_free()
+            if self.claims and time.monotonic() >= self._claim_ends[temperature]:
+                # Somebody else may have the temperature since. Its plan is written, so it is not chosen again.
+                del self._claimed[temperature]
+                continue
             run = await self.call("lammps", "submit_run", temperature_k=temperature)
             if "refused" in run:
                 if run.get("reason") in ("held", "already_yours", "done", "failed_before"):
                     self._refused.append(temperature)
                     continue
                 raise RuntimeError(f"submit_run: {run['refused']}")
+
+    async def claim(self, temperature):
+        """The answer to a claim of the temperature's 5 K step: start, already_yours or a refusal."""
+        for attempt in range(WRITE_TRIES):
+            if attempt:
+                await asyncio.sleep(PAUSE_SECONDS)
+            asked = time.monotonic()
+            answer = await self.call("chronolog", "context_task_claim", type="melt",
+                                     parameters={"temperature_k": temperature}, steps={"temperature_k": STEP_K},
+                                     minutes=CLAIM_MINUTES)
+            if answer["verdict"] in ("start", "already_yours"):
+                self._claimed[temperature] = answer
+                self._claim_ends[temperature] = asked + 60 * CLAIM_MINUTES
+            if answer["verdict"] in ("start", "already_yours", "held", "done", "failed_before"):
+                return answer
+        held = answer.get("claim") or {}
+        if answer["verdict"] == "unknown" and held.get("state") == "held":
+            await self.call("chronolog", "context_task_end", task=answer["task"], number=held["number"],
+                            outcome="released")
+        raise RuntimeError(f"context_task_claim at {temperature:g} K: {answer['verdict']}: {answer.get('message')}")
+
+    async def may_run(self, temperature):
+        """Whether a claim of the temperature told this agent to start a new run there."""
+        for _ in range(2):
+            claimed = await self.claim(temperature)
+            if claimed["verdict"] != "already_yours":
+                return claimed["verdict"] == "start"
+            # No run of this agent is going on, so it releases the claim, and claims once more.
+            await self.end_claim(temperature, "released")
+        return False
+
+    async def end_claim(self, temperature, outcome, event_id=None):
+        """End the claim of a run with its record. A session that took over an interrupted one asks for the number."""
+        claimed = self._claimed.pop(temperature, None) or await self.claim(temperature)
+        if claimed["verdict"] not in ("start", "already_yours"):
+            return
+        answer = await self.call("chronolog", "context_task_end", task=claimed["task"], number=claimed["number"],
+                                 outcome=outcome, event_id=event_id)
+        if answer["verdict"] != "ended":
+            raise RuntimeError(f"context_task_end {claimed['task']}: {answer['verdict']}: {answer.get('message')}")
 
     async def runner_is_free(self):
         """Wait for the runner, which finishes the last run's task claim after it has written run.end."""
@@ -192,15 +245,19 @@ class Agent(_Tools):
         events, end = await self.follow(run["story"])
         about = [{"type": "about", "event_id": run["start_event"]}]
         if end["attributes"]["status"] == "failed":
-            await self.remember(f"failure-{run['run']}", "failure", {
+            receipt = await self.remember(f"failure-{run['run']}", "failure", {
                 "run": run["run"], "app": "lammps", "error.type": end["attributes"].get("error.type", "unknown"),
                 "fix": "use a smaller timestep"}, about, f"{run['run']} failed.")
+            if self.claims:
+                await self.end_claim(run["temperature_k"], "failed", receipt)
             return
         trend, said = self.judge(events)
-        await self.remember(f"finding-{run['run']}", "finding", {
+        receipt = await self.remember(f"finding-{run['run']}", "finding", {
             "run": run["run"], "temperature_k": run["temperature_k"], "outcome": said}, about,
             f"{run['run']} at {run['temperature_k']:g} K: "
             + ("too few samples." if trend is None else f"energy trend {trend:+.4f} eV/ps per cell, {said}."))
+        if self.claims:
+            await self.end_claim(run["temperature_k"], "done", receipt)
 
     async def follow(self, story):
         """Every record of a run from its first on, as they arrive, and its run.end."""
@@ -235,7 +292,7 @@ class Agent(_Tools):
         return text
 
     async def remember(self, operation, kind, attributes, links, content):
-        """Store a record durably. A repeat with the same operation id does not store it twice."""
+        """Store a record durably and return its receipt. A repeat with the same operation id stores it once."""
         for attempt in range(WRITE_TRIES):
             if attempt:
                 await asyncio.sleep(PAUSE_SECONDS)
@@ -244,7 +301,7 @@ class Agent(_Tools):
                                      links=links)
             if answer["verdict"] == "durable":
                 self.known = max(self.known, int(answer["receipt"]["time"]))
-                return
+                return answer["receipt"]
         raise RuntimeError(f"context_remember {operation}: {answer['verdict']}: {answer.get('message')}")
 
 
@@ -287,7 +344,8 @@ class Auditor(_Tools):
 class ScriptedSessions:
     """Start scripted agents as processes of their own and read what they did from their logs."""
 
-    def __init__(self, python, directory, threshold, env):
+    def __init__(self, python, directory, threshold, env, *, agent_claims=False):
+        self.agent_claims = agent_claims
         self.python = python
         self.directory = Path(directory)
         self.threshold = threshold
@@ -301,6 +359,8 @@ class ScriptedSessions:
                    "--log", self.directory / f"{session}.jsonl"]
         for name, url in servers.items():
             command += [f"--{name}", url]
+        if self.agent_claims and "lammps" in servers:
+            command += ["--claims"]
         with (self.directory / f"{session}.log").open("wb") as out:
             self._processes[session] = subprocess.Popen(
                 command, env=self.env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
@@ -371,8 +431,8 @@ async def _work(args):
                 log.flush()
                 return answer
 
-            agent = (Agent(args.agent, AGENTS.index(args.agent), call, args.threshold) if args.lammps
-                     else Auditor(call, args.threshold))
+            agent = (Agent(args.agent, AGENTS.index(args.agent), call, args.threshold, claims=args.claims)
+                     if args.lammps else Auditor(call, args.threshold))
             text = await agent.run()
         log.write(json.dumps({"text": text}) + "\n")
 
@@ -384,6 +444,7 @@ def main(argv=None):
     parser.add_argument("--chronolog", required=True, metavar="URL")
     parser.add_argument("--lammps", metavar="URL", help="the agent's runner; without one it is the auditor")
     parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--claims", action="store_true", help="claim each temperature before its run")
     asyncio.run(_work(parser.parse_args(argv)))
     return 0
 

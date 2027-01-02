@@ -964,6 +964,10 @@ def test_mcp_registers_chronolog_tools(tmp_path):
         "context_remember",
         "context_reconcile",
         "context_search",
+        "context_task_claim",
+        "context_task_extend",
+        "context_task_end",
+        "context_tasks",
         "instance_list",
         "instance_control",
     }
@@ -1326,7 +1330,7 @@ async def _modern_http_client(running_http):
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")
 async def test_modern_http_lists_tools(running_http):
     async with _modern_http_client(running_http) as client:
-        assert len((await client.list_tools()).tools) == 13
+        assert len((await client.list_tools()).tools) == 17
 
 
 @pytest.mark.skipif(_MCP_MISSING, reason="mcp is not installed")

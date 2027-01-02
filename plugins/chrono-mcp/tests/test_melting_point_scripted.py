@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -452,3 +453,181 @@ def test_one_scripted_run_matches_with_and_without_claims(tmp_path):
     assert "task" not in plain_run and "claim_number" not in plain_run
     assert claim_run["task"] == "melt/temperature_k=1175" and claim_run["claim_number"] == 11
     assert claim_rec.finished_claims[0]["outcome"] == "done"
+
+
+class ClaimWorld(World):
+    """A world with the task claim tools of the ChronoLog servers, as one agent after another sees them."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.claims, self.ends, self.calls, self.number = {}, [], [], 100
+
+    def tools(self, agent):
+        base_call = super().tools(agent)
+
+        async def call(server, tool, **arguments):
+            if tool == "context_task_claim":
+                assert (arguments["type"], arguments["steps"]) == ("melt", {"temperature_k": 5})
+                step = int(arguments["parameters"]["temperature_k"] / 5 + 0.5) * 5
+                self.calls.append((agent, "claim", step))
+                held = self.claims.get(step)
+                if held is None:
+                    self.number += 1
+                    held = self.claims[step] = {"number": self.number, "holder": agent, "state": "held"}
+                    verdict = "start"
+                elif held["state"] == "done":
+                    verdict = "done"
+                else:
+                    verdict = "already_yours" if held["holder"] == agent else "held"
+                return {"verdict": verdict, "task": f"melt/temperature_k={step}", "number": held["number"]}
+            if tool == "context_task_end":
+                step = int(arguments["task"].rpartition("=")[2])
+                assert self.claims[step]["number"] == arguments["number"]
+                assert self.claims[step]["holder"] == agent
+                self.claims[step]["state"] = arguments["outcome"]
+                if arguments["outcome"] == "released":
+                    del self.claims[step]  # A released task is free again.
+                self.ends.append((agent, step, arguments["outcome"], arguments.get("event_id")))
+                return {"verdict": "ended"}
+            if tool == "submit_run":
+                self.calls.append((agent, "submit", int(arguments["temperature_k"] / 5 + 0.5) * 5))
+            return await base_call(server, tool, **arguments)
+        return call
+
+
+def claiming(world, *agents):
+    async def all_of_them():
+        return await asyncio.gather(*(
+            Agent(name, index, world.tools(name), 0.012, claims=True).run() for name, index in agents))
+    return asyncio.run(asyncio.wait_for(all_of_them(), 20))
+
+
+def test_a_claiming_agent_claims_before_each_run_and_ends_the_claim_with_its_finding():
+    world = ClaimWorld()
+    claiming(world, ("agent-a", 0), ("agent-b", 1), ("agent-c", 2))
+    assert world.runs
+    for position, (agent, what, step) in enumerate(world.calls):
+        if what == "submit":
+            assert (agent, "claim", step) in world.calls[:position]
+    findings = {record["attributes"]["run"]: record["id"] for record in kinds(world, "finding")}
+    assert len(world.ends) == len(world.runs) == len(findings)
+    assert {outcome for _, _, outcome, _ in world.ends} == {"done"}
+    assert sorted(event["index"] for _, _, _, event in world.ends) == sorted(
+        event["index"] for event in findings.values())
+
+
+def test_a_refused_claim_makes_a_claiming_agent_take_another_temperature():
+    world = ClaimWorld()
+    claiming(world, ("agent-a", 0), ("agent-b", 0))
+    steps = [step for _, what, step in world.calls if what == "submit"]
+    assert len(steps) == len(set(steps))
+    assert sum(step == 1175 for step in steps) == 1
+    assert {run["agent"] for run in world.runs.values()} == {"agent-a", "agent-b"}
+
+
+def test_a_failed_run_ends_its_claim_as_failed_with_the_failure_record():
+    world = ClaimWorld()
+    world.failing = {1350}
+    claiming(world, ("agent-b", 1))
+    [record] = kinds(world, "failure")
+    assert world.ends[0] == ("agent-b", 1350, "failed", {**record["id"]})
+
+
+def test_an_interrupted_claiming_agent_ends_the_claim_of_its_old_run():
+    world = ClaimWorld()
+    world.runner("agent-b")(1350)
+    world.claims[1350] = {"number": 7, "holder": "agent-b", "state": "held"}
+    claiming(world, ("agent-b", 1))
+    assert world.ends[0][:3] == ("agent-b", 1350, "done")
+
+
+def test_a_claiming_agent_releases_a_claim_it_was_not_told_to_start_and_claims_again():
+    """A lookup can fail and leave the claim held. The next answer is already_yours, which is no start."""
+    world = ClaimWorld(budget=1)
+    base_call, log = world.tools("agent-b"), []
+
+    async def call(server, tool, **arguments):
+        answer = await base_call(server, tool, **arguments)
+        if tool == "context_task_claim":
+            if not log:
+                answer = {**answer, "verdict": "unknown", "message": "the claim may be yours"}
+            log.append(answer["verdict"])
+        if tool == "context_task_end":
+            log.append(arguments["outcome"])
+        if tool == "submit_run":
+            log.append("submit")
+        return answer
+
+    asyncio.run(asyncio.wait_for(Agent("agent-b", 1, call, 0.012, claims=True).run(), 20))
+    assert log == ["unknown", "already_yours", "released", "start", "submit", "done"]
+
+
+@pytest.mark.parametrize("answers", [
+    # Twice a lookup fails and leaves the claim held, each followed by already_yours.
+    ["unknown", "already_yours", "unknown", "already_yours"],
+    # No lookup ever succeeds, so the agent gives up.
+    ["unknown"] * scripted.WRITE_TRIES,
+])
+def test_a_claiming_agent_leaves_no_claim_held_at_a_temperature_it_does_not_run(answers):
+    world, left = ClaimWorld(budget=1), list(answers)
+    base_call = world.tools("agent-b")
+
+    async def call(server, tool, **arguments):
+        answer = await base_call(server, tool, **arguments)
+        if tool == "context_task_claim" and left:
+            verdict = left.pop(0)
+            assert verdict == "unknown" or answer["verdict"] == verdict
+            answer = {**answer, "verdict": verdict, "claim": {"number": answer["number"], "state": "held"}}
+        return answer
+
+    agent = Agent("agent-b", 1, call, 0.012, claims=True)
+    if len(set(answers)) == 1:
+        with pytest.raises(RuntimeError, match="context_task_claim"):
+            asyncio.run(asyncio.wait_for(agent.run(), 20))
+    else:
+        asyncio.run(asyncio.wait_for(agent.run(), 20))
+    assert [claim for claim in world.claims.values() if claim["state"] == "held"] == []
+
+
+@pytest.mark.parametrize("late, submitted", [(1799, True), (1800, False)])
+def test_a_claiming_agent_does_not_submit_after_the_time_of_its_claim(monkeypatch, late, submitted):
+    """The answer to the claim and the record of the plan can take so long that another agent has the temperature."""
+    world, passed = ClaimWorld(budget=1), [0]
+    monkeypatch.setattr(scripted, "time", SimpleNamespace(
+        time_ns=time.time_ns, monotonic=lambda: passed[0]))
+    base_call, steps = world.tools("agent-b"), []
+
+    async def call(server, tool, **arguments):
+        answer = await base_call(server, tool, **arguments)
+        if tool == "context_task_claim" or tool == "context_remember" and len(steps) == 1:
+            steps.append(tool)
+            if len(steps) <= 2:
+                passed[0] += late / 2
+        return answer
+
+    asyncio.run(asyncio.wait_for(Agent("agent-b", 1, call, 0.012, claims=True).run(), 20))
+    first = [step for _, what, step in world.calls if what == "claim"][0]
+    assert ((("agent-b", "submit", first) in world.calls), len(world.runs)) == (submitted, 1)
+
+
+def test_a_claiming_agent_keeps_no_claim_when_the_runner_never_finishes(monkeypatch):
+    monkeypatch.setattr(scripted, "RUN_END_SECONDS", 0.1)
+    world = ClaimWorld()
+    call = slow_to_finish(world, "agent-b", 10**9)
+    with pytest.raises(RuntimeError, match="agent-b-1 is still running after"):
+        asyncio.run(asyncio.wait_for(Agent("agent-b", 1, call, 0.012, claims=True).run(), 20))
+    assert [claim["state"] for claim in world.claims.values()] == ["done"]
+
+
+def test_a_claiming_scripted_agent_is_asked_for_on_the_command_line(tmp_path, monkeypatch):
+    commands = []
+
+    class Popen:
+        def __init__(self, command, **options):
+            commands.append([str(part) for part in command])
+
+    monkeypatch.setattr(scripted.subprocess, "Popen", Popen)
+    for claims in (False, True):
+        sessions = scripted.ScriptedSessions("python", tmp_path, 0.012, {}, agent_claims=claims)
+        sessions.start("agent-a", {"chronolog": "u", "lammps": "v"}, "prompt")
+    assert ["--claims" in command for command in commands] == [False, True]

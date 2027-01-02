@@ -53,8 +53,8 @@ Server options. Five flags take their default from an environment variable, name
 | `--client-conf` | `CHRONOLOG_CLIENT_CONF` | none in the server; the installed launcher sets `conf/default-chrono-client-conf.json` in the install tree | Client configuration file. `chronolog-instance up` generates `conf/chrono-client-conf.json` in the work directory. |
 | `--work-dir` | `CHRONOLOG_WORK_DIR` | install tree | Deployment work directory (one per install tree). |
 | `--chronicle` | `CHRONOLOG_CHRONICLE` | `chronolog` | Chronicle that story names resolve in. |
-| `--identity` | `CHRONOLOG_MCP_IDENTITY` | none | Stable writer identity for recovery state, writable memory contexts and checkpoint resume. |
-| `--timeout` | none | 10 s | Deadline of each tool's data calls (write, replay, tail, playback). |
+| `--identity` | `CHRONOLOG_MCP_IDENTITY` | none | Stable writer identity for recovery state, writable memory contexts, checkpoint resume and task claims. |
+| `--timeout` | none | 10 s | Deadline of each tool's data calls (write, replay, tail, playback). `context_task_claim` has this time to get the task claim, then up to 30 s to look for an earlier outcome of the task and 5 s to end after that: 45 s in all with the default. It takes that long only when an earlier task claim on it ended a few seconds before, or when reads are not complete. `context_task_end` answers within this time, while its finish can go on; see its row under Tools. |
 | `--max-json-bytes` | none | 24 KiB | Soft budget of JSON per result. 14336 suits clients with a 16 KiB visible result. |
 | `--reconcile-margin-s` | none | 46 | Safety margin for reconciling ops that have no event time (`context_reconcile`). |
 | `--idle-close-s` | none | 1800 | Close idle sessions after this many seconds. 0 disables it. |
@@ -89,7 +89,7 @@ use as `deployment`.
 
 ## Client configuration (Claude Code, Codex, Antigravity)
 
-The installed launcher lives at `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. Set `CHRONOLOG_MCP_IDENTITY` for writable memory contexts and checkpoint resume; omitting it blocks writable memory contexts and checkpoint resume only (it is not an access boundary: an agent without an identity can still call `instance_control` or create a story with `context_open(access="read_only", create=true)`).
+The installed launcher lives at `${CHRONOLOG_WORK_DIR:-$HOME/chronolog-install/chronolog}/bin/chronolog-mcp`. Set `CHRONOLOG_MCP_IDENTITY` for writable memory contexts, checkpoint resume and task claims; omitting it blocks writable memory contexts and checkpoint resume, and also `context_task_claim`, `context_task_extend` and `context_task_end`, and nothing else (it is not an access boundary: an agent without an identity can still call `instance_control` or create a story with `context_open(access="read_only", create=true)`).
 
 ### Claude Code
 
@@ -139,7 +139,7 @@ Add to your Antigravity MCP configuration (`~/.gemini/antigravity/mcp_config.jso
 
 ## Tools
 
-The server registers thirteen tools. Eleven are context tools and two are instance tools. Every name and argument
+The server registers seventeen tools. Fifteen are context tools and two are instance tools. Every name and argument
 below is taken from `src/chronomcp/server.py`.
 
 | Tool | Arguments | What it does |
@@ -152,11 +152,20 @@ below is taken from `src/chronomcp/server.py`.
 | `context_reconcile` | `session_handle`, `operation_ids`, `max_read_calls=32` | Gives LANDED, ABSENT or UNKNOWN for each operation id. Pass every id whose outcome you have not seen. |
 | `context_search` | `chronicle=None`, `stories=None`, `kinds=None`, `actors=None`, `attributes=None`, `link_to=None`, `event_ids=None`, `since=None`, `until=None`, `max_results=20`, `max_json_bytes=None`, `view="compact"` | Searches every story in the chronicle when `stories` is omitted. At least one field filter is required. Reads newest first; `since` narrows the range but is optional. Reports coverage and replacements. |
 | `context_checkpoint` | `session_handle` (optional), `processed` | Saves processed follow tokens in the state file and returns a `checkpoint_id` for `context_open(resume=true)` or `context_open(checkpoint_id=...)`. |
-| `context_close` | `session_handle` | Releases the story and writes the state already recorded. A `read_only` context writes nothing. |
+| `context_close` | `session_handle` | Releases the story and writes the state already recorded. A `read_only` context writes nothing. A server with an identity keeps the story `task.outcomes`, see Guarantees and their limits. |
 | `context_list` | `chronicle` (default `--chronicle`) | Lists the stories of a chronicle with a `ref_token` per story. Metadata only. |
 | `context_status` | `session_handle` or `agent` | Sessions, unresolved and permanently unknown operation ids, `ingest_window_mode` (`not yet known`, `available` or `off`), endpoints, the state file path, the work directory, the identity and the deployment key (`deployment`). |
+| `context_task_claim` | `task`, or `type` with `parameters` and `steps`; `minutes=10`, `note`, `after`, `agent="self"`, `chronicle` | Claims a task before expensive work and looks for an earlier outcome of it. Start only on verdict `start`. The other verdicts are `already_yours`, `held`, `done`, `failed_before` and `unknown`, each with the next step in `message`. Needs an identity. |
+| `context_task_extend` | `task`, `number`, `minutes`, `note`, `agent="self"`, `chronicle` | Extends your own task claim to `minutes` from now. It never gets shorter. |
+| `context_task_end` | `task`, `number`, `outcome`, `event_id`, `error_type`, `text`, `agent="self"`, `chronicle` | Ends your own task claim as `done` (needs `event_id`), `failed` or `released`. It answers within `--timeout` (10 s by default), while the finish can go on for about 15 s, or longer if a keeper does not answer. So `unknown` does not mean that it failed. Call again with the same arguments: if the claim has ended meanwhile, the answer is `refused` and says how it ended. |
+| `context_tasks` | `prefix`, `states`, `max_results=100`, `after`, `chronicle` | Lists the newest task claim of each task. Needs no identity. |
 | `instance_list` | `probe=false` | Verdict `ok` and one record in `instances`: this server's deployment. `instances[0].state` is `ready`, `starting`, `partial`, `stopping`, `stopped` or `unknown`. The record also has daemons, endpoints, WAL and live-tail settings, attached MCP servers, and `bound` and `connected`. `lease_error` is set when the server is not connected. `probe=true` also checks the visor's portal port. |
 | `instance_control` | `action` (`up`, `down`, `restart_keeper`, `attach` or `detach`), `name="default"`, `create`, `keepers=1`, `groups=1`, `wal=true`, `live_tail=true`, `keeper`, `force=false`, `on_last_detach`, `idle_grace_s` | Starts, stops and attaches the deployment of the work directory. Only `name="default"` exists, and `create` is accepted and ignored. `on_last_detach` and `idle_grace_s` return `unsupported`. On success `down` waits until the session is released and chronolog-instance has answered, then returns verdict `stopping`. Its reason points to `instance_list` for `stopped`. A failed stop returns its own verdict. |
+
+A claim number is a 16-digit integer such as `1798765432123456`. The holder of a claim is the actor value of the
+agent's records. No tool takes a claim over; a person ends a claim that its holder left with
+[`chronolog-claim free`](../../docs/versioned_docs/version-3.12.0/client/cli/chronolog-claim.md). Use these tools when the agent starts the work itself. If a tool that starts the
+work claims the task, the agent does not claim as well.
 
 `recall`, `latest` and `follow` results carry `holding_back` when a keeper or the archive holds the answer back.
 Each entry is `{keeper, reason}`. The reasons are `no_answer`, `mode_off`, `restart_gate`, `no_roster`,
@@ -359,6 +368,11 @@ Reconcile can give LANDED, never ABSENT. `context_status` reports mode `off` onc
 - A keeper that stops answering, or leaves its recording group, stalls follow and holds recall back. The result
   names it in `holding_back`.
 
+**Outcomes of tasks.** A server with an identity that has opened the story `task.outcomes` keeps it until the server
+stops, also after `context_close`, so nobody can destroy it before then. `context_open`, a task claim and a
+`context_search` of all stories open it, and so does ending a task as `done` or `failed`. A server whose identity
+another process holds cannot claim tasks and releases the story as any other.
+
 **One connection per process.** The server connects once. After `instance_control down` or `detach`, the
 server answers `unbound` and must be restarted before it connects again.
 
@@ -480,5 +494,5 @@ deploy takes effect when `chronolog-instance up` returns.
 
 ## Documentation
 
-- Server reference for the release: [docs/versioned_docs/version-3.11.0/plugins/chrono-mcp.md](../../docs/versioned_docs/version-3.11.0/plugins/chrono-mcp.md)
+- Server reference for the release: [docs/versioned_docs/version-3.12.0/plugins/chrono-mcp.md](../../docs/versioned_docs/version-3.12.0/plugins/chrono-mcp.md)
 - Agent skill: `skills/chronolog/SKILL.md`

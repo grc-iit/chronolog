@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import sys
+import time
 import types
 from typing import NamedTuple
 
@@ -31,6 +32,7 @@ from chronomcp.backend import (
     Endpoints,
     Event,
     EventKey,
+    TaskStart,
     Fields,
     Link,
     Position,
@@ -658,3 +660,104 @@ def test_native_read_preserves_predicate_errors(portal, monkeypatch, error):
         with pytest.raises(type(error)) as raised:
             run(read)
         assert raised.value is error
+
+
+# Task claims
+
+_TaskState = enum.Enum("TaskClaimState", ["Held", "Done", "Failed", "Released", "Replaced", "Expired"])
+_TaskAnswer = enum.Enum("TaskAnswer", ["Start", "StartUnconfirmed", "AlreadyYours", "Held", "Done", "FailedBefore",
+                                       "Lost", "Unknown", "Refused"])
+
+
+def _add_task_claims(module, calls):
+    """The task claim surface of the binding, which records its arguments and gives one fixed claim."""
+    module.TaskClaimState, module.TaskAnswer = _TaskState, _TaskAnswer
+    module.task_name = lambda type, parameters, steps: types.SimpleNamespace(
+        name=f"{type}/t=1350", rounded=[("t", "1348", "1350")])
+
+    def reply(state=_TaskState.Held, **extra):
+        claim = types.SimpleNamespace(
+            chronicle="c", task="melt", number=7, holder="me", note="n", request_id="r", state=state, claimed_at=100,
+            until=900, result=_EventId("c", "runs", 1, 2, 3) if state is _TaskState.Done else None)
+        return types.SimpleNamespace(status=CL_SUCCESS, claim=claim, previous=None, now=200, **extra)
+
+    class TaskClaims:
+        def __init__(self, client, chronicle, ask_for_ms=60000, look_up_for_ms=30000):
+            assert isinstance(client, module.Client)
+            calls.append(("TaskClaims", chronicle, ask_for_ms, look_up_for_ms))
+
+        def start(self, task, holder, seconds=600, note="", request_id="", after=0, look_up=True):
+            calls.append(("start", task, holder, seconds, note, request_id, after, look_up))
+            return reply(answer=_TaskAnswer.AlreadyYours if after else _TaskAnswer.Start, reason="why.",
+                         outcome_record=None, record_missing=False, request_id=request_id or "made")
+
+        def finish(self, task, number, outcome, result=None, text="", error_type=""):
+            calls.append(("finish", task, number, outcome, result, text, error_type))
+            return reply(_TaskState.Done, answer=_TaskAnswer.Done, reason="",
+                         outcome_record=_EventId("c", "task.outcomes", 4, 5, 6), record_missing=False, request_id="")
+
+    def extend(self, chronicle, task, number, seconds, note=None):
+        calls.append(("ExtendTaskClaim", chronicle, task, number, seconds, note))
+        return reply()
+
+    def release(self, chronicle, task, number):
+        calls.append(("ReleaseTaskClaim", chronicle, task, number))
+        return reply(_TaskState.Released)
+
+    def listed(self, chronicle, prefix="", exact=False, states=None, after="", limit=100):
+        calls.append(("ListTaskClaims", chronicle, prefix, exact, states, after, limit))
+        return types.SimpleNamespace(status=CL_SUCCESS, now=200, more=True, claims=[reply(_TaskState.Expired).claim])
+
+    module.TaskClaims = TaskClaims
+    module.Client.ExtendTaskClaim, module.Client.ReleaseTaskClaim = extend, release
+    module.Client.ListTaskClaims = listed
+
+
+def test_task_calls_use_the_binding_of_the_client(portal):
+    calls = []
+    module = _module(calls)
+    _add_task_claims(module, calls)
+    backend = ChronologBackend(_endpoints(portal), module=module)
+
+    async def scenario():
+        assert await backend.tasks_supported()
+        assert await backend.task_name("melt", {"t": 1348}, {"t": 5}) == ("melt/t=1350", [("t", "1348", "1350")])
+        assert ("Connect",) not in calls
+        deadline = time.monotonic() + 10
+        started = await TaskStart(backend, "c", "melt", "me", 600, "n").claim(after=3, deadline=deadline)
+        start = TaskStart(backend, "c", "melt", "me", 600, "n")
+        assert (await start.claim(deadline=deadline)).answer == "claimed"
+        await start.look_up()
+        finished = await backend.finish_task("c", "melt", 7, "done", result=EventKey("c", "runs", 1, 2, 3),
+                                             text="out", deadline=deadline)
+        await backend.finish_task("c", "melt", 7, "failed", error_type="oom", deadline=deadline)
+        extended = await backend.extend_task("c", "melt", 7, 60, deadline=deadline)
+        released = await backend.release_task("c", "melt", 7, deadline=deadline)
+        listed = await backend.list_tasks("c", "me", states=["held", "expired"], after="mel", limit=5,
+                                          deadline=deadline)
+        return started, finished, extended, released, listed
+
+    started, finished, extended, released, listed = run(scenario())
+    assert (started.answer, started.claim, started.reason, started.now) == (
+        "already_yours", ("melt", 7, "me", "n", "held", 100, 900, None), "why.", 200)
+    assert (finished.answer, finished.outcome_record) == ("done", EventKey("c", "task.outcomes", 4, 5, 6))
+    assert finished.claim.result == EventKey("c", "runs", 1, 2, 3)
+    assert (extended.claim.state, released.claim.state) == ("held", "released")
+    assert (listed.more, listed.now, [claim.state for claim in listed.claims]) == (True, 200, ["expired"])
+    asking, asking_again, looking_up = [call for call in calls if call[0] == "TaskClaims"][:3]
+    assert 3500 < asking[2] <= 4000 and 3500 < asking_again[2] <= 4000
+    assert looking_up[3] == 30000
+    # The helper makes the request id, a new one for every claim. The lookup names its claim with it.
+    assert [call for call in calls if call[0] == "start"] == [
+        ("start", "melt", "me", 600, "n", "", 3, False), ("start", "melt", "me", 600, "n", "", 0, False),
+        ("start", "melt", "me", 600, "n", "made", 0, True)]
+    assert ("finish", "melt", 7, _TaskState.Done, _EventId("c", "runs", 1, 2, 3), "out", "") in calls
+    assert ("finish", "melt", 7, _TaskState.Failed, None, "", "oom") in calls
+    assert ("ExtendTaskClaim", "c", "melt", 7, 60, None) in calls
+    assert ("ListTaskClaims", "c", "me", False, [_TaskState.Held, _TaskState.Expired], "mel", 5) in calls
+
+
+def test_a_client_library_without_task_claims_is_not_supported(portal):
+    calls = []
+    assert run(ChronologBackend(_endpoints(portal), module=_module(calls)).tasks_supported()) is False
+    assert calls == []
