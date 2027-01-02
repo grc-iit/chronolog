@@ -496,6 +496,16 @@ if(TARGET py_chronolog_client)
                 ${CMAKE_SOURCE_DIR}/client/python/examples/tail_gapfree_reader.py)
     set_tests_properties(Unit_PyClient_TailGapfreeReader PROPERTIES TIMEOUT 30)
 
+    # The comparison of task claims with lock files: its bookkeeping and the two
+    # lock file ways on /tmp, and the task claim way against the fake visor.
+    add_test(NAME Unit_PyClient_LockFileComparison
+        COMMAND ${Python_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/py_lock_file_comparison_test.py
+                ${CMAKE_SOURCE_DIR}/client/python/examples/lock_file_comparison.py
+                $<TARGET_FILE:py_client_fake_keeper_host>)
+    set_tests_properties(Unit_PyClient_LockFileComparison PROPERTIES
+        TIMEOUT 300
+        ENVIRONMENT "${py_client_test_environment};FI_TCP_IFACE=lo")
+
     # The chrono-mcp fake-backend suite. It does not import the binding, so it
     # does not use py_client_test_environment. The build interpreter usually
     # has no mcp package; the runner exits 77 and ctest skips it.

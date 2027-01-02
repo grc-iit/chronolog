@@ -28,8 +28,9 @@ from failure_memory.demo import (
     private_directory, retire_run_children, signal_handlers, wait_child,
 )
 from melting_point import clio
-from melting_point.check import lost_samples, measures, read_records, report
+from melting_point.check import format_claim_error, lost_samples, measures, read_records, report
 from melting_point.prompts import AGENT_PROMPT, AGENTS, AUDIT_PROMPT
+from melting_point.recorder import ANSWER_SECONDS, CLAIM_ANSWER_SECONDS, CLOSE_SECONDS
 from melting_point.reference import load_reference
 from melting_point.scripted import ScriptedSessions
 from melting_point.simulation import energy_trend, find_lammps, outcome
@@ -40,7 +41,7 @@ INTERRUPTED = "agent-b"
 SAMPLES_BEFORE_INTERRUPTION = 3
 AUDIT_SECONDS = 900
 START_SECONDS = 60
-STOP_SECONDS = 90
+STOP_SECONDS = ANSWER_SECONDS + CLAIM_ANSWER_SECONDS + CLOSE_SECONDS + 10
 POLL_SECONDS = 1
 
 
@@ -114,11 +115,12 @@ class _Servers:
         process = self.exits.enter_context(server(name, command, address, env, self.work / log))
         return process, f"http://{address[0]}:{address[1]}/mcp"
 
-    def runner(self, agent, chronicle, seed):
+    def runner(self, agent, chronicle, seed, *, claims=False):
         port = free_port()
         command = [self.stack.python, "-m", "melting_point.runner", "--agent", agent, "--budget", str(BUDGET),
                    "--seed", str(seed), "--port", str(port), "--lammps-python", self.lammps,
-                   "--directory", self.work / agent, "--recorder-command", shlex.join(self.stack.recorder(chronicle))]
+                   "--directory", self.work / agent, "--recorder-command", shlex.join(self.stack.recorder(chronicle)),
+                   *(["--claims"] if claims else [])]
         env = dict(self.stack.env, PYTHONPATH=str(HERE.parent), PYTHONDONTWRITEBYTECODE="1")
         return self._start(f"the runner of {agent}", command, ("127.0.0.1", port), env, f"{agent}-runner.log")
 
@@ -152,7 +154,7 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
     """Run the three agents, and the auditor after them, and return everything the checks need."""
     # Separate agents must not find each other, so no name can be guessed from another one.
     names = [f"melting-{uuid4().hex[:12]}" for _ in AGENTS]
-    chronicles = {agent: names[0] if arm == "shared" else name for agent, name in zip(AGENTS, names)}
+    chronicles = {agent: names[0] if arm in ("shared", "claims") else name for agent, name in zip(AGENTS, names)}
     campaign = {"arm": arm, "seed": seed, "chronicles": chronicles, "records": [], "runs": [], "calls": [],
                 "answers": {}, "sessions": [], "interrupted": None, "technical": [], "unfinished": []}
     owners, current, runners, memories, shown = {}, {}, {}, {}, set()
@@ -196,7 +198,8 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
         servers = _Servers(exits, stack, lammps, work)
         for number, agent in enumerate(AGENTS):
             # The seed of a run is this number plus the run's number. Both arms of a comparison get the same.
-            runners[agent] = servers.runner(agent, chronicles[agent], 1000 * seed + 100 * number)
+            runners[agent] = servers.runner(agent, chronicles[agent], 1000 * seed + 100 * number,
+                                            claims=(arm == "claims"))
             memories[agent] = servers.memory(agent, chronicles[agent])
         for agent in AGENTS:
             current[agent] = start(agent, {"chronolog": memories[agent][1], "lammps": runners[agent][1]}, AGENT_PROMPT)
@@ -214,6 +217,10 @@ def run_campaign(sessions, stack, lammps, work, *, arm, seed, interrupt, audit, 
     # The agents are not to blame for what ChronoLog did not store.
     campaign["technical"] += [f"{refused['run']} was not started: {refused['error']}"
                               for agent in AGENTS for refused in _lines(work / agent / "refused.jsonl")]
+    claim_err = [entry for agent in AGENTS for entry in _lines(work / agent / "claim_errors.jsonl")]
+    if claim_err or arm == "claims":
+        campaign["claim_errors"] = claim_err
+    campaign["technical"] += [format_claim_error(entry) for entry in claim_err]
     campaign["technical"] += [f"ChronoLog did not store the {record['kind']} of {run['run']}: {record['error']}"
                               for run in campaign["runs"] for record in run["records"] if "error" in record]
     campaign["records"] = stored_records(stack, list(dict.fromkeys(chronicles.values())), work)
@@ -383,13 +390,16 @@ def check_work_dir(parser):
 
 def run(args, place=on_this_host):
     """Run one campaign with every part of the demo, show it, and return the exit code."""
-    plan = [{"arm": "shared", "seed": args.seed, "interrupt": True, "audit": True}]
+    arm = "claims" if getattr(args, "claims", False) else "shared"
+    plan = [{"arm": arm, "seed": args.seed, "interrupt": True, "audit": True}]
     return execute(args, plan, lambda campaigns, reference: 0 if all(
         [print_campaign(campaign, reference) for campaign in campaigns]) else 1, place)
 
 
 def main(argv=None):
     parser = options(__doc__)
+    parser.add_argument("--claims", action="store_true",
+                        help="claim each 5 K temperature step before starting a run")
     args = parser.parse_args(argv)
     check_options(parser, args)
     check_work_dir(parser)

@@ -95,6 +95,28 @@ plugins/chrono-mcp/demo/melting_point/compare.py --pairs 5 \
 With a model five pairs took about four hours. `--read DIR` compares campaigns
 that `--keep` has saved, without running any.
 
+### With task claims
+
+With `--claims` the runner claims a run's task before it starts the run, as a
+launcher would (see [dividing work between agents](../../../../docs/versioned_docs/version-3.12.0/user-guide/dividing-work.md)).
+The task is the temperature in steps of 5 K: `melt/temperature_k=1350`. When
+another run holds or has finished that step, `submit_run` starts nothing and
+says who holds the task or where its result is. A refused run does not use up
+one of the agent's 4 runs, and `after` takes a claim number to run a finished
+or failed step again. The prompts are the same as without claims. A claim lasts
+1,800 s and is not extended, so a run that takes longer can lose it.
+
+`compare.py --arms shared claims` compares three agents that share a chronicle
+with and without claims:
+
+```sh
+plugins/chrono-mcp/demo/melting_point/compare.py --arms shared claims --pairs 5 \
+    --lammps-python ~/lammps/bin/python --keep ~/melting-claims
+```
+
+`compare.py` ends no session and asks no auditor, so `check.py` reports `audit`
+and `resume` as not holding for the campaigns it saves.
+
 ### With ChronoLog in containers
 
 `distributed.py` runs the same campaign with ChronoLog on seven containers.
@@ -138,6 +160,15 @@ reason, and `compare.py` leaves out the pair of a campaign that does not count.
 | `sharing` | at least one run fits what the session that submitted it had read from others before: their findings rule out the middle of the agent's own range, where it would have gone alone, and the run lies in the range that is left; or another agent had planned a temperature in that range, and the run takes neither that one nor the middle |
 | `resume` | agent B's session was ended during B's first run, and the new session wrote a finding or a failure for that run and did not run its temperature again |
 | `durable` | every record that ChronoLog acknowledged as durable is read back with the same kind, actor, content, content type, attributes and links |
+
+A campaign with claims has one more check, `claims`: every run has the task
+name of its 5 K step and a claim number that no other run has, and no two runs
+of a task ran at the same time. `compare.py` also counts `clashes`, the runs
+that started without `after` when their 5 K step was running or had finished
+without failing. A clash fails a campaign with claims. `compare.py` calls the
+seed of a campaign with a clash or a failed `claims` check failed, says why,
+and does not count the campaign as right. Its pair stays in the comparison
+unless something else leaves it out.
 
 A finding or conclusion that a later record replaces does not count. For
 `sharing` it is enough that the session could not know of the replacement when
@@ -281,6 +312,57 @@ What this does not show:
   them melted. That was the model's mistake; those runs could not help.
 - Five pairs with one model and one problem are few.
 
+### With and without task claims
+
+Five pairs of campaigns with the same model on 2027-01-01, made with
+`compare.py --arms shared claims`. The three agents shared one chronicle in
+both. The software was newer than for the pairs above (llama-server build
+13729, version 2.3.0 of `mcp`, changes to the demo and `chronolog-mcp`, and
+the model reached without Unsloth Studio), so compare the two columns of each
+measure with each other and not with the tables above.
+
+| Seed | Runs, shared | Runs, claims | Repeats, shared | Repeats, claims | Minutes to a right range, shared | Minutes, claims |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 7 | 4 | 1 | 0 | 20.1 | 13.6 |
+| 2 | 5 | 5 | 1 | 0 | 9.9 | 6.2 |
+| 3 | 6 | 3 | 1 | 0 | 15.6 | 16.8 |
+| 4 | 4 | 4 | 1 | 0 | 10.9 | 14.2 |
+| 5 | 5 | 8 | 1 | 0 | 8.3 | 15.6 |
+| All | 27 | 24 | 5 | 0 | mean 13.0 | mean 13.3 |
+
+All ten campaigns ended with a right range, and no campaign with claims had a
+clash.
+
+- **Claims stopped the repeats.** Each campaign without them ran one
+  temperature twice, 956 simulation seconds in all. With them no run was
+  within 5 K of an earlier one.
+- **No saving of runs was shown.** The sum is 3 lower, but by pair the runs
+  fell twice, stayed the same twice and rose once.
+- **It was not faster.** The agents needed 15 rounds instead of 12 (the most
+  runs of one agent, summed), read 25.7 million tokens instead of 22.2, and
+  wrote 386 thousand instead of 355 thousand.
+- **A refused agent did not try the neighbouring temperature.** Nine of the 12
+  refusals were followed by another request from the same agent, for a
+  temperature 40 to 200 K away and not a neighbouring step; after the other
+  three the agent asked for no further run. In seed 5 a refused agent ran 1550
+  K while 1350 K, which melted, was still running.
+- **Some refused agents waited.** With claims 4 of 15 agents ran nothing, none
+  without. Three had been refused, waited for the holder's result and then
+  found the goal reached. The fourth was still reading samples when another
+  agent wrote the conclusion.
+- The outcome records lie in the agents' chronicle, in the story
+  `task.outcomes`. Some agents saw its name, and none opened it.
+
+### Task claims and lock files
+
+[`lock_file_comparison.py`](../../../../client/python/examples/lock_file_comparison.py)
+runs the same cases without a model, with task claims and with a lock file that
+is created exclusively. The
+[guide](../../../../docs/versioned_docs/version-3.12.0/user-guide/dividing-work.md#task-claims-and-lock-files)
+has the results. A lock file with an end time did as well as a claim when two
+ask at once and when a task is already finished, and freed the task of a killed
+holder sooner.
+
 ## The reference
 
 `reference.json` holds 15 runs: five temperatures with three seeds each, for
@@ -309,4 +391,4 @@ takes the same `--lammps-python`.
 | `check.py` | the checks |
 | `reference.py`, `reference.json` | the reference runs |
 | `distributed.py` | runs the campaign with ChronoLog in containers |
-| `compare.py` | agents that share their records against agents that do not |
+| `compare.py` | pairs of campaigns: shared against separate records, or without against with task claims |

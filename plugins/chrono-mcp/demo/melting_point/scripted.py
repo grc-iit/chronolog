@@ -21,6 +21,7 @@ PARTS = 8
 APART_K = 10
 WAIT_SECONDS = 300
 READ_SECONDS = 60
+RUN_END_SECONDS = 120  # The runner waits up to 60 s for the answer to a finished task claim.
 WRITE_TRIES = 5
 PAUSE_SECONDS = 2
 
@@ -55,13 +56,14 @@ class _Tools:
     async def search(self, **filters):
         """Every matching record that no other replaces, newest first.
 
-        A search sees records only some seconds after they were written, and says up to which time it looked.
+        A search sees records only some seconds after they were written. searched_through is the first time at
+        which it did not look.
         """
         rows, until, deadline = [], None, time.monotonic() + READ_SECONDS
         while True:
             bound = {} if until is None else {"until": until}
             page = await self.call("chronolog", "context_search", max_results=50, **filters, **bound)
-            if page["verdict"].startswith("complete") and (until or int(page["searched_through"]) >= self.known):
+            if page["verdict"].startswith("complete") and (until or int(page["searched_through"]) > self.known):
                 rows += page["events"]
                 if not page["has_more"]:
                     return [row for row in rows if not row["replaced_by"]]
@@ -94,6 +96,8 @@ class Agent(_Tools):
         self.name = name
         self.index = index
         self.handle = None
+        self._refused = []
+        self._plans = 0
 
     async def run(self):
         self.handle = await self.open("campaign", "read_write", create=True)
@@ -113,15 +117,34 @@ class Agent(_Tools):
                 return await self.conclude(low, high)
             if not mine["left"]:
                 return f"No runs left. The range is {low[0]:g} to {high[0]:g} K."
-            tried = [_temperature(row) for row in rows if row["kind"] in ("plan", "finding")]
+            tried = [_temperature(row) for row in rows if row["kind"] in ("plan", "finding")] + self._refused
             temperature = choose(low[0], high[0], [value for value in tried if value is not None], self.index)
             if temperature is None:
                 return f"No untried temperature left. The range is {low[0]:g} to {high[0]:g} K."
-            await self.remember(f"plan-{len(mine['runs']) + 1}", "plan", {"temperature_k": temperature}, [],
+            # Also counts the plans of refused runs and of a session that was ended: their operation ids are used.
+            saved = sum(row["kind"] == "plan" and self._is_mine(row) for row in rows)
+            self._plans = max(self._plans, saved) + 1
+            await self.remember(f"plan-{self._plans}", "plan", {"temperature_k": temperature}, [],
                                 f"Next run at {temperature:g} K, inside {low[0]:g} to {high[0]:g} K.")
+            await self.runner_is_free()
             run = await self.call("lammps", "submit_run", temperature_k=temperature)
             if "refused" in run:
+                if run.get("reason") in ("held", "already_yours", "done", "failed_before"):
+                    self._refused.append(temperature)
+                    continue
                 raise RuntimeError(f"submit_run: {run['refused']}")
+
+    async def runner_is_free(self):
+        """Wait for the runner, which finishes the last run's task claim after it has written run.end."""
+        deadline = time.monotonic() + RUN_END_SECONDS
+        while True:
+            runs = (await self.call("lammps", "list_my_runs"))["runs"]
+            running = [run["run"] for run in runs if run["state"] == "running"]
+            if not running:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{running[0]} is still running after {RUN_END_SECONDS} s")
+            await asyncio.sleep(PAUSE_SECONDS)
 
     def _is_mine(self, row):
         return f'["{self.name}",' in row["actor"]
@@ -193,8 +216,10 @@ class Agent(_Tools):
                     quiet = time.monotonic()
                     end = event if event["kind"] == "run.end" else end
             if end:
+                # The end can arrive before the last samples. A failed run may have none, and none are needed.
+                if end["attributes"]["status"] == "failed":
+                    break
                 samples = sum(event["kind"] == "run.sample" for event in events.values())
-                # The end can arrive before the last samples.
                 if samples > json.loads(end["content"]["data"])["simulated_ps"] / SAMPLE_PS:
                     break
             if time.monotonic() - quiet > READ_SECONDS:
@@ -218,7 +243,7 @@ class Agent(_Tools):
                                      operation_id=operation, content=content, kind=kind, attributes=attributes,
                                      links=links)
             if answer["verdict"] == "durable":
-                self.known = int(answer["receipt"]["time"])
+                self.known = max(self.known, int(answer["receipt"]["time"]))
                 return
         raise RuntimeError(f"context_remember {operation}: {answer['verdict']}: {answer.get('message')}")
 

@@ -392,3 +392,43 @@ def test_a_technical_campaign_is_not_a_success(finished, capsys):
     campaign = dict(good(), technical=["no ChronoLog tools"])
     assert finished(campaign, REFERENCE) == 1
     assert "no ChronoLog tools" in capsys.readouterr().out
+
+
+def test_claims_arm_shares_one_chronicle_and_passes_flag_to_runners(stack, started, tmp_path):
+    sessions = FakeSessions()
+    made = campaign(sessions, stack, tmp_path, arm="claims")
+    assert made["arm"] == "claims"
+    assert len(set(made["chronicles"].values())) == 1
+    assert all("--claims" in row["arguments"] for row in started("runner"))
+    assert [entry["prompt"] for entry in sessions.starts] == [AGENT_PROMPT] * 3
+
+
+def test_claim_errors_make_campaign_technical(stack, tmp_path):
+    def on_poll(sessions, name):
+        for agent in ("agent-a", "agent-b"):
+            (tmp_path / f"campaign/{agent}/claim_errors.jsonl").write_text(
+                json.dumps({"run": f"{agent}-1", "temperature_k": 1350, "asked": "start",
+                            "answer": "unknown", "reason": "no answer"}) + "\n")
+
+    made = campaign(FakeSessions(2, on_poll), stack, tmp_path, arm="claims")
+    assert len(made["technical"]) == 2 and all("start" in t and "unknown" in t for t in made["technical"])
+    assert {entry["run"] for entry in made["claim_errors"]} == {"agent-a-1", "agent-b-1"}
+
+
+def test_stop_seconds_covers_recorder_limits():
+    from melting_point import recorder
+    assert demo.STOP_SECONDS >= recorder.ANSWER_SECONDS + recorder.CLAIM_ANSWER_SECONDS + recorder.CLOSE_SECONDS
+
+
+def test_shared_arm_does_not_pass_claims_flag(stack, started, tmp_path):
+    campaign(FakeSessions(), stack, tmp_path, arm="shared")
+    assert all("--claims" not in row["arguments"] for row in started("runner"))
+
+
+def test_demo_cli_claims_option(monkeypatch, tmp_path):
+    monkeypatch.setenv("WORK_DIR", str(tmp_path))
+    seen = []
+    monkeypatch.setattr(demo, "execute", lambda args, plan, finish, place=demo.on_this_host: (seen.extend(plan) or 0))
+    assert demo.main(["--lammps-python", "/x"]) == 0
+    assert demo.main(["--lammps-python", "/x", "--claims"]) == 0
+    assert [entry["arm"] for entry in seen] == ["shared", "claims"]

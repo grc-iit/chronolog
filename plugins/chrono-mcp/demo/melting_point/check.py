@@ -3,7 +3,9 @@
 
 import argparse
 from dataclasses import dataclass
+from decimal import Decimal
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -22,6 +24,8 @@ from melting_point.simulation import energy_trend, outcome
 
 
 OUTCOMES = ("freezes", "melts", "undecided")
+CLAIM_REFUSAL_REASONS = ("held", "already_yours", "done", "failed_before")
+CLAIM_ERROR_REASONS = ("unknown", "refused")
 WIDEST_K = 80
 SAME_K = 5
 ACTOR = "agent-context/v1:"
@@ -360,6 +364,44 @@ def _check_durable(campaign, reference):
     return found
 
 
+def _step(temperature):
+    """Round a temperature to the nearest 5 K step, halves upwards."""
+    return int(math.floor(Decimal(str(temperature)) / Decimal(SAME_K) + Decimal("0.5"))) * SAME_K
+
+
+def _check_claims(campaign, reference):
+    """A campaign with claims needs a claim number of its own per run, the task of the run's 5 K step, and no
+    overlapping runs of the same task.
+
+    One visor catalog gives each number once, and a new catalog starts above the numbers of the one before it.
+    """
+    found = []
+    numbers = {}
+    runs = list(campaign.runs.values())
+    for run in runs:
+        number = run.get("claim_number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            found.append(f"{run['run']} has no claim number")
+        elif number in numbers:
+            found.append(f"{run['run']} and {numbers[number]} have the claim number {number}")
+        else:
+            numbers[number] = run["run"]
+        step = f"melt/temperature_k={_step(run['temperature_k'])}"
+        if not isinstance(run.get("task"), str) or not run["task"]:
+            found.append(f"{run['run']} has no task name")
+        elif run["task"] != step:
+            found.append(f"{run['run']} claimed {run['task']}, not {step}")
+    for position, run in enumerate(runs):
+        task = run.get("task")
+        if not task:
+            continue
+        for earlier in runs[:position]:
+            if earlier.get("task") == task and (
+                    earlier["ended_at_ns"] is None or earlier["ended_at_ns"] > run["started_at_ns"]):
+                found.append(f"{run['run']} and {earlier['run']} ran {task} at the same time")
+    return found
+
+
 CHECKS = {"range": _check_range, "findings": _check_findings, "links": _check_links, "audit": _check_audit,
           "sharing": _check_sharing, "resume": _check_resume, "durable": _check_durable}
 
@@ -367,7 +409,10 @@ CHECKS = {"range": _check_range, "findings": _check_findings, "links": _check_li
 def problems(campaign, reference):
     """What is wrong with a campaign, by check. An empty list means that the check holds."""
     view = _Campaign(campaign)
-    return {name: check(view, reference) for name, check in CHECKS.items()}
+    found = {name: check(view, reference) for name, check in CHECKS.items()}
+    if campaign.get("arm") == "claims":
+        found["claims"] = _check_claims(view, reference)
+    return found
 
 
 def measures(campaign, reference):
@@ -378,19 +423,82 @@ def measures(campaign, reference):
     last = [conclusion for conclusion in map(view.last_conclusion, view.chronicles) if conclusion]
     right = next((conclusion for conclusion in view.conclusions if conclusion.wrong(reference) is None), None)
     tokens = [entry.get("tokens") or {} for entry in campaign["sessions"]]
+    submissions = {call["answer"].get("run"): call for call in campaign["calls"]
+                   if call["tool"] == "submit_run" and isinstance(call["answer"], dict)}
+    steps = [_step(run["temperature_k"]) for run in runs]
+    afters = [bool(run.get("after")) or bool((submissions.get(run["run"]) or {}).get("arguments", {}).get("after"))
+              for run in runs]
+    clashes = sum(
+        not afters[position] and any(
+            steps[earlier_pos] == steps[position] and (
+                earlier["ended_at_ns"] is None or earlier["ended_at_ns"] > run["started_at_ns"]
+                or earlier["state"] != "failed")
+            for earlier_pos, earlier in enumerate(runs[:position]))
+        for position, run in enumerate(runs))
+    repeated_mask = [
+        any(abs(run["temperature_k"] - earlier["temperature_k"]) <= SAME_K for earlier in runs[:position])
+        for position, run in enumerate(runs)]
+    refused = sum(
+        call["tool"] == "submit_run" and isinstance(call["answer"], dict) and "refused" in call["answer"]
+        for call in campaign["calls"])
+    claim_refused = sum(
+        call["tool"] == "submit_run" and isinstance(call["answer"], dict) and "refused" in call["answer"]
+        and call["answer"].get("reason") in CLAIM_REFUSAL_REASONS
+        for call in campaign["calls"])
     return {
         "runs": len(runs),
         "core_seconds": round(sum((run["ended_at_ns"] - run["started_at_ns"]) / 1e9 * run["threads"] for run in runs)),
         "rounds": max(map(agents.count, agents), default=0),
-        "repeated_temperatures": sum(
-            any(abs(run["temperature_k"] - earlier["temperature_k"]) <= SAME_K for earlier in runs[:position])
-            for position, run in enumerate(runs)),
+        "repeated_temperatures": sum(repeated_mask),
+        "clashes": clashes,
+        "redone": sum(afters),
+        "refused": refused,
+        "claim_refused": claim_refused,
+        "repeated_seconds": round(sum(
+            (run["ended_at_ns"] - run["started_at_ns"]) / 1e9
+            for run, repeated in zip(runs, repeated_mask) if repeated)),
         "tokens_input": sum(entry.get("input", 0) for entry in tokens),
         "tokens_output": sum(entry.get("output", 0) for entry in tokens),
         "right": sum(conclusion.wrong(reference) is None for conclusion in last),
         "conclusions": len(last),
         "runs_until_right": right and sum(run["started_at_ns"] < right.record.event_id[2] for run in runs),
     }
+
+
+def claim_errors(campaign):
+    """Claim calls that ChronoLog did not answer with a normal verdict or success."""
+    recorded = campaign.get("claim_errors")
+    if recorded:
+        return list(recorded)
+    return [
+        {"run": "", "temperature_k": call.get("arguments", {}).get("temperature_k"), "asked": "start",
+         "answer": call["answer"]["reason"], "reason": call["answer"].get("refused", "")}
+        for call in campaign.get("calls", [])
+        if call.get("tool") == "submit_run" and isinstance(call.get("answer"), dict)
+        and call["answer"].get("reason") in CLAIM_ERROR_REASONS
+    ]
+
+
+def format_claim_error(entry):
+    target = entry.get("run") or (
+        f"{entry['temperature_k']:g} K" if entry.get("temperature_k") is not None else "unknown run")
+    reason = entry.get("reason") or entry.get("answer", "unknown")
+    return f"claim {entry.get('asked', 'start')} for {target} got {entry.get('answer', 'unknown')}: {reason}"
+
+
+def claim_error_summary(errors):
+    counts = {}
+    for entry in errors:
+        key = f"{entry.get('asked', 'start')} {entry.get('answer', 'unknown')}"
+        counts[key] = counts.get(key, 0) + 1
+    parts = ", ".join(f"{kind}: {count}" for kind, count in counts.items())
+    return f"claim errors: {len(errors)} ({parts})"
+
+
+def extra_claim_technical(campaign):
+    existing = set(campaign.get("technical", []))
+    return [text for text in (format_claim_error(entry) for entry in claim_errors(campaign))
+            if text not in existing]
 
 
 def lost_samples(campaign):
@@ -408,7 +516,8 @@ def lost_samples(campaign):
 
 def failures(campaign):
     """Why a campaign does not count, or failed, whatever its records say."""
-    return [*(f"This campaign does not count: {text}" for text in campaign["technical"]),
+    technical = [*campaign["technical"], *extra_claim_technical(campaign)]
+    return [*(f"This campaign does not count: {text}" for text in technical),
             *(f"This campaign failed: {text}" for text in campaign.get("unfinished", []))]
 
 
@@ -418,12 +527,18 @@ def report(campaign, reference):
     for name, texts in found.items():
         for text in texts or ["ok"]:
             print(f"{name}: {text}")
+    errors = claim_errors(campaign)
+    if errors:
+        print(claim_error_summary(errors))
+    missing = sum(bool(run.get("record_missing")) for run in campaign.get("runs", []))
+    if missing:
+        print(f"claim outcome records missing: {missing}")
     failed = failures(campaign)
     for text in failed:
         print(text)
     holding = sum(not texts for texts in found.values())
-    print(f"{holding} of {len(CHECKS)} checks hold")
-    return holding == len(CHECKS) and not failed
+    print(f"{holding} of {len(found)} checks hold")
+    return holding == len(found) and not failed
 
 
 def read_records(server, chronicle):
