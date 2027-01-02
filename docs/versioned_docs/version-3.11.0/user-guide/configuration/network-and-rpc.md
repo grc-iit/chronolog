@@ -97,16 +97,17 @@ native completion and other stop overhead, including the keepers' 150 s
 confirmation wait. A query still waiting on an archive read when stop starts
 can use its remaining replay time before posting a reply.
 
-Managed stop quiesces queries first. Once a keeper, grapher or player has
-`SIGTERM`, it works on its stop in rounds of `shutdown_ms` each (30 s by
-default) until the stop is complete. If a dead reader holds a posted reply
+Managed stop quiesces queries first. Once a component has `SIGTERM`, it
+works on its stop in rounds of `shutdown_ms` each (30 s by default) until
+the stop is complete. If a dead reader holds a posted reply
 until a closing cutoff of 35 s, the player's first round runs out and the
 next one goes on by itself; no second `SIGTERM` is needed.
 
-In a deployment made by the deploy scripts, a player or grapher that gets
-`SIGTERM` from elsewhere does not exit, because other components may still
-need it. It waits, with at most one warning per minute, until the scripts'
-`--stop` stops the deployment.
+In a deployment made by the deploy scripts, a visor, player or grapher that
+gets `SIGTERM` from elsewhere does not exit, because other components may
+still need it. It waits, with at most one warning per minute, until the
+scripts' `--stop` stops the deployment. A visor that runs alone, with no other
+component recorded, exits.
 
 If a posted call is still pending at its deadline, the player calls
 `HG_Cancel` once, logs a Mercury error if cancellation fails, and waits for

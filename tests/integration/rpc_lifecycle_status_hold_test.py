@@ -6,15 +6,16 @@ configuration (optionally a shorter shutdown budget) and a preloaded rename
 gate (librpc_lifecycle_status_hold.so). Cases:
 
   quiescing-hold  The Quiescing write of TERM 1 is held. TERM 1 and TERM 2
-                  each return at their own deadline with the daemon alive and
-                  no new threads. After release the held write lands as
-                  attempt 1, and TERM 3 stops the daemon as attempt 3.
-  stopped-hold    The Stopped write from the C32 cleanup callback is held.
-                  TERM 1 returns at its deadline; TERM 2 does not repeat the
-                  write. The daemon exits within TERM 2 once it is released.
-  stopped-fail    The first Stopped rename fails with EIO. TERM 1 returns at
-                  its deadline; TERM 2 writes the same record once more and
-                  the daemon exits as attempt 2.
+                  each pass their own deadline with the daemon alive and no
+                  new threads. After release the held write lands as attempt
+                  1, and the daemon stops as attempt 2 without a third TERM.
+  stopped-hold    The Stopped write from the C32 cleanup callback is held
+                  past the deadline of TERM 1. The next round, which begins
+                  without another TERM, does not repeat the write. The daemon
+                  exits within that round once it is released.
+  stopped-fail    The first Stopped rename fails with EIO. The next round
+                  writes the same record once more and the daemon exits as
+                  attempt 1, without another TERM.
 
 Needs WORK_DIR (install tree) and BUILD_DIR (build tree with the shim).
 Only processes this fixture launched are signalled.
@@ -114,6 +115,15 @@ class Fixture:
         signal_owned(self.child.pid, self.owned[self.child.pid], signal.SIGTERM)
         return time.monotonic()
 
+    def round_ended(self, attempt):
+        """Wait until the daemon says that the first round of this attempt did not complete its stop.
+
+        It begins once the round that runs when the signal comes has ended.
+        """
+        log = self.work/'monitor/chrono-visor.log'
+        wait(lambda: log.exists() and f'stop attempt {attempt} not complete after round 1,' in log.read_text(),
+             2*self.budget+10, f'the first round of attempt {attempt} did not end')
+
     def reap(self, seconds):
         def exited():
             found, raw = os.waitpid(self.child.pid, os.WNOHANG)
@@ -155,66 +165,71 @@ class Fixture:
 
     def quiescing_hold(self):
         threads = self.threads()
-        first = self.term()
+        self.term()
         wait(lambda: Path(str(self.gate)+'.entered').exists(), 5, 'Quiescing rename was not entered')
         self.require(self.state().get('state') == 'Running', 'held Quiescing write replaced the record')
-        sleep_until(first+self.budget+.5)
+        self.round_ended(1)
         self.note('after-first-deadline', alive=self.alive(), threads=self.threads(), record=self.state())
         self.require(self.alive() and self.state().get('state') == 'Running', 'attempt 1 changed state while held')
-        self.require(self.threads() == threads, 'held write grew the thread count')
-        # Only a coordinator that returned from attempt 1 can start attempt 2.
-        second = self.term()
-        sleep_until(second+self.budget+.5)
+        # The lease timer's thread ends with the first TERM, so it may be fewer.
+        stopping = self.threads()
+        self.require(stopping <= threads, 'held write grew the thread count')
+        # Only a coordinator whose rounds still end can start attempt 2.
+        self.term()
+        self.round_ended(2)
         self.note('after-second-deadline', alive=self.alive(), threads=self.threads(), record=self.state())
         self.require(self.alive() and self.state().get('state') == 'Running', 'attempt 2 changed state while held')
-        self.require(self.threads() == threads, 'retry grew the thread count')
+        self.require(self.threads() == stopping, 'retry grew the thread count')
         self.require(self.renames('Quiescing') == 1, 'a second Quiescing write was admitted while one was held')
+        # Once released, the daemon goes on at once and soon replaces the record,
+        # so read it where the held rename takes it from.
+        held = json.loads(Path('%s.tmp-%d' % (self.status, self.child.pid)).read_text())
+        released = time.monotonic()
         (Path(str(self.gate)+'.release')).touch()
         wait(lambda: Path(str(self.gate)+'.completed').exists(), 5, 'held rename did not finish')
         self.require(Path(str(self.gate)+'.completed').read_text().strip() == '0', 'held rename failed')
-        held = wait(lambda: self.state().get('state') == 'Quiescing' and self.state(), 5, 'held record not in place')
         self.note('released', record=held)
-        self.require(held.get('attempt') == 1, 'the held write is not the attempt 1 record')
-        third = self.term()
+        self.require(held.get('state') == 'Quiescing' and held.get('attempt') == 1,
+                     'the held write is not the attempt 1 record')
         raw, ended = self.reap(self.budget+5)
-        self.stopped(raw, 3)
-        self.require(self.renames('Quiescing') == 2 and self.renames('Stopped') == 1, 'unexpected write count')
-        return {'third_term_to_exit_ms': int((ended-third)*1000), 'threads': threads}
+        self.stopped(raw, 2)
+        # The Quiescing record of attempt 2 is written only if a round or its
+        # pause still comes to it.
+        self.require(self.renames('Quiescing') <= 2 and self.renames('Stopped') == 1, 'unexpected write count')
+        return {'release_to_exit_ms': int((ended-released)*1000), 'threads': threads}
 
     def stopped_hold(self):
         threads = self.threads()
-        first = self.term()
+        self.term()
         wait(lambda: Path(str(self.gate)+'.entered').exists(), 10, 'Stopped rename was not entered')
         record = self.state()
         self.require(record.get('state') == 'Quiescing' and record.get('attempt') == 1, 'Quiescing record missing')
-        sleep_until(first+self.budget+.5)
+        self.round_ended(1)
         self.note('after-first-deadline', alive=self.alive(), threads=self.threads(), record=self.state())
         self.require(self.alive() and self.state().get('state') == 'Quiescing', 'attempt 1 ended while Stopped held')
-        second = self.term()
         time.sleep(1)
         self.require(self.alive() and self.renames('Stopped') == 1, 'held Stopped write was repeated')
         self.require(self.threads() <= threads, 'held Stopped write grew the thread count')
         released = time.monotonic()
         (Path(str(self.gate)+'.release')).touch()
         raw, ended = self.reap(self.budget+5)
-        # The write began in attempt 1; attempt 2 observes its completion.
         self.stopped(raw, 1)
-        self.require(ended-second < self.budget, 'attempt 2 did not observe the released write')
+        self.require(ended-released < self.budget, 'the next round did not observe the released write')
         self.require(self.renames('Stopped') == 1, 'Stopped write was repeated')
         return {'release_to_exit_ms': int((ended-released)*1000)}
 
     def stopped_fail(self):
         first = self.term()
         wait(lambda: Path(str(self.gate)+'.failed').exists(), 10, 'Stopped rename did not fail')
-        sleep_until(first+self.budget+.5)
-        self.note('after-first-deadline', alive=self.alive(), record=self.state())
-        self.require(self.alive() and self.state().get('state') == 'Quiescing', 'failed Stopped write ended attempt 1')
-        self.require(self.renames('Stopped') == 1, 'failed write retried without a new stop request')
-        second = self.term()
+        sleep_until(first+self.budget-.5)
+        self.note('before-first-deadline', alive=self.alive(), record=self.state())
+        self.require(self.alive() and self.state().get('state') == 'Quiescing', 'failed Stopped write ended the round')
+        self.require(self.renames('Stopped') == 1, 'failed write retried within its round')
         raw, ended = self.reap(self.budget+5)
-        self.stopped(raw, 2)
+        self.stopped(raw, 1)
+        self.require(ended > first+self.budget, 'the daemon ended before the next round')
         self.require(self.renames('Stopped') == 2, 'failed write not retried exactly once')
-        return {'second_term_to_exit_ms': int((ended-second)*1000)}
+        return {'term_to_exit_ms': int((ended-first)*1000)}
 
     def run(self):
         self.launch()

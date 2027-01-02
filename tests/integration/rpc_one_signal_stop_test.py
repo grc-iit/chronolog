@@ -24,10 +24,12 @@ the test counts the signals and can delay a permit.
   retire-last:ROLE     The Stopped record is written after the deadline.
   stopped-fail:ROLE    The first write of the Stopped record fails.
   unregister-late:ROLE The visor is paused and answers after the deadline.
+  visor-late           The visor writes its Stopped record after the first
+                       round that the controller's last signal began.
   direct:ROLE          ROLE gets a SIGTERM from outside the controller. It must
                        stay, quietly, until the controller stops the deployment.
 
-ROLE is keeper, grapher or player (grapher or player for direct).
+ROLE is keeper, grapher or player (grapher, player or visor for direct).
 
 Needs WORK_DIR (install tree) and BUILD_DIR (build tree with the shims). The
 caller holds /tmp/chronolog-daemons.lock. Only processes this test launched are
@@ -51,7 +53,7 @@ from rpc_lifecycle_deadline_test import identity, signal_owned, patch, fixture_p
 ROLES = ('keeper', 'grapher', 'player')
 CASES = (['permit-late', 'record-unreadable', 'evidence-unreadable', 'quiescing-late']
          + [name+':'+role for name in ('retire-first', 'retire-last', 'stopped-fail', 'unregister-late') for role in ROLES]
-         + ['direct:grapher', 'direct:player'])
+         + ['visor-late', 'direct:grapher', 'direct:player', 'direct:visor'])
 SHUTDOWN_MS = 3000
 # How long an obstacle outlasts the first round that it made fail.
 LATE = 1.5
@@ -77,7 +79,7 @@ class Fixture:
         self.kind, _, self.role = case.partition(':')
         self.role = self.role or {'permit-late': 'keeper', 'record-unreadable': 'keeper',
                                   'evidence-unreadable': 'grapher',
-                                  'quiescing-late': 'grapher'}[self.kind]
+                                  'quiescing-late': 'grapher', 'visor-late': 'visor'}[self.kind]
         self.protocol = args.protocol
         self.logs = Path(args.logs).resolve()/(case.replace(':', '-')+'-'+args.protocol.replace('+', '-'))
         self.logs.mkdir(parents=True, exist_ok=False)
@@ -109,7 +111,7 @@ class Fixture:
             preload.append(shims/'librpc_finalize_hold.so')
             self.env['CHRONOLOG_TEST_FINALIZE_GATE'] = str(self.finalize_gate)
             self.env['CHRONOLOG_TEST_FINALIZE_ONLY'] = 'chrono-'+self.role
-        elif self.kind == 'retire-last':
+        elif self.kind in ('retire-last', 'visor-late'):
             self.env['CHRONOLOG_TEST_STATUS_HOLD_STATE'] = 'Stopped'
         elif self.kind == 'quiescing-late':
             self.env['CHRONOLOG_TEST_STATUS_HOLD_STATE'] = 'Quiescing'
@@ -215,9 +217,10 @@ class Fixture:
         self.controller = threading.Thread(target=run, daemon=True)
         self.controller.start()
 
-    def termed(self):
-        return wait(lambda: next((at for role, at in self.terms if role == self.role), None), 40,
-                    f'the controller did not signal the {self.role}')
+    def termed(self, count=1):
+        times = wait(lambda: len(found := [at for role, at in self.terms if role == self.role]) >= count and found,
+                     40, f'the controller did not signal the {self.role}')
+        return times[count-1]
 
     def round_failed(self, attempt=1):
         """Wait until the daemon says that the first round of this attempt did not complete its stop."""
@@ -310,11 +313,11 @@ class Fixture:
         self.finished(released)
         self.stopped()
 
-    def held(self, gate):
+    def held(self, gate, signals=1):
         self.start_stop()
-        self.termed()
+        self.termed(signals)
         wait(Path(str(gate)+'.entered').exists, 20, 'the gate was not reached')
-        self.outlast()
+        self.outlast(signals)
         released = time.monotonic()
         Path(str(gate)+'.release').touch()
         self.finished(released)
@@ -326,6 +329,9 @@ class Fixture:
     def retire_last(self):
         self.held(self.status_gate)
         self.require(self.writes().count('Stopped') == 1, 'the held write was repeated: '+repr(self.writes()))
+
+    def visor_late(self):
+        self.held(self.status_gate, signals=2)
 
     def quiescing_late(self):
         self.held(self.status_gate)
@@ -357,7 +363,7 @@ class Fixture:
         self.quiet(3)
         self.require(not self.gone(), 'the daemon left the deployment that needs it')
         self.start_stop()
-        self.termed()
+        self.termed(2 if self.role == 'visor' else 1)
         self.finished(time.monotonic())
         self.stopped()
 
